@@ -234,16 +234,16 @@ fn class_list_exposes_the_class_attribute_as_an_ordered_set() {
     let element = html::NodeID::new(1);
     let mut class_list = document.class_list(element).expect("element class list");
 
-    assert_eq!(class_list.length(), 2);
-    assert_eq!(class_list.item(0), Some("card".to_owned()));
-    assert_eq!(class_list.item(2), None);
+    assert_eq!(class_list.get_length(), 2);
+    assert_eq!(class_list.get_item(0), Some("card".to_owned()));
+    assert_eq!(class_list.get_item(2), None);
     assert!(class_list.contains("featured"));
-    assert_eq!(class_list.value(), "  card card featured\t");
+    assert_eq!(class_list.get_value(), "  card card featured\t");
 
     class_list.add(&["selected", "card"]).unwrap();
-    assert_eq!(class_list.value(), "card featured selected");
+    assert_eq!(class_list.get_value(), "card featured selected");
     class_list.remove(&["featured"]).unwrap();
-    assert_eq!(class_list.value(), "card selected");
+    assert_eq!(class_list.get_value(), "card selected");
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn class_list_validates_all_tokens_before_mutating() {
         class_list.add(&["valid", "has space"]),
         Err(html::DomError::InvalidClass)
     );
-    assert_eq!(class_list.value(), "card");
+    assert_eq!(class_list.get_value(), "card");
     assert_eq!(class_list.remove(&[""]), Err(html::DomError::Syntax));
 }
 
