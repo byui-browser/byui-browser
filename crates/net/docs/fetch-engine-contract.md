@@ -2,7 +2,8 @@
 
 `net` is the reusable Rust Fetch engine. It owns request preparation, response
 tainting and exposure, body transport, cancellation, process-local scheduling,
-and coordination of cache, credential, security, and transport services. It does
+and coordination of cache, credential, security, transport, and lifecycle
+diagnostic services. It does
 not create JavaScript objects or promises. `webapis` owns that conversion; its
 current binding returns a string and is not yet a complete Fetch binding.
 
@@ -10,6 +11,18 @@ current binding returns a string and is not yet a complete Fetch binding.
 headers pass Fetch filtering. Its abort-aware `Body` holds the scheduler permit
 until it is consumed or dropped. Body errors may occur after headers. Callers
 cannot obtain the transport response.
+
+Controllers may install a [`NetworkObserver`] with
+`RequestController::builder(...).with_network_observer(...)`. The observer is
+shared by controller clones, receives best-effort non-failing events, and must
+be quick, non-blocking, and panic-free. The feed reports request preparation,
+cache and preflight decisions, queue start and admission, transport start and
+response headers, redirects, response finalization, and completion or failure
+for the relevant execution paths. The abort phase is reserved in the public
+enum but is not currently emitted by the controller's cancellation branch.
+Events contain request IDs, active URLs, timestamps, status when known, cache
+provenance, and redirect counts, but never bodies, credentials, or error
+strings.
 
 `Body` owns one source and reports one lifecycle state for helper locking,
 direct streaming, transport handoff, completion, failure, and abort. Nullness
@@ -72,7 +85,7 @@ mutation and guard-loosening attempts return stable typed errors.
 Caller request headers remain separate from the transport header channel.
 Generated body metadata, `Origin`, `Referer`, and cookies are added only while
 preparing the transport request. Internal response headers retain every field
-for `FetchServices`, while public basic responses remove cookie fields and CORS
+for response-policy and cookie capabilities, while public basic responses remove cookie fields and CORS
 responses expose only safelisted or valid explicitly exposed fields. The CORS
 wildcard exposes non-cookie fields only when credentials mode is not `Include`;
 malformed exposure metadata exposes no additional fields. Opaque,
@@ -110,18 +123,18 @@ work.
   byte and streaming bodies observe the same abort signal; aborting, failing,
   or discarding a body drops its provider stream. Providers must release their
   own handles, tasks, and other resources when those futures or streams drop.
-- `RequestController::builder` is the construction API. Its optional
-  `with_fetch_services` and `with_scheme_providers` setters compose browser
-  services and local-scheme capabilities. A controller without services is for
-  standalone requests without client context. A request carrying browser
-  client context requires browser-owned `FetchServices`; local schemes require
-  their matching provider. That interface supplies security decisions, credential
-  selection and storage, a service-worker network decision, a cache partition,
-  and a response-header observation hook. `Set-Cookie` reaches only that
-  trusted interface. Credential mode still decides whether the engine calls
-  its credential methods.
-- Integrity, navigation fetch, keepalive lifetime, nondefault
-  priority scheduling, and cache revalidation fail with `UnsupportedFeature`.
+- `RequestController::builder` is the construction API. Its focused policy,
+  cookie, service-worker, and cache-partition setters compose browser
+  capabilities; `with_scheme_providers` composes local-scheme capabilities. A
+  controller without request policy is for standalone requests without client
+  context. A request carrying browser client context requires a browser-owned
+  `RequestPolicyService`; the other focused traits supply response decisions,
+  credential selection and storage, a service-worker network decision, a cache
+  partition, and a response-header observation hook. `Set-Cookie` reaches only
+  the trusted cookie capability. Credential mode still decides whether the
+  engine invokes it.
+- Integrity, navigation fetch, keepalive lifetime, and nondefault priority
+  scheduling fail with `UnsupportedFeature`.
   Manual/error redirect modes are handled by the controller. A service-worker
   `Intercept` decision also
   fails closed until worker responses are integrated. The default standalone
@@ -131,14 +144,25 @@ work.
   error mode fails before public headers. Per-hop policy checks remain
   incomplete. Fetch errors currently return a `RequestError`, not a
   `ResponseType::Error` value.
-- `Default`, `NoStore`, `Reload`, `ForceCache`, and `OnlyIfCached` retain their
-  documented process-local cache subset; `NoCache` fails until revalidation
-  exists. Browser service providers choose the partition key. This cache is
-  neither durable nor a full Fetch HTTP cache. Successful responses with a
-  positive `Cache-Control: max-age` are stored by method, normalized URL,
-  and partition; response `Vary` fields select among request-header variants,
-  and `Vary: *` responses are not stored. Cache hits still pass through the
-  normal response finalization and filtering path.
+- All six cache modes retain their documented process-local implementation. `NoCache`
+  revalidates a matching entry with its stored validators; `ForceCache` and
+  same-origin `OnlyIfCached` use any matching stored entry, including one that
+  otherwise requires revalidation, while `OnlyIfCached` never starts network
+  I/O on a miss. Browser service providers choose the partition key. This
+  cache is neither durable nor a full Fetch HTTP cache. Successful responses with
+   explicit freshness from `Cache-Control: max-age` or `Expires` are stored by structured partition,
+   method, normalized URL, credential mode/eligibility, request mode, redirect
+   taint, and authorization-presence identity; authorized requests are not
+   stored. Response `Vary` fields select among request-header variants, and
+   `Vary: *` responses are not stored. Configured entry and aggregate-body-byte
+   limits evict least-recently-used primary entries. `Date` and `Age` contribute
+  to current-age calculation; response `no-cache` and stale `must-revalidate`
+  entries revalidate in normal modes. Cache hits still pass through the normal
+  response finalization and filtering path. `net` owns the
+   transport-independent cache algorithm and capture boundary; browser/storage
+   integrations provide partition identity and may replace process-local
+   persistence later. Each entry owns one stored response representation, and
+   immutable cached body bytes are shared only with independent public readers.
 - Cache-only misses and other pre-exposure failures can surface through
   `RequestController::fetch_response` as Fetch network errors. Body stream
   transport errors and aborts retain separate typed errors; `fetch` preserves
@@ -148,7 +172,7 @@ work.
 `security` owns cookie, CSP, mixed-content, CORP, MIME, authentication, and
 certificate decisions. Browser and service-worker crates own interception,
 navigation/client context, and lifecycle. Diagnostics and timing consumers
-own reporting. They supply decisions through `FetchServices`; none of their
+own reporting. They supply decisions through focused capability traits; none of their
 databases belong here. Complete interception, persistence, and diagnostics
 lifecycles remain work for their later plan steps.
 

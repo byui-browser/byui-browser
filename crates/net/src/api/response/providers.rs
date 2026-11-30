@@ -61,12 +61,14 @@ impl InternalResponse {
             redirect_count: 0,
             origin: Some(resource.origin),
             request_origin: request.effective_origin().cloned(),
-            request_mode: request.context.mode,
-            credentials_mode: request.context.credentials,
+            request_mode: request.mode(),
+            credentials_mode: request.credentials_mode(),
             response_type: ResponseType::Basic,
             body,
             from_cache: false,
             cookie_headers_processed: false,
+            validation_cookie_headers: None,
+            validation_headers: None,
         })
     }
 }

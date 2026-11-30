@@ -1,6 +1,6 @@
 //! Display-list commands.
 
-use crate::{Color, CornerRadii, PaintBox, Rect};
+use crate::{Affine, Color, CornerRadii, FontId, ImageKey, PaintBox, Rect};
 
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,19 +23,106 @@ pub enum DisplayItem {
         /// Opaque or translucent fill color.
         color: Color,
     },
+    /// Fills a blurred, optionally rounded rectangle: one outer `box-shadow`.
+    ///
+    /// Painted below the box's background. `rect` and `radii` are the shadow
+    /// shape before blurring (the border box offset and grown by the
+    /// spread). The renderer fades the edges with a Gaussian of standard
+    /// deviation `blur / 2`, so paint reaches about `blur` pixels past
+    /// `rect`. A `blur` of 0 is a sharp-edged fill.
+    BoxShadow {
+        /// The shadow shape before blurring.
+        rect: Rect,
+        /// Corner radii in CSS pixels, already fit to `rect`; all zero for
+        /// a square shadow.
+        radii: CornerRadii,
+        /// The CSS blur radius in CSS pixels, never negative.
+        blur: f32,
+        /// Shadow color.
+        color: Color,
+    },
     /// Draws a run of text.
     Text {
+        /// Snap each glyph origin to device pixels for the optimizeSpeed rendering hint.
+        /// Other hints retain fractional glyph positions; shaping is not implemented.
+        snap_glyphs: bool,
         /// Left edge of the first glyph's advance.
         x: f32,
         /// The alphabetic baseline the glyphs sit on.
         baseline: f32,
         /// Font size; the renderer scales its glyphs to it.
         font_size: f32,
+        /// The face layout measured the run with
+        /// ([`layout::TextFragment::font`]); [`FontId::DEFAULT`] for the
+        /// renderer's default font.
+        font: FontId,
         /// Text to draw.
         text: String,
         /// Text color.
         color: Color,
+        /// Embolden the glyphs: the run wants a bold weight (600 or more)
+        /// but its face is not bold. Advances are unchanged.
+        synthetic_bold: bool,
+        /// Slant the glyphs: the run wants italic or oblique but its face
+        /// is upright.
+        synthetic_italic: bool,
+        /// A rectangle the glyphs must not paint outside; `None` means
+        /// unclipped. Set for text inside form controls
+        /// ([`layout::TextFragment::clip`]).
+        clip: Option<Rect>,
     },
+    /// Strokes a straight line segment with round caps.
+    ///
+    /// Painted for the check mark of checked checkboxes.
+    StrokeLine {
+        /// Start point `(x, y)`.
+        from: (f32, f32),
+        /// End point `(x, y)`.
+        to: (f32, f32),
+        /// Stroke width; the line covers points within `width / 2` of the
+        /// segment.
+        width: f32,
+        /// Stroke color.
+        color: Color,
+    },
+    /// Draws a picture (a decoded bitmap or an SVG document) stretched to
+    /// fill `rect`.
+    ///
+    /// Painted for replaced elements such as `<img>` and inline `<svg>`. The
+    /// renderer looks `image` up in its image store and draws nothing when
+    /// it has no picture for it.
+    Image {
+        /// The replaced box's content box.
+        rect: Rect,
+        /// Which picture to draw.
+        image: ImageKey,
+    },
+    /// Clips the items that follow, up to the next `Clip` or the end of the
+    /// current layer, to `rect`; `None` removes the clip.
+    ///
+    /// Painted for `overflow` other than `visible`. The rectangle is in the
+    /// current layer's coordinates. A layer starts unclipped; the clip in
+    /// effect before [`DisplayItem::BeginLayer`] returns after the matching
+    /// [`DisplayItem::EndLayer`] and clips the finished layer as it is drawn.
+    Clip {
+        /// The clip rectangle, or `None` for no clip.
+        rect: Option<Rect>,
+    },
+    /// Starts a group: the items up to the matching [`DisplayItem::EndLayer`]
+    /// are drawn onto a transparent surface, which is then mapped through
+    /// `transform` and blended over what is below at `opacity`.
+    ///
+    /// Painted for boxes with an `opacity` below 1 or a `transform`. Groups
+    /// nest.
+    BeginLayer {
+        /// Group opacity, from 0 to 1.
+        opacity: f32,
+        /// Maps the group's content (CSS pixels) to where it is drawn;
+        /// `None` draws it in place.
+        transform: Option<Affine>,
+    },
+    /// Ends the group the matching [`DisplayItem::BeginLayer`] started.
+    EndLayer,
 }
 
 /// An ordered list of paint commands, drawn back to front.

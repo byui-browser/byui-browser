@@ -3,7 +3,7 @@ use reqwest::{StatusCode, header::HeaderMap};
 use super::ResponseType;
 use crate::api::{
     body::Body,
-    request::{CredentialsMode, FetchContext, Origin, RequestMode},
+    request::{CredentialsMode, FetchContext, Origin, Request, RequestMode},
 };
 
 /// Complete response state retained inside the Fetch engine.
@@ -24,6 +24,18 @@ pub(crate) struct InternalResponse {
     pub(crate) body: Body,
     pub(crate) from_cache: bool,
     pub(crate) cookie_headers_processed: bool,
+    /// Cookie fields received with a validating `304` response.
+    ///
+    /// They are not representation metadata and therefore are not retained in
+    /// the cache entry. They must still reach browser cookie storage after the
+    /// merged response has passed response policy checks.
+    pub(crate) validation_cookie_headers: Option<Box<[reqwest::header::HeaderValue]>>,
+    /// Raw headers received with a validating `304` response.
+    ///
+    /// These are not representation metadata. They are retained only until
+    /// the merged representation has passed response policy so browser-owned
+    /// validation side effects can observe the validation response once.
+    pub(crate) validation_headers: Option<Box<reqwest::header::HeaderMap>>,
 }
 
 impl InternalResponse {
@@ -54,6 +66,20 @@ impl InternalResponse {
             body,
             from_cache,
             cookie_headers_processed,
+            validation_cookie_headers: None,
+            validation_headers: None,
         }
+    }
+
+    /// Applies the invariant request metadata shared by transport and cache responses.
+    pub(crate) fn apply_request_state(&mut self, request: &Request) {
+        self.url_list = request.url_list().iter().map(ToString::to_string).collect();
+        self.redirect_count = request.redirect_count();
+        self.origin = self
+            .url_list
+            .last()
+            .and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| Origin::from_url(&url).ok());
+        self.request_origin = request.effective_origin().cloned();
     }
 }

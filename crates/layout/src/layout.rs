@@ -3,7 +3,7 @@
 use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::box_tree::{StyleMap, build_initial_containing_block, root_element};
-use crate::{FontMetrics, LayoutBox, LayoutTree, Size};
+use crate::{FontMetrics, ImageMetrics, LayoutBox, LayoutTree, NoImages, Size};
 
 /// State shared by the layout algorithms.
 pub(crate) struct Context<'a> {
@@ -31,19 +31,88 @@ pub(crate) struct Context<'a> {
 ///   (CSS Backgrounds 3 §2.11.2).
 ///
 /// `display:flex` and `display:inline-flex` use a single-line flex subset with
-/// `flex-direction:row|column`, `flex-grow`, and `gap`. Wrapping, shrinking,
-/// alignment, and anonymous flex items for mixed text are not implemented.
-/// Grid and table modes are preserved distinctly in computed display values,
-/// but still use ordinary flow layout. Other supported properties are
-/// margins, padding, `width`, `height`, `font-size`, `color`, and
-/// `background-color`; unsupported properties use their initial values.
-/// Floats, positioning, borders, and min/max sizes are not implemented.
+/// `flex-direction:row|column`, `flex-basis`, `flex-grow`, `flex-shrink`, and
+/// `gap`. Main-axis free-space distribution and `align-items` start, center,
+/// and end placement are supported for definite cross sizes. Wrapping, full
+/// baseline/stretch alignment, and anonymous flex items for mixed text are
+/// not implemented.
+/// Grid modes are preserved distinctly in computed display values, but still
+/// use ordinary flow layout. Tables lay out direct children in one row; full
+/// row groups, column sizing, and collapsed borders are not implemented.
+/// Non-replaced boxes support `min-width`, `max-width`, `min-height`,
+/// `max-height`, and `width: min-content`, `max-content`, and `fit-content`;
+/// intrinsic sizing keywords on `height` and replaced boxes
+/// are not implemented. Other supported properties are margins, padding,
+/// `min-width`, `width`, `height`, `font-size`, `font-family`, `font-weight`,
+/// `font-style`, `color`, `background-color`, and the color component of the
+/// `background` shorthand, and the `font` shorthand. `text-decoration`
+/// paints simple text lines, `outline` paints a square outline without
+/// changing layout, and `vertical-align` applies an approximate baseline
+/// shift to inline boxes; unsupported properties use their initial values.
+/// The font properties choose a face through [`FontMetrics::select_font`],
+/// which measures each text run; when the face is lighter or more upright
+/// than wanted, [`FontMetrics::font_synthesis`] marks the run for
+/// synthetic bold or italic.
+/// - Floats (`float: left|right`, CSS 2.2 §9.5): shrink-to-fit boxes placed
+///   as high as possible and stacked beside or below earlier floats; line
+///   boxes in the same block formatting context shorten beside them, and
+///   formatting context roots grow to contain them (§10.6.7). `clear` is not
+///   supported, and in-flow formatting context roots do not avoid floats.
+/// - Positioning (`position` with `top`, `right`, `bottom`, `left`, and the
+///   `inset` shorthand, CSS 2.2 §9.3 and §10.3.7/§10.6.4): `relative` shifts
+///   a box after layout; `absolute` places it against the padding box of the
+///   nearest positioned ancestor block box (or the viewport), falling back to
+///   its static position for `auto` insets; `fixed` places it against the
+///   viewport. `sticky` stays at its in-flow position. `z-index` orders
+///   positioned boxes and flex items in stacking contexts; see
+///   [`LayoutTree::paint_order`].
+/// - Visual effects that never change layout: `opacity` (group opacity for
+///   boxes; folded into the colors of inline boxes), `transform` with
+///   `transform-origin` (2D; see [`Transform`](crate::Transform)), and
+///   `overflow` clipping at the padding box. `scroll` and `auto` clip like
+///   `hidden`; boxes do not scroll.
+///
+/// Border widths, colors, and styles paint on boxes. Min/max sizes apply to
+/// replaced elements, ordinary blocks, and flex items on their main axis;
+/// cross-axis flex item minimums and other `min-*`/`max-*` constraints are
+/// incomplete.
+/// Background images and full background layers and standards-complete
+/// `vertical-align` are not implemented.
 /// Content may overflow the viewport; the root box's rect stays viewport-sized.
+///
+/// This lays out without images: every `<img>` is treated as broken. Use
+/// [`layout_document_with_images`] to size images by their natural size.
 pub fn layout_document(
     document: &HTMLDocument,
     styles: &css::ComputedStyles,
     viewport: Size,
     fonts: &dyn FontMetrics,
+) -> LayoutTree {
+    layout_document_with_images(document, styles, viewport, fonts, &NoImages)
+}
+
+/// Lays out `document` like [`layout_document`], sizing replaced elements
+/// with `images`.
+///
+/// Replaced elements are `<img>` and every `<svg>` element that is not inside
+/// another SVG element. Each generates an atomic box of kind
+/// [`crate::BoxKind::Replaced`] whose [`LayoutBox::image`] names the picture
+/// to paint in its content box. Sizes follow CSS 2.2 §10.3.2, §10.4 and
+/// §10.6.2: `width`/`height` (or the element's `width`/`height` attributes
+/// when those are `auto`), the natural size and ratio from `images` (or, for
+/// inline SVG, its `width`, `height`, and `viewBox` attributes), and
+/// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
+/// size is laid out as that text.
+///
+/// Limitations: `object-fit` and `object-position` are not supported (the
+/// picture always stretches to the content box), `srcset`/`<picture>` are
+/// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
+pub fn layout_document_with_images(
+    document: &HTMLDocument,
+    styles: &css::ComputedStyles,
+    viewport: Size,
+    fonts: &dyn FontMetrics,
+    images: &dyn ImageMetrics,
 ) -> LayoutTree {
     log::debug!(
         "layout pass start: viewport {}x{}",
@@ -54,8 +123,8 @@ pub fn layout_document(
     if root.is_none() {
         log::debug!("document has no root element; laying out an empty canvas");
     }
-    let style_map = StyleMap::new(document, styles, root, viewport);
-    let icb = build_initial_containing_block(document, &style_map);
+    let style_map = StyleMap::new(document, styles, root, viewport, fonts);
+    let icb = build_initial_containing_block(document, &style_map, images);
     let context = Context { fonts };
     let mut tree = LayoutTree {
         root: context.layout_initial_containing_block(&icb, viewport),
@@ -105,7 +174,7 @@ fn propagate_canvas_background(
     let background = |node: NodeID| styles.get(node).and_then(|style| style.background_color);
     let is_element = |node: NodeID, name: &str| {
         matches!(
-            document.node(node).map(|node| node.get_kind()),
+            document.get_node(node).map(|node| node.get_kind()),
             Some(NodeKind::Element(element)) if element.get_name() == name
         )
     };
@@ -113,7 +182,7 @@ fn propagate_canvas_background(
         Some(root)
     } else if is_element(root, "html") {
         document
-            .node(root)
+            .get_node(root)
             .into_iter()
             .flat_map(|node| node.get_children().iter().copied())
             .find(|child| is_element(*child, "body"))

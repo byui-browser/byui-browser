@@ -6,15 +6,16 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
 use js::{JsResult, Realm, Value};
 use net::{Request, RequestController, SchemeProviders};
 use security::{
-    RendererSecurityContext,
+    Origin, RendererSecurityContext,
     file_access::{FileAccessCapability, FileAccessError, TrustedDirectorySelection},
+    permissions::{PermissionKind, PermissionPolicy},
 };
 use storage::{
     OriginStorage, PersistentOriginStorage, SharedStorage, StorageError, shared_storage,
@@ -22,21 +23,22 @@ use storage::{
 use webapis::local_storage::register_local_storage_with_url;
 use webapis::session_storage::register_session_storage;
 use webapis::{
-    AlertSink, ConsoleSink, Document, LocationNavigate, ViewportSize, register_alert,
-    register_console, register_document_with_location, register_fetch,
-    register_location_with_navigation, register_print, register_window_with_security_context,
-    register_window_with_url_device_pixel_ratio_and_viewport,
+    AlertSink, ConsoleSink, Document, LocationNavigate, ViewportSize, dispatch_window_keydown,
+    dispatch_window_keyup, register_alert, register_console, register_fetch_with_url,
+    register_location_with_navigation, register_print, register_shared_document_with_location,
+    register_window_with_security_context,
+    register_window_with_url_device_pixel_ratio_and_viewport, report_window_error,
 };
 
 pub mod byui_provider;
-pub mod fetch_services;
+pub mod fetch_capabilities;
 pub mod file_provider;
 mod load;
 pub mod refresh;
 
 pub use load::{
     LoadError, Navigation, PageLoader, error_page, load_page, load_page_timed, normalize_address,
-    security_context_for_url,
+    security_context_for_url, security_context_for_url_with_policy,
 };
 
 /// Browser-owned resource limits for one local-file session.
@@ -222,6 +224,31 @@ impl FileAccessConfiguration {
 /// Browser services use a conservative no-cookie, no-worker default and
 /// permit requests carrying browser client context.
 pub fn request_controller(file_access: Option<FileAccessConfiguration>) -> Arc<RequestController> {
+    request_controller_with_observer(file_access, None)
+}
+
+/// Builds a browser request controller and optionally reports network lifecycle events.
+///
+/// The observer is diagnostic-only and receives redacted URLs, never request
+/// or response bodies, headers, credentials, or errors.
+pub fn request_controller_with_observer(
+    file_access: Option<FileAccessConfiguration>,
+    observer: Option<Arc<dyn net::NetworkObserver>>,
+) -> Arc<RequestController> {
+    request_controller_with_observer_and_policy(
+        file_access,
+        observer,
+        Arc::new(RwLock::new(PermissionPolicy::new())),
+    )
+}
+
+/// Builds a browser request controller using the supplied shared permission
+/// policy for browser-owned capabilities such as cookies.
+pub fn request_controller_with_observer_and_policy(
+    file_access: Option<FileAccessConfiguration>,
+    observer: Option<Arc<dyn net::NetworkObserver>>,
+    permission_policy: Arc<RwLock<PermissionPolicy>>,
+) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
     log::debug!(
         "building request controller (file provider: {})",
@@ -240,10 +267,21 @@ pub fn request_controller(file_access: Option<FileAccessConfiguration>) -> Arc<R
             file_access.content_policy,
         ));
     }
+    let capabilities = Arc::new(
+        fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
+            "browser-default",
+            permission_policy,
+        ),
+    );
+    let builder = RequestController::builder(net::Config::default())
+        .with_browser_capabilities(capabilities)
+        .with_scheme_providers(providers);
+    let builder = match observer {
+        Some(observer) => builder.with_network_observer(observer),
+        None => builder,
+    };
     Arc::new(
-        RequestController::builder(net::Config::default())
-            .with_fetch_services(Arc::new(fetch_services::BrowserFetchServices::default()))
-            .with_scheme_providers(providers)
+        builder
             .build()
             .expect("network controller should initialize"),
     )
@@ -271,6 +309,80 @@ pub struct Page {
     /// holding its inline text or the fetched body of its `src`. A `src` that
     /// failed to load is an empty entry, so entries stay aligned with elements.
     pub scripts: Vec<String>,
+    /// Other downloaded subresources, such as images.
+    pub resources: PageResources,
+}
+
+/// Subresources of a [`Page`] other than its stylesheets and scripts:
+/// images and web fonts.
+///
+/// Pages built by hand (tests, built-in pages) use
+/// `PageResources::default()`, which holds nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageResources {
+    /// One entry per distinct `<img src>` that downloaded successfully, in
+    /// document order. The list is shared, so cloning a page does not copy
+    /// image data, and shells can recognize the same page's images by
+    /// pointer (`Arc::ptr_eq`) to reuse decoded pictures.
+    pub images: Arc<[ImageResource]>,
+    /// One entry per `@font-face` rule whose font downloaded, in stylesheet
+    /// order. Shared like [`Self::images`].
+    pub fonts: Arc<[FontResource]>,
+}
+
+/// A web font downloaded for an `@font-face` rule. The bytes are still in
+/// their file format (WOFF2, WOFF, TrueType, OpenType); parsing is up to the
+/// renderer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FontResource {
+    /// The rule's `font-family` descriptor, unquoted.
+    pub family: String,
+    /// The rule's inclusive `font-weight` range, such as `(400, 400)`.
+    pub weight: (u16, u16),
+    /// Whether the rule's `font-style` is italic or oblique.
+    pub italic: bool,
+    /// The URL the font was finally served from, after redirects.
+    pub url: String,
+    /// The response body.
+    pub bytes: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for FontResource {
+    /// Shows the size of the body instead of every byte.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontResource")
+            .field("family", &self.family)
+            .field("weight", &self.weight)
+            .field("italic", &self.italic)
+            .field("url", &self.url)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// An image file downloaded for a page. The bytes are still encoded (PNG,
+/// JPEG, SVG, ...); decoding is up to the renderer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageResource {
+    /// The `<img>` element's `src` attribute, trimmed but otherwise as
+    /// written. Layout identifies images by this text
+    /// (`layout::ImageKey::Src`).
+    pub src: String,
+    /// The URL the image was finally served from, after redirects.
+    pub url: String,
+    /// The response body.
+    pub bytes: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for ImageResource {
+    /// Shows the size of the body instead of every byte.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageResource")
+            .field("src", &self.src)
+            .field("url", &self.url)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// Returns the browser's default log file: `logs/browser.log` inside
@@ -366,6 +478,7 @@ fn home_directory() -> io::Result<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct BrowserRuntime {
     storage: SharedStorage,
+    permission_policy: Arc<RwLock<PermissionPolicy>>,
 }
 
 impl BrowserRuntime {
@@ -385,6 +498,7 @@ impl BrowserRuntime {
         log::info!("runtime opened: data directory {}", root.display());
         Ok(Self {
             storage: shared_storage(storage),
+            permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
         })
     }
 
@@ -394,7 +508,57 @@ impl BrowserRuntime {
         log::debug!("runtime opened with in-memory storage");
         Self {
             storage: shared_storage(OriginStorage::new()),
+            permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
         }
+    }
+
+    /// Grants `permission` to `origin` for the lifetime of this browser
+    /// runtime and all of its cloned renderer handles.
+    pub fn grant_permission(&self, origin: Origin, permission: PermissionKind) {
+        self.permission_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .grant(origin, permission);
+    }
+
+    /// Explicitly denies `permission` for `origin` for the lifetime of this
+    /// browser runtime and all of its cloned renderer handles.
+    pub fn deny_permission(&self, origin: Origin, permission: PermissionKind) {
+        self.permission_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .deny(origin, permission);
+    }
+
+    /// Removes the recorded decision for `origin` and `permission`.
+    pub fn revoke_permission(&self, origin: &Origin, permission: PermissionKind) {
+        self.permission_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .revoke(origin, permission);
+    }
+
+    /// Returns the shared policy used to create renderer contexts.
+    ///
+    /// Pass this handle to [`request_controller_with_observer_and_policy`] so
+    /// browser-owned request capabilities observe the same grants and denials.
+    #[must_use]
+    pub fn permission_policy(&self) -> Arc<RwLock<PermissionPolicy>> {
+        Arc::clone(&self.permission_policy)
+    }
+
+    /// Creates a renderer security context using this runtime's shared
+    /// permission policy.
+    ///
+    /// Same-document URL changes do not call this method; a new document
+    /// navigation should call it with the final document URL.
+    #[must_use]
+    pub fn security_context_for_url(&self, url: &str) -> RendererSecurityContext {
+        let policy = self
+            .permission_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        security_context_for_url_with_policy(url, &policy)
     }
 
     /// Parses a page, installs its Web APIs, and evaluates its scripts.
@@ -408,6 +572,8 @@ impl BrowserRuntime {
     /// registered by those scripts are dropped with the temporary realm. Use
     /// [`BrowserRuntime::open_page_session`] when a later click must reach
     /// `document.addEventListener`.
+    /// All scripts are attempted even after an error. Returns the first script
+    /// or checkpoint error after evaluation finishes, if any.
     pub fn evaluate_page_scripts(
         &self,
         html_source: &str,
@@ -430,7 +596,12 @@ impl BrowserRuntime {
             1.0,
             None,
         )
-        .map(|booted| booted.results)
+        .and_then(
+            |booted| match booted.session.initial_script_errors.into_iter().next() {
+                Some(error) => Err(error),
+                None => Ok(booted.results),
+            },
+        )
     }
 
     /// Parses a page, evaluates its scripts, and keeps the document alive.
@@ -439,6 +610,8 @@ impl BrowserRuntime {
     /// so [`PageSession::dispatch_click`] runs listeners the scripts
     /// registered. The caller supplies the trusted renderer context created
     /// by browser navigation.
+    /// Script errors do not prevent the session from opening or later scripts
+    /// from running; inspect [`PageSession::initial_script_errors`] for them.
     pub fn open_page_session(
         &self,
         html_source: &str,
@@ -471,6 +644,8 @@ impl BrowserRuntime {
     /// inline or fetched source of every `<script>` element. Element IDs in the
     /// session match a layout of `page.html`, so a layout hit test can be
     /// passed to [`PageSession::dispatch_click_at`].
+    /// Script errors are retained in [`PageSession::initial_script_errors`];
+    /// they do not abort loading or discard DOM changes and event listeners.
     pub fn open_page(
         &self,
         page: &Page,
@@ -626,15 +801,14 @@ impl BrowserRuntime {
     ) -> JsResult<BootedPage> {
         log::trace!("booting page: {} bytes of html", input.html_source.len());
         let html_document = html::parse_raw_html(input.html_source.to_owned());
-        let mut document = Document::from_html_document(&html_document);
-        document.set_console_sink(Arc::clone(&console));
-        let retained = document.clone();
+        // Scripts and this session share one document, so the shell can lay
+        // out what scripts changed.
+        let document = Arc::new(Mutex::new(Document::from_html_document(&html_document)));
         let mut realm = Realm::new();
         register_window_with_security_context(&mut realm, security_context.clone())?;
         register_print(&mut realm, Arc::clone(&console))?;
         register_console(&mut realm, console)?;
         register_alert(&mut realm, alert_sink)?;
-        register_fetch(&mut realm, controller)?;
         let initial_url = input
             .url
             .filter(|url| !url.is_empty())
@@ -645,11 +819,12 @@ impl BrowserRuntime {
             device_pixel_ratio,
             viewport,
         )?;
+        register_fetch_with_url(&mut realm, controller, Some(initial_url))?;
         let document_url = net::Url::parse(initial_url)
             .unwrap_or_else(|_| net::Url::parse("about:blank").expect("valid about:blank URL"));
         // Installs the live `Location` accessor on the window registered above.
         let location = register_location_with_navigation(&mut realm, document_url, navigate)?;
-        register_document_with_location(&mut realm, document, location)?;
+        register_shared_document_with_location(&mut realm, Arc::clone(&document), location)?;
         register_local_storage_with_url(
             &mut realm,
             Arc::clone(&self.storage),
@@ -664,21 +839,38 @@ impl BrowserRuntime {
             None => html_document.script_sources(),
         };
         log::debug!("evaluating {} page scripts", sources.len());
-        let results = sources
-            .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                log::trace!("evaluating script {index}: {} bytes", source.len());
-                realm.evaluate_script(source)
-            })
-            .collect::<JsResult<Vec<_>>>()
-            .inspect_err(|error| log::warn!("page script failed: {error}"))?;
+        let mut results = Vec::with_capacity(sources.len());
+        let mut initial_script_errors = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            log::trace!("evaluating script {index}: {} bytes", source.len());
+            let result = realm.evaluate_script(source);
+            let checkpoint = webapis::run_window_microtasks(&window);
+            let hashchange_checkpoint = webapis::run_window_hashchange_events(&window);
+            match (result, checkpoint.and(hashchange_checkpoint)) {
+                (Ok(result), Ok(_)) => results.push(result),
+                (Err(error), _) => {
+                    let _ = report_window_error(&window, &error, initial_url);
+                    log::warn!("page script failed: {error}");
+                    initial_script_errors.push(error);
+                    results.push(Value::Undefined);
+                }
+                (Ok(_), Err(error)) => {
+                    let _ = report_window_error(&window, &error, initial_url);
+                    log::warn!("page script checkpoint failed: {error}");
+                    initial_script_errors.push(error);
+                    results.push(Value::Undefined);
+                }
+            }
+        }
         log::debug!("evaluated {} page scripts", results.len());
+        webapis::dispatch_window_load(&window)?;
         Ok(BootedPage {
             session: PageSession {
                 realm,
                 window,
-                document: retained,
+                document,
+                source_url: initial_url.to_owned(),
+                initial_script_errors,
             },
             results,
         })
@@ -695,21 +887,62 @@ pub struct PageSession {
     #[allow(dead_code)]
     realm: Realm,
     window: js::Object,
-    document: Document,
+    /// The live document scripts mutate, shared with the realm's bindings.
+    document: Arc<Mutex<Document>>,
+    source_url: String,
+    initial_script_errors: Vec<js::JsError>,
 }
 
 impl PageSession {
-    /// Evaluates JavaScript in this page's persistent realm.
+    /// Errors observed while running the initial scripts and their checkpoints,
+    /// in execution order.
     ///
-    /// Declarations and assignments share state with the scripts loaded by
-    /// this document, so callers can use this for an interactive console.
+    /// Failed scripts stop at their error; later scripts still run. DOM changes,
+    /// globals, and listeners registered before an error remain in the session.
+    /// A script and its checkpoint failing together currently retain only the
+    /// script error. Later calls to [`Self::evaluate_script`] return errors
+    /// directly and do not append to this startup-only list.
+    pub fn initial_script_errors(&self) -> &[js::JsError] {
+        &self.initial_script_errors
+    }
+
+    /// Evaluates one page script as a task and performs its microtask
+    /// checkpoint before returning.
+    ///
+    /// The checkpoint runs even when the script returns an error, matching
+    /// the event-loop rule that a completed script task is followed by a
+    /// microtask checkpoint.
     pub fn evaluate_script(&self, source: &str) -> JsResult<Value> {
-        self.realm.evaluate_script(source)
+        let result = self.realm.evaluate_script(source);
+        let checkpoint = webapis::run_window_microtasks(&self.window);
+        let hashchange_checkpoint = webapis::run_window_hashchange_events(&self.window);
+        match (result, checkpoint.and(hashchange_checkpoint)) {
+            (Err(error), _) => {
+                let _ = report_window_error(&self.window, &error, &self.source_url);
+                Err(error)
+            }
+            (Ok(value), Ok(_)) => Ok(value),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     /// Returns the current live document serialization after script mutations.
     pub fn document_html(&self) -> String {
-        self.document.inner_html()
+        self.document.lock().unwrap().inner_html()
+    }
+
+    /// Returns a copy of the live HTML tree, including script DOM changes.
+    ///
+    /// Node IDs match the ones [`Self::dispatch_click_at`] accepts, so a
+    /// shell can lay out this tree and keep hit testing against it. Compare
+    /// copies to find out whether a script task changed the DOM.
+    pub fn live_document(&self) -> html::HTMLDocument {
+        self.document
+            .lock()
+            .unwrap()
+            .html_document()
+            .cloned()
+            .unwrap_or_else(html::HTMLDocument::new)
     }
 
     /// Updates the viewport's vertical scroll offset exposed as
@@ -720,8 +953,12 @@ impl PageSession {
     /// non-replaceable read-only host attributes.
     pub fn set_scroll_y(&mut self, scroll_y: f64) {
         let value = Value::Number(scroll_y.max(0.0));
+        let changed = self.window.get("scrollY") != Some(value.clone());
         self.window.update_read_only("scrollY", value.clone());
         self.window.update_read_only("pageYOffset", value);
+        if changed && let Err(error) = webapis::dispatch_window_scroll(&self.window) {
+            log::warn!("could not dispatch window scroll event: {error}");
+        }
     }
 
     /// Updates the viewport dimensions exposed to this live page session.
@@ -730,12 +967,40 @@ impl PageSession {
     /// `window.innerHeight`, and their global aliases synchronized with the
     /// current viewport.
     pub fn set_viewport(&mut self, viewport: ViewportSize) {
+        let old_width = match self.window.get("innerWidth") {
+            Some(Value::Number(width)) => width,
+            _ => 0.0,
+        };
+        let old_height = match self.window.get("innerHeight") {
+            Some(Value::Number(height)) => height,
+            _ => 0.0,
+        };
+        let dimensions_changed =
+            old_width != viewport.width as f64 || old_height != viewport.height as f64;
         let width = Value::Number(viewport.width as f64);
         let height = Value::Number(viewport.height as f64);
         self.window.set("innerWidth", width.clone());
         self.window.set("innerHeight", height.clone());
         let _ = self.realm.register_global_value("innerWidth", width);
         let _ = self.realm.register_global_value("innerHeight", height);
+        let ratio = match self.window.get("devicePixelRatio") {
+            Some(Value::Number(ratio)) => ratio,
+            _ => 1.0,
+        };
+        if let Some(Value::Function(update)) = self.window.get("__updateMediaQueries") {
+            let _ = update.call(&[
+                Value::Number(viewport.width as f64),
+                Value::Number(viewport.height as f64),
+                Value::Number(ratio),
+            ]);
+        }
+        if dimensions_changed && let Err(error) = webapis::dispatch_window_resize(&self.window) {
+            log::warn!("could not dispatch window resize event: {error}");
+        } else if dimensions_changed
+            && let Err(error) = webapis::run_window_microtasks(&self.window)
+        {
+            log::warn!("could not run resize microtasks: {error}");
+        }
     }
 
     /// Updates the output device scale visible as `window.devicePixelRatio`.
@@ -751,6 +1016,21 @@ impl PageSession {
         }
         self.window
             .update_replaceable_read_only("devicePixelRatio", Value::Number(device_pixel_ratio));
+        let width = match self.window.get("innerWidth") {
+            Some(Value::Number(width)) => width,
+            _ => 0.0,
+        };
+        let height = match self.window.get("innerHeight") {
+            Some(Value::Number(height)) => height,
+            _ => 0.0,
+        };
+        if let Some(Value::Function(update)) = self.window.get("__updateMediaQueries") {
+            let _ = update.call(&[
+                Value::Number(width),
+                Value::Number(height),
+                Value::Number(device_pixel_ratio),
+            ]);
+        }
         Ok(())
     }
 
@@ -759,7 +1039,11 @@ impl PageSession {
     /// Runs listeners registered with `document.addEventListener('click', ...)`.
     /// Element hit testing is not performed.
     pub fn dispatch_click(&self) -> JsResult<Value> {
-        webapis::dispatch_click(&self.document)
+        let document = self.document.lock().unwrap().clone();
+        let result = webapis::dispatch_click(&document);
+        webapis::run_window_microtasks(&self.window)?;
+        webapis::run_window_hashchange_events(&self.window)?;
+        result
     }
 
     /// Fires a user `click` at the element containing `node`.
@@ -768,7 +1052,74 @@ impl PageSession {
     /// bubbles from that element to the document, so both element and
     /// `document` listeners run.
     pub fn dispatch_click_at(&self, node: html::NodeID) -> JsResult<Value> {
-        webapis::dispatch_click_at(&self.document, node)
+        let result = webapis::dispatch_click_at_live(&self.document, node);
+        webapis::run_window_microtasks(&self.window)?;
+        webapis::run_window_hashchange_events(&self.window)?;
+        result
+    }
+
+    /// Fires a trusted native `keydown` event on this page's Window.
+    ///
+    /// The returned value is `false` when a handler called `preventDefault()`
+    /// or returned `false`; otherwise it is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_keydown(
+        &self,
+        key: &str,
+        code: &str,
+        location: u32,
+        ctrl_key: bool,
+        shift_key: bool,
+        alt_key: bool,
+        meta_key: bool,
+        repeat: bool,
+    ) -> JsResult<bool> {
+        let allowed = dispatch_window_keydown(
+            &self.window,
+            key,
+            code,
+            location,
+            ctrl_key,
+            shift_key,
+            alt_key,
+            meta_key,
+            repeat,
+        )?;
+        webapis::run_window_microtasks(&self.window)?;
+        webapis::run_window_hashchange_events(&self.window)?;
+        Ok(allowed)
+    }
+
+    /// Fires a trusted native `keyup` event on this page's Window.
+    ///
+    /// The returned value is `false` when a handler called `preventDefault()`
+    /// or returned `false`; otherwise it is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_keyup(
+        &self,
+        key: &str,
+        code: &str,
+        location: u32,
+        ctrl_key: bool,
+        shift_key: bool,
+        alt_key: bool,
+        meta_key: bool,
+        repeat: bool,
+    ) -> JsResult<bool> {
+        let allowed = dispatch_window_keyup(
+            &self.window,
+            key,
+            code,
+            location,
+            ctrl_key,
+            shift_key,
+            alt_key,
+            meta_key,
+            repeat,
+        )?;
+        webapis::run_window_microtasks(&self.window)?;
+        webapis::run_window_hashchange_events(&self.window)?;
+        Ok(allowed)
     }
 
     /// Runs this page's elapsed `window.setInterval()` callbacks.
@@ -777,6 +1128,15 @@ impl PageSession {
     /// number of interval callbacks delivered during this pump.
     pub fn run_timers(&self) -> JsResult<usize> {
         webapis::run_window_timers(&self.window)
+    }
+
+    /// Runs this page's queued microtasks to a stable queue.
+    ///
+    /// Call this from the page/event-loop thread after a JavaScript task or
+    /// other callback completes. Microtasks queued during the checkpoint are
+    /// included in the returned count.
+    pub fn run_microtasks(&self) -> JsResult<usize> {
+        webapis::run_window_microtasks(&self.window)
     }
 
     /// Runs this page's pending `window.requestAnimationFrame()` callbacks.
@@ -861,7 +1221,7 @@ mod tests {
         assert!(page.html.contains("href=\"style.css\""));
         assert!(page.html.contains("src=\"script.js\""));
         assert!(page.stylesheets[0].contains("background-color"));
-        assert!(page.scripts[0].contains("btn.addEventListener('click', callback)"));
+        assert!(page.scripts[0].contains("linkTile('tile-ladder')"));
     }
 
     #[test]
@@ -917,6 +1277,7 @@ mod tests {
             html: "<main>content</main>".into(),
             stylesheets: Vec::new(),
             scripts: Vec::new(),
+            resources: Default::default(),
         };
         let runtime = BrowserRuntime::in_memory();
         let controller = request_controller(None);
@@ -941,11 +1302,27 @@ mod tests {
                 .evaluate_script("window.scrollY === 0 && window.pageYOffset === 0"),
             Ok(Value::Boolean(true))
         );
+        session
+            .realm
+            .evaluate_script(
+                "var scrollEvents = 0; var scrollMetadata = null; \
+                 window.onscroll = (event) => { scrollEvents++; scrollMetadata = [event.type, \
+                 event.target, event.currentTarget, event.bubbles, event.cancelable]; }",
+            )
+            .unwrap();
         session.set_scroll_y(123.5);
         assert_eq!(
-            session
-                .realm
-                .evaluate_script("window.scrollY === 123.5 && window.pageYOffset === 123.5"),
+            session.realm.evaluate_script(
+                "window.scrollY === 123.5 && window.pageYOffset === 123.5 && \
+                     scrollEvents === 1 && scrollMetadata[0] === 'scroll' && \
+                     scrollMetadata[1] === window && scrollMetadata[2] === window && \
+                     !scrollMetadata[3] && !scrollMetadata[4]",
+            ),
+            Ok(Value::Boolean(true))
+        );
+        session.set_scroll_y(123.5);
+        assert_eq!(
+            session.realm.evaluate_script("scrollEvents === 1"),
             Ok(Value::Boolean(true))
         );
         assert_eq!(

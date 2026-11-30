@@ -1,6 +1,6 @@
 # Net crate test plan
 
-Status as of 2026-11-10: the current body, request, header, response, cache, redirect,
+Status as of 2026-11-23: the current body, request, header, response, cache, redirect,
 streaming, scheduler, and scheme-handler regression suites pass. The first
 body API/lifecycle test slice is now covered, including constructor metadata,
 URL-encoded and ArrayBuffer consumption, equality/debug state, one-shot
@@ -46,8 +46,8 @@ is implemented:
 - Origin and response validation: provider-origin mismatch/invalid-origin
   outcomes, and the response-type decisions for navigation and credentialed
   requests.
-- HTTP execution: cache-mode branches, missing client-origin/cache
-  revalidation/priority failures, URL joining and invalid joined URLs,
+- HTTP execution: missing client-origin/cache revalidation/priority failures,
+  URL joining and invalid joined URLs,
   remaining pre-send/in-flight abort timing, remaining redirect failure paths,
   and redirect URL-list accuracy.
 - Transport and scheduling: abort immediately before transport,
@@ -164,20 +164,31 @@ credential-free targets, per-hop browser policy, service-worker bypass, intermed
 cookie processing, simple CORS checks, redirect-taint serialization, referrer-policy
 updates, redirect-aware cache lookup, and representative credential decisions.
 
-Add conformance cases alongside future same-site cookie, full-cache,
-mixed-content, and timing integrations. Public final-URL and redirect-count
-behavior is covered; expand internal URL-list assertions if that state becomes
-observable through diagnostics.
+Add conformance cases alongside future same-site cookie, full-cache, and
+mixed-content integrations. The current `NetworkObserver` feed covers
+preparation, cache/preflight decisions, queue admission, transport, redirects,
+finalization, completion, and failure; add focused tests for event ordering,
+request IDs, redirect counts, cache provenance, cancellation behavior, and
+observer isolation. Public final-URL and redirect-count behavior is covered;
+expand internal URL-list assertions if that state becomes observable through
+diagnostics.
 
 ### 5. Credentials, cookies, and cache
 
-The cache unit suite now covers `Vary` header normalization, matching request
-header values, multiple variants, `Vary: *` rejection, and replacement when
-the response's `Vary` field set changes. When browser providers exist, test
-partitioned cookie matching, persistence,
-expiry, SameSite/secure behavior, credentials modes, `Set-Cookie` handling,
-and CORS credential checks. Expand cache tests for freshness, validators, 304
-merging, unsafe-method invalidation, partitioning, and all Fetch cache modes.
+The cache unit suite now covers `Vary` header normalization and matching,
+multiple variants, `Vary: *` rejection, variant replacement, freshness and
+heuristic lifetime calculation, validators, conditional requests, successful
+and unsuccessful `304` merging, unsafe-method and location invalidation,
+partitioning, stale-if-error/stale-while-revalidate, body capture, and all six
+Fetch cache modes. Cache integration coverage also exercises redirect and
+response-policy paths.
+
+When browser providers exist, add browser-owned partitioned cookie matching,
+persistence, expiry, SameSite/secure behavior, credentials modes,
+`Set-Cookie` handling, and CORS credential checks. Remaining cache conformance
+work is durable storage, complete shared-cache admission/freshness policy,
+range-aware partial-response handling, and a final audit of complete HTTP
+admission and invalidation rules.
 
 ### 6. Policy, transport, and scheduling
 

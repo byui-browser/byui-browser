@@ -15,29 +15,38 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<Statement> {
     } else {
         None
     };
-    if kind == VarKind::Const && init.is_none() {
-        return Err(parser.error("Constant requires an initializer", "variable declaration"));
-    }
+    let declaration = finish_list(parser, kind, name, init)?;
     parser.terminator("variable declaration")?;
-    Ok(Statement::VariableDeclaration { kind, name, init })
+    Ok(declaration)
 }
 
-pub(super) fn parse_for(parser: &mut Parser<'_>) -> ParseResult<Statement> {
-    let kind = match parser.advance() {
-        Some(Token::Var) => VarKind::Var,
-        Some(Token::Let) => VarKind::Let,
-        Some(Token::Const) => VarKind::Const,
-        _ => return Err(parser.error("Expected a declaration keyword", "for initializer")),
-    };
-    let name = parser.identifier("for initializer")?;
-    let init = if parser.consume(&Token::Assign) {
-        Some(parser.parse_expression(0)?)
-    } else {
-        None
-    };
-    if kind == VarKind::Const && init.is_none() {
-        return Err(parser.error("Constant requires an initializer", "for initializer"));
+pub(super) fn finish_list(
+    parser: &mut Parser<'_>,
+    kind: VarKind,
+    name: String,
+    init: Option<crate::ast::Expr>,
+) -> ParseResult<Statement> {
+    let mut declarations = Vec::new();
+    let mut name = name;
+    let mut init = init;
+    loop {
+        if kind == VarKind::Const && init.is_none() {
+            return Err(parser.error("Constant requires an initializer", "variable declaration"));
+        }
+        declarations.push(Statement::VariableDeclaration { kind, name, init });
+        if !parser.consume(&Token::Comma) {
+            break;
+        }
+        name = parser.identifier("variable declaration")?;
+        init = if parser.consume(&Token::Assign) {
+            Some(parser.parse_expression(0)?)
+        } else {
+            None
+        };
     }
-    parser.expect(&Token::Semicolon, "for initializer")?;
-    Ok(Statement::VariableDeclaration { kind, name, init })
+    Ok(if declarations.len() == 1 {
+        declarations.pop().expect("one declaration")
+    } else {
+        Statement::VariableDeclarationList(declarations)
+    })
 }

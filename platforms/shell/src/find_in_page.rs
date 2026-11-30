@@ -185,10 +185,10 @@ impl FindInPage {
     pub fn highlight_ranges(&self, dark: bool) -> Vec<(SourceRange, paint::Color)> {
         let ordinary = if dark {
             paint::Color {
-                r: 150,
-                g: 120,
-                b: 0,
-                a: 125,
+                r: 230,
+                g: 190,
+                b: 15,
+                a: 95,
             }
         } else {
             paint::Color {
@@ -201,9 +201,9 @@ impl FindInPage {
         let selected = if dark {
             paint::Color {
                 r: 255,
-                g: 150,
-                b: 40,
-                a: 180,
+                g: 128,
+                b: 36,
+                a: 125,
             }
         } else {
             paint::Color {
@@ -302,7 +302,7 @@ impl FindInPage {
     pub fn regions(width: f32) -> [(Action, Rect); 4] {
         let width = width.max(160.0);
         let x = 12.0;
-        let y = toolbar::TOOLBAR_HEIGHT as f32 + 5.0;
+        let y = toolbar::PAGE_TOP as f32 + 5.0;
         let right = width - 12.0;
         let field = (right - x - 154.0).max(1.0);
         [
@@ -338,8 +338,8 @@ impl FindInPage {
         let width = pixmap.width() as f32 / scale;
         let palette = toolbar::palette(dark);
         let mut paint = Paint::default();
-        paint.set_color(palette.field);
-        let bar = Rect::from_xywh(0.0, toolbar::TOOLBAR_HEIGHT as f32, width, HEIGHT).unwrap();
+        paint.set_color(if dark { palette.panel } else { palette.field });
+        let bar = Rect::from_xywh(0.0, toolbar::PAGE_TOP as f32, width, HEIGHT).unwrap();
         pixmap.fill_path(
             &PathBuilder::from_rect(bar),
             &paint,
@@ -349,7 +349,7 @@ impl FindInPage {
         );
         for (action, rect) in Self::regions(width) {
             paint.set_color(if action == Action::Field {
-                palette.hover
+                if dark { palette.field } else { palette.hover }
             } else {
                 palette.field
             });
@@ -360,6 +360,19 @@ impl FindInPage {
                 Transform::from_scale(scale, scale),
                 None,
             );
+            if dark && action == Action::Field {
+                toolbar::stroke(
+                    pixmap,
+                    &PathBuilder::from_rect(rect),
+                    if self.focused {
+                        palette.accent
+                    } else {
+                        palette.field_border
+                    },
+                    1.0,
+                    Transform::from_scale(scale, scale),
+                );
+            }
             if let Some(font) = font {
                 let size = 13.0 * scale;
                 let metrics = font.as_scaled(ab_glyph::PxScale::from(size));
@@ -393,6 +406,8 @@ impl FindInPage {
                     .unwrap();
                     field.fill(if self.selected && self.focused {
                         palette.selection
+                    } else if dark {
+                        palette.field
                     } else {
                         palette.hover
                     });
@@ -454,7 +469,7 @@ impl FindInPage {
                 font,
                 count_size * scale,
                 x * scale,
-                (toolbar::TOOLBAR_HEIGHT as f32 + 25.0) * scale,
+                (toolbar::PAGE_TOP as f32 + 25.0) * scale,
                 (width - 116.0) * scale,
                 palette.text_muted,
                 &self.count(),
@@ -567,7 +582,7 @@ mod tests {
                 let mut after = Pixmap::new(before.width(), before.height()).unwrap();
                 f.draw(&mut after, scale, dark, Some(&font));
                 assert_ne!(before.data(), after.data());
-                let top = (toolbar::TOOLBAR_HEIGHT * scale) as usize * after.width() as usize * 4;
+                let top = (toolbar::PAGE_TOP * scale) as usize * after.width() as usize * 4;
                 assert!(after.data()[..top].iter().all(|b| *b == 0));
             }
         }
@@ -670,7 +685,7 @@ mod tests {
         for dark in [false, true] {
             let mut pixmap = Pixmap::new(420, 280).unwrap();
             f.draw(&mut pixmap, 1.0, dark, None);
-            let top = toolbar::TOOLBAR_HEIGHT as usize * 420 * 4;
+            let top = toolbar::PAGE_TOP as usize * 420 * 4;
             assert!(pixmap.data()[..top].iter().all(|b| *b == 0));
             assert!(
                 pixmap.data()[top..top + HEIGHT as usize * 420 * 4]

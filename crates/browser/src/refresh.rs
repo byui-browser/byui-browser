@@ -89,12 +89,27 @@ async fn report(controller: &RequestController, url: &str) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch_capabilities::BrowserFetchCapabilities;
+    use net::{CacheMode, FetchEnvironment, RequestError, RequestMode, Url};
     use std::{
         io::Read,
         net::TcpListener,
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
+
+    fn cache_enabled_client() -> RefreshClient {
+        RefreshClient {
+            runtime: Runtime::new().unwrap(),
+            controller: RequestController::builder(Config::default())
+                .with_browser_capabilities(Arc::new(BrowserFetchCapabilities::new(
+                    "refresh-cache-test",
+                )))
+                .build()
+                .unwrap(),
+        }
+    }
 
     // Bounded local fixture: failures time out instead of hanging the test run.
     fn server(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -213,11 +228,29 @@ mod tests {
     #[test]
     fn refresh_bypasses_a_populated_http_cache() {
         let (url, server) = server(vec![response("200 OK", "old"), response("200 OK", "new")]);
-        let client = RefreshClient::new().unwrap();
+        let client = cache_enabled_client();
         client.runtime.block_on(async {
-            let first = client.controller.fetch(Request::get(&url)).await.unwrap();
+            let environment = FetchEnvironment::from_url(Url::parse(&url).unwrap()).unwrap();
+            let mut initial = Request::get(&url);
+            initial.set_mode(RequestMode::SameOrigin).unwrap();
+            initial.set_environment(environment.clone());
+            let first = client.controller.fetch(initial).await.unwrap();
             assert_eq!(first.body.text().await.unwrap(), "old");
-            let cached = client.controller.fetch(Request::get(&url)).await.unwrap();
+            let cached = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let mut probe = Request::get(&url);
+                    probe.set_mode(RequestMode::SameOrigin).unwrap();
+                    probe.set_environment(environment.clone());
+                    probe.set_cache_mode(CacheMode::OnlyIfCached);
+                    match client.controller.fetch(probe).await {
+                        Ok(cached) => break cached,
+                        Err(RequestError::NetworkError) => tokio::task::yield_now().await,
+                        Err(error) => panic!("cache probe failed unexpectedly: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("background cache capture should finish");
             assert!(cached.from_cache);
             assert_eq!(cached.body.text().await.unwrap(), "old");
             let message = report(&client.controller, &url).await.unwrap();

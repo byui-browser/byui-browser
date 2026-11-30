@@ -3,18 +3,21 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use html::{DOMTokenList, HTMLDocument, NodeID, NodeKind};
-use js::{JsError, JsResult, Object, Realm, Value};
+use css::{ComputedStyles, parse_stylesheet, style_document};
+use html::{ClassList, HTMLDocument, NodeID, NodeKind};
+use js::{JsError, JsResult, Object, Realm, ScriptEvaluator, Value};
 
 use crate::custom_elements::CustomElementRegistry;
 use crate::dom_exception::DomException;
 use crate::element::{
     Element, element_object, invoke_attribute_changed_callback, invoke_lifecycle_callback,
+    wrap_element,
 };
 use crate::event::{
-    EventTarget, EventTargetRef, abort_controller_constructor, add_event_listener,
-    dispatch_event_with_target, event_constructor, remove_event_listener,
+    EventTarget, EventTargetRef, abort_controller_constructor, dispatch_event_at,
+    event_constructor, hashchange_event_constructor,
 };
+use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
 
 /// Implements JavaScript `document.getElementById(id)`.
@@ -36,8 +39,61 @@ pub fn get_element_by_id(document: &Document, arguments: &[Value]) -> JsResult<V
     })
 }
 
-/// Registers the DOM methods and `Event` constructor supported by this crate
+/// Installs document-wide tag lookup, including the document element.
+///
+/// Results preserve tree order, namespace matching, and wrapper identity.
+/// Limitation: this shares Element's snapshot HTMLCollection implementation;
+/// later DOM mutations are visible on a new query, not on an existing result.
+fn install_get_elements_by_tag_name(object: &Object, document: &Arc<Mutex<Document>>) {
+    use crate::element::get_elements_by_tag_name::{collection, matching_descendants};
+    let document = Arc::clone(document);
+    object.set_method(
+        "getElementsByTagName",
+        Arc::new(move |arguments| {
+            let argument = arguments.first().ok_or_else(|| {
+                crate::element::thrown_exception(
+                    "TypeError",
+                    "Document.getElementsByTagName() requires 1 argument, but 0 were present",
+                )
+            })?;
+            let name = argument.to_string();
+            let matches = {
+                let locked = document.lock().unwrap();
+                locked
+                    .html_document()
+                    .map(|source| matching_descendants(source, *source.get_root(), &name))
+                    .unwrap_or_default()
+            };
+            let mut entries = Vec::with_capacity(matches.len());
+            for (id, names) in matches {
+                entries.push((crate::element::wrap_element(&document, id)?, names));
+            }
+            Ok(Value::Array(collection(entries)))
+        }),
+    );
+}
+
+/// Registers the DOM methods, the shared Node interface, and the Event constructor supported by this crate
 /// on the global JavaScript environment.
+///
+/// Document, Element, Text, Comment, and DocumentType wrappers share Node
+/// methods and stable identities. Node traversal, live childNodes, text editing,
+/// normalization, cloning, comparison, namespace lookup, and tree mutation use
+/// the existing HTML arena. Cross-document adoption throws NotSupportedError.
+/// Fragment/shadow/attribute/processing-instruction nodes, MutationObserver
+/// notifications, and live Range adjustments are not yet implemented. Node
+/// getters are own host accessors until the engine supports receiver-aware
+/// prototype accessors. CharacterData wrappers currently expose data and Node
+/// members; their other specialized interface methods are not implemented.
+/// Namespace lookup uses the arena's namespace enum and raw xmlns attributes;
+/// namespace prefixes on element names and namespaced Attr objects are not modeled.
+/// childNodes supplies live indexed access, item(), forEach(), and the
+/// NodeList iterator methods (`keys()`, `values()`, `entries()`, and
+/// `Symbol.iterator`).
+///
+/// `document.getElementsByTagName(name)` matches descendants in tree order,
+/// including the document element, and returns shared element wrappers.
+/// Its HTMLCollection is currently a snapshot: query again after DOM changes.
 ///
 /// The same `Document` object is exposed as both the global `document` and
 /// `window.document`, matching the HTML Standard's readonly
@@ -55,7 +111,24 @@ pub fn register_document_with_location(
     document: Document,
     location: Object,
 ) -> JsResult<()> {
-    register_document_inner(realm, document, Some(location))
+    register_shared_document_with_location(realm, Arc::new(Mutex::new(document)), location)
+}
+
+/// Registers `document` like [`register_document_with_location`], keeping the
+/// caller's handle to the document that scripts mutate.
+///
+/// Script DOM changes made through `document` and the element objects it
+/// returns, such as `setAttribute()` or `appendChild()`, are applied to the
+/// shared document, so a browser shell can read the live tree back with
+/// [`Document::html_document`] and lay it out again. Element objects created
+/// for event targets by [`dispatch_click_at_live`](crate::dispatch_click_at_live)
+/// share it too.
+pub fn register_shared_document_with_location(
+    realm: &mut Realm,
+    document: Arc<Mutex<Document>>,
+    location: Object,
+) -> JsResult<()> {
+    register_shared_document(realm, document, Some(location))
 }
 
 fn register_document_inner(
@@ -63,11 +136,31 @@ fn register_document_inner(
     document: Document,
     location: Option<Object>,
 ) -> JsResult<()> {
+    register_shared_document(realm, Arc::new(Mutex::new(document)), location)
+}
+
+pub(crate) fn register_shared_document(
+    realm: &mut Realm,
+    shared_document: Arc<Mutex<Document>>,
+    location: Option<Object>,
+) -> JsResult<()> {
+    let evaluator = realm.script_evaluator();
+    {
+        let document = shared_document.lock().unwrap();
+        document.event_target.lock().unwrap().evaluator = Some(evaluator.clone());
+    }
+    shared_document.lock().unwrap().event_evaluator = Some(evaluator);
     log::debug!(
         "registering document bindings ({} elements)",
-        document.elements.len()
+        shared_document.lock().unwrap().elements.len()
     );
     let document_object = Object::new();
+    let selection = new_selection();
+    let document_selection = selection.clone();
+    document_object.set_method(
+        "getSelection",
+        Arc::new(move |arguments| document_get_selection(&document_selection, arguments)),
+    );
     if let Some(location) = location {
         let location_getter = location.clone();
         let location_setter = location;
@@ -79,7 +172,6 @@ fn register_document_inner(
             })),
         );
     }
-    let shared_document = Arc::new(Mutex::new(document));
     let custom_elements_registry =
         realm
             .registered_global_value("customElements")
@@ -90,7 +182,8 @@ fn register_document_inner(
     let custom_elements_registry = match custom_elements_registry {
         Some(registry) => registry,
         None => {
-            let registry = CustomElementRegistry::new().object();
+            let registry =
+                CustomElementRegistry::new_with_evaluator(Some(realm.script_evaluator())).object();
             realm.register_global_value("customElements", Value::Object(registry.clone()))?;
             registry
         }
@@ -149,6 +242,50 @@ fn register_document_inner(
             Ok(Value::Undefined)
         }),
     );
+    if let Some(root) = shared_document
+        .lock()
+        .unwrap()
+        .html_document()
+        .map(|document| *document.get_root())
+    {
+        // The document node is the parent of the root element. Tagging the
+        // script object lets tree APIs such as `parentNode` and
+        // `compareDocumentPosition` treat it as that node.
+        document_object.set("__nodeId", Value::Number(root.get() as f64));
+    }
+    let body_document = shared_document.clone();
+    document_object.define_accessor(
+        "body",
+        Arc::new(move || {
+            let body = {
+                let document = body_document.lock().unwrap();
+                document.html_document().and_then(|html| {
+                    html.get_nodes()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, node)| match node.get_kind() {
+                            NodeKind::Element(element) if element.get_name() == "body" => {
+                                Some(NodeID::new(index))
+                            }
+                            _ => None,
+                        })
+                })
+            };
+            match body {
+                Some(node) => wrap_element(&body_document, node),
+                None => Ok(Value::Null),
+            }
+        }),
+        None,
+    );
+    shared_document.lock().unwrap().script_bindings = Some(ScriptBindings {
+        document: document_object.clone(),
+        registry: custom_elements_registry.clone(),
+        node_prototype: Object::new(),
+        node_list_prototype: Object::new(),
+        element_prototype: Object::new(),
+        document_prototype: Object::new(),
+    });
     let get_element_document = shared_document.clone();
     let get_element_registry = custom_elements_registry.clone();
     document_object.set_method(
@@ -178,6 +315,39 @@ fn register_document_inner(
             })
         }),
     );
+    install_get_elements_by_tag_name(&document_object, &shared_document);
+    let by_class_document = shared_document.clone();
+    let by_class_registry = custom_elements_registry.clone();
+    document_object.set_method(
+        "getElementsByClassName",
+        Arc::new(move |arguments| {
+            let class_names = match arguments.first() {
+                Some(value) => value.to_string(),
+                None => {
+                    return Err(JsError::new(
+                        "document.getElementsByClassName() expects a class names string",
+                    ));
+                }
+            };
+            let elements = by_class_document
+                .lock()
+                .unwrap()
+                .get_elements_by_class_name(&class_names);
+            log::debug!(
+                "document.getElementsByClassName({class_names:?}) matched {} elements",
+                elements.len()
+            );
+            // A static array stands in for the live HTMLCollection.
+            let collection = Object::new();
+            for (index, element) in elements.into_iter().enumerate() {
+                let object =
+                    script_element_object(&by_class_document, &by_class_registry, element)?;
+                collection.set(index.to_string(), Value::Object(object));
+            }
+            collection.set("length", Value::Number(collection.len() as f64));
+            Ok(Value::Array(collection))
+        }),
+    );
     let create_element_document = shared_document.clone();
     let create_element_registry = custom_elements_registry.clone();
     document_object.set_method(
@@ -197,68 +367,281 @@ fn register_document_inner(
             Ok(Value::Object(object))
         }),
     );
-    let append_document = shared_document.clone();
-    document_object.set_method(
-        "appendChild",
-        Arc::new(move |arguments| {
-            let ([Value::Object(child)] | [Value::Array(child)]) = arguments else {
-                return Err(JsError::new("document.appendChild() expects an element"));
-            };
-            let Some(Value::Number(child_id)) = child.get("__nodeId") else {
-                return Err(JsError::new("document.appendChild() expects an element"));
-            };
-            let child_id = NodeID::new(child_id as usize);
-            let was_connected = append_document.lock().unwrap().is_connected(child_id);
-            if was_connected {
-                invoke_lifecycle_callback(child, "disconnectedCallback");
-            }
-            append_document
-                .lock()
-                .unwrap()
-                .append_child(child_id)
-                .map_err(|error| JsError::new(error.to_string()))?;
-            invoke_lifecycle_callback(child, "connectedCallback");
-            Ok(Value::Object(child.clone()))
-        }),
-    );
-    let event_listener_document = shared_document.clone();
-    document_object.set_method(
-        "addEventListener",
-        Arc::new(move |arguments| {
-            let document = event_listener_document.lock().unwrap();
-            add_event_listener(&document, arguments)
-        }),
-    );
-    let remove_event_document = shared_document.clone();
-    document_object.set_method(
-        "removeEventListener",
-        Arc::new(move |arguments| {
-            let document = remove_event_document.lock().unwrap();
-            remove_event_listener(&document, arguments)
-        }),
-    );
-    let dispatch_event_document = shared_document;
-    let dispatch_target = document_object.clone();
-    document_object.set_method(
-        "dispatchEvent",
-        Arc::new(move |arguments| {
-            let document = dispatch_event_document.lock().unwrap();
-            dispatch_event_with_target(&document, &dispatch_target, arguments)
-        }),
-    );
+    crate::node::register(realm, &shared_document)?;
     realm.register_global_function("Event", Arc::new(event_constructor))?;
+    realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
     let document_value = Value::Object(document_object);
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
+    for name in ["Node", "Document", "Element", "EventTarget"] {
+        if let Some(constructor) = realm.registered_global_value(name) {
+            window_object.set(name, constructor);
+        }
+    }
+    // A trusted keydown targets the focused element first, then bubbles to
+    // the document and Window. Window registration happens before Document
+    // registration, so install the document-aware dispatcher here.
+    let keydown_document = Arc::clone(&shared_document);
+    let keydown_window = window_object.clone();
+    window_object.set_method(
+        "__dispatchKeydown",
+        Arc::new(move |arguments| {
+            let Some(Value::Function(create)) = keydown_window.get("__createKeydownEvent") else {
+                return Err(JsError::runtime(
+                    "window keydown event constructor is not installed",
+                ));
+            };
+            let event = create.call(arguments)?;
+            let focused = {
+                let document = keydown_document.lock().unwrap();
+                document
+                    .focused_element()
+                    .filter(|node| document.is_connected(*node))
+            };
+            let Some(node) = focused else {
+                let Some(Value::Function(dispatch)) =
+                    keydown_window.get("__dispatchKeydownAtWindow")
+                else {
+                    return Err(JsError::runtime(
+                        "window keydown dispatcher is not installed",
+                    ));
+                };
+                return dispatch.call(&[event]);
+            };
+            let Value::Object(target) = wrap_element(&keydown_document, node)? else {
+                return Err(JsError::runtime("focused keydown target is not an element"));
+            };
+            let snapshot = keydown_document.lock().unwrap().clone();
+            let result =
+                dispatch_event_at(&snapshot, Some(node), &target, std::slice::from_ref(&event))?;
+            let Value::Object(event_object) = &event else {
+                return Err(JsError::runtime("keydown event is not an object"));
+            };
+            if matches!(
+                event_object.get("__stopPropagation"),
+                Some(Value::Boolean(true))
+            ) {
+                return Ok(result);
+            }
+            let Some(Value::Function(dispatch)) = keydown_window.get("__dispatchKeydownAtWindow")
+            else {
+                return Err(JsError::runtime(
+                    "window keydown dispatcher is not installed",
+                ));
+            };
+            let window_result = dispatch.call(&[event])?;
+            match (result, window_result) {
+                (Value::Boolean(false), _) | (_, Value::Boolean(false)) => {
+                    Ok(Value::Boolean(false))
+                }
+                _ => Ok(Value::Boolean(true)),
+            }
+        }),
+    );
+    // A trusted keyup follows the same focused-element -> document -> Window
+    // path as keydown. The event dispatch is routed through the Node/Event
+    // implementation so node listeners observe the event before window.
+    let keyup_document = Arc::clone(&shared_document);
+    let keyup_window = window_object.clone();
+    window_object.set_method(
+        "__dispatchKeyup",
+        Arc::new(move |arguments| {
+            let Some(Value::Function(create)) = keyup_window.get("__createKeyupEvent") else {
+                return Err(JsError::runtime(
+                    "window keyup event constructor is not installed",
+                ));
+            };
+            let event = create.call(arguments)?;
+            let focused = {
+                let document = keyup_document.lock().unwrap();
+                document
+                    .focused_element()
+                    .filter(|node| document.is_connected(*node))
+            };
+            let Some(node) = focused else {
+                let Some(Value::Function(dispatch)) = keyup_window.get("__dispatchKeyupAtWindow")
+                else {
+                    return Err(JsError::runtime("window keyup dispatcher is not installed"));
+                };
+                return dispatch.call(&[event]);
+            };
+            let Value::Object(target) = wrap_element(&keyup_document, node)? else {
+                return Err(JsError::runtime("focused keyup target is not an element"));
+            };
+            let snapshot = keyup_document.lock().unwrap().clone();
+            let result =
+                dispatch_event_at(&snapshot, Some(node), &target, std::slice::from_ref(&event))?;
+            let Value::Object(event_object) = &event else {
+                return Err(JsError::runtime("keyup event is not an object"));
+            };
+            if matches!(
+                event_object.get("__stopPropagation"),
+                Some(Value::Boolean(true))
+            ) {
+                return Ok(result);
+            }
+            let Some(Value::Function(dispatch)) = keyup_window.get("__dispatchKeyupAtWindow")
+            else {
+                return Err(JsError::runtime("window keyup dispatcher is not installed"));
+            };
+            let window_result = dispatch.call(&[event])?;
+            match (result, window_result) {
+                (Value::Boolean(false), _) | (_, Value::Boolean(false)) => {
+                    Ok(Value::Boolean(false))
+                }
+                _ => Ok(Value::Boolean(true)),
+            }
+        }),
+    );
+    let computed_style_document = shared_document.clone();
+    window_object.set_method(
+        "getComputedStyle",
+        Arc::new(move |arguments| get_computed_style(&computed_style_document, arguments)),
+    );
+    let window_selection = selection.clone();
+    window_object.set_method(
+        "getSelection",
+        Arc::new(move |arguments| document_get_selection(&window_selection, arguments)),
+    );
+    if let Some(get_selection) = window_object.get("getSelection") {
+        realm.register_global_value("getSelection", get_selection)?;
+    }
     window_object.set_read_only("document", document_value.clone());
     realm.register_global_value("document", document_value)?;
     if realm.registered_global_value("window").is_none() {
         realm.register_global_value("window", Value::Object(window_object))?;
     }
     Ok(())
+}
+
+/// Implements the CSSOM `Window.getComputedStyle()` method.
+///
+/// The returned object exposes the cascaded declarations currently computed
+/// for the target element. Unsupported pseudo-elements are rejected as
+/// required by CSSOM; pseudo-element layout and generated content are not yet
+/// represented by this renderer.
+fn get_computed_style(document: &Arc<Mutex<Document>>, arguments: &[Value]) -> JsResult<Value> {
+    let Some(Value::Object(element)) = arguments.first() else {
+        return Err(JsError::new(
+            "TypeError: getComputedStyle() expects an Element",
+        ));
+    };
+    if let Some(value) = arguments.get(1) {
+        let pseudo = match value {
+            Value::String(pseudo) => pseudo.as_str(),
+            Value::Null => "",
+            _ => return Err(JsError::new("TypeError: pseudo-element must be a string")),
+        };
+        if !pseudo.is_empty() {
+            return Err(JsError::new(
+                "TypeError: pseudo-elements are not supported by this renderer",
+            ));
+        }
+    }
+    let Some(Value::Number(node)) = element.get("__nodeId") else {
+        return Err(JsError::new(
+            "TypeError: getComputedStyle() expects an Element",
+        ));
+    };
+    let node = NodeID::new(node as usize);
+    if document.lock().unwrap().element_snapshot(node).is_none() {
+        return Err(JsError::new("TypeError: element is not from this document"));
+    }
+    Ok(Value::Object(computed_style_object(document, node)))
+}
+
+fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Object {
+    let styles = document.lock().unwrap().computed_styles();
+    let declarations = styles.declarations_for(node).unwrap_or_default();
+    let object = Object::new();
+    let node_id = node.get() as f64;
+    object.set_read_only("cssText", Value::String(String::new()));
+    object.set_read_only("length", Value::Number(declarations.len() as f64));
+    object.set_method(
+        "getPropertyValue",
+        Arc::new({
+            let document = document.clone();
+            move |arguments| {
+                let Some(Value::String(property)) = arguments.first() else {
+                    return Err(JsError::new("getPropertyValue() expects a property name"));
+                };
+                let styles = document.lock().unwrap().computed_styles();
+                let value = styles
+                    .value_for(node, &normalize_css_property(property))
+                    .unwrap_or("");
+                Ok(Value::String(value.to_owned()))
+            }
+        }),
+    );
+    object.set_method(
+        "setProperty",
+        Arc::new(|_| Err(JsError::new("NoModificationAllowedError"))),
+    );
+    for declaration in declarations {
+        let property = declaration.property.clone();
+        let javascript_name = css_property_to_js(&property);
+        let document_for_property = document.clone();
+        let property_for_getter = property.clone();
+        object.define_accessor(
+            &javascript_name,
+            Arc::new(move || {
+                let styles = document_for_property.lock().unwrap().computed_styles();
+                Ok(Value::String(
+                    styles
+                        .value_for(node, &property_for_getter)
+                        .unwrap_or("")
+                        .to_owned(),
+                ))
+            }),
+            None,
+        );
+        if property != javascript_name {
+            let document_for_property = document.clone();
+            let property_for_getter = property.clone();
+            object.define_accessor(
+                &property,
+                Arc::new(move || {
+                    let styles = document_for_property.lock().unwrap().computed_styles();
+                    Ok(Value::String(
+                        styles
+                            .value_for(node, &property_for_getter)
+                            .unwrap_or("")
+                            .to_owned(),
+                    ))
+                }),
+                None,
+            );
+        }
+    }
+    object.set_read_only("__nodeId", Value::Number(node_id));
+    object
+}
+
+fn normalize_css_property(property: &str) -> String {
+    if property.starts_with("--") {
+        property.to_owned()
+    } else {
+        property.to_ascii_lowercase()
+    }
+}
+
+fn css_property_to_js(property: &str) -> String {
+    let mut result = String::with_capacity(property.len());
+    let mut uppercase_next = false;
+    for character in property.chars() {
+        if character == '-' {
+            uppercase_next = true;
+        } else if uppercase_next {
+            result.extend(character.to_uppercase());
+            uppercase_next = false;
+        } else {
+            result.push(character);
+        }
+    }
+    result
 }
 
 /// Registers a document on an already-created window.
@@ -286,6 +669,32 @@ pub struct Document {
     pub(crate) console: Option<DocumentConsole>,
     custom_element_nodes: HashSet<NodeID>,
     script_elements: HashMap<NodeID, Object>,
+    /// The element last passed to `Element.focus()`, retained until another
+    /// focusable element is focused.
+    ///
+    /// Removing or detaching that element does not clear this field or fire
+    /// `blur`. The next successful `focus()` skips `blur` when the recorded
+    /// element is no longer connected.
+    focused: Option<NodeID>,
+    /// The JavaScript `document` object and `customElements` registry this
+    /// document is registered with, once a realm exposes it to scripts.
+    pub(crate) script_bindings: Option<ScriptBindings>,
+    /// Realm evaluator that host callbacks use so they see the same global
+    /// environment as the page script that registered the document.
+    pub(crate) event_evaluator: Option<ScriptEvaluator>,
+}
+
+/// JavaScript objects that element bindings need to reach from a document:
+/// the `document` object (for `ownerDocument`) and the custom element
+/// registry (for wrapping elements the same way `document` methods do).
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptBindings {
+    pub(crate) document: Object,
+    pub(crate) registry: Object,
+    pub(crate) node_prototype: Object,
+    pub(crate) node_list_prototype: Object,
+    pub(crate) element_prototype: Object,
+    pub(crate) document_prototype: Object,
 }
 
 #[derive(Clone)]
@@ -303,6 +712,7 @@ impl PartialEq for Document {
             && self.source_document == other.source_document
             && self.custom_element_nodes == other.custom_element_nodes
             && self.script_elements == other.script_elements
+            && self.focused == other.focused
     }
 }
 
@@ -325,7 +735,30 @@ impl Document {
             console: None,
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
+            focused: None,
+            script_bindings: None,
+            event_evaluator: None,
         }
+    }
+
+    pub(crate) fn computed_styles(&self) -> ComputedStyles {
+        let Some(source) = &self.source_document else {
+            return ComputedStyles::default();
+        };
+        let sheets = source
+            .get_nodes()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let NodeKind::Element(element) = node.get_kind() else {
+                    return None;
+                };
+                (element.get_name() == "style").then(|| {
+                    parse_stylesheet(&source.text_content(NodeID::new(index)).unwrap_or_default())
+                })
+            })
+            .collect::<Vec<_>>();
+        style_document(source, &sheets)
     }
 
     /// Creates a script-visible document from the HTML document tree.
@@ -338,13 +771,21 @@ impl Document {
             console: None,
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
+            focused: None,
+            script_bindings: None,
+            event_evaluator: None,
         }
     }
 
-    /// Routes uncaught event listener errors to the supplied console sink.
-    /// Listeners continue to run after an error, as required by event dispatch.
-    pub fn set_console_sink(&mut self, console: Arc<dyn crate::ConsoleSink>) {
-        self.console = Some(DocumentConsole(console));
+    /// Returns the HTML tree this document reads and mutates.
+    ///
+    /// Script DOM changes, such as `setAttribute()` and `appendChild()`, are
+    /// applied to this tree, and its node IDs are the ones event dispatch and
+    /// layout hit testing share. `None` only for a document that never had a
+    /// tree, which [`Document::new`] and [`Document::from_html_document`]
+    /// never produce.
+    pub fn html_document(&self) -> Option<&HTMLDocument> {
+        self.source_document.as_ref()
     }
 
     /// Returns this document node's DOM `textContent` value.
@@ -355,7 +796,7 @@ impl Document {
     pub fn text_content(&self) -> Option<String> {
         self.source_document
             .as_ref()
-            .and_then(|document| document.text_content(document.root))
+            .and_then(|document| document.text_content(*document.get_root()))
     }
 
     /// Implements `document.createElement(localName)` for an HTML document.
@@ -374,7 +815,7 @@ impl Document {
         })?;
         log::debug!("document.createElement({local_name:?})");
 
-        let element = match document.node(node).map(|node| node.get_kind()) {
+        let element = match document.get_node(node).map(|node| node.get_kind()) {
             Some(NodeKind::Element(element)) => element,
             _ => {
                 log::error!("createElement({local_name:?}) produced a non-element node");
@@ -399,8 +840,43 @@ impl Document {
             .find(|element| element.id_attr.as_deref() == Some(id))
     }
 
+    /// `document.getElementsByClassName(classNames)`.
+    ///
+    /// Splits `class_names` on ASCII whitespace and returns, in tree order,
+    /// every element connected to the document whose `class` attribute
+    /// contains all of those tokens. Matching is case-sensitive, as in a
+    /// no-quirks document. An empty or all-whitespace argument matches
+    /// nothing.
+    ///
+    /// Limitation: the DOM returns a live `HTMLCollection`; this returns a
+    /// snapshot of the current tree, so later class or tree changes are not
+    /// reflected in it.
+    pub fn get_elements_by_class_name(&self, class_names: &str) -> Vec<Element> {
+        let wanted: Vec<&str> = class_names.split_ascii_whitespace().collect();
+        let Some(source) = &self.source_document else {
+            return Vec::new();
+        };
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        self.inclusive_descendant_elements(*source.get_root())
+            .into_iter()
+            .filter(|element| {
+                let Some(class) = element
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.get_name() == "class")
+                else {
+                    return false;
+                };
+                let classes: Vec<&str> = class.get_value().split_ascii_whitespace().collect();
+                wanted.iter().all(|token| classes.contains(token))
+            })
+            .collect()
+    }
+
     pub(crate) fn element_snapshot(&self, node: NodeID) -> Option<Element> {
-        let node_data = self.source_document.as_ref()?.node(node)?;
+        let node_data = self.source_document.as_ref()?.get_node(node)?;
         let NodeKind::Element(element) = node_data.get_kind() else {
             return None;
         };
@@ -418,6 +894,39 @@ impl Document {
         })
     }
 
+    /// The `document` and `customElements` objects this document is
+    /// registered with, or `None` before registration.
+    pub(crate) fn script_bindings(&self) -> Option<ScriptBindings> {
+        self.script_bindings.clone()
+    }
+
+    /// The JavaScript object already handed to scripts for `node`, if any.
+    pub(crate) fn cached_script_element(&self, node: NodeID) -> Option<Object> {
+        self.script_elements.get(&node).cloned()
+    }
+
+    /// Remembers `object` as the script wrapper for `node`.
+    ///
+    /// A wrapper already recorded for `node` is kept and returned, so repeated
+    /// reads of the same node stay identical (`===`).
+    pub(crate) fn remember_script_node(&mut self, node: NodeID, object: Object) -> Object {
+        if let Some(existing) = self.script_elements.get(&node) {
+            return existing.clone();
+        }
+        self.script_elements.insert(node, object.clone());
+        object
+    }
+
+    /// The element recorded by the last successful `Element.focus()` call.
+    pub(crate) fn focused_element(&self) -> Option<NodeID> {
+        self.focused
+    }
+
+    /// Records `node` as the document's focused element.
+    pub(crate) fn set_focused_element(&mut self, node: Option<NodeID>) {
+        self.focused = node;
+    }
+
     fn mark_custom_element_upgraded(&mut self, node: NodeID) -> bool {
         self.custom_element_nodes.insert(node)
     }
@@ -427,7 +936,7 @@ impl Document {
             let Some(source) = &document.source_document else {
                 return;
             };
-            let Some(node_data) = source.node(node) else {
+            let Some(node_data) = source.get_node(node) else {
                 return;
             };
             if let NodeKind::Element(element) = node_data.get_kind() {
@@ -459,8 +968,11 @@ impl Document {
             return false;
         };
         let mut current = node;
-        while let Some(parent) = document.node(current).and_then(|node| node.get_parent()) {
-            if parent == document.root {
+        while let Some(parent) = document
+            .get_node(current)
+            .and_then(|node| node.get_parent())
+        {
+            if parent == *document.get_root() {
                 return true;
             }
             current = parent;
@@ -489,6 +1001,27 @@ impl Document {
         Ok(Value::Undefined)
     }
 
+    /// Removes an attribute from an element and refreshes the element list.
+    ///
+    /// Returns `true` when the attribute was present. Name validation and
+    /// HTML lowercasing follow [`HTMLDocument::remove_attribute`].
+    pub(crate) fn remove_attribute(
+        &mut self,
+        node: NodeID,
+        qualified_name: &str,
+    ) -> JsResult<bool> {
+        log::debug!("removeAttribute {qualified_name:?} bridged to the DOM");
+        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+        let removed = document
+            .remove_attribute(node, qualified_name)
+            .map_err(|error| {
+                log::debug!("removeAttribute {qualified_name:?} failed: {error}");
+                JsError::new(error.to_string())
+            })?;
+        self.elements = collect_elements(document);
+        Ok(removed)
+    }
+
     /// Returns this document's child nodes serialized as an HTML fragment.
     ///
     /// This getter uses the HTML fragment serialization behavior implemented
@@ -506,7 +1039,7 @@ impl Document {
     /// Implements the DOM `Element.classList` getter for an element in this
     /// document. The returned live token list mutates the element's `class`
     /// attribute through the DOM Standard operations.
-    pub fn class_list(&mut self, element: NodeID) -> JsResult<DOMTokenList<'_>> {
+    pub fn class_list(&mut self, element: NodeID) -> JsResult<ClassList<'_>> {
         self.source_document
             .get_or_insert_with(HTMLDocument::new)
             .class_list(element)
@@ -552,11 +1085,11 @@ impl Document {
             selectors: &[SimpleSelector],
             matches: &mut Vec<NodeID>,
         ) {
-            let Some(parent_node) = document.node(parent) else {
+            let Some(parent_node) = document.get_node(parent) else {
                 return;
             };
             for child in parent_node.get_children() {
-                let Some(node) = document.node(*child) else {
+                let Some(node) = document.get_node(*child) else {
                     continue;
                 };
                 if let NodeKind::Element(element) = node.get_kind() {
@@ -568,7 +1101,7 @@ impl Document {
             }
         }
 
-        collect(document, document.root, &selectors, &mut matches);
+        collect(document, *document.get_root(), &selectors, &mut matches);
         log::debug!(
             "querySelectorAll({selector:?}) matched {} nodes",
             matches.len()
@@ -589,10 +1122,10 @@ impl Document {
             self.source_document = Some(HTMLDocument::new());
         }
         let source = self.source_document.as_ref().unwrap();
-        let root = source.root;
+        let root = *source.get_root();
         let child_id = child;
         log::debug!("document.appendChild bridged to the DOM");
-        let child_node = source.node(child_id).ok_or_else(|| {
+        let child_node = source.get_node(child_id).ok_or_else(|| {
             log::debug!("appendChild failed: child node not found");
             DomException::NotFoundError
         })?;
@@ -603,7 +1136,7 @@ impl Document {
         }
 
         match child_node.get_kind() {
-            NodeKind::Comment(_) | NodeKind::Element(_) | NodeKind::Doctype { .. } => {}
+            NodeKind::Comment(_) | NodeKind::Element(_) | NodeKind::Doctype(_) => {}
             NodeKind::Text(_) | NodeKind::Document | NodeKind::None => {
                 log::debug!("appendChild failed: node kind cannot be a document child");
                 return Err(DomException::HierarchyRequestError);
@@ -611,7 +1144,7 @@ impl Document {
         }
 
         let root_node = source
-            .node(root)
+            .get_node(root)
             .ok_or(DomException::HierarchyRequestError)?;
         if !matches!(root_node.get_kind(), NodeKind::Document) {
             return Err(DomException::HierarchyRequestError);
@@ -623,13 +1156,13 @@ impl Document {
             .copied()
             .filter(|sibling| *sibling != child_id)
         {
-            let Some(sibling) = source.node(sibling) else {
+            let Some(sibling) = source.get_node(sibling) else {
                 return Err(DomException::HierarchyRequestError);
             };
             match (child_node.get_kind(), sibling.get_kind()) {
                 (NodeKind::Element(_), NodeKind::Element(_))
-                | (NodeKind::Doctype { .. }, NodeKind::Doctype { .. })
-                | (NodeKind::Doctype { .. }, NodeKind::Element(_)) => {
+                | (NodeKind::Doctype(_), NodeKind::Doctype(_))
+                | (NodeKind::Doctype(_), NodeKind::Element(_)) => {
                     log::debug!("appendChild failed: document would have duplicate children");
                     return Err(DomException::HierarchyRequestError);
                 }
@@ -638,7 +1171,7 @@ impl Document {
         }
 
         if let Some(parent) = child_node.get_parent() {
-            let Some(parent_node) = source.node(parent) else {
+            let Some(parent_node) = source.get_node(parent) else {
                 return Err(DomException::NotFoundError);
             };
             if !parent_node.get_children().contains(&child_id) {
@@ -647,67 +1180,13 @@ impl Document {
         }
 
         let document = self.source_document.as_mut().unwrap();
-        if let Some(parent) = document.nodes[child_id.get()].get_parent() {
-            let siblings = document.nodes[parent.get()].get_children().to_vec();
-            let Some(position) = siblings.iter().position(|sibling| *sibling == child_id) else {
-                return Err(DomException::NotFoundError);
-            };
-            let mut updated_siblings = siblings;
-            updated_siblings.remove(position);
-            document.nodes[parent.get()].set_children(updated_siblings);
-        }
-        document.nodes[child_id.get()].set_parent(Some(root));
-        let mut root_children = document.nodes[root.get()].get_children().clone();
-        root_children.push(child_id);
-        document.nodes[root.get()].set_children(root_children);
+        document.append_child(root, child_id);
         self.elements = collect_elements(document);
         log::debug!(
             "appendChild done; document has {} elements",
             self.elements.len()
         );
 
-        Ok(child)
-    }
-
-    /// Appends one element below another element in the document tree.
-    pub(crate) fn append_child_to(&mut self, parent: NodeID, child: NodeID) -> JsResult<NodeID> {
-        let document = self
-            .source_document
-            .as_mut()
-            .ok_or_else(|| JsError::new("The document has no DOM tree"))?;
-        if parent == child {
-            return Err(JsError::new("HierarchyRequestError"));
-        }
-        if !matches!(
-            document.node(parent).map(|node| node.get_kind()),
-            Some(NodeKind::Element(_))
-        ) || !matches!(
-            document.node(child).map(|node| node.get_kind()),
-            Some(NodeKind::Element(_))
-        ) {
-            return Err(JsError::new("HierarchyRequestError"));
-        }
-        let mut ancestor = Some(parent);
-        while let Some(node) = ancestor {
-            if node == child {
-                return Err(JsError::new("HierarchyRequestError"));
-            }
-            ancestor = document.node(node).and_then(|node| node.get_parent());
-        }
-        if let Some(old_parent) = document.node(child).and_then(|node| node.get_parent()) {
-            let mut siblings = document
-                .node(old_parent)
-                .ok_or_else(|| JsError::new("NotFoundError"))?
-                .get_children()
-                .clone();
-            siblings.retain(|sibling| *sibling != child);
-            document.nodes[old_parent.get()].set_children(siblings);
-        }
-        document.nodes[child.get()].set_parent(Some(parent));
-        let mut children = document.nodes[parent.get()].get_children().clone();
-        children.push(child);
-        document.nodes[parent.get()].set_children(children);
-        self.elements = collect_elements(document);
         Ok(child)
     }
 }
@@ -730,6 +1209,23 @@ fn upgrade_element(
     }
     object.set("__customElementUpgraded", Value::Boolean(true));
     if let Some(Value::Object(prototype)) = constructor.get_own_property("prototype") {
+        if let Some(bindings) = document.script_bindings() {
+            let mut tail = prototype.clone();
+            let mut has_node_base = false;
+            loop {
+                if tail == bindings.element_prototype || tail == bindings.node_prototype {
+                    has_node_base = true;
+                    break;
+                }
+                match tail.prototype() {
+                    Some(parent) => tail = parent,
+                    None => break,
+                }
+            }
+            if !has_node_base {
+                tail.set_prototype(Some(bindings.element_prototype));
+            }
+        }
         object.set_prototype(Some(prototype));
     }
     if constructor.is_bytecode_function() {
@@ -753,45 +1249,55 @@ fn upgrade_element(
     ))
 }
 
-fn script_element_object(
+pub(crate) fn script_element_object(
     document: &Arc<Mutex<Document>>,
     registry: &Object,
     element: Element,
 ) -> JsResult<Object> {
-    let (object, attributes, connected) = {
-        let mut document_state = document.lock().unwrap();
-        let object = if let Some(object) = document_state.script_elements.get(&element.node) {
-            object.clone()
-        } else {
+    let existing = document.lock().unwrap().cached_script_element(element.node);
+    let object = match existing {
+        Some(object) => object,
+        None => {
             let object = element_object(element.clone(), document.clone());
-            document_state
-                .script_elements
-                .insert(element.node, object.clone());
-            object
-        };
+            document
+                .lock()
+                .unwrap()
+                .remember_script_node(element.node, object)
+        }
+    };
+    let (attributes, connected) = {
+        let mut document_state = document.lock().unwrap();
         let attributes = upgrade_element(&mut document_state, registry, &element, &object)?;
         let connected = attributes.is_some() && document_state.is_connected(element.node);
-        (object, attributes, connected)
+        (attributes, connected)
     };
     if let Some(attributes) = attributes {
         for (name, value) in attributes {
-            invoke_attribute_changed_callback(&object, &name, None, Some(value));
+            let evaluator = document.lock().unwrap().event_evaluator.clone();
+            invoke_attribute_changed_callback(
+                &object,
+                &name,
+                None,
+                Some(value),
+                evaluator.as_ref(),
+            );
         }
         if connected {
-            invoke_lifecycle_callback(&object, "connectedCallback");
+            let evaluator = document.lock().unwrap().event_evaluator.clone();
+            invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
         }
     }
     Ok(object)
 }
 
-fn collect_elements(document: &HTMLDocument) -> Vec<Element> {
+pub(crate) fn collect_elements(document: &HTMLDocument) -> Vec<Element> {
     fn collect(document: &HTMLDocument, parent: NodeID, elements: &mut Vec<Element>) {
-        let Some(node) = document.node(parent) else {
+        let Some(node) = document.get_node(parent) else {
             return;
         };
 
         for child in node.get_children() {
-            if let Some(node) = document.node(*child) {
+            if let Some(node) = document.get_node(*child) {
                 if let NodeKind::Element(element) = node.get_kind() {
                     let id_attr = element
                         .get_attributes()
@@ -812,7 +1318,7 @@ fn collect_elements(document: &HTMLDocument) -> Vec<Element> {
     }
 
     let mut elements = Vec::new();
-    collect(document, document.root, &mut elements);
+    collect(document, *document.get_root(), &mut elements);
     elements
 }
 
@@ -845,6 +1351,44 @@ mod tests {
     }
 
     #[test]
+    fn get_computed_style_exposes_cascaded_and_inline_values() {
+        let document = Document::from_html_document(&parse_raw_html(
+            "<style>#target { color: red; margin: 1px 2px; }</style><div id='target' style='color: blue; font-size: 2em'></div>"
+                .to_owned(),
+        ));
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+
+        assert_eq!(
+            realm.evaluate_script(
+                "(() => { const target = document.getElementById('target'); const style = window.getComputedStyle(target); const before = style.color === 'blue' && style.marginTop === '1px' && style.getPropertyValue('margin-left') === '2px' && style.fontSize === '32px' && style.cssText === ''; target.setAttribute('style', 'color: green'); return before && style.color === 'green'; })()",
+            ),
+            Ok(Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn get_computed_style_rejects_invalid_elements_and_pseudo_elements() {
+        let document =
+            Document::from_html_document(&parse_raw_html("<div id='target'></div>".into()));
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+
+        assert!(
+            realm
+                .evaluate_script("window.getComputedStyle({})")
+                .is_err()
+        );
+        assert!(
+            realm
+                .evaluate_script(
+                    "window.getComputedStyle(document.getElementById('target'), '::before')"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn empty_document_has_no_element_by_id() {
         assert_eq!(Document::new().get_element_by_id("main"), None);
     }
@@ -872,6 +1416,65 @@ mod tests {
             .expect("nested element");
         assert_eq!(element.node.get(), 2);
         assert_eq!(document.get_element_by_id("NESTED"), None);
+    }
+
+    #[test]
+    fn document_get_elements_by_class_name_requires_every_token_in_tree_order() {
+        let html_document = parse_raw_html(
+            "<div class='card wide' id='a'><p class='wide  card x' id='b'></p></div>\
+             <span class='card' id='c'></span><i class='Card wide' id='d'></i>"
+                .to_owned(),
+        );
+        let document = Document::from_html_document(&html_document);
+        let ids = |names: &str| {
+            document
+                .get_elements_by_class_name(names)
+                .into_iter()
+                .map(|element| element.id_attr.unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(ids("card"), ["a", "b", "c"]);
+        assert_eq!(ids(" wide\tcard "), ["a", "b"]);
+        assert_eq!(ids("Card"), ["d"]);
+        assert!(ids("").is_empty());
+        assert!(ids("   ").is_empty());
+        assert!(ids("missing").is_empty());
+    }
+
+    #[test]
+    fn get_elements_by_class_name_is_exposed_to_scripts() {
+        let document = Document::from_html_document(&parse_raw_html(
+            "<ul><li class='item' id='one'></li><li class='item done' id='two'></li></ul>"
+                .to_owned(),
+        ));
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+
+        assert_eq!(
+            realm.evaluate_script("document.getElementsByClassName('item').length"),
+            Ok(Value::Number(2.0))
+        );
+        assert_eq!(
+            realm.evaluate_script(
+                "const done = document.getElementsByClassName('done item'); \
+                 done.length + ':' + done[0].getAttribute('id')"
+            ),
+            Ok(Value::String("1:two".into()))
+        );
+        assert_eq!(
+            realm.evaluate_script(
+                "document.getElementsByClassName('item')[0] === document.getElementById('one')"
+            ),
+            Ok(Value::Boolean(true))
+        );
+        assert_eq!(
+            realm.evaluate_script(
+                "document.getElementById('one').setAttribute('class', 'other'); \
+                 document.getElementsByClassName('item').length"
+            ),
+            Ok(Value::Number(1.0))
+        );
     }
 
     #[test]
@@ -915,8 +1518,8 @@ mod tests {
             NodeID::new(1)
         );
         let source = document.source_document.as_ref().unwrap();
-        assert_eq!(source.node(NodeID::new(2)).unwrap().get_parent(), None);
-        assert_eq!(source.node(NodeID::new(3)).unwrap().get_parent(), None);
+        assert_eq!(source.get_node(NodeID::new(2)).unwrap().get_parent(), None);
+        assert_eq!(source.get_node(NodeID::new(3)).unwrap().get_parent(), None);
     }
 
     #[test]
@@ -983,21 +1586,18 @@ mod tests {
     #[test]
     fn document_append_child_adds_a_detached_element_and_returns_its_id() {
         let mut html_document = HTMLDocument::new();
-        let html_child = html_document.push_node(
-            NodeKind::Element(ElementData::new(
-                "main".into(),
-                Namespace::Html,
-                vec![Attribute::new("id".into(), "appended".into())],
-            )),
-            None,
-        );
+        let html_child = html_document.push_node(NodeKind::Element(ElementData::new(
+            "main".into(),
+            Namespace::Html,
+            vec![Attribute::new("id".into(), "appended".into())],
+        )));
         let mut document = Document::from_html_document(&html_document);
         let child = html_child;
 
         assert_eq!(document.append_child(child), Ok(child));
         let source = document.source_document.as_ref().unwrap();
         assert_eq!(
-            source.node(source.root).unwrap().get_children(),
+            source.get_node(*source.get_root()).unwrap().get_children(),
             &vec![html_child]
         );
         assert_eq!(document.get_element_by_id("appended").unwrap().node, child);
@@ -1006,45 +1606,47 @@ mod tests {
     #[test]
     fn document_append_child_moves_a_child_from_its_old_parent() {
         let mut html_document = HTMLDocument::new();
-        let element = html_document.push_node(
-            NodeKind::Element(ElementData::new("main".into(), Namespace::Html, Vec::new())),
-            None,
-        );
-        let comment = html_document.push_node(NodeKind::Comment("move me".into()), None);
-        html_document.append_child(html_document.root, element);
+        let element = html_document.push_node(NodeKind::Element(ElementData::new(
+            "main".into(),
+            Namespace::Html,
+            Vec::new(),
+        )));
+        let comment = html_document.push_node(NodeKind::Comment("move me".into()));
+        html_document.append_child(*html_document.get_root(), element);
         html_document.append_child(element, comment);
         let mut document = Document::from_html_document(&html_document);
         let comment_id = comment;
 
         assert_eq!(document.append_child(comment_id), Ok(comment_id));
         let source = document.source_document.as_ref().unwrap();
-        assert_eq!(source.node(element).unwrap().get_children(), &Vec::new());
         assert_eq!(
-            source.node(source.root).unwrap().get_children(),
+            source.get_node(element).unwrap().get_children(),
+            &Vec::new()
+        );
+        assert_eq!(
+            source.get_node(*source.get_root()).unwrap().get_children(),
             &vec![element, comment]
         );
         assert_eq!(
-            source.node(comment).unwrap().get_parent(),
-            Some(source.root)
+            source.get_node(comment).unwrap().get_parent(),
+            Some(*source.get_root())
         );
     }
 
     #[test]
     fn document_append_child_rejects_invalid_hierarchy_without_mutating_the_tree() {
         let mut html_document = HTMLDocument::new();
-        let existing_element = html_document.push_node(
-            NodeKind::Element(ElementData::new("main".into(), Namespace::Html, Vec::new())),
-            None,
-        );
-        let second_element = html_document.push_node(
-            NodeKind::Element(ElementData::new(
-                "aside".into(),
-                Namespace::Html,
-                Vec::new(),
-            )),
-            None,
-        );
-        html_document.append_child(html_document.root, existing_element);
+        let existing_element = html_document.push_node(NodeKind::Element(ElementData::new(
+            "main".into(),
+            Namespace::Html,
+            Vec::new(),
+        )));
+        let second_element = html_document.push_node(NodeKind::Element(ElementData::new(
+            "aside".into(),
+            Namespace::Html,
+            Vec::new(),
+        )));
+        html_document.append_child(*html_document.get_root(), existing_element);
         let mut document = Document::from_html_document(&html_document);
         let before = document.source_document.clone();
 

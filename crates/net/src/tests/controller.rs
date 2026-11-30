@@ -3,19 +3,37 @@
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
+    time::Duration,
 };
 
 use crate::{
-    AbortController, Body, CacheMode, Config, Request, RequestController, RequestError,
-    ResponseType,
+    AbortController, Body, CacheMode, CachePartitionService, Config, NetworkEvent, NetworkObserver,
+    NetworkPhase, Request, RequestController, RequestError, ResponseType,
 };
 use futures_util::StreamExt;
 use reqwest::{
     Method, StatusCode,
     header::{HeaderName, HeaderValue},
 };
+
+#[derive(Default)]
+struct EventLog(Mutex<Vec<NetworkEvent>>);
+
+struct TestCachePartition;
+
+impl CachePartitionService for TestCachePartition {
+    fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
+        Ok("controller-cache-test".into())
+    }
+}
+
+impl NetworkObserver for EventLog {
+    fn observe(&self, event: NetworkEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
 
 #[test]
 /// Verifies the convenience GET constructor sets Fetch defaults.
@@ -24,11 +42,11 @@ fn get_request_has_expected_defaults() {
     // without requiring callers to initialize every field manually.
     let request = Request::get("https://example.com");
 
-    assert_eq!(request.method, Method::GET);
-    assert_eq!(request.url, "https://example.com");
-    assert!(request.headers.is_empty());
-    assert!(request.body.is_none());
-    assert_eq!(request.cache_mode, CacheMode::Default);
+    assert_eq!(request.method(), Method::GET);
+    assert_eq!(request.url(), "https://example.com");
+    assert!(request.headers().is_empty());
+    assert!(request.body().is_none());
+    assert_eq!(request.cache_mode(), CacheMode::Default);
 }
 
 #[test]
@@ -43,22 +61,27 @@ fn custom_request_preserves_headers_and_body() {
             HeaderValue::from_static("application/json"),
         )
         .unwrap();
-    let request = Request {
-        method: Method::POST,
-        url: "https://example.com/api".into(),
-        headers,
-        body: Some(Body::from_bytes(br#"{"ok":true}"#.to_vec())),
-        cache_mode: CacheMode::NoStore,
-        ..Request::get("https://example.com/api")
-    };
+    let mut request = Request::new("https://example.com/api", "POST").unwrap();
+    for (name, value) in headers.iter() {
+        request
+            .append_header(name.clone(), value.parse().unwrap())
+            .unwrap();
+    }
+    request
+        .set_body(Some(Body::from_bytes(br#"{"ok":true}"#.to_vec())))
+        .unwrap();
+    request.set_cache_mode(CacheMode::NoStore);
 
-    assert_eq!(request.method, Method::POST);
-    assert_eq!(request.headers.iter().next().unwrap().1, "application/json");
+    assert_eq!(request.method(), Method::POST);
     assert_eq!(
-        request.body,
-        Some(Body::from_bytes(br#"{"ok":true}"#.to_vec()))
+        request.headers().iter().next().unwrap().1,
+        "application/json"
     );
-    assert_eq!(request.cache_mode, CacheMode::NoStore);
+    assert_eq!(
+        request.body().unwrap(),
+        &Body::from_bytes(br#"{"ok":true}"#.to_vec())
+    );
+    assert_eq!(request.cache_mode(), CacheMode::NoStore);
 }
 
 #[test]
@@ -99,7 +122,7 @@ fn an_aborted_request_fails_before_network_work() {
         .expect("controller should initialize");
     let controller = AbortController::new();
     let mut request = Request::get("http://127.0.0.1:1");
-    request.signal = controller.signal();
+    request.set_signal(controller.signal());
     controller.abort();
 
     let error = runtime.block_on(client.fetch(request)).unwrap_err();
@@ -117,7 +140,7 @@ fn only_if_cached_reports_a_cache_miss_without_network_access() {
         .build()
         .expect("controller should initialize");
     let mut request = Request::get("http://127.0.0.1:1");
-    request.cache_mode = CacheMode::OnlyIfCached;
+    request.set_cache_mode(CacheMode::OnlyIfCached);
 
     let error = runtime.block_on(client.fetch(request)).unwrap_err();
 
@@ -132,7 +155,7 @@ fn fetch_response_normalizes_cache_misses_to_network_error_response() {
         .build()
         .expect("controller should initialize");
     let mut request = Request::get("http://127.0.0.1:1");
-    request.cache_mode = CacheMode::OnlyIfCached;
+    request.set_cache_mode(CacheMode::OnlyIfCached);
 
     let response = runtime
         .block_on(client.fetch_response(request))
@@ -185,6 +208,59 @@ fn can_fetch_resource_from_local_server() {
     assert_eq!(
         runtime.block_on(response.body.bytes()).unwrap(),
         b"local body"
+    );
+}
+
+#[test]
+/// Verifies observers distinguish scheduling, transport, and completion.
+fn observer_receives_network_lifecycle_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("test server should bind");
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener
+            .accept()
+            .expect("test server should receive a request");
+        let mut request = [0; 4096];
+        let _ = stream
+            .read(&mut request)
+            .expect("test server should read request");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("test server should write response");
+    });
+    let events = Arc::new(EventLog::default());
+    let client = RequestController::builder(Config::default())
+        .with_cache_partition_service(Arc::new(TestCachePartition))
+        .with_network_observer(events.clone())
+        .build()
+        .expect("controller should initialize");
+    let runtime = tokio::runtime::Runtime::new().expect("Tokio runtime should initialize");
+    let response = runtime
+        .block_on(client.fetch(Request::get(&address)))
+        .expect("request should succeed");
+    server.join().expect("test server should exit");
+
+    let events = events.0.lock().unwrap();
+    let phases: Vec<_> = events.iter().map(|event| event.phase).collect();
+    for phase in [
+        NetworkPhase::Started,
+        NetworkPhase::Prepared,
+        NetworkPhase::CacheLookup,
+        NetworkPhase::CacheMiss,
+        NetworkPhase::QueueStarted,
+        NetworkPhase::QueueAdmitted,
+        NetworkPhase::TransportStarted,
+        NetworkPhase::ResponseHeaders,
+        NetworkPhase::ResponseFinalized,
+        NetworkPhase::Completed,
+    ] {
+        assert!(phases.contains(&phase), "missing {phase:?}: {phases:?}");
+    }
+    assert!(events.windows(2).all(|pair| pair[0].at <= pair[1].at));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.status == Some(response.status))
     );
 }
 
@@ -257,10 +333,10 @@ fn fetch_returns_headers_before_body_and_forwards_body_bytes() {
 }
 
 #[test]
-/// Verifies a response enters cache only after body completion.
-fn fetch_is_cached_only_after_body_completion() {
-    // The first response is streamed and fully consumed. The following
-    // streaming request should then use the completed response from cache.
+/// Verifies a completed background capture can satisfy the next request.
+fn completed_background_capture_is_cached() {
+    // The first response is streamed and fully consumed. Let its bounded
+    // background capture reach completion before the following request.
     let listener = TcpListener::bind("127.0.0.1:0").expect("test server should bind");
     let address = format!(
         "http://{}",
@@ -285,6 +361,7 @@ fn fetch_is_cached_only_after_body_completion() {
 
     let runtime = tokio::runtime::Runtime::new().expect("Tokio runtime should initialize");
     let client = RequestController::builder(Config::default())
+        .with_cache_partition_service(Arc::new(TestCachePartition))
         .build()
         .expect("controller should initialize");
     let (first, second) = runtime.block_on(async {
@@ -296,11 +373,25 @@ fn fetch_is_cached_only_after_body_completion() {
         while let Some(chunk) = first.body.next().await {
             first_body.extend_from_slice(&chunk.expect("first body chunk should be valid"));
         }
-
-        let second = client
-            .fetch(Request::get(&address))
-            .await
-            .expect("cached streaming request should succeed");
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut probe = Request::get(&address);
+                probe.set_cache_mode(CacheMode::ForceCache);
+                match client.fetch(probe).await {
+                    Ok(response) if response.from_cache => break response,
+                    Ok(response) => {
+                        let _ = response.body.bytes().await;
+                        tokio::task::yield_now().await;
+                    }
+                    Err(RequestError::NetworkError | RequestError::Transport(_)) => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(error) => panic!("cache probe failed unexpectedly: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("background body capture should finish within five seconds");
         (first_body, second)
     });
 

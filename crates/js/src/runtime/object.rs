@@ -17,6 +17,12 @@ pub type HostPropertyGetter = Arc<dyn Fn(&str) -> JsResult<Option<Value>> + Send
 pub type HostPropertySetter = Arc<dyn Fn(&str, Value) -> JsResult<bool> + Send + Sync>;
 /// A thread-safe host hook for dynamic JavaScript property names.
 pub type HostPropertyKeys = Arc<dyn Fn() -> JsResult<Vec<String>> + Send + Sync>;
+/// A thread-safe host hook for deleting a dynamic JavaScript property.
+///
+/// `Ok(Some(deleted))` completes the deletion: `deleted` is the value of the
+/// `delete` expression. `Ok(None)` leaves deletion to the ordinary
+/// own-property rules.
+pub type HostPropertyDeleter = Arc<dyn Fn(&str) -> JsResult<Option<bool>> + Send + Sync>;
 
 /// A JavaScript object value: a table of owned string keys to owned values.
 ///
@@ -45,15 +51,19 @@ pub type HostPropertyKeys = Arc<dyn Fn() -> JsResult<Vec<String>> + Send + Sync>
 /// not an own property: it is not listed by [`Object::keys`], and it reads as
 /// missing once the class has been dropped.
 ///
-/// Limitations: there is no built-in `Object.prototype`, property attributes,
-/// or symbol keys. As with functions, there is no garbage collector, so an
-/// object that refers to itself (directly or through other objects) is never
-/// freed.
+/// Limitations: there is no built-in `Object.prototype` on ordinary objects
+/// created with [`Object::new`], property attributes beyond read-only /
+/// replaceable / host accessors, or symbol keys. String and number primitives
+/// still resolve methods through the shared `String.prototype` and
+/// `Number.prototype` objects. As with functions, there is no garbage
+/// collector, so an object that refers to itself (directly or through other
+/// objects) is never freed.
 #[derive(Clone, Default)]
 pub struct Object(Arc<ObjectData>);
 
 #[derive(Default)]
 struct ObjectData {
+    regexp: Mutex<Option<Arc<super::regexp::RegExpData>>>,
     properties: Mutex<Vec<(String, Value)>>,
     accessors: Mutex<Vec<(String, HostGetter, Option<HostSetter>)>>,
     read_only_properties: Mutex<HashSet<String>>,
@@ -63,6 +73,7 @@ struct ObjectData {
     property_getter: Mutex<Option<HostPropertyGetter>>,
     property_setter: Mutex<Option<HostPropertySetter>>,
     property_keys: Mutex<Option<HostPropertyKeys>>,
+    property_deleter: Mutex<Option<HostPropertyDeleter>>,
     /// For the object a `catch` clause receives for an engine error: the
     /// error itself, restored if the object is thrown again unchanged.
     origin: Mutex<Option<crate::JsError>>,
@@ -81,6 +92,18 @@ impl WeakObject {
 }
 
 impl Object {
+    pub(crate) fn regexp_data(&self) -> Option<Arc<super::regexp::RegExpData>> {
+        self.0
+            .regexp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_regexp_data(&self, data: Arc<super::regexp::RegExpData>) {
+        *self.0.regexp.lock().unwrap_or_else(PoisonError::into_inner) = Some(data);
+    }
+
     /// Creates an empty object with a new identity and no prototype.
     pub fn new() -> Self {
         Self::default()
@@ -251,6 +274,26 @@ impl Object {
                 None => Ok(()),
             };
         }
+        // An inherited non-writable data property prevents creation of an
+        // own shadowing property through ordinary assignment.
+        if self.get_own(&key).is_none() {
+            let mut prototype = self.prototype();
+            while let Some(object) = prototype {
+                if object
+                    .0
+                    .read_only_properties
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&key)
+                {
+                    return Ok(());
+                }
+                if object.get_own(&key).is_some() {
+                    break;
+                }
+                prototype = object.prototype();
+            }
+        }
         if !self.contains_key(&key)
             && let Some(setter) = self
                 .0
@@ -288,6 +331,19 @@ impl Object {
             .property_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(keys);
+    }
+
+    /// Installs a hook that runs before ordinary own-property deletion.
+    ///
+    /// The hook can remove host-backed state, such as a `data-*` attribute
+    /// behind `Element.dataset`, and report whether `delete` succeeded.
+    /// Returning `Ok(None)` from the hook keeps the default deletion rules.
+    pub fn set_property_deleter(&self, deleter: HostPropertyDeleter) {
+        *self
+            .0
+            .property_deleter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(deleter);
     }
 
     /// Returns a clone of the value stored under `key` on this object
@@ -422,8 +478,8 @@ impl Object {
     }
 
     /// Stores a host function under `name` as a method that scripts can call
-    /// as `object.name(...)`. The function receives only the call's
-    /// arguments; it is not given the object as `this`.
+    /// as `object.name(...)`. When the call goes through a member expression,
+    /// the engine binds the object as `this` for that host function.
     pub fn set_method(&self, name: impl Into<String>, function: HostFunction) {
         let name = name.into();
         let function = Function::from_host(name.clone(), function);
@@ -433,6 +489,41 @@ impl Object {
     /// Deletes the own property `key`, if any.
     pub(crate) fn remove(&self, key: &str) {
         self.properties().retain(|(name, _)| name != key);
+    }
+
+    /// Deletes an own property the way a script's `delete` does and returns
+    /// what the expression evaluates to: `true` when the property is gone
+    /// afterwards (including when it never existed), `false` when it is
+    /// read-only or a host accessor and was left in place.
+    pub(crate) fn delete_own(&self, key: &str) -> JsResult<bool> {
+        if let Some(deleter) = self
+            .0
+            .property_deleter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            && let Some(deleted) = deleter(key)?
+        {
+            return Ok(deleted);
+        }
+        let read_only = self
+            .0
+            .read_only_properties
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key);
+        let accessor = self
+            .0
+            .accessors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(name, _, _)| name == key);
+        if read_only || accessor {
+            return Ok(false);
+        }
+        self.remove(key);
+        Ok(true)
     }
 
     /// Returns whether the object itself, not its prototype chain, has a
@@ -514,6 +605,10 @@ impl fmt::Debug for Object {
 /// The JavaScript string form of a plain object.
 impl fmt::Display for Object {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[object Object]")
+        if let Some(data) = self.regexp_data() {
+            formatter.write_str(&data.display())
+        } else {
+            formatter.write_str("[object Object]")
+        }
     }
 }

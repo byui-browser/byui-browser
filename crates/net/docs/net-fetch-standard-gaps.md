@@ -8,19 +8,25 @@ null-body rules. The detailed audit below records the wider unfinished Fetch
 algorithms; see `fetch-engine-contract.md` for the current supported subset and
 capability errors.
 
-Status: audit of the implementation as of 2026-11-10, including the current
-`crates/net` implementation, browser composition, and the Feature 4.4 plan
+Status: audit of the implementation as of 2026-11-23, including the current
+`crates/net` implementation, browser composition, and the HTTP-cache plan
 updates. Body ownership and streaming claims below describe the current
 compiled implementation.
 
 This report compares `crates/net` with the [WHATWG Fetch Living Standard](https://fetch.spec.whatwg.org/), last updated 2026-10-19. It evaluates the networking crate as a browser-facing Fetch implementation, not merely as an HTTP client. A field or enum is counted as implemented only when it changes observable behavior at the appropriate policy boundary.
 
-The crate currently provides an HTTP(S) transport with a Fetch-shaped request model: environment-based relative URL resolution, structured HTTP(S) origins, guarded ordered request headers, replayable and one-shot request bodies, automatic body metadata and `Origin`/`Referer` preparation, filtered streamed responses, controller-owned redirect handling, abort signaling, connection pooling, keepalive body-size checking before rejecting unsupported keepalive execution, and a small in-memory cache. Browser-context requests require a `FetchServices` provider. The crate is not yet Fetch-compatible for the full request/response algorithms. The dispatcher recognizes
+The crate currently provides an HTTP(S) transport with a Fetch-shaped request model: environment-based relative URL resolution, structured HTTP(S) origins, guarded ordered request headers, replayable and one-shot request bodies, automatic body metadata and `Origin`/`Referer` preparation, filtered streamed responses, controller-owned redirect handling, abort signaling, connection pooling, keepalive body-size checking before rejecting unsupported keepalive execution, and a small in-memory cache. Browser-context requests require a `RequestPolicyService`. The crate is not yet Fetch-compatible for the full request/response algorithms. The dispatcher recognizes
 `http`, `https`, `data`, `blob`, `file`, `byui`, and `about`. `data:` is
 engine-owned and currently decodes percent-encoded and base64 payloads;
 `blob:`, `file:`, and `byui:` resolve through installed browser-owned providers
 and reach the shared response pipeline; the engine-owned `about:blank` case is
 implemented while other `about:` URLs remain unsupported.
+
+The controller also accepts an optional `NetworkObserver`. It receives
+best-effort request-preparation, cache, preflight, queue, transport, redirect,
+response-finalization, completion, and failure events shared across controller
+clones. The public phase enum reserves abort reporting, but the current
+cancellation branch does not emit that phase.
 
 ## Summary
 
@@ -29,14 +35,14 @@ implemented while other `about:` URLs remain unsupported.
 | URL and scheme fetch        | HTTP(S), relative URLs, `data:`, provider-backed `blob:`, authorized `file:`, `byui:`, and `about:blank` fetch work; other `about:` URLs are rejected                                                                                            | Medium       |
 | Request headers and methods | Method validation, request/no-CORS guards, internal generated-header channels, and response filtering exist; later redirect/header rules remain                                                                                                  | Medium       |
 | Request and response bodies | Authoritative buffered/streaming `Body`, helpers, metadata, fallible cloning, bounded teeing, and null-body handling exist in the committed slice; JavaScript conversion, keepalive lifetime, and the in-progress body ownership refactor remain | Medium       |
-| Credentials and cookies     | `FetchServices` exposes cookie selection/storage hooks, but the current browser service selects no cookies and stores none; matching, persistence, and policy remain provider work                                                               | Critical     |
+| Credentials and cookies     | `CookieService` exposes selection/storage hooks, but the current browser capability selects no cookies and stores none; matching, persistence, and policy remain provider work                                                               | Critical     |
 | CORS and response tainting  | Simple and preflighted CORS checks, URL-list-derived redirect taint, a partitioned preflight cache, and filtered views exist on every HTTP redirect hop; browser-generated headers participate in the same per-hop preflight decision, while browser policy values remain partial | High         |
 | Redirects                   | Controller follows validated HTTP(S) redirects with per-hop policy, credentials, origin/referrer transitions, cache lookup, and `follow`, `error`, and `manual` modes; broader browser subsystems remain partial                                  | Medium       |
-| HTTP cache                  | Process-local max-age cache with provider-supplied partition keys and `Vary`-aware request-header variants; full matching/revalidation is absent                                                                                              | High         |
-| Fetch policy integrations   | Browser-context requests require `FetchServices`; CSP, mixed content, CORP, SRI, and worker interception remain provider/later-step work                                                                                                         | Critical     |
-| Cancellation and lifecycle  | Basic abort signal works, but Fetch controller state/reasons/timing are absent                                                                                                                                                                   | Medium       |
+| HTTP cache                  | Process-local bounded cache with network-key-derived partitions, `Vary` variants, validators, revalidation, stale extensions, cache modes, and invalidation; durable persistence and complete shared HTTP admission/freshness policy remain absent | High |
+| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; CSP, mixed content, CORP, SRI, and worker interception remain provider/later-step work                                                                                                         | Critical     |
+| Cancellation and lifecycle  | Basic abort signal and broad best-effort lifecycle observer events work, but Fetch controller state, abort reasons, body timing, and abort-event reporting are absent                                                               | Medium       |
 | Fetch API surface           | Rust `Request`, filtered `Response`, guarded `Headers`, shared `Body`, response cloning, and body helpers exist; complete JavaScript bindings remain                                                                                             | High         |
-| Scheduling and transport    | HTTP/2, compression, pooling, and priority mapping are available; scheduler ordering and HTTP/3 are absent                                                                                                                                       | Low/Medium   |
+| Scheduling and transport    | HTTP/2, compression, pooling, priority mapping, and lifecycle diagnostics are available; scheduler ordering, body timing, and HTTP/3 are absent                                                                                          | Low/Medium   |
 
 ## Detailed gaps
 
@@ -113,7 +119,7 @@ add aggregate keepalive quotas when keepalive lifetime support is integrated.
 
 ### 4. Credentials, cookies, and authentication
 
-**Evidence:** [`FetchServices`](../src/api/services.rs) supplies cookie selection and storage decisions for browser-context requests. The controller calls those methods only when the credentials mode permits credentials. The engine itself has no durable cookie store. `FetchEnvironment` carries an optional `NetworkPartitionKey`, while the provider supplies the process-local cache partition key.
+**Evidence:** [`CookieService`](../src/api/services.rs) supplies cookie selection and storage decisions for browser-context requests. The controller calls those methods only when the credentials mode permits credentials. The engine itself has no durable cookie store. `FetchEnvironment` carries an optional `NetworkPartitionKey`, while `CachePartitionService` supplies the process-local cache partition key.
 
 Fetch credentials include cookies, TLS client certificates, and HTTP authentication entries. The engine delegates cookie matching, persistence, and policy to its provider; it does not implement those rules. TLS client certificate selection and HTTP authentication entries are still absent. `omit`, `same-origin`, and `include` now determine whether provider credential methods are invoked.
 
@@ -163,17 +169,20 @@ browser integrations rather than CORS gaps.
 
 Every followed hop now repeats request authorization, simple CORS response validation, browser response approval, credential-gated cookie lookup/storage, and cache matching using the current method and URL. Network redirects disable further service-worker interception, redirect-tainted requests serialize their origin as `null`, redirect responses can update the referrer policy, and manual redirects pass through common approval before exposure. Malformed, credential-bearing, and non-HTTP(S) targets fail closed with `RedirectFailure`.
 
-**Required work:** integrate future same-site cookie, full HTTP-cache, mixed-content, and other browser-security facilities through the existing per-hop boundary as those facilities are implemented. These are subsystem gaps rather than missing redirect-loop dispatch.
+**Required work:** integrate future same-site cookie, shared/durable HTTP-cache, mixed-content, and other browser-security facilities through the existing per-hop boundary as those facilities are implemented. These are subsystem gaps rather than missing redirect-loop dispatch.
 
 ### 7. HTTP cache and cache modes
 
-**Evidence:** [`ResponseCache::insert`](../src/cache/memory.rs) stores only successful responses with a parsed `Cache-Control: max-age`; [`cache_key`](../src/cache/memory.rs) includes method and normalized URL while ignoring fragments; [`fetch`](../src/engine/execute.rs) treats cache modes as local lookup switches.
+**Evidence:** [`ResponseCache`](../src/cache/memory/cache.rs) stores bounded,
+partitioned response variants, selects validators, merges `304` metadata, and
+can invalidate unsafe-request targets; [`RequestController::fetch_http`](../src/engine/schemes/http.rs)
+selects cache-mode behavior for each HTTP hop.
 
-The Fetch HTTP-network-or-cache algorithm relies on an HTTP cache, cache partitioning, freshness, validators, and revalidation. The current cache is process-local and keyed by provider-supplied partition, method, and normalized URL, with fragment removal and a TTL derived from `max-age`. Within that key it stores multiple response variants and matches the original values of the response's `Vary` request headers; `Vary: *` responses are not stored, and a changed `Vary` field set replaces older variants. It still does not vary by credentials, authorization, response tainting, or full cache policy. It does not process `Date`, `Expires`, `Age`, validators, invalidation, 304 responses, or heuristic freshness.
+The Fetch HTTP-network-or-cache algorithm relies on an HTTP cache, cache partitioning, freshness, validators, and revalidation. `net` owns the transport-independent cache algorithm/capture boundary while browser and storage integrations supply partition identity and may replace the process-local backend. The current cache is process-local and uses a bounded structured identity: provider-supplied partition, method, normalized URL with fragment removal, credential mode and eligibility, request mode, redirect taint, and authorization presence. Browser partitions are derived from the request's network partition key; a missing partition selects `no-store`. Authorization values are never retained, and effective outgoing authorization excludes a response from storage. Configured primary-entry and aggregate-body-byte budgets evict least-recently-used entries, and insertion prunes stale data. Within each key it stores multiple response variants and matches the original values of the response's `Vary` request headers; `Vary: *` responses are not stored, and a changed `Vary` field set replaces older variants. Each cache entry owns one stored-response representation and shares immutable buffered bytes with served body views. Explicit freshness uses `Date`, `Expires`, `Age`, `max-age`, `no-store`, and `no-cache` through a test-controlled clock, with a conservative `Last-Modified` heuristic when no explicit lifetime exists; reused responses receive a regenerated `Age`. Validators are retained for stale and `NoCache` revalidation; successful `304` responses replace supplied stored fields, remove stale warnings, refresh validators and freshness, and remove entries made uncacheable by `Vary: *` or `no-store`. Unsafe requests invalidate matching representations in their active partition. Partial `206` responses are rejected until range-aware completeness tracking is implemented.
 
-`NoCache` now fails with an explicit unsupported-feature error until revalidation exists. `Reload` bypasses the cache but does not add the required revalidation/request directives. `Default` has no stale-while-revalidate behavior. `ForceCache` can return a stale `Vary`-matching entry, but there is no standards-compliant stored-response match. `OnlyIfCached` does not enforce the same-origin restriction; misses now return a Fetch network error. Cache entries are also buffered only after a caller fully consumes the body, which is a product choice but not the standard cache algorithm.
+`NoCache` revalidates a matching entry when it has a validator. Validation `Set-Cookie` fields are delivered once to cookie storage, while an approved raw validation-header hook supports other browser-owned effects without retaining them for cache hits. `Default` serves a stale response inside `stale-while-revalidate` while one matching variant refreshes in the background, and it can return stale data inside `stale-if-error` for transport and 5xx failures. `must-revalidate` and `no-cache` disable both stale extensions. The private partitioned cache parses `public`, `private`, `immutable`, and `s-maxage`; those shared-cache directives do not change its admission or normal fresh-response behavior. `Reload` and `NoStore` add `Pragma: no-cache` and `Cache-Control: no-cache` only when absent, while `NoCache` adds `Cache-Control: max-age=0` only when absent, matching Fetch's request-header preparation algorithm. `ForceCache` and same-origin `OnlyIfCached` return any `Vary`-matching stored representation, including stale entries that otherwise require revalidation; `OnlyIfCached` misses return a Fetch network error without network I/O. Cached redirects are stored and followed for cache hits, including `OnlyIfCached`. The Rust API returns `NetworkError` for invalid `only-if-cached` use, while the JavaScript binding surfaces the construction-time `TypeError` required by Fetch. Cache entries are buffered after clean body completion, which is a product choice rather than the standard cache algorithm.
 
-**Required work:** decide whether this crate owns a real HTTP cache or delegates to one, then implement cache matching, partitioning, freshness, conditional requests, 304 merging, invalidation, and each cache-mode algorithm.
+**Required work:** decide whether this crate owns a real HTTP cache or delegates to one, then complete richer heuristic/shared-cache freshness policy, complete HTTP admission and invalidation rules, and durable storage.
 
 ### 8. Referrer, origin, and request context
 
@@ -185,7 +194,7 @@ The referrer-policy enum and explicit/client referrer reduction logic are presen
 
 ### 9. Security and browser integration hooks
 
-**Evidence:** Browser-context requests require [`FetchServices`](../src/api/services.rs) request and response decisions. Integrity, navigation fetch, and keepalive lifetime are rejected before transport. A provider may authorize destination/initiator context and return a service-worker network decision; an interception decision fails closed until worker responses are supported.
+**Evidence:** Browser-context requests require [`RequestPolicyService`](../src/api/services.rs), while response authorization and service-worker decisions use their own focused capabilities. Integrity, navigation fetch, and keepalive lifetime are rejected before transport. A provider may authorize destination/initiator context and return a service-worker network decision; an interception decision fails closed until worker responses are supported.
 
 The Fetch Standard coordinates with other web-platform policies. Remaining integrations include:
 
@@ -209,7 +218,7 @@ sandbox policy plus registered `byui:` page lookup. Blob registry and
 revocation ownership are intentionally deferred. The browser executable now installs its browser-owned
 `byui:` provider and concrete authorized `file:` provider through
 `RequestController::builder`, and also installs the browser's current
-`BrowserFetchServices` implementation. Blob registry/lifetime ownership and
+`BrowserFetchCapabilities` implementation. Blob registry/lifetime ownership and
 durable browser policy remain outside `net`. Provider errors, provider-assigned origins, metadata
 validation, exact-once provider selection, and cancellation/lifetime behavior
 are implemented for the blob, file, and page paths and covered by focused
@@ -220,7 +229,7 @@ keepalive request currently fails with `UnsupportedFeature` before network I/O,
 including an in-quota request, until lifetime handling exists. Integrity still
 fails explicitly. Navigation is currently permitted only for the authorized
 `file:` provider path; other navigation fetches fail explicitly. The browser's
-current `BrowserFetchServices` is deliberately conservative: it supplies no
+current `BrowserFetchCapabilities` is deliberately conservative: it supplies no
 cookies, ignores `Set-Cookie`, and always selects the network path for service
 workers. Browser policy, durable cookie/cache state, worker-network,
 diagnostics, and scheme-provider inputs remain outside this crate.
@@ -258,7 +267,7 @@ subset and limitations are stated in
 
 **Evidence:** [`Request::transport_priority`](../src/api/request/definition.rs) maps Fetch low/auto/high priority to scheduler priority classes, but [`RequestScheduler::submit`](../src/scheduling/scheduler.rs) still receives `_priority` and never reorders admission. Reqwest is configured for Rustls, HTTP/2, compression, pooling, and a custom user agent in [`ReqwestTransport::new`](../src/transport/reqwest.rs).
 
-The semaphore provides concurrency admission, and Fetch priority now reaches the scheduler boundary, but it still has no effect on ordering. There are no per-origin/host limits, network partition-aware connection pools, connection timing records, proxy policy, offline mode, or HTTP/3 transport. These are not all required for a minimal HTTP(S) Fetch subset, but they are gaps from the browser-wide behavior described by the standard and the crate's stated browser boundary.
+The semaphore provides concurrency admission, and Fetch priority now reaches the scheduler boundary, but it still has no effect on ordering. Lifecycle events cover decision points and response headers, but not body timing, and cancellation does not yet emit the reserved abort event. There are no per-origin/host limits, network partition-aware connection pools, connection timing records, proxy policy, offline mode, or HTTP/3 transport. These are not all required for a minimal HTTP(S) Fetch subset, but they are gaps from the browser-wide behavior described by the standard and the crate's stated browser boundary.
 
 ### 13. Scheme-provider contract and local response lifecycle
 
@@ -279,7 +288,7 @@ validates scheme-compatible URLs, provider metadata, and origin policy before
 exposure. The handlers invoke only their matching installed providers, while
 the engine-owned `about:blank` handler invokes none. Other `about:` URLs are
 rejected. The browser installs its `byui:` and authorized `file:` providers
-plus its current `FetchServices` implementation. Blob storage/registry
+plus its current focused browser capability implementation. Blob storage/registry
 ownership and durable policy services remain outside `net`.
 Provider resolution and streams observe request cancellation, and focused
 tests cover pending-resolution abort, stream abort/failure, and unread or
@@ -294,7 +303,7 @@ currently composed `byui:` and `file:` providers, while retaining the generic
 1. Expand `data:`, `byui:`, `file:`, and `about:blank` edge-case and provider-isolation coverage.
 2. Implement credentials/cookie policy and strict same-origin/CORS/no-CORS response filtering across HTTP and local schemes.
 3. Complete per-hop redirect CORS/security and credential policy.
-4. Replace the TTL map with a partitioned HTTP cache or integrate an existing standards-aware cache.
+4. Complete durable partitioning and shared-cache policy if a standards-aware cache is added or a cache backend is adopted.
 5. Complete JavaScript body conversion semantics on top of the explicit Rust fork/tee API.
 6. Resume browser-owned `blob:` lifecycle integration when its registry owner is scheduled.
 7. Add integrity, keepalive, service-worker, CSP/mixed-content, MIME/CORP, and timing hooks as the surrounding browser subsystems become available.

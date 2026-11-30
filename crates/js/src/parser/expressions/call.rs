@@ -18,13 +18,20 @@ fn primary(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
         Some(Token::Null) => Expr::Null,
         Some(Token::Undefined) => Expr::Undefined,
         Some(Token::This) => Expr::This,
+        Some(Token::Function) => {
+            return super::super::statements::parse_function_expression(parser);
+        }
         Some(Token::New) => return parse_new(parser),
         Some(Token::Super) => return parse_super(parser),
         Some(Token::LeftBrace) => return super::object::parse(parser),
         Some(Token::LeftBracket) => return parse_array(parser),
+        Some(Token::Template { .. }) => return parse_template(parser),
+        Some(Token::Divide | Token::SlashAssign | Token::RegExp { .. }) => {
+            return parser.parse_regexp();
+        }
         Some(Token::LeftParen) => {
             parser.advance();
-            let (expression, depth) = parser.parse_expression_with_depth(0)?;
+            let (expression, depth) = parser.parse_sequence_with_depth()?;
             parser.expect(&Token::RightParen, "parenthesized expression")?;
             return Ok((expression, depth));
         }
@@ -43,7 +50,7 @@ fn parse_array(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
             elements.push(None);
             continue;
         }
-        let (element, element_depth) = parser.parse_expression_with_depth(0)?;
+        let (element, element_depth) = argument(parser)?;
         depth = depth.max(element_depth);
         elements.push(Some(element));
         if !parser.consume(&Token::Comma) {
@@ -53,6 +60,79 @@ fn parse_array(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
     }
     let depth = parser.node_depth(depth + 1, "array literal")?;
     Ok((Expr::Array(elements), depth))
+}
+
+/// Parses one array element or call argument: an assignment expression, or
+/// `...expression`, which becomes an [`Expr::Spread`].
+fn argument(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
+    if parser.consume(&Token::Ellipsis) {
+        let (expression, depth) = parser.parse_expression_with_depth(0)?;
+        let depth = parser.node_depth(depth + 1, "spread element")?;
+        return Ok((Expr::Spread(Box::new(expression)), depth));
+    }
+    parser.parse_expression_with_depth(0)
+}
+
+/// Parses a template literal token, parsing each `${}` substitution as a
+/// comma expression with a nested parser.
+///
+/// An error inside a substitution is reported at the template's own token
+/// index, because the substitution's tokens are not part of the outer stream.
+fn parse_template<'tokens>(parser: &mut Parser<'tokens>) -> ParseResult<(Expr, usize)> {
+    let tokens = parser.tokens.clone();
+    let position = parser.position;
+    let Some(Token::Template {
+        quasis,
+        expressions,
+        sources,
+    }) = tokens.get(position)
+    else {
+        return Err(parser.error("Expected a template literal", "template literal"));
+    };
+    parser.advance();
+    let mut parsed = Vec::with_capacity(expressions.len());
+    let mut depth = 0;
+    for (index, substitution) in expressions.iter().enumerate() {
+        let mut inner = Parser::new(substitution, &[]);
+        if let Some(source) = sources.get(index) {
+            inner.source = Some(source);
+            inner.retokenize(0);
+        }
+        inner.depth = parser.depth;
+        inner.function_depth = parser.function_depth;
+        inner.method_depth = parser.method_depth;
+        inner.loops = parser.loops.clone();
+        inner.breakables = parser.breakables.clone();
+        let result = inner.parse_sequence_with_depth().and_then(|parsed| {
+            if inner.peek().is_some() {
+                Err(inner.error(
+                    "Unexpected token in template substitution",
+                    "template literal",
+                ))
+            } else {
+                Ok(parsed)
+            }
+        });
+        match result {
+            Ok((expression, expression_depth)) => {
+                depth = depth.max(expression_depth);
+                parsed.push(expression);
+            }
+            Err(mut error) => {
+                error.token_index = position;
+                error.offset = parser.offsets.get(position).copied();
+                return Err(error);
+            }
+        }
+    }
+    let depth = parser.node_depth(depth + 1, "template literal")?;
+    Ok((
+        Expr::Template {
+            quasis: quasis.clone(),
+            expressions: parsed,
+        },
+        depth,
+    ))
 }
 
 /// Parses `new Callee(arguments)`. The callee takes member accesses but no
@@ -103,7 +183,7 @@ fn arguments(parser: &mut Parser<'_>) -> ParseResult<(Vec<Expr>, usize)> {
     let mut arguments_depth = 0;
     if !parser.consume(&Token::RightParen) {
         loop {
-            let (argument, argument_depth) = parser.parse_expression_with_depth(0)?;
+            let (argument, argument_depth) = argument(parser)?;
             arguments.push(argument);
             arguments_depth = arguments_depth.max(argument_depth);
             if !parser.consume(&Token::Comma) {
@@ -123,6 +203,7 @@ fn suffix(
     mut depth: usize,
     allow_calls: bool,
 ) -> ParseResult<(Expr, usize)> {
+    let mut optional = false;
     loop {
         if allow_calls && parser.consume(&Token::LeftParen) {
             let (arguments, arguments_depth) = arguments(parser)?;
@@ -131,6 +212,38 @@ fn suffix(
                 callee: Box::new(callee),
                 arguments,
             };
+        } else if parser.peek() == Some(&Token::QuestionDot) {
+            if !allow_calls {
+                return Err(parser.error(
+                    "Optional chaining is not allowed in a `new` callee",
+                    "optional chain",
+                ));
+            }
+            parser.advance();
+            optional = true;
+            if parser.consume(&Token::LeftParen) {
+                let (arguments, arguments_depth) = arguments(parser)?;
+                depth = parser.node_depth(depth.max(arguments_depth) + 1, "optional call")?;
+                callee = Expr::OptionalCall {
+                    callee: Box::new(callee),
+                    arguments,
+                };
+            } else if parser.consume(&Token::LeftBracket) {
+                let (key, key_depth) = parser.parse_sequence_with_depth()?;
+                parser.expect(&Token::RightBracket, "optional computed member access")?;
+                depth = parser.node_depth(depth.max(key_depth) + 1, "optional member access")?;
+                callee = Expr::OptionalMember {
+                    object: Box::new(callee),
+                    property: MemberProperty::Computed(Box::new(key)),
+                };
+            } else {
+                let name = property_name(parser, "optional member access")?;
+                depth = parser.node_depth(depth + 1, "optional member access")?;
+                callee = Expr::OptionalMember {
+                    object: Box::new(callee),
+                    property: MemberProperty::Named(name),
+                };
+            }
         } else if parser.consume(&Token::Dot) {
             let name = property_name(parser, "member access")?;
             depth = parser.node_depth(depth + 1, "member access")?;
@@ -139,17 +252,27 @@ fn suffix(
                 property: MemberProperty::Named(name),
             };
         } else if parser.consume(&Token::LeftBracket) {
-            let (key, key_depth) = parser.parse_expression_with_depth(0)?;
+            let (key, key_depth) = parser.parse_sequence_with_depth()?;
             parser.expect(&Token::RightBracket, "computed member access")?;
             depth = parser.node_depth(depth.max(key_depth) + 1, "computed member access")?;
             callee = Expr::Member {
                 object: Box::new(callee),
                 property: MemberProperty::Computed(Box::new(key)),
             };
+        } else if matches!(parser.peek(), Some(Token::Template { .. })) {
+            return Err(parser.error(
+                "Tagged template literals are not supported",
+                "template literal",
+            ));
         } else {
-            return Ok((callee, depth));
+            break;
         }
     }
+    if optional {
+        depth = parser.node_depth(depth + 1, "optional chain")?;
+        callee = Expr::OptionalChain(Box::new(callee));
+    }
+    Ok((callee, depth))
 }
 
 /// Parses the name after `.`, `super.`, a class method, or an object literal
@@ -179,6 +302,11 @@ pub(in crate::parser) fn property_name(
         Some(Token::False) => "false",
         Some(Token::Null) => "null",
         Some(Token::Undefined) => "undefined",
+        Some(Token::Typeof) => "typeof",
+        Some(Token::Void) => "void",
+        Some(Token::Delete) => "delete",
+        Some(Token::In) => "in",
+        Some(Token::InstanceOf) => "instanceof",
         _ => return Err(parser.error("Expected a property name", context)),
     }
     .to_owned();

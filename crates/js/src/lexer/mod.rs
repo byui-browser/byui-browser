@@ -6,12 +6,21 @@ use std::str::CharIndices;
 type Chars<'source> = Peekable<CharIndices<'source>>;
 
 /// A token produced by the JavaScript lexer.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     /// Numeric literal parsed as a 64-bit float.
     Number(f64),
     /// String literal after supported escapes have been decoded.
     String(String),
+    /// Owned pattern and flags of a contextually scanned regular expression.
+    /// Source-level parsing distinguishes this from division; callers of the
+    /// token-level parser may supply this token explicitly.
+    RegExp {
+        /// Pattern text without the slash delimiters; escapes are preserved.
+        pattern: String,
+        /// Flags as written, validated by the parser.
+        flags: String,
+    },
     /// Identifier that is not a reserved keyword, with any `\u` escapes
     /// decoded, so `caf\u{E9}` and `café` are both `Identifier("café")`.
     Identifier(String),
@@ -45,6 +54,8 @@ pub enum Token {
     Else,
     /// `while` keyword.
     While,
+    /// `do` keyword.
+    Do,
     /// `for` keyword.
     For,
     /// `function` keyword.
@@ -63,6 +74,12 @@ pub enum Token {
     Break,
     /// `continue` keyword.
     Continue,
+    /// `switch` keyword.
+    Switch,
+    /// `case` keyword.
+    Case,
+    /// `default` keyword.
+    Default,
     /// `class` keyword.
     Class,
     /// `extends` keyword.
@@ -141,6 +158,80 @@ pub enum Token {
     LeftBracket,
     /// `]` computed member access closer.
     RightBracket,
+    /// `typeof` keyword.
+    Typeof,
+    /// `void` keyword.
+    Void,
+    /// `delete` keyword.
+    Delete,
+    /// `in` keyword.
+    In,
+    /// `of` keyword.
+    Of,
+    /// `instanceof` keyword.
+    InstanceOf,
+    /// `?` conditional operator.
+    Question,
+    /// `?.` optional chaining operator. `?.` directly before a digit lexes
+    /// as `?` followed by a number, so `a?.5:1` stays a conditional.
+    QuestionDot,
+    /// `??` nullish coalescing operator.
+    NullishCoalesce,
+    /// `??=` nullish assignment operator.
+    NullishAssign,
+    /// `++` increment operator.
+    Increment,
+    /// `--` decrement operator.
+    Decrement,
+    /// `**` exponentiation operator.
+    StarStar,
+    /// `+=` compound assignment.
+    PlusAssign,
+    /// `-=` compound assignment.
+    MinusAssign,
+    /// `*=` compound assignment.
+    StarAssign,
+    /// `/=` compound assignment. Where an expression may start, the parser
+    /// reports it, like `/`, as an unsupported regular-expression literal.
+    SlashAssign,
+    /// `%=` compound assignment.
+    PercentAssign,
+    /// `**=` compound assignment.
+    StarStarAssign,
+    /// `<<=` compound assignment.
+    ShiftLeftAssign,
+    /// `>>=` compound assignment.
+    ShiftRightAssign,
+    /// `>>>=` compound assignment.
+    UnsignedShiftRightAssign,
+    /// `&=` compound assignment.
+    BitAndAssign,
+    /// `|=` compound assignment.
+    BitOrAssign,
+    /// `^=` compound assignment.
+    BitXorAssign,
+    /// `&&=` logical assignment.
+    AndAssign,
+    /// `||=` logical assignment.
+    OrAssign,
+    /// `...` spread operator.
+    Ellipsis,
+    /// Template literal with its decoded text and substitutions.
+    ///
+    /// `quasis` has one more entry than `expressions`. Each substitution is
+    /// the token stream between `${` and its matching `}`; the parser parses
+    /// it as an expression. A template that is never closed, or that has a
+    /// bad escape, is a [`Token::Invalid`] instead.
+    Template {
+        /// Decoded text before, between, and after the substitutions. Line
+        /// terminators are normalized to `\n`.
+        quasis: Vec<String>,
+        /// Tokens of each `${...}` substitution, without the delimiters.
+        expressions: Vec<Vec<Token>>,
+        /// Original source for each substitution, used for contextual regex
+        /// parsing. Empty for token streams assembled without source text.
+        sources: Vec<String>,
+    },
     /// Unrecognized source character. Kept in the stream so callers can
     /// report unsupported syntax without the lexer silently dropping it.
     Unknown(char),
@@ -149,7 +240,7 @@ pub enum Token {
 }
 
 /// A token and its UTF-8 byte range in the original source.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpannedToken {
     /// The lexical token owned by this entry.
     pub token: Token,
@@ -164,6 +255,19 @@ pub struct SpannedToken {
 /// Whitespace and line terminators follow the ECMAScript definitions, and
 /// `//` line comments and `/* */` block comments are skipped. An unterminated
 /// block comment produces [`Token::Invalid`].
+///
+/// Operators are scanned longest-match first, so `a+++b` is `a ++ + b` and
+/// `>>>=` is one token. `?.` is [`Token::QuestionDot`] unless a digit follows,
+/// which keeps `a?.5:1` a conditional.
+///
+/// A template literal is one [`Token::Template`]: its text uses the string
+/// escapes below, may span lines, and each `${...}` substitution is
+/// tokenized recursively (up to 32 levels deep) and kept inside the token. A
+/// template that is not closed produces [`Token::Invalid`].
+///
+/// Numbers support decimal and `0x`/`0X` hexadecimal literals, producing
+/// IEEE 754 doubles. Binary/octal prefixes, numeric separators, and bigint
+/// suffixes are not supported.
 ///
 /// Strings may use single or double quotes. Supported escapes are `\n`, `\r`,
 /// `\t`, `\b`, `\f`, `\v`, `\0` (when not followed by a digit), `\xHH`,
@@ -206,100 +310,8 @@ pub fn tokenize(input: &str) -> Vec<Token> {
 ///
 /// Uses the same lexical rules and error tokens as [`tokenize`].
 pub fn tokenize_spanned(input: &str) -> Vec<SpannedToken> {
-    let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
-
-    while let Some((start, ch)) = chars.peek().copied() {
-        if is_js_whitespace(ch) {
-            chars.next();
-            continue;
-        }
-
-        if ch == '/' {
-            match chars.clone().nth(1).map(|(_, next)| next) {
-                Some('/') => {
-                    skip_line_comment(&mut chars);
-                    continue;
-                }
-                Some('*') => {
-                    if !skip_block_comment(&mut chars) {
-                        tokens.push(SpannedToken {
-                            token: Token::Invalid("unterminated block comment".into()),
-                            start,
-                            end: input.len(),
-                        });
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        let token = if ch.is_ascii_digit()
-            || (ch == '.'
-                && chars
-                    .clone()
-                    .nth(1)
-                    .is_some_and(|(_, next)| next.is_ascii_digit()))
-        {
-            scan_number(input, &mut chars)
-        } else if ch == '\'' || ch == '"' {
-            scan_string(&mut chars, ch)
-        } else if is_identifier_start(ch) || ch == '\\' {
-            scan_identifier(&mut chars)
-        } else {
-            chars.next();
-            match ch {
-                '+' => Token::Plus,
-                '-' => Token::Subtract,
-                '*' => Token::Multiply,
-                '/' => Token::Divide,
-                '%' => Token::Remainder,
-                '=' if take_if(&mut chars, '>') => Token::Arrow,
-                '=' => match take_if(&mut chars, '=') {
-                    true if take_if(&mut chars, '=') => Token::StrictEqual,
-                    true => Token::EqualEqual,
-                    false => Token::Assign,
-                },
-                '!' => match take_if(&mut chars, '=') {
-                    true if take_if(&mut chars, '=') => Token::StrictBangEqual,
-                    true => Token::BangEqual,
-                    false => Token::Bang,
-                },
-                '<' if take_if(&mut chars, '<') => Token::ShiftLeft,
-                '<' if take_if(&mut chars, '=') => Token::LessEqual,
-                '<' => Token::LessThan,
-                '>' if take_if(&mut chars, '>') => {
-                    if take_if(&mut chars, '>') {
-                        Token::UnsignedShiftRight
-                    } else {
-                        Token::ShiftRight
-                    }
-                }
-                '>' if take_if(&mut chars, '=') => Token::GreaterEqual,
-                '>' => Token::GreaterThan,
-                '&' if take_if(&mut chars, '&') => Token::AndAnd,
-                '&' => Token::BitAnd,
-                '|' if take_if(&mut chars, '|') => Token::OrOr,
-                '|' => Token::BitOr,
-                '^' => Token::BitXor,
-                '~' => Token::BitNot,
-                ';' => Token::Semicolon,
-                '(' => Token::LeftParen,
-                ')' => Token::RightParen,
-                '{' => Token::LeftBrace,
-                '}' => Token::RightBrace,
-                ',' => Token::Comma,
-                ':' => Token::Colon,
-                '.' => Token::Dot,
-                '[' => Token::LeftBracket,
-                ']' => Token::RightBracket,
-                other => Token::Unknown(other),
-            }
-        };
-        let end = chars.peek().map_or(input.len(), |(index, _)| *index);
-        tokens.push(SpannedToken { token, start, end });
-    }
+    let (tokens, _) = scan_tokens(input, &mut chars, 0, false);
 
     log::debug!(
         "tokenized {} bytes into {} tokens",
@@ -312,6 +324,272 @@ pub fn tokenize_spanned(input: &str) -> Vec<SpannedToken> {
         }
     }
     tokens
+}
+
+/// How deeply template literals may nest inside `${}` substitutions.
+const MAX_TEMPLATE_NESTING: usize = 32;
+
+/// Scans tokens until the end of input or, with `in_substitution`, until the
+/// `}` that closes a template substitution. Returns the tokens and whether
+/// that closing brace was found (always `false` outside a substitution).
+fn scan_tokens(
+    input: &str,
+    chars: &mut Chars<'_>,
+    nesting: usize,
+    in_substitution: bool,
+) -> (Vec<SpannedToken>, bool) {
+    let mut tokens = Vec::new();
+    let mut brace_depth = 0usize;
+
+    while let Some((start, ch)) = chars.peek().copied() {
+        if is_js_whitespace(ch) {
+            chars.next();
+            continue;
+        }
+
+        if in_substitution && ch == '}' && brace_depth == 0 {
+            chars.next();
+            return (tokens, true);
+        }
+
+        if ch == '/' {
+            match chars.clone().nth(1).map(|(_, next)| next) {
+                Some('/') => {
+                    skip_line_comment(chars);
+                    continue;
+                }
+                Some('*') => {
+                    if !skip_block_comment(chars) {
+                        tokens.push(SpannedToken {
+                            token: Token::Invalid("unterminated block comment".into()),
+                            start,
+                            end: input.len(),
+                        });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let token = if in_substitution && ch == '/' && template_operand_expected(&tokens) {
+            match regexp_literal(input, start) {
+                Ok((pattern, flags, end)) => {
+                    while chars.peek().is_some_and(|(offset, _)| *offset < end) {
+                        chars.next();
+                    }
+                    Token::RegExp { pattern, flags }
+                }
+                Err(message) => {
+                    chars.next();
+                    Token::Invalid(message.into())
+                }
+            }
+        } else if ch.is_ascii_digit()
+            || (ch == '.'
+                && chars
+                    .clone()
+                    .nth(1)
+                    .is_some_and(|(_, next)| next.is_ascii_digit()))
+        {
+            scan_number(input, chars)
+        } else if ch == '\'' || ch == '"' {
+            scan_string(chars, ch)
+        } else if ch == '`' {
+            scan_template(input, chars, nesting)
+        } else if is_identifier_start(ch) || ch == '\\' {
+            scan_identifier(chars)
+        } else {
+            chars.next();
+            scan_punctuator(chars, ch)
+        };
+        match token {
+            Token::LeftBrace => brace_depth += 1,
+            Token::RightBrace => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        let end = chars.peek().map_or(input.len(), |(index, _)| *index);
+        tokens.push(SpannedToken { token, start, end });
+    }
+    (tokens, false)
+}
+
+/// Scans an operator or delimiter whose first character `ch` was consumed,
+/// taking the longest match.
+fn scan_punctuator(chars: &mut Chars<'_>, ch: char) -> Token {
+    match ch {
+        '+' if take_if(chars, '+') => Token::Increment,
+        '+' if take_if(chars, '=') => Token::PlusAssign,
+        '+' => Token::Plus,
+        '-' if take_if(chars, '-') => Token::Decrement,
+        '-' if take_if(chars, '=') => Token::MinusAssign,
+        '-' => Token::Subtract,
+        '*' if take_if(chars, '*') => {
+            if take_if(chars, '=') {
+                Token::StarStarAssign
+            } else {
+                Token::StarStar
+            }
+        }
+        '*' if take_if(chars, '=') => Token::StarAssign,
+        '*' => Token::Multiply,
+        '/' if take_if(chars, '=') => Token::SlashAssign,
+        '/' => Token::Divide,
+        '%' if take_if(chars, '=') => Token::PercentAssign,
+        '%' => Token::Remainder,
+        '=' if take_if(chars, '>') => Token::Arrow,
+        '=' => match take_if(chars, '=') {
+            true if take_if(chars, '=') => Token::StrictEqual,
+            true => Token::EqualEqual,
+            false => Token::Assign,
+        },
+        '!' => match take_if(chars, '=') {
+            true if take_if(chars, '=') => Token::StrictBangEqual,
+            true => Token::BangEqual,
+            false => Token::Bang,
+        },
+        '<' if take_if(chars, '<') => {
+            if take_if(chars, '=') {
+                Token::ShiftLeftAssign
+            } else {
+                Token::ShiftLeft
+            }
+        }
+        '<' if take_if(chars, '=') => Token::LessEqual,
+        '<' => Token::LessThan,
+        '>' if take_if(chars, '>') => {
+            if take_if(chars, '>') {
+                if take_if(chars, '=') {
+                    Token::UnsignedShiftRightAssign
+                } else {
+                    Token::UnsignedShiftRight
+                }
+            } else if take_if(chars, '=') {
+                Token::ShiftRightAssign
+            } else {
+                Token::ShiftRight
+            }
+        }
+        '>' if take_if(chars, '=') => Token::GreaterEqual,
+        '>' => Token::GreaterThan,
+        '&' if take_if(chars, '&') => {
+            if take_if(chars, '=') {
+                Token::AndAssign
+            } else {
+                Token::AndAnd
+            }
+        }
+        '&' if take_if(chars, '=') => Token::BitAndAssign,
+        '&' => Token::BitAnd,
+        '|' if take_if(chars, '|') => {
+            if take_if(chars, '=') {
+                Token::OrAssign
+            } else {
+                Token::OrOr
+            }
+        }
+        '|' if take_if(chars, '=') => Token::BitOrAssign,
+        '|' => Token::BitOr,
+        '^' if take_if(chars, '=') => Token::BitXorAssign,
+        '^' => Token::BitXor,
+        '~' => Token::BitNot,
+        '?' if take_if(chars, '?') => {
+            if take_if(chars, '=') {
+                Token::NullishAssign
+            } else {
+                Token::NullishCoalesce
+            }
+        }
+        // `?.` followed by a digit is a conditional with a number, `a?.5:1`.
+        '?' if chars.peek().is_some_and(|(_, next)| *next == '.')
+            && !chars
+                .clone()
+                .nth(1)
+                .is_some_and(|(_, after)| after.is_ascii_digit()) =>
+        {
+            chars.next();
+            Token::QuestionDot
+        }
+        '?' => Token::Question,
+        ';' => Token::Semicolon,
+        '(' => Token::LeftParen,
+        ')' => Token::RightParen,
+        '{' => Token::LeftBrace,
+        '}' => Token::RightBrace,
+        ',' => Token::Comma,
+        ':' => Token::Colon,
+        '.' if chars.clone().next().is_some_and(|(_, next)| next == '.')
+            && chars.clone().nth(1).is_some_and(|(_, next)| next == '.') =>
+        {
+            chars.next();
+            chars.next();
+            Token::Ellipsis
+        }
+        '.' => Token::Dot,
+        '[' => Token::LeftBracket,
+        ']' => Token::RightBracket,
+        other => Token::Unknown(other),
+    }
+}
+
+/// Scans a template literal starting at its opening backtick.
+///
+/// Each `${` starts a substitution that is tokenized recursively up to its
+/// matching `}`. Escapes follow string literals, except that raw line breaks
+/// are allowed and are normalized to `\n`.
+fn scan_template(input: &str, chars: &mut Chars<'_>, nesting: usize) -> Token {
+    chars.next(); // opening backtick
+    if nesting >= MAX_TEMPLATE_NESTING {
+        return Token::Invalid("template literals are nested too deeply".into());
+    }
+    let mut quasis = Vec::new();
+    let mut expressions = Vec::new();
+    let mut sources = Vec::new();
+    let mut current = String::new();
+    let mut error: Option<&'static str> = None;
+
+    loop {
+        let Some((_, ch)) = chars.next() else {
+            return Token::Invalid("unterminated template literal".into());
+        };
+        match ch {
+            '`' => {
+                quasis.push(current);
+                return match error {
+                    Some(message) => Token::Invalid(message.into()),
+                    None => Token::Template {
+                        quasis,
+                        expressions,
+                        sources,
+                    },
+                };
+            }
+            '$' if take_if(chars, '{') => {
+                quasis.push(std::mem::take(&mut current));
+                let source_start = chars.peek().map_or(input.len(), |(index, _)| *index);
+                let (inner, closed) = scan_tokens(input, chars, nesting + 1, true);
+                if !closed {
+                    return Token::Invalid("unterminated template literal".into());
+                }
+                let source_end = chars.peek().map_or(input.len(), |(index, _)| *index) - 1;
+                sources.push(input[source_start..source_end].into());
+                expressions.push(inner.into_iter().map(|entry| entry.token).collect());
+            }
+            '\r' => {
+                take_if(chars, '\n');
+                current.push('\n');
+            }
+            '\\' => match decode_escape(chars) {
+                None => return Token::Invalid("unterminated template literal".into()),
+                Some(Ok(Some(decoded))) => current.push(decoded),
+                Some(Ok(None)) => {}
+                Some(Err(message)) => {
+                    error.get_or_insert(message);
+                }
+            },
+            other => current.push(other),
+        }
+    }
 }
 
 /// Returns whether `ch` is ECMAScript `WhiteSpace` or a `LineTerminator`.
@@ -346,6 +624,37 @@ fn skip_block_comment(chars: &mut Chars<'_>) -> bool {
 
 fn scan_number(input: &str, chars: &mut Chars<'_>) -> Token {
     let start = chars.peek().expect("number begins with a character").0;
+    let mut prefix = chars.clone();
+    prefix.next();
+    if input[start..].starts_with('0') && matches!(prefix.peek(), Some((_, 'x' | 'X'))) {
+        chars.next();
+        chars.next();
+        let digits_start = start + 2;
+        let mut digits = 0;
+        while let Some((_, ch)) = chars.peek().copied() {
+            if !ch.is_ascii_hexdigit() {
+                break;
+            }
+            digits += 1;
+            chars.next();
+        }
+        if digits == 0
+            || chars
+                .peek()
+                .is_some_and(|(_, ch)| is_identifier_continue(*ch) || *ch == '\\')
+        {
+            while chars
+                .peek()
+                .is_some_and(|(_, ch)| is_identifier_continue(*ch) || *ch == '\\')
+            {
+                chars.next();
+            }
+            return Token::Invalid("malformed hexadecimal number".into());
+        }
+        return Token::Number(hexadecimal_value(
+            &input[digits_start..digits_start + digits],
+        ));
+    }
     let mut end = start;
     let mut seen_decimal = false;
     let mut seen_exponent = false;
@@ -389,6 +698,40 @@ fn scan_number(input: &str, chars: &mut Chars<'_>) -> Token {
     }
 }
 
+// Keep the leading 53 bits plus guard/sticky bits, then round once to
+// nearest, ties to even. Accumulating directly in f64 can double-round long
+// literals. Values longer than 1024 significant bits necessarily overflow.
+fn hexadecimal_value(digits: &str) -> f64 {
+    let mut significand = 0_u64;
+    let mut bits = 0_i32;
+    let mut guard = false;
+    let mut sticky = false;
+    for digit in digits.bytes() {
+        let digit = (digit as char).to_digit(16).expect("validated hex digit");
+        for shift in (0..4).rev() {
+            let bit = (digit >> shift) & 1;
+            if bits == 0 && bit == 0 {
+                continue;
+            }
+            bits += 1;
+            if bits <= 53 {
+                significand = (significand << 1) | u64::from(bit);
+            } else if bits == 54 {
+                guard = bit != 0;
+            } else {
+                sticky |= bit != 0;
+            }
+            if bits > 1024 {
+                return f64::INFINITY;
+            }
+        }
+    }
+    if guard && (sticky || significand & 1 != 0) {
+        significand += 1;
+    }
+    significand as f64 * 2_f64.powi((bits - 53).max(0))
+}
+
 const UNSUPPORTED_ESCAPE: &str = "string contains an unsupported escape";
 const INVALID_ESCAPE: &str = "string contains an invalid escape";
 
@@ -414,29 +757,8 @@ fn scan_string(chars: &mut Chars<'_>, quote: char) -> Token {
             continue;
         }
 
-        let Some((_, escape)) = chars.next() else {
+        let Some(decoded) = decode_escape(chars) else {
             return Token::Invalid("unterminated string literal".into());
-        };
-        let decoded = match escape {
-            'n' => Ok(Some('\n')),
-            '\r' => {
-                take_if(chars, '\n');
-                Ok(None)
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => Ok(None),
-            'r' => Ok(Some('\r')),
-            't' => Ok(Some('\t')),
-            'b' => Ok(Some('\u{0008}')),
-            'f' => Ok(Some('\u{000C}')),
-            'v' => Ok(Some('\u{000B}')),
-            '0' if !chars.peek().is_some_and(|(_, next)| next.is_ascii_digit()) => Ok(Some('\0')),
-            '0'..='9' => Err(UNSUPPORTED_ESCAPE),
-            'x' => read_hex_digits(chars, 2)
-                .and_then(char::from_u32)
-                .map(Some)
-                .ok_or(INVALID_ESCAPE),
-            'u' => read_unicode_escape(chars).map(Some),
-            other => Ok(Some(other)),
         };
         match decoded {
             Ok(Some(decoded)) => value.push(decoded),
@@ -448,6 +770,36 @@ fn scan_string(chars: &mut Chars<'_>, quote: char) -> Token {
     }
 
     Token::Invalid("unterminated string literal".into())
+}
+
+/// Decodes one escape sequence whose backslash was already consumed.
+///
+/// Returns `None` at the end of input, `Ok(None)` for a line continuation
+/// that contributes no character, and `Err` for an unsupported or invalid
+/// escape.
+fn decode_escape(chars: &mut Chars<'_>) -> Option<Result<Option<char>, &'static str>> {
+    let (_, escape) = chars.next()?;
+    Some(match escape {
+        'n' => Ok(Some('\n')),
+        '\r' => {
+            take_if(chars, '\n');
+            Ok(None)
+        }
+        '\n' | '\u{2028}' | '\u{2029}' => Ok(None),
+        'r' => Ok(Some('\r')),
+        't' => Ok(Some('\t')),
+        'b' => Ok(Some('\u{0008}')),
+        'f' => Ok(Some('\u{000C}')),
+        'v' => Ok(Some('\u{000B}')),
+        '0' if !chars.peek().is_some_and(|(_, next)| next.is_ascii_digit()) => Ok(Some('\0')),
+        '0'..='9' => Err(UNSUPPORTED_ESCAPE),
+        'x' => read_hex_digits(chars, 2)
+            .and_then(char::from_u32)
+            .map(Some)
+            .ok_or(INVALID_ESCAPE),
+        'u' => read_unicode_escape(chars).map(Some),
+        other => Ok(Some(other)),
+    })
 }
 
 /// Decodes the body of a `\u` escape (the `u` already consumed), combining a
@@ -575,6 +927,7 @@ fn keyword(name: &str) -> Option<Token> {
         "if" => Token::If,
         "else" => Token::Else,
         "while" => Token::While,
+        "do" => Token::Do,
         "for" => Token::For,
         "function" => Token::Function,
         "return" => Token::Return,
@@ -584,6 +937,9 @@ fn keyword(name: &str) -> Option<Token> {
         "finally" => Token::Finally,
         "break" => Token::Break,
         "continue" => Token::Continue,
+        "switch" => Token::Switch,
+        "case" => Token::Case,
+        "default" => Token::Default,
         "class" => Token::Class,
         "extends" => Token::Extends,
         "new" => Token::New,
@@ -593,6 +949,12 @@ fn keyword(name: &str) -> Option<Token> {
         "false" => Token::False,
         "null" => Token::Null,
         "undefined" => Token::Undefined,
+        "typeof" => Token::Typeof,
+        "void" => Token::Void,
+        "delete" => Token::Delete,
+        "in" => Token::In,
+        "of" => Token::Of,
+        "instanceof" => Token::InstanceOf,
         _ => return None,
     })
 }
@@ -607,4 +969,152 @@ fn is_identifier_start(ch: char) -> bool {
 /// `XID_Continue`, which differs only in a few compatibility characters.
 fn is_identifier_continue(ch: char) -> bool {
     ch == '$' || ch == '\u{200C}' || ch == '\u{200D}' || unicode_ident::is_xid_continue(ch)
+}
+
+/// Scans a regular expression only when the parser expects an operand.
+pub(crate) fn regexp_literal(
+    source: &str,
+    start: usize,
+) -> Result<(String, String, usize), &'static str> {
+    let chars = source[start + 1..].char_indices();
+    let mut in_class = false;
+    let mut escaped = false;
+    for (relative, ch) in chars {
+        if is_line_terminator(ch) {
+            return Err("Line terminator in regular expression literal");
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                let end_pattern = start + 1 + relative;
+                let end_slash = end_pattern + 1;
+                let mut end = end_slash;
+                for (offset, flag) in source[end_slash..].char_indices() {
+                    if !is_identifier_continue(flag) {
+                        break;
+                    }
+                    end = end_slash + offset + flag.len_utf8();
+                }
+                return Ok((
+                    source[start + 1..end_pattern].into(),
+                    source[end_slash..end].into(),
+                    end,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err("Unterminated regular expression literal")
+}
+
+// Substitutions are expressions. This lexical goal handles their operand
+// positions while keeping braces and comment markers inside patterns opaque.
+fn template_operand_expected(tokens: &[SpannedToken]) -> bool {
+    let previous = tokens.last().map(|entry| &entry.token);
+    if previous == Some(&Token::RightParen) {
+        return matching_open(
+            tokens,
+            tokens.len() - 1,
+            &Token::LeftParen,
+            &Token::RightParen,
+        )
+        .and_then(|open| open.checked_sub(1))
+        .is_some_and(|index| control_parenthesis(&tokens[index].token));
+    }
+    if previous == Some(&Token::RightBrace) {
+        let Some(open) = matching_open(
+            tokens,
+            tokens.len() - 1,
+            &Token::LeftBrace,
+            &Token::RightBrace,
+        ) else {
+            return false;
+        };
+        return match open.checked_sub(1).map(|index| &tokens[index].token) {
+            Some(
+                Token::Else
+                | Token::Try
+                | Token::Finally
+                | Token::Do
+                | Token::LeftBrace
+                | Token::Semicolon,
+            ) => true,
+            Some(Token::RightParen) => {
+                let Some(paren) =
+                    matching_open(tokens, open - 1, &Token::LeftParen, &Token::RightParen)
+                else {
+                    return false;
+                };
+                if paren > 0 && control_parenthesis(&tokens[paren - 1].token) {
+                    return true;
+                }
+                // A function declaration closes a statement; a function
+                // expression closes an operand. Skip its optional name.
+                let function =
+                    if paren > 0 && matches!(tokens[paren - 1].token, Token::Identifier(_)) {
+                        paren.checked_sub(2)
+                    } else {
+                        paren.checked_sub(1)
+                    };
+                function.is_some_and(|index| {
+                    tokens[index].token == Token::Function
+                        && index > 0
+                        && matches!(tokens[index - 1].token, Token::LeftBrace | Token::Semicolon)
+                })
+            }
+            _ => false,
+        };
+    }
+    !matches!(
+        previous,
+        Some(
+            Token::Identifier(_)
+                | Token::Number(_)
+                | Token::String(_)
+                | Token::RegExp { .. }
+                | Token::Template { .. }
+                | Token::True
+                | Token::False
+                | Token::Null
+                | Token::Undefined
+                | Token::This
+                | Token::RightBracket
+                | Token::Increment
+                | Token::Decrement
+        )
+    )
+}
+
+fn control_parenthesis(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::If | Token::While | Token::For | Token::Switch | Token::Catch
+    )
+}
+
+fn matching_open(
+    tokens: &[SpannedToken],
+    end: usize,
+    open: &Token,
+    close: &Token,
+) -> Option<usize> {
+    let mut depth = 0;
+    for index in (0..=end).rev() {
+        if &tokens[index].token == close {
+            depth += 1;
+        }
+        if &tokens[index].token == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
 }

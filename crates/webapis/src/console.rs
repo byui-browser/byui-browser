@@ -194,23 +194,11 @@ pub fn register_console(realm: &mut Realm, console: Arc<dyn ConsoleSink>) -> JsR
             Ok(Value::Undefined)
         }),
     );
-    for name in ["group", "groupCollapsed"] {
-        let sink = Arc::clone(&console);
-        object.set_method(
-            name,
-            Arc::new(move |arguments| {
-                if !arguments.is_empty() {
-                    emit(sink.as_ref(), emit_log, arguments)?;
-                }
-                Ok(Value::Undefined)
-            }),
-        );
-    }
-    object.set_method("groupEnd", Arc::new(|_| Ok(Value::Undefined)));
+    let value = Value::Object(object);
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
-        window.set("console", Value::Object(object.clone()));
+        window.set_read_only("console", value.clone());
     }
-    realm.register_global_value("console", Value::Object(object))
+    realm.register_global_value("console", value)
 }
 
 #[cfg(test)]

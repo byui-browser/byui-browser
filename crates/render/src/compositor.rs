@@ -1,6 +1,249 @@
 //! Software compositor and rasterization.
 
-use crate::{BitmapFont, DisplayItem, Frame, OutlineFont, fonts::glyph};
+use crate::{
+    BitmapFont, DisplayItem, FontCollection, Frame, ImageStore, OutlineFont, fonts::glyph,
+};
+
+/// Which fonts [`Compositor::compose_scaled`] draws text with.
+#[derive(Clone, Copy)]
+enum FontChoice<'a> {
+    /// One font for every run.
+    Single(&'a OutlineFont),
+    /// The face each run's [`paint::FontId`] names.
+    Collection(&'a FontCollection),
+    /// The built-in [`BitmapFont`] for every run.
+    Bitmap,
+}
+
+/// The slant of synthetic italic: horizontal shift per pixel of height,
+/// about 14 degrees, as browsers use for synthetic oblique.
+const SYNTHETIC_SLANT: f32 = 0.25;
+
+/// The largest layer surface, in pixels, a transformed group may allocate.
+/// Larger groups are drawn clipped to this many pixels around their content.
+const MAX_LAYER_PIXELS: u64 = 1 << 24;
+
+/// A drawing surface: RGBA8 pixels with straight alpha, the clip in
+/// effect, and where it sits in device space.
+struct Canvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    /// The [`paint::DisplayItem::Clip`] in effect, in this canvas's pixels.
+    clip: Option<PixelBounds>,
+    /// The device pixel this canvas's pixel `(0, 0)` shows. The frame's
+    /// canvas is at `(0, 0)`; a layer's covers only part of device space.
+    origin: (i32, i32),
+}
+
+impl Canvas {
+    /// A `width` by `height` canvas at `origin` filled with `rgba`.
+    fn new(width: u32, height: u32, rgba: [u8; 4], origin: (i32, i32)) -> Self {
+        Self {
+            width,
+            height,
+            pixels: rgba.repeat(width as usize * height as usize),
+            clip: None,
+            origin,
+        }
+    }
+
+    fn into_frame(self) -> Frame {
+        Frame {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+        }
+    }
+
+    /// The straight-alpha pixel at `(x, y)`; the caller keeps it in bounds.
+    fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let offset = (y as usize * self.width as usize + x as usize) * 4;
+        let mut pixel = [0; 4];
+        pixel.copy_from_slice(&self.pixels[offset..offset + 4]);
+        pixel
+    }
+
+    /// Bilinearly samples the canvas at pixel coordinates `(x, y)`, where
+    /// pixel `(i, j)`'s center is at `(i, j)`, blending in premultiplied
+    /// alpha. Outside the canvas is transparent.
+    fn sample(&self, x: f32, y: f32) -> [u8; 4] {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (tx, ty) = (x - x0, y - y0);
+        let mut sum = [0.0_f32; 4];
+        for (dy, wy) in [(0.0, 1.0 - ty), (1.0, ty)] {
+            for (dx, wx) in [(0.0, 1.0 - tx), (1.0, tx)] {
+                let weight = wx * wy;
+                let (px, py) = (x0 + dx, y0 + dy);
+                if weight <= 0.0
+                    || px < 0.0
+                    || py < 0.0
+                    || px >= self.width as f32
+                    || py >= self.height as f32
+                {
+                    continue;
+                }
+                let pixel = self.pixel(px as u32, py as u32);
+                let alpha = f32::from(pixel[3]) * weight;
+                for channel in 0..3 {
+                    sum[channel] += f32::from(pixel[channel]) * alpha;
+                }
+                sum[3] += alpha;
+            }
+        }
+        if sum[3] <= 0.0 {
+            return [0; 4];
+        }
+        let channel = |value: f32| (value / sum[3]).round().clamp(0.0, 255.0) as u8;
+        [
+            channel(sum[0]),
+            channel(sum[1]),
+            channel(sum[2]),
+            sum[3].round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+}
+
+/// The index of the [`paint::DisplayItem::EndLayer`] matching a
+/// [`paint::DisplayItem::BeginLayer`] just before `items[start]`, or
+/// `items.len()` when it is missing.
+fn matching_end(items: &[paint::DisplayItem], start: usize) -> usize {
+    let mut depth = 0_usize;
+    for (index, item) in items.iter().enumerate().skip(start) {
+        match item {
+            paint::DisplayItem::BeginLayer { .. } => depth += 1,
+            paint::DisplayItem::EndLayer if depth == 0 => return index,
+            paint::DisplayItem::EndLayer => depth -= 1,
+            _ => {}
+        }
+    }
+    items.len()
+}
+
+/// The smallest rectangle containing both.
+fn union(a: paint::Rect, b: paint::Rect) -> paint::Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    paint::Rect {
+        x,
+        y,
+        width: a.right().max(b.right()) - x,
+        height: a.bottom().max(b.bottom()) - y,
+    }
+}
+
+/// A generous bound, in CSS pixels, of what `items` can paint, nested
+/// layers' transforms included; `None` when they paint nothing.
+fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
+    let mut bounds: Option<paint::Rect> = None;
+    let mut index = 0;
+    while index < items.len() {
+        let item = match &items[index] {
+            paint::DisplayItem::BeginLayer { transform, .. } => {
+                let end = matching_end(items, index + 1);
+                let inner = list_bounds(&items[index + 1..end]);
+                index = end;
+                inner.map(|rect| transform.map_or(rect, |matrix| matrix.bounds(rect)))
+            }
+            paint::DisplayItem::EndLayer | paint::DisplayItem::Clip { .. } => None,
+            paint::DisplayItem::FillRect { rect, .. }
+            | paint::DisplayItem::FillRoundedRect { rect, .. }
+            | paint::DisplayItem::Image { rect, .. } => Some(*rect),
+            paint::DisplayItem::BoxShadow { rect, blur, .. } => {
+                let reach = 1.5 * blur.max(0.0) + 1.0;
+                Some(paint::Rect {
+                    x: rect.x - reach,
+                    y: rect.y - reach,
+                    width: rect.width + 2.0 * reach,
+                    height: rect.height + 2.0 * reach,
+                })
+            }
+            paint::DisplayItem::Text {
+                x,
+                baseline,
+                font_size,
+                text,
+                ..
+            } => {
+                // Every glyph is assumed at most 1em wide, with an em of
+                // margin each side for overhangs and synthetic styles.
+                let size = font_size.max(0.0);
+                Some(paint::Rect {
+                    x: x - size,
+                    y: baseline - 1.5 * size,
+                    width: (text.chars().count() as f32 + 2.0) * size,
+                    height: 2.5 * size,
+                })
+            }
+            paint::DisplayItem::StrokeLine {
+                from, to, width, ..
+            } => {
+                let half = width.max(0.0) / 2.0 + 1.0;
+                Some(paint::Rect {
+                    x: from.0.min(to.0) - half,
+                    y: from.1.min(to.1) - half,
+                    width: (from.0 - to.0).abs() + 2.0 * half,
+                    height: (from.1 - to.1).abs() + 2.0 * half,
+                })
+            }
+        };
+        if let Some(item) = item {
+            bounds = Some(bounds.map_or(item, |bounds| union(bounds, item)));
+        }
+        index += 1;
+    }
+    bounds
+}
+
+/// `item` moved by `(dx, dy)` CSS pixels.
+fn translate_item(item: &paint::DisplayItem, dx: f32, dy: f32) -> paint::DisplayItem {
+    let mut item = item.clone();
+    match &mut item {
+        paint::DisplayItem::FillRect { rect, .. }
+        | paint::DisplayItem::FillRoundedRect { rect, .. }
+        | paint::DisplayItem::BoxShadow { rect, .. }
+        | paint::DisplayItem::Image { rect, .. } => *rect = rect.translate(dx, dy),
+        paint::DisplayItem::Text {
+            x, baseline, clip, ..
+        } => {
+            *x += dx;
+            *baseline += dy;
+            *clip = clip.map(|clip| clip.translate(dx, dy));
+        }
+        paint::DisplayItem::StrokeLine { from, to, .. } => {
+            *from = (from.0 + dx, from.1 + dy);
+            *to = (to.0 + dx, to.1 + dy);
+        }
+        paint::DisplayItem::Clip { rect } => *rect = rect.map(|rect| rect.translate(dx, dy)),
+        paint::DisplayItem::BeginLayer { transform, .. } => {
+            *transform = transform.map(|matrix| {
+                paint::Affine::translate(dx, dy)
+                    .then_after(matrix)
+                    .then_after(paint::Affine::translate(-dx, -dy))
+            });
+        }
+        paint::DisplayItem::EndLayer => {}
+    }
+    item
+}
+
+/// A clip rectangle in device pixels: a pixel `(x, y)` may be drawn when
+/// `left <= x < right` and `top <= y < bottom`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PixelBounds {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+impl PixelBounds {
+    /// Whether text clipped to `bounds` (if any) may draw pixel `(x, y)`.
+    fn allows(bounds: Option<Self>, x: u32, y: u32) -> bool {
+        bounds.is_none_or(|bounds| {
+            (bounds.left..bounds.right).contains(&x) && (bounds.top..bounds.bottom).contains(&y)
+        })
+    }
+}
 
 /// A software compositor for a fixed device-pixel viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +276,7 @@ impl Compositor {
                 self.height
             );
         }
-        let mut frame = Frame {
-            width: self.width,
-            height: self.height,
-            pixels: Self::CLEAR_COLOR.repeat((self.width * self.height) as usize),
-        };
+        let mut frame = Canvas::new(self.width, self.height, Self::CLEAR_COLOR, (0, 0));
         for item in items {
             match item {
                 DisplayItem::FillRect {
@@ -48,8 +287,8 @@ impl Compositor {
                     rgba,
                 } => {
                     log::trace!("fill rect {width}x{height} at ({x}, {y}) rgba {rgba:?}");
-                    let x_end = x.saturating_add(*width).min(self.width);
-                    let y_end = y.saturating_add(*height).min(self.height);
+                    let x_end = x.saturating_add(*width).min(frame.width);
+                    let y_end = y.saturating_add(*height).min(frame.height);
                     for py in *y..y_end {
                         for px in *x..x_end {
                             self.put_pixel(&mut frame, px, py, *rgba);
@@ -75,10 +314,106 @@ impl Compositor {
                     font_size,
                     text,
                     rgba,
-                } => self.draw_text(&mut frame, *x, *baseline, *font_size, text, *rgba),
+                } => self.draw_text(
+                    &mut frame,
+                    *x,
+                    *baseline,
+                    *font_size,
+                    text,
+                    *rgba,
+                    None,
+                    (false, false),
+                ),
+                DisplayItem::StrokeLine {
+                    from,
+                    to,
+                    width,
+                    rgba,
+                } => self.stroke_line(&mut frame, *from, *to, *width, *rgba),
+                DisplayItem::BoxShadow {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    radii,
+                    sigma,
+                    rgba,
+                } => self.fill_box_shadow(
+                    &mut frame,
+                    [*left, *top, *right, *bottom],
+                    *radii,
+                    *sigma,
+                    *rgba,
+                ),
             }
         }
-        frame
+        frame.into_frame()
+    }
+
+    /// Fills the rounded rectangle `[left, top, right, bottom]` (device
+    /// pixels) blurred by a Gaussian with standard deviation `sigma`.
+    ///
+    /// Each pixel's coverage comes from its center's signed distance `d` to
+    /// the shape: `0.5 * erfc(d / (sigma * sqrt 2))`, the exact result for a
+    /// straight edge and a close approximation near corners. With `sigma`
+    /// 0, edges are anti-aliased over one pixel.
+    fn fill_box_shadow(
+        &self,
+        frame: &mut Canvas,
+        [left, top, right, bottom]: [f32; 4],
+        radii: [[f32; 2]; 4],
+        sigma: f32,
+        rgba: [u8; 4],
+    ) {
+        log::trace!("box shadow ({left}, {top})-({right}, {bottom}) radii {radii:?} sigma {sigma}");
+        if right <= left || bottom <= top || rgba[3] == 0 {
+            return;
+        }
+        let reach = 3.0 * sigma + 1.0;
+        let first =
+            |value: f32, limit: u32| (value - reach).floor().clamp(0.0, limit as f32) as u32;
+        let last = |value: f32, limit: u32| (value + reach).ceil().clamp(0.0, limit as f32) as u32;
+        let (x_start, x_end) = (first(left, frame.width), last(right, frame.width));
+        let (y_start, y_end) = (first(top, frame.height), last(bottom, frame.height));
+        let [tl, tr, br, bl] = radii;
+        // Each corner as (center x, center y, radius x, radius y, which
+        // side of the center the curve is on).
+        let corners = [
+            (left + tl[0], top + tl[1], tl, -1.0, -1.0),
+            (right - tr[0], top + tr[1], tr, 1.0, -1.0),
+            (right - br[0], bottom - br[1], br, 1.0, 1.0),
+            (left + bl[0], bottom - bl[1], bl, -1.0, 1.0),
+        ];
+        let (center_x, center_y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        let (half_width, half_height) = ((right - left) / 2.0, (bottom - top) / 2.0);
+        let distance = |x: f32, y: f32| {
+            for &(cx, cy, [rx, ry], sx, sy) in &corners {
+                let (dx, dy) = ((x - cx) * sx, (y - cy) * sy);
+                if rx > 0.0 && ry > 0.0 && dx > 0.0 && dy > 0.0 {
+                    // Approximate distance to the ellipse, exact for circles.
+                    let normalized = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+                    return (normalized - 1.0) * rx.min(ry);
+                }
+            }
+            let qx = (x - center_x).abs() - half_width;
+            let qy = (y - center_y).abs() - half_height;
+            let outside = qx.max(0.0).hypot(qy.max(0.0));
+            outside + qx.max(qy).min(0.0)
+        };
+        for py in y_start..y_end {
+            for px in x_start..x_end {
+                let d = distance(px as f32 + 0.5, py as f32 + 0.5);
+                let coverage = if sigma > 0.0 {
+                    0.5 * erfc(d / (sigma * std::f32::consts::SQRT_2))
+                } else {
+                    (0.5 - d).clamp(0.0, 1.0)
+                };
+                let alpha = (f32::from(rgba[3]) * coverage).round() as u8;
+                if alpha > 0 {
+                    self.put_pixel(frame, px, py, [rgba[0], rgba[1], rgba[2], alpha]);
+                }
+            }
+        }
     }
 
     /// Fills the rectangle `[left, top, right, bottom]` (device pixels) with
@@ -86,7 +421,7 @@ impl Compositor {
     /// a 4x4 grid of samples that falls inside the shape.
     fn fill_rounded_rect(
         &self,
-        frame: &mut Frame,
+        frame: &mut Canvas,
         [left, top, right, bottom]: [f32; 4],
         radii: [[f32; 2]; 4],
         rgba: [u8; 4],
@@ -126,8 +461,8 @@ impl Compositor {
                 ..end.ceil().clamp(0.0, limit as f32) as u32
         };
         const SAMPLES: u32 = 4;
-        for py in range(top, bottom, self.height) {
-            for px in range(left, right, self.width) {
+        for py in range(top, bottom, frame.height) {
+            for px in range(left, right, frame.width) {
                 let (x, y) = (px as f32, py as f32);
                 let coverage = if in_corner(x, y) {
                     let mut hits = 0;
@@ -178,11 +513,30 @@ impl Compositor {
             edge(rect.right()),
             edge(rect.bottom()),
         );
+        DisplayItem::FillRoundedRect {
+            left,
+            top,
+            right,
+            bottom,
+            radii: Self::device_radii(radii, scale, right - left, bottom - top),
+            rgba: [color.r, color.g, color.b, color.a],
+        }
+    }
+
+    /// `radii` in device pixels at `scale`, as `[horizontal, vertical]` per
+    /// corner, shrunk by a common factor if needed to fit a `width` by
+    /// `height` device-pixel rectangle.
+    fn device_radii(
+        radii: &paint::CornerRadii,
+        scale: f32,
+        width: f32,
+        height: f32,
+    ) -> [[f32; 2]; 4] {
         let mut radii = radii
             .scaled(scale)
             .into_array()
             .map(|radius| [radius.horizontal, radius.vertical]);
-        let (width, height) = ((right - left).max(0.0), (bottom - top).max(0.0));
+        let (width, height) = (width.max(0.0), height.max(0.0));
         let fit = |length: f32, a: f32, b: f32| {
             if a + b > length {
                 length / (a + b)
@@ -197,26 +551,48 @@ impl Compositor {
         for radius in radii.iter_mut().flatten() {
             *radius *= factor;
         }
-        DisplayItem::FillRoundedRect {
+        radii
+    }
+
+    /// Converts a paint box shadow to a device-pixel
+    /// [`DisplayItem::BoxShadow`] at `scale` device pixels per CSS pixel.
+    /// Edges are not snapped, since the blur softens them anyway.
+    fn box_shadow_item(
+        rect: &paint::Rect,
+        radii: &paint::CornerRadii,
+        blur: f32,
+        color: &paint::Color,
+        scale: f32,
+    ) -> DisplayItem {
+        let (left, top) = (rect.x * scale, rect.y * scale);
+        let (right, bottom) = (rect.right() * scale, rect.bottom() * scale);
+        DisplayItem::BoxShadow {
             left,
             top,
             right,
             bottom,
-            radii,
+            radii: Self::device_radii(radii, scale, right - left, bottom - top),
+            sigma: blur.max(0.0) * scale / 2.0,
             rgba: [color.r, color.g, color.b, color.a],
         }
     }
 
     /// Draws text by sampling each scaled glyph bitmap at device-pixel
-    /// centers (nearest-neighbor scaling).
+    /// centers (nearest-neighbor scaling). `(bold, italic)` request
+    /// synthetic styles: bold thickens strokes by one glyph pixel to the
+    /// right, and italic slants rows by [`SYNTHETIC_SLANT`] about the
+    /// baseline.
+    #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &self,
-        frame: &mut Frame,
+        frame: &mut Canvas,
         x: f32,
         baseline: f32,
         font_size: f32,
         text: &str,
         rgba: [u8; 4],
+        clip: Option<PixelBounds>,
+        (bold, italic): (bool, bool),
     ) {
         let scale = BitmapFont::scale(font_size);
         if scale <= 0.0 {
@@ -229,23 +605,42 @@ impl Compositor {
         );
         let top = baseline - BitmapFont::GLYPH_HEIGHT as f32 * scale;
         let rows = top.floor().max(0.0) as u32..baseline.ceil().max(0.0) as u32;
+        let thicken = if bold { scale } else { 0.0 };
+        let shift = |py: u32| {
+            if italic {
+                SYNTHETIC_SLANT * (baseline - (py as f32 + 0.5))
+            } else {
+                0.0
+            }
+        };
+        let max_shift = if italic {
+            SYNTHETIC_SLANT * (baseline - top)
+        } else {
+            0.0
+        };
         let mut cell_x = x;
         for character in text.chars() {
             if let Some(glyph) = glyph(character) {
-                let right = cell_x + BitmapFont::GLYPH_WIDTH as f32 * scale;
+                let right = cell_x + BitmapFont::GLYPH_WIDTH as f32 * scale + thicken + max_shift;
                 let columns = cell_x.floor().max(0.0) as u32..right.ceil().max(0.0) as u32;
                 for py in rows.clone() {
                     let row = ((py as f32 + 0.5 - top) / scale).floor();
                     if !(0.0..BitmapFont::GLYPH_HEIGHT as f32).contains(&row) {
                         continue;
                     }
+                    let bits = glyph[row as usize];
+                    // Whether the glyph covers horizontal position `sample`.
+                    let lit = |sample: f32| {
+                        let column = ((sample - cell_x) / scale).floor();
+                        (0.0..BitmapFont::GLYPH_WIDTH as f32).contains(&column)
+                            && bits & (1 << (BitmapFont::GLYPH_WIDTH - 1 - column as u32)) != 0
+                    };
+                    let row_shift = shift(py);
                     for px in columns.clone() {
-                        let column = ((px as f32 + 0.5 - cell_x) / scale).floor();
-                        if !(0.0..BitmapFont::GLYPH_WIDTH as f32).contains(&column) {
-                            continue;
-                        }
-                        let bit = BitmapFont::GLYPH_WIDTH - 1 - column as u32;
-                        if glyph[row as usize] & (1 << bit) != 0 {
+                        let sample = px as f32 + 0.5 - row_shift;
+                        if (lit(sample) || (bold && lit(sample - thicken)))
+                            && PixelBounds::allows(clip, px, py)
+                        {
                             self.put_pixel(frame, px, py, rgba);
                         }
                     }
@@ -257,11 +652,11 @@ impl Compositor {
         }
     }
 
-    fn put_pixel(&self, frame: &mut Frame, x: u32, y: u32, rgba: [u8; 4]) {
-        if x >= self.width || y >= self.height {
+    fn put_pixel(&self, frame: &mut Canvas, x: u32, y: u32, rgba: [u8; 4]) {
+        if x >= frame.width || y >= frame.height || !PixelBounds::allows(frame.clip, x, y) {
             return;
         }
-        let offset = ((y * self.width + x) * 4) as usize;
+        let offset = ((y * frame.width + x) * 4) as usize;
         let destination = &mut frame.pixels[offset..offset + 4];
         let alpha = u32::from(rgba[3]);
         if alpha == 255 {
@@ -288,49 +683,16 @@ impl Compositor {
     ///
     /// One CSS pixel maps to one device pixel. Rectangle edges are rounded to
     /// the nearest pixel boundary, so a rectangle covers the pixels whose
-    /// centers it contains, and parts outside the frame are clipped.
+    /// centers it contains, and parts outside the frame are clipped. Text is
+    /// drawn with the built-in [`BitmapFont`]; [`paint::DisplayItem::Image`]
+    /// items are skipped (use [`Compositor::compose_page`]). Clips and
+    /// layers are honored as in [`Compositor::compose_page`].
     pub fn compose_paint(&self, list: &paint::DisplayList) -> Frame {
         log::debug!(
             "compositing paint display list with {} items",
             list.items.len()
         );
-        let items = list
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                paint::DisplayItem::FillRect { rect, color } => {
-                    let edge =
-                        |value: f32, limit: u32| value.round().clamp(0.0, limit as f32) as u32;
-                    let (left, right) = (edge(rect.x, self.width), edge(rect.right(), self.width));
-                    let (top, bottom) =
-                        (edge(rect.y, self.height), edge(rect.bottom(), self.height));
-                    (right > left && bottom > top).then(|| DisplayItem::FillRect {
-                        x: left,
-                        y: top,
-                        width: right - left,
-                        height: bottom - top,
-                        rgba: [color.r, color.g, color.b, color.a],
-                    })
-                }
-                paint::DisplayItem::FillRoundedRect { rect, radii, color } => {
-                    Some(Self::rounded_rect_item(rect, radii, color, 1.0))
-                }
-                paint::DisplayItem::Text {
-                    x,
-                    baseline,
-                    font_size,
-                    text,
-                    color,
-                } => Some(DisplayItem::Text {
-                    x: x.round(),
-                    baseline: baseline.round(),
-                    font_size: *font_size,
-                    text: text.clone(),
-                    rgba: [color.r, color.g, color.b, color.a],
-                }),
-            })
-            .collect::<Vec<_>>();
-        self.compose(&items)
+        self.compose_scaled(list, FontChoice::Bitmap, None, 1.0)
     }
 
     /// Rasterizes a paint crate display list into a new frame, drawing text
@@ -342,14 +704,52 @@ impl Compositor {
     /// Lay the document out with the same `font` so text runs fit the
     /// widths layout measured. Rectangle edges round to the nearest device
     /// pixel boundary, and parts outside the frame are clipped.
+    ///
+    /// Every text run uses `font`, whatever its [`paint::FontId`].
+    /// [`paint::DisplayItem::Image`] items are skipped; use
+    /// [`Self::compose_page`] to draw them.
     pub fn compose_paint_with_font(
         &self,
         list: &paint::DisplayList,
         font: &OutlineFont,
         scale: f32,
     ) -> Frame {
+        self.compose_scaled(list, FontChoice::Single(font), None, scale)
+    }
+
+    /// Rasterizes a paint crate display list into a new frame, drawing
+    /// pictures from `images` and each text run with the face `fonts` has
+    /// for its [`paint::FontId`].
+    ///
+    /// This is [`Self::compose_paint_with_font`] plus images and web fonts.
+    /// Lay the document out with the same `fonts` so each run uses the face
+    /// layout measured. Runs whose face is the [`BitmapFont`] fallback (no
+    /// default outline font) are drawn with it, scaled to device pixels.
+    ///
+    /// Each [`paint::DisplayItem::Image`] is stretched to fill its rectangle,
+    /// whose edges snap to device pixel boundaries like rectangle fills. The
+    /// picture is resampled (bitmaps) or rasterized (SVG) at that device size
+    /// and blended over what is already drawn. Images missing from `images`
+    /// draw nothing.
+    pub fn compose_page(
+        &self,
+        list: &paint::DisplayList,
+        fonts: &FontCollection,
+        images: &ImageStore,
+        scale: f32,
+    ) -> Frame {
+        self.compose_scaled(list, FontChoice::Collection(fonts), Some(images), scale)
+    }
+
+    fn compose_scaled(
+        &self,
+        list: &paint::DisplayList,
+        fonts: FontChoice<'_>,
+        images: Option<&ImageStore>,
+        scale: f32,
+    ) -> Frame {
         log::debug!(
-            "compositing frame {}x{} with outline font from {} items at scale {scale}",
+            "compositing frame {}x{} from {} items at scale {scale}",
             self.width,
             self.height,
             list.items.len()
@@ -361,55 +761,435 @@ impl Compositor {
                 self.height
             );
         }
-        let mut frame = Frame {
-            width: self.width,
-            height: self.height,
-            pixels: Self::CLEAR_COLOR.repeat((self.width * self.height) as usize),
-        };
-        for item in &list.items {
+        let mut canvas = Canvas::new(self.width, self.height, Self::CLEAR_COLOR, (0, 0));
+        self.draw_items(&mut canvas, &list.items, fonts, images, scale);
+        canvas.into_frame()
+    }
+
+    /// Draws `items` onto `canvas` at `scale` device pixels per CSS pixel,
+    /// handling clips and layers.
+    fn draw_items(
+        &self,
+        canvas: &mut Canvas,
+        items: &[paint::DisplayItem],
+        fonts: FontChoice<'_>,
+        images: Option<&ImageStore>,
+        scale: f32,
+    ) {
+        // Items are in CSS pixels relative to the viewport; a layer canvas
+        // starts at `origin` device pixels, so its items move back by that.
+        let (dx, dy) = (
+            -(canvas.origin.0 as f32) / scale,
+            -(canvas.origin.1 as f32) / scale,
+        );
+        let mut index = 0;
+        while index < items.len() {
+            let item = &items[index];
+            index += 1;
             match item {
-                paint::DisplayItem::FillRect { rect, color } => {
+                paint::DisplayItem::BeginLayer { opacity, transform } => {
+                    let end = matching_end(items, index);
+                    self.draw_layer(
+                        canvas,
+                        &items[index..end],
+                        *opacity,
+                        *transform,
+                        fonts,
+                        images,
+                        scale,
+                    );
+                    index = end + 1;
+                }
+                paint::DisplayItem::EndLayer => log::debug!("ignoring unmatched end of layer"),
+                paint::DisplayItem::Clip { rect } => {
+                    canvas.clip = rect.map(|rect| {
+                        let rect = rect.translate(dx, dy);
+                        let edge = |value: f32, limit: u32| {
+                            (value * scale).round().clamp(0.0, limit as f32) as u32
+                        };
+                        PixelBounds {
+                            left: edge(rect.x, canvas.width),
+                            top: edge(rect.y, canvas.height),
+                            right: edge(rect.right(), canvas.width),
+                            bottom: edge(rect.bottom(), canvas.height),
+                        }
+                    });
+                }
+                _ if dx == 0.0 && dy == 0.0 => self.draw_item(canvas, item, fonts, images, scale),
+                _ => self.draw_item(canvas, &translate_item(item, dx, dy), fonts, images, scale),
+            }
+        }
+    }
+
+    /// Draws a group: `items` onto a transparent surface, then that surface
+    /// through `transform` (CSS pixels) at `opacity` onto `canvas`, within
+    /// the canvas's clip.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layer(
+        &self,
+        canvas: &mut Canvas,
+        items: &[paint::DisplayItem],
+        opacity: f32,
+        transform: Option<paint::Affine>,
+        fonts: FontChoice<'_>,
+        images: Option<&ImageStore>,
+        scale: f32,
+    ) {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if opacity <= 0.0 || items.is_empty() {
+            return;
+        }
+        // The canvas pixels the group may change.
+        let dest = canvas.clip.unwrap_or(PixelBounds {
+            left: 0,
+            top: 0,
+            right: canvas.width,
+            bottom: canvas.height,
+        });
+        if dest.right <= dest.left || dest.bottom <= dest.top {
+            return;
+        }
+        let (origin_x, origin_y) = canvas.origin;
+        let fade = |pixel: [u8; 4]| {
+            let alpha = (f32::from(pixel[3]) * opacity).round() as u8;
+            [pixel[0], pixel[1], pixel[2], alpha]
+        };
+        let Some(matrix) = transform.filter(|matrix| !matrix.is_identity()) else {
+            log::trace!("layer at opacity {opacity}");
+            let mut layer = Canvas::new(
+                dest.right - dest.left,
+                dest.bottom - dest.top,
+                [0; 4],
+                (origin_x + dest.left as i32, origin_y + dest.top as i32),
+            );
+            self.draw_items(&mut layer, items, fonts, images, scale);
+            for y in 0..layer.height {
+                for x in 0..layer.width {
+                    let pixel = fade(layer.pixel(x, y));
+                    if pixel[3] > 0 {
+                        self.put_pixel(canvas, x + dest.left, y + dest.top, pixel);
+                    }
+                }
+            }
+            return;
+        };
+        // The matrix in device pixels: the linear part is unchanged and
+        // the translation scales.
+        let device = paint::Affine {
+            e: matrix.e * scale,
+            f: matrix.f * scale,
+            ..matrix
+        };
+        let Some(inverse) = device.inverse() else {
+            log::trace!("singular layer transform {matrix:?}; nothing drawn");
+            return;
+        };
+        let dest_device = paint::Rect {
+            x: (origin_x + dest.left as i32) as f32,
+            y: (origin_y + dest.top as i32) as f32,
+            width: (dest.right - dest.left) as f32,
+            height: (dest.bottom - dest.top) as f32,
+        };
+        // Draw only the content that can land on the destination.
+        let mut source = inverse.bounds(dest_device);
+        match list_bounds(items) {
+            Some(content) => {
+                let content = paint::Rect {
+                    x: content.x * scale,
+                    y: content.y * scale,
+                    width: content.width * scale,
+                    height: content.height * scale,
+                };
+                let (x, y) = (source.x.max(content.x), source.y.max(content.y));
+                source = paint::Rect {
+                    x,
+                    y,
+                    width: source.right().min(content.right()) - x,
+                    height: source.bottom().min(content.bottom()) - y,
+                };
+            }
+            None => return,
+        }
+        if !(source.width > 0.0 && source.height > 0.0) {
+            return;
+        }
+        // One pixel of margin keeps bilinear samples at the edges exact.
+        let left = source.x.floor() as i64 - 1;
+        let top = source.y.floor() as i64 - 1;
+        let width = (source.right().ceil() as i64 + 1 - left).max(0) as u64;
+        let height = (source.bottom().ceil() as i64 + 1 - top).max(0) as u64;
+        if width * height > MAX_LAYER_PIXELS {
+            log::debug!("transformed layer of {width}x{height} pixels is too large; skipped");
+            return;
+        }
+        log::trace!(
+            "layer at opacity {opacity} through {matrix:?}, {width}x{height} at ({left}, {top})"
+        );
+        let mut layer = Canvas::new(
+            width as u32,
+            height as u32,
+            [0; 4],
+            (left as i32, top as i32),
+        );
+        self.draw_items(&mut layer, items, fonts, images, scale);
+        let covered = device.bounds(paint::Rect {
+            x: left as f32,
+            y: top as f32,
+            width: width as f32,
+            height: height as f32,
+        });
+        let span = |low: f32, high: f32, origin: i32, min: u32, max: u32| {
+            let low =
+                (low.floor() as i64 - i64::from(origin)).clamp(i64::from(min), i64::from(max));
+            let high =
+                (high.ceil() as i64 - i64::from(origin)).clamp(i64::from(min), i64::from(max));
+            low as u32..high as u32
+        };
+        let rows = span(covered.y, covered.bottom(), origin_y, dest.top, dest.bottom);
+        let columns = span(covered.x, covered.right(), origin_x, dest.left, dest.right);
+        for py in rows {
+            for px in columns.clone() {
+                let (sx, sy) = inverse.apply(
+                    (i64::from(origin_x) + i64::from(px)) as f32 + 0.5,
+                    (i64::from(origin_y) + i64::from(py)) as f32 + 0.5,
+                );
+                let pixel = fade(layer.sample(sx - left as f32 - 0.5, sy - top as f32 - 0.5));
+                if pixel[3] > 0 {
+                    self.put_pixel(canvas, px, py, pixel);
+                }
+            }
+        }
+    }
+
+    /// Draws one item other than a clip or layer marker onto `frame`.
+    fn draw_item(
+        &self,
+        frame: &mut Canvas,
+        item: &paint::DisplayItem,
+        fonts: FontChoice<'_>,
+        images: Option<&ImageStore>,
+        scale: f32,
+    ) {
+        match item {
+            paint::DisplayItem::FillRect { rect, color } => {
+                let edge = |value: f32, limit: u32| {
+                    (value * scale).round().clamp(0.0, limit as f32) as u32
+                };
+                let rgba = [color.r, color.g, color.b, color.a];
+                for py in edge(rect.y, frame.height)..edge(rect.bottom(), frame.height) {
+                    for px in edge(rect.x, frame.width)..edge(rect.right(), frame.width) {
+                        self.put_pixel(frame, px, py, rgba);
+                    }
+                }
+            }
+            paint::DisplayItem::FillRoundedRect { rect, radii, color } => {
+                if let DisplayItem::FillRoundedRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    radii,
+                    rgba,
+                } = Self::rounded_rect_item(rect, radii, color, scale)
+                {
+                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, rgba);
+                }
+            }
+            paint::DisplayItem::BoxShadow {
+                rect,
+                radii,
+                blur,
+                color,
+            } => {
+                if let DisplayItem::BoxShadow {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    radii,
+                    sigma,
+                    rgba,
+                } = Self::box_shadow_item(rect, radii, *blur, color, scale)
+                {
+                    self.fill_box_shadow(frame, [left, top, right, bottom], radii, sigma, rgba);
+                }
+            }
+            paint::DisplayItem::Text {
+                x,
+                baseline,
+                font_size,
+                font,
+                text,
+                color,
+                clip,
+                snap_glyphs,
+                synthetic_bold,
+                synthetic_italic,
+            } => {
+                let synthesis = (*synthetic_bold, *synthetic_italic);
+                let clip = clip.map(|clip| {
                     let edge = |value: f32, limit: u32| {
                         (value * scale).round().clamp(0.0, limit as f32) as u32
                     };
-                    let rgba = [color.r, color.g, color.b, color.a];
-                    for py in edge(rect.y, self.height)..edge(rect.bottom(), self.height) {
-                        for px in edge(rect.x, self.width)..edge(rect.right(), self.width) {
-                            self.put_pixel(&mut frame, px, py, rgba);
-                        }
+                    PixelBounds {
+                        left: edge(clip.x, frame.width),
+                        top: edge(clip.y, frame.height),
+                        right: edge(clip.right(), frame.width),
+                        bottom: edge(clip.bottom(), frame.height),
                     }
-                }
-                paint::DisplayItem::FillRoundedRect { rect, radii, color } => {
-                    if let DisplayItem::FillRoundedRect {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                        radii,
+                });
+                let rgba = [color.r, color.g, color.b, color.a];
+                let outline = match fonts {
+                    FontChoice::Single(font) => Some(font),
+                    FontChoice::Collection(fonts) => fonts.outline(*font),
+                    FontChoice::Bitmap => None,
+                };
+                match outline {
+                    Some(font) => self.draw_outline_text(
+                        frame,
+                        font,
+                        *font_size * scale,
+                        *x * scale,
+                        (*baseline * scale).round(),
+                        text,
                         rgba,
-                    } = Self::rounded_rect_item(rect, radii, color, scale)
-                    {
-                        self.fill_rounded_rect(&mut frame, [left, top, right, bottom], radii, rgba);
-                    }
+                        clip,
+                        *snap_glyphs,
+                        synthesis,
+                    ),
+                    None => self.draw_text(
+                        frame,
+                        (*x * scale).round(),
+                        (*baseline * scale).round(),
+                        *font_size * scale,
+                        text,
+                        rgba,
+                        clip,
+                        synthesis,
+                    ),
                 }
-                paint::DisplayItem::Text {
-                    x,
-                    baseline,
-                    font_size,
-                    text,
-                    color,
-                } => self.draw_outline_text(
-                    &mut frame,
-                    font,
-                    *font_size * scale,
-                    *x * scale,
-                    (*baseline * scale).round(),
-                    text,
-                    [color.r, color.g, color.b, color.a],
-                ),
+            }
+            paint::DisplayItem::StrokeLine {
+                from,
+                to,
+                width,
+                color,
+            } => self.stroke_line(
+                frame,
+                (from.0 * scale, from.1 * scale),
+                (to.0 * scale, to.1 * scale),
+                *width * scale,
+                [color.r, color.g, color.b, color.a],
+            ),
+            paint::DisplayItem::Image { rect, image } => match images {
+                Some(images) => self.draw_image(frame, images, image, rect, scale),
+                None => log::trace!("no image store to draw {image:?}"),
+            },
+            paint::DisplayItem::Clip { .. }
+            | paint::DisplayItem::BeginLayer { .. }
+            | paint::DisplayItem::EndLayer => {}
+        }
+    }
+
+    /// Strokes the segment `from`-`to` (device pixels) with round caps,
+    /// `width` device pixels wide. Edge pixels are blended by their center's
+    /// distance to the stroke's outline.
+    fn stroke_line(
+        &self,
+        frame: &mut Canvas,
+        (ax, ay): (f32, f32),
+        (bx, by): (f32, f32),
+        width: f32,
+        rgba: [u8; 4],
+    ) {
+        let half = width.max(0.0) / 2.0;
+        if half <= 0.0 {
+            return;
+        }
+        log::trace!("stroke line ({ax}, {ay})-({bx}, {by}) half width {half}");
+        let (dx, dy) = (bx - ax, by - ay);
+        let length_squared = dx * dx + dy * dy;
+        let range = |a: f32, b: f32, limit: u32| {
+            (a.min(b) - half - 1.0).floor().clamp(0.0, limit as f32) as u32
+                ..(a.max(b) + half + 1.0).ceil().clamp(0.0, limit as f32) as u32
+        };
+        for py in range(ay, by, frame.height) {
+            for px in range(ax, bx, frame.width) {
+                let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                let t = if length_squared > 0.0 {
+                    (((x - ax) * dx + (y - ay) * dy) / length_squared).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let distance = (x - (ax + t * dx)).hypot(y - (ay + t * dy));
+                let coverage = (half - distance + 0.5).clamp(0.0, 1.0);
+                let alpha = (coverage * f32::from(rgba[3])).round() as u8;
+                if alpha > 0 {
+                    self.put_pixel(frame, px, py, [rgba[0], rgba[1], rgba[2], alpha]);
+                }
             }
         }
-        frame
+    }
+
+    /// Draws `key`'s picture stretched over `rect` (CSS pixels) at `scale`
+    /// device pixels per CSS pixel.
+    fn draw_image(
+        &self,
+        frame: &mut Canvas,
+        images: &ImageStore,
+        key: &paint::ImageKey,
+        rect: &paint::Rect,
+        scale: f32,
+    ) {
+        let edge = |value: f32| (value * scale).round();
+        let (left, top) = (edge(rect.x), edge(rect.y));
+        let (right, bottom) = (edge(rect.right()), edge(rect.bottom()));
+        if right <= left || bottom <= top {
+            return;
+        }
+        // Skip pictures entirely outside the frame before resampling them.
+        if right <= 0.0 || bottom <= 0.0 || left >= frame.width as f32 || top >= frame.height as f32
+        {
+            return;
+        }
+        let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+        log::trace!("draw image {key:?} {width}x{height} at ({left}, {top})");
+        // Blends `sample(x, y)`, in picture pixels, over the visible part.
+        let blit = |frame: &mut Canvas, sample: &dyn Fn(u32, u32) -> [u8; 4]| {
+            let columns = left.max(0.0) as u32..(right as u32).min(frame.width);
+            for py in top.max(0.0) as u32..(bottom as u32).min(frame.height) {
+                for px in columns.clone() {
+                    let pixel = sample(px - left as u32, py - top as u32);
+                    if pixel[3] > 0 {
+                        self.put_pixel(frame, px, py, pixel);
+                    }
+                }
+            }
+        };
+        if let Some(bitmap) = images.scaled(key, width, height) {
+            blit(frame, &|x, y| bitmap.pixel(x, y));
+        } else if let Some(bitmap) = images.original(key) {
+            // Too large to resample into the cache: sample the nearest
+            // source pixel directly.
+            let (sx, sy) = (
+                bitmap.width as f32 / width as f32,
+                bitmap.height as f32 / height as f32,
+            );
+            blit(frame, &|x, y| {
+                let source_x = ((x as f32 + 0.5) * sx) as u32;
+                let source_y = ((y as f32 + 0.5) * sy) as u32;
+                bitmap.pixel(
+                    source_x.min(bitmap.width - 1),
+                    source_y.min(bitmap.height - 1),
+                )
+            });
+        } else {
+            log::trace!("no picture for {key:?}; nothing drawn");
+        }
     }
 
     /// Draws `text` with `font` at an em size of `font_size` device pixels,
@@ -418,13 +1198,16 @@ impl Compositor {
     #[allow(clippy::too_many_arguments)]
     fn draw_outline_text(
         &self,
-        frame: &mut Frame,
+        frame: &mut Canvas,
         font: &OutlineFont,
         font_size: f32,
         x: f32,
         baseline: f32,
         text: &str,
         rgba: [u8; 4],
+        clip: Option<PixelBounds>,
+        snap_glyphs: bool,
+        (bold, italic): (bool, bool),
     ) {
         use ab_glyph::{Font, ScaleFont};
         if font_size <= 0.0 {
@@ -439,18 +1222,32 @@ impl Compositor {
         let mut caret = x;
         for character in text.chars() {
             let id = scaled.glyph_id(character);
-            let glyph =
-                id.with_scale_and_position(scaled.scale(), ab_glyph::point(caret, baseline));
+            let glyph = id.with_scale_and_position(
+                scaled.scale(),
+                ab_glyph::point(if snap_glyphs { caret.round() } else { caret }, baseline),
+            );
             caret += scaled.h_advance(id);
             let Some(outline) = font.font().outline_glyph(glyph) else {
                 log::trace!("no outline for {character:?}; nothing drawn");
                 continue;
             };
             let bounds = outline.px_bounds();
+            if bold || italic {
+                self.draw_synthetic_glyph(
+                    frame,
+                    &outline,
+                    font_size,
+                    baseline,
+                    rgba,
+                    clip,
+                    (bold, italic),
+                );
+                continue;
+            }
             outline.draw(|gx, gy, coverage| {
                 let px = bounds.min.x as i64 + i64::from(gx);
                 let py = bounds.min.y as i64 + i64::from(gy);
-                if px < 0 || py < 0 {
+                if px < 0 || py < 0 || !PixelBounds::allows(clip, px as u32, py as u32) {
                     return;
                 }
                 let alpha = (coverage.clamp(0.0, 1.0) * f32::from(rgba[3])).round() as u8;
@@ -465,6 +1262,97 @@ impl Compositor {
             });
         }
     }
+}
+
+impl Compositor {
+    /// Draws one outlined glyph emboldened and/or slanted: its coverage is
+    /// rasterized, then each row is shifted by [`SYNTHETIC_SLANT`] times
+    /// its height above `baseline` (italic) and smeared right by
+    /// `font_size / 24` device pixels (bold), sampling coverage linearly.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_synthetic_glyph(
+        &self,
+        frame: &mut Canvas,
+        outline: &ab_glyph::OutlinedGlyph,
+        font_size: f32,
+        baseline: f32,
+        rgba: [u8; 4],
+        clip: Option<PixelBounds>,
+        (bold, italic): (bool, bool),
+    ) {
+        let bounds = outline.px_bounds();
+        let width = bounds.width().max(0.0) as usize;
+        let height = bounds.height().max(0.0) as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut coverage = vec![0.0_f32; width * height];
+        outline.draw(|gx, gy, value| {
+            if let Some(cell) = coverage.get_mut(gy as usize * width + gx as usize) {
+                *cell = value.clamp(0.0, 1.0);
+            }
+        });
+        let embolden = if bold {
+            (font_size / 24.0).max(0.5)
+        } else {
+            0.0
+        };
+        let slant = if italic { SYNTHETIC_SLANT } else { 0.0 };
+        for gy in 0..height {
+            let row = &coverage[gy * width..(gy + 1) * width];
+            let at = |column: f32| {
+                let index = column.floor();
+                let t = column - index;
+                let get = |i: f32| {
+                    if i < 0.0 || i >= width as f32 {
+                        0.0
+                    } else {
+                        row[i as usize]
+                    }
+                };
+                get(index) * (1.0 - t) + get(index + 1.0) * t
+            };
+            let py = bounds.min.y as i64 + gy as i64;
+            if py < 0 {
+                continue;
+            }
+            let shift = slant * (baseline - (py as f32 + 0.5));
+            let start = (bounds.min.x + shift).floor() as i64;
+            let end = (bounds.min.x + width as f32 + embolden + shift).ceil() as i64 + 1;
+            for px in start.max(0)..end {
+                let column = px as f32 - bounds.min.x - shift;
+                let mut value = at(column);
+                if embolden > 0.0 {
+                    value = value
+                        .max(at(column - embolden))
+                        .max(at(column - embolden / 2.0));
+                }
+                if !PixelBounds::allows(clip, px as u32, py as u32) {
+                    continue;
+                }
+                let alpha = (value.clamp(0.0, 1.0) * f32::from(rgba[3])).round() as u8;
+                if alpha > 0 {
+                    self.put_pixel(
+                        frame,
+                        px as u32,
+                        py as u32,
+                        [rgba[0], rgba[1], rgba[2], alpha],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The complementary error function, `1 - erf(x)`, to within about 1e-7
+/// (Abramowitz and Stegun 7.1.26 gives erf to 1.5e-7).
+fn erfc(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let polynomial = t
+        * (0.254_829_6
+            + t * (-0.284_496_74 + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
+    let tail = polynomial * (-x * x).exp();
+    if x >= 0.0 { tail } else { 2.0 - tail }
 }
 
 #[cfg(test)]
@@ -580,6 +1468,197 @@ mod tests {
         assert_eq!(dark, 15 * 4);
     }
 
+    fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * frame.width + x) * 4) as usize;
+        frame.pixels[offset..offset + 4].try_into().unwrap()
+    }
+
+    fn color(r: u8, g: u8, b: u8, a: u8) -> paint::Color {
+        paint::Color { r, g, b, a }
+    }
+
+    fn fill(x: f32, y: f32, width: f32, height: f32, color: paint::Color) -> paint::DisplayItem {
+        paint::DisplayItem::FillRect {
+            rect: paint::Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            color,
+        }
+    }
+
+    fn text_item(text: &str, bold: bool, italic: bool) -> paint::DisplayItem {
+        paint::DisplayItem::Text {
+            snap_glyphs: false,
+            synthetic_bold: bold,
+            synthetic_italic: italic,
+            x: 4.0,
+            baseline: 30.0,
+            font_size: 24.0,
+            font: paint::FontId::DEFAULT,
+            text: text.into(),
+            color: color(0, 0, 0, 255),
+            clip: None,
+        }
+    }
+
+    fn inked(frame: &Frame) -> usize {
+        frame
+            .pixels
+            .chunks(4)
+            .filter(|pixel| pixel[..3] != [255, 255, 255])
+            .count()
+    }
+
+    #[test]
+    fn clips_limit_drawing_until_cleared() {
+        let red = color(255, 0, 0, 255);
+        let list = paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::Clip {
+                    rect: Some(paint::Rect {
+                        x: 2.0,
+                        y: 2.0,
+                        width: 4.0,
+                        height: 4.0,
+                    }),
+                },
+                fill(0.0, 0.0, 10.0, 10.0, red),
+                paint::DisplayItem::Clip { rect: None },
+                fill(8.0, 8.0, 2.0, 2.0, red),
+            ],
+        };
+        let frame = Compositor::new(10, 10).compose_paint(&list);
+        assert_eq!(pixel(&frame, 3, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 1, 1), [255, 255, 255, 255]);
+        assert_eq!(pixel(&frame, 7, 3), [255, 255, 255, 255]);
+        assert_eq!(pixel(&frame, 9, 9), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn layers_blend_as_a_group_restore_the_outer_clip_and_scale() {
+        let items = vec![
+            paint::DisplayItem::Clip {
+                rect: Some(paint::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 5.0,
+                    height: 10.0,
+                }),
+            },
+            paint::DisplayItem::BeginLayer {
+                opacity: 0.5,
+                transform: Some(paint::Affine::translate(2.0, 0.0)),
+            },
+            fill(0.0, 0.0, 4.0, 4.0, color(255, 0, 0, 255)),
+            fill(0.0, 0.0, 4.0, 4.0, color(0, 0, 255, 255)),
+            paint::DisplayItem::EndLayer,
+            fill(0.0, 8.0, 10.0, 2.0, color(0, 0, 0, 255)),
+        ];
+        let list = paint::DisplayList { items };
+        for scale in [1.0, 2.0] {
+            let size = (10.0 * scale) as u32;
+            let frame = Compositor::new(size, size).compose_page(
+                &list,
+                &FontCollection::new(None),
+                &ImageStore::default(),
+                scale,
+            );
+            let at = |x: f32, y: f32| pixel(&frame, (x * scale) as u32, (y * scale) as u32);
+            // The blue square, moved right by 2, blended at half opacity
+            // with no red from beneath it.
+            assert_eq!(at(3.0, 1.0), [127, 127, 255, 255], "scale {scale}");
+            assert_eq!(at(1.0, 1.0), [255, 255, 255, 255], "scale {scale}");
+            // The outer clip cuts the layer off at x = 5 ...
+            assert_eq!(at(5.5, 1.0), [255, 255, 255, 255], "scale {scale}");
+            // ... and still applies after it ends.
+            assert_eq!(at(3.0, 9.0), [0, 0, 0, 255], "scale {scale}");
+            assert_eq!(at(7.0, 9.0), [255, 255, 255, 255], "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn transformed_layers_draw_content_from_outside_the_frame() {
+        // The square starts left of the frame and is moved into it.
+        let list = paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::BeginLayer {
+                    opacity: 1.0,
+                    transform: Some(paint::Affine::translate(20.0, 0.0)),
+                },
+                fill(-15.0, 0.0, 10.0, 10.0, color(255, 0, 0, 255)),
+                paint::DisplayItem::EndLayer,
+            ],
+        };
+        let frame = Compositor::new(20, 10).compose_paint(&list);
+        assert_eq!(pixel(&frame, 7, 5), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 2, 5), [255, 255, 255, 255]);
+        // A singular transform draws nothing.
+        let flat = paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::BeginLayer {
+                    opacity: 1.0,
+                    transform: Some(paint::Affine {
+                        a: 0.0,
+                        d: 0.0,
+                        ..paint::Affine::IDENTITY
+                    }),
+                },
+                fill(0.0, 0.0, 10.0, 10.0, color(255, 0, 0, 255)),
+                paint::DisplayItem::EndLayer,
+            ],
+        };
+        assert_eq!(inked(&Compositor::new(20, 10).compose_paint(&flat)), 0);
+    }
+
+    #[test]
+    fn synthetic_bold_and_italic_change_outline_glyphs() {
+        let Some(font) = crate::fonts::tests::system_font() else {
+            return;
+        };
+        let draw = |bold, italic| {
+            Compositor::new(80, 40).compose_paint_with_font(
+                &paint::DisplayList {
+                    items: vec![text_item("Il", bold, italic)],
+                },
+                &font,
+                1.0,
+            )
+        };
+        let regular = draw(false, false);
+        let bold = draw(true, false);
+        let italic = draw(false, true);
+        assert!(inked(&bold) > inked(&regular));
+        assert_ne!(italic, regular);
+        // Rows above the baseline lean right.
+        let first_ink =
+            |frame: &Frame, y: u32| (0..80).find(|&x| pixel(frame, x, y)[..3] != [255, 255, 255]);
+        let top = (0..40).find(|&y| first_ink(&regular, y).is_some()).unwrap();
+        assert!(first_ink(&italic, top).unwrap() > first_ink(&regular, top).unwrap());
+    }
+
+    #[test]
+    fn font_synthesis_skips_faces_that_already_match() {
+        use layout::FontMetrics;
+        let Some(font) = crate::fonts::tests::system_font() else {
+            return;
+        };
+        let mut fonts = FontCollection::new(Some(font.clone()));
+        fonts.add_font("Face", (700, 700), true, font.clone());
+        fonts.add_font("Face", (400, 400), false, font);
+        let bold_italic = fonts.select_font(&["Face".into()], 700, true);
+        assert_eq!(fonts.font_synthesis(bold_italic, 700, true), (false, false));
+        let regular = fonts.select_font(&["Face".into()], 400, false);
+        assert_eq!(fonts.font_synthesis(regular, 400, false), (false, false));
+        assert_eq!(fonts.font_synthesis(regular, 700, false), (true, false));
+        assert_eq!(
+            fonts.font_synthesis(layout::FontId::DEFAULT, 800, true),
+            (true, true)
+        );
+    }
+
     #[test]
     fn outline_text_is_drawn_at_device_scale_within_its_advance() {
         use layout::FontMetrics;
@@ -594,11 +1673,16 @@ mod tests {
         };
         let list = paint::DisplayList {
             items: vec![paint::DisplayItem::Text {
+                snap_glyphs: false,
+                synthetic_bold: false,
+                synthetic_italic: false,
                 x: 4.0,
                 baseline: 20.0,
                 font_size: 16.0,
+                font: paint::FontId::DEFAULT,
                 text: "Hi".into(),
                 color: black,
+                clip: None,
             }],
         };
         let scale = 2.0;
@@ -672,6 +1756,153 @@ mod tests {
     }
 
     #[test]
+    fn blurred_shadows_fade_across_their_edges() {
+        let frame = Compositor::new(60, 20).compose(&[DisplayItem::BoxShadow {
+            left: 20.0,
+            top: 0.0,
+            right: 40.0,
+            bottom: 20.0,
+            radii: [[0.0; 2]; 4],
+            sigma: 4.0,
+            rgba: [0, 0, 0, 255],
+        }]);
+        let alpha_over_white = |x: u32| 255 - frame.pixels[((10 * 60 + x) * 4) as usize];
+        // Fully dark in the middle, about half dark at the edge, and fading
+        // to nothing three standard deviations out.
+        assert!(alpha_over_white(30) >= 240, "{}", alpha_over_white(30));
+        assert!(
+            (100..=155).contains(&alpha_over_white(20)),
+            "{}",
+            alpha_over_white(20)
+        );
+        assert!(alpha_over_white(8) <= 2, "{}", alpha_over_white(8));
+        assert!(alpha_over_white(14) > alpha_over_white(10));
+    }
+
+    #[test]
+    fn unblurred_shadows_have_sharp_edges_and_rounded_corners() {
+        let frame = Compositor::new(20, 20).compose(&[DisplayItem::BoxShadow {
+            left: 2.0,
+            top: 2.0,
+            right: 18.0,
+            bottom: 18.0,
+            radii: [[6.0; 2]; 4],
+            sigma: 0.0,
+            rgba: [255, 0, 0, 255],
+        }]);
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * 20 + x) * 4) as usize;
+            [frame.pixels[offset], frame.pixels[offset + 1]]
+        };
+        assert_eq!(pixel(10, 10), [255, 0]);
+        assert_eq!(pixel(1, 10), [255, 255]);
+        // The corner is cut away, but the straight edge next to it is not.
+        assert_eq!(pixel(2, 2), [255, 255]);
+        assert_eq!(pixel(2, 10), [255, 0]);
+    }
+
+    #[test]
+    fn stroked_lines_cover_the_segment_and_leave_the_rest_clear() {
+        let red = paint::Color {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let list = paint::DisplayList {
+            items: vec![paint::DisplayItem::StrokeLine {
+                from: (2.0, 5.0),
+                to: (8.0, 5.0),
+                width: 2.0,
+                color: red,
+            }],
+        };
+        let frame = Compositor::new(10, 10).compose_paint(&list);
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let offset = ((y * frame.width + x) * 4) as usize;
+            frame.pixels[offset..offset + 4].try_into().unwrap()
+        };
+        assert_eq!(pixel(5, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(5, 5), [255, 0, 0, 255]);
+        assert_eq!(pixel(5, 8), Compositor::CLEAR_COLOR);
+        assert_eq!(pixel(0, 5), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn compose_paint_keeps_stroke_lines_in_paint_order() {
+        let color = |r, b| paint::Color { r, g: 0, b, a: 255 };
+        let list = paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::StrokeLine {
+                    from: (2.0, 5.0),
+                    to: (8.0, 5.0),
+                    width: 2.0,
+                    color: color(255, 0),
+                },
+                paint::DisplayItem::FillRect {
+                    rect: paint::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    color: color(0, 255),
+                },
+            ],
+        };
+        let frame = Compositor::new(10, 10).compose_paint(&list);
+        let offset = ((5 * frame.width + 5) * 4) as usize;
+        assert_eq!(frame.pixels[offset..offset + 4], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn stroke_lines_scale_to_device_pixels_and_clip_at_frame_edges() {
+        let list = paint::DisplayList {
+            items: vec![paint::DisplayItem::StrokeLine {
+                from: (1.0, 3.0),
+                to: (20.0, 3.0),
+                width: 1.0,
+                color: paint::Color {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            }],
+        };
+        // The line runs off the right edge of the 10x10 device frame. This
+        // is the shell's path, with no fonts or images loaded.
+        let frame = Compositor::new(10, 10).compose_page(
+            &list,
+            &FontCollection::new(None),
+            &ImageStore::new(),
+            2.0,
+        );
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let offset = ((y * frame.width + x) * 4) as usize;
+            frame.pixels[offset..offset + 4].try_into().unwrap()
+        };
+        // CSS y 3 is device y 6; the 2-device-pixel line covers rows 5 and 6.
+        assert_eq!(pixel(5, 5), [255, 0, 0, 255]);
+        assert_eq!(pixel(5, 6), [255, 0, 0, 255]);
+        assert_eq!(pixel(9, 6), [255, 0, 0, 255]);
+        assert_eq!(pixel(5, 9), Compositor::CLEAR_COLOR);
+        assert_eq!(pixel(5, 2), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn erfc_matches_known_values() {
+        for (x, expected) in [
+            (0.0, 1.0),
+            (1.0, 0.157_299_2),
+            (-1.0, 1.842_700_8),
+            (3.0, 0.000_022),
+        ] {
+            assert!((erfc(x) - expected).abs() < 1e-5, "erfc({x}) = {}", erfc(x));
+        }
+    }
+
+    #[test]
     fn translucent_fills_blend_over_the_frame() {
         let frame = Compositor::new(1, 1).compose(&[DisplayItem::FillRect {
             x: 0,
@@ -681,5 +1912,222 @@ mod tests {
             rgba: [0, 0, 0, 128],
         }]);
         assert_eq!(&frame.pixels[..], [127, 127, 127, 255]);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::images::tests::png;
+
+    fn key(name: &str) -> paint::ImageKey {
+        paint::ImageKey::Src(name.into())
+    }
+
+    fn image_item(name: &str, x: f32, y: f32, width: f32, height: f32) -> paint::DisplayItem {
+        paint::DisplayItem::Image {
+            rect: paint::Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            image: key(name),
+        }
+    }
+
+    fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * frame.width + x) * 4) as usize;
+        frame.pixels[offset..offset + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn images_are_stretched_over_their_rect_at_device_scale() {
+        let mut images = ImageStore::new();
+        images.insert_encoded(key("red.png"), &png(1, 1, [255, 0, 0, 255]));
+        let list = paint::DisplayList {
+            items: vec![image_item("red.png", 1.0, 1.0, 2.0, 1.0)],
+        };
+        let frame =
+            Compositor::new(8, 8).compose_page(&list, &FontCollection::default(), &images, 2.0);
+        let red = frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel == [255, 0, 0, 255])
+            .count();
+        assert_eq!(red, 4 * 2);
+        assert_eq!(pixel(&frame, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 1, 1), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn translucent_images_blend_and_missing_images_draw_nothing() {
+        let mut images = ImageStore::new();
+        images.insert_encoded(key("veil.png"), &png(2, 2, [0, 0, 0, 128]));
+        let list = paint::DisplayList {
+            items: vec![
+                image_item("veil.png", 0.0, 0.0, 2.0, 2.0),
+                image_item("missing.png", 2.0, 0.0, 2.0, 2.0),
+            ],
+        };
+        let frame =
+            Compositor::new(4, 2).compose_page(&list, &FontCollection::default(), &images, 1.0);
+        assert_eq!(pixel(&frame, 0, 0), [127, 127, 127, 255]);
+        assert_eq!(pixel(&frame, 3, 1), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn partly_offscreen_images_are_clipped() {
+        let mut images = ImageStore::new();
+        images.insert_encoded(key("a.png"), &png(4, 4, [0, 0, 255, 255]));
+        let list = paint::DisplayList {
+            items: vec![image_item("a.png", -2.0, -2.0, 4.0, 4.0)],
+        };
+        let frame =
+            Compositor::new(4, 4).compose_page(&list, &FontCollection::default(), &images, 1.0);
+        assert_eq!(pixel(&frame, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel(&frame, 1, 1), [0, 0, 255, 255]);
+        assert_eq!(pixel(&frame, 2, 2), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn compose_page_without_a_font_matches_compose_paint_for_text_and_fills() {
+        let list = paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::FillRect {
+                    rect: paint::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 5.0,
+                        height: 3.0,
+                    },
+                    color: paint::Color {
+                        r: 9,
+                        g: 9,
+                        b: 9,
+                        a: 255,
+                    },
+                },
+                paint::DisplayItem::Text {
+                    snap_glyphs: false,
+                    synthetic_bold: false,
+                    synthetic_italic: false,
+                    x: 1.2,
+                    baseline: 9.4,
+                    font_size: 10.0,
+                    font: paint::FontId::DEFAULT,
+                    text: "HI".into(),
+                    color: paint::Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                    clip: None,
+                },
+            ],
+        };
+        let compositor = Compositor::new(16, 12);
+        assert_eq!(
+            compositor.compose_page(&list, &FontCollection::default(), &ImageStore::new(), 1.0),
+            compositor.compose_paint(&list)
+        );
+    }
+
+    /// A grey background wider than the clip, then "HHHH" clipped to
+    /// `0..12` x `0..16` CSS pixels.
+    fn clipped_text_list(clip: Option<paint::Rect>) -> paint::DisplayList {
+        paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::FillRect {
+                    rect: paint::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 40.0,
+                        height: 16.0,
+                    },
+                    color: paint::Color {
+                        r: 200,
+                        g: 200,
+                        b: 200,
+                        a: 255,
+                    },
+                },
+                paint::DisplayItem::Text {
+                    snap_glyphs: false,
+                    synthetic_bold: false,
+                    synthetic_italic: false,
+                    x: 0.0,
+                    baseline: 12.0,
+                    font_size: 12.0,
+                    font: paint::FontId::DEFAULT,
+                    text: "HHHH".into(),
+                    color: paint::Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                    clip,
+                },
+            ],
+        }
+    }
+
+    const TEXT_CLIP: paint::Rect = paint::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 12.0,
+        height: 16.0,
+    };
+
+    /// Checks a clipped frame against an unclipped one at `scale`: outside
+    /// the clip only the background remains; inside, both frames match.
+    fn assert_clipped(unclipped: &Frame, clipped: &Frame, scale: u32) {
+        let edge = TEXT_CLIP.right() as u32 * scale;
+        let grey = [200, 200, 200, 255];
+        let ink_past_edge = (edge..40 * scale)
+            .flat_map(|x| (0..16 * scale).map(move |y| (x, y)))
+            .any(|(x, y)| pixel(unclipped, x, y) != grey);
+        assert!(ink_past_edge, "the unclipped text reaches past the clip");
+        for y in 0..16 * scale {
+            for x in 0..40 * scale {
+                if x < edge {
+                    assert_eq!(pixel(clipped, x, y), pixel(unclipped, x, y), "({x}, {y})");
+                } else {
+                    assert_eq!(pixel(clipped, x, y), grey, "({x}, {y})");
+                }
+            }
+        }
+        let ink_inside = (0..edge)
+            .flat_map(|x| (0..16 * scale).map(move |y| (x, y)))
+            .any(|(x, y)| pixel(clipped, x, y) != grey);
+        assert!(ink_inside, "text inside the clip is drawn");
+    }
+
+    #[test]
+    fn clipped_text_paints_nothing_outside_its_clip() {
+        let compose = |clip| {
+            Compositor::new(80, 32).compose_page(
+                &clipped_text_list(clip),
+                &FontCollection::default(),
+                &ImageStore::new(),
+                2.0,
+            )
+        };
+        assert_clipped(&compose(None), &compose(Some(TEXT_CLIP)), 2);
+    }
+
+    #[test]
+    fn clipped_outline_text_paints_nothing_outside_its_clip() {
+        let Some(font) = crate::fonts::tests::system_font() else {
+            return;
+        };
+        let compose = |clip| {
+            Compositor::new(80, 32).compose_paint_with_font(&clipped_text_list(clip), &font, 2.0)
+        };
+        assert_clipped(&compose(None), &compose(Some(TEXT_CLIP)), 2);
     }
 }

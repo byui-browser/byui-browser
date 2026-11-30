@@ -1,7 +1,7 @@
 //! Tree-walk interpreter for parsed programs.
 //!
 //! Supports expressions, `var`/`let`/`const` declarations, blocks, `if`,
-//! `while`, function declarations with closures, calls, `return`, object
+//! `while`, function declarations and expressions with closures, calls, `return`, object
 //! literals, and member access (`object.name`, `object[key]`, and assignment
 //! to either).
 //!
@@ -10,14 +10,22 @@
 //! `const` are block scoped and unusable before their declaration runs, and
 //! operators use JavaScript type conversions.
 //!
+//! The conditional, comma, update, compound-assignment, `??`, `typeof`,
+//! `void`, `delete`, `in`, `instanceof`, `**`, template, spread, and
+//! optional-chaining expression forms are implemented here with the same
+//! semantics as the bytecode VM; see `docs/js/expression-forms.md`.
+//!
 //! Limitations:
 //! - Assigning to an undeclared name is an error, as in strict mode.
-//! - Member access works only on [`Object`] values. Reading a property of any
-//!   other value, including strings and functions, is a runtime error.
-//!   Reading a property an object does not have returns `undefined`, as in
-//!   JavaScript. Methods are called without `this`.
-//! - Classes, `new`, and `super` parse but are not evaluated here; they run
-//!   only through the bytecode compiler and [`crate::vm::Vm`].
+//! - Member access works on objects, arrays, strings, and numbers. Strings
+//!   expose `length`, character indices, and `String.prototype` methods;
+//!   numbers expose `Number.prototype` methods (including `toFixed`).
+//!   Reading a property of `null`, `undefined`, a boolean, or a bare function
+//!   is a runtime error. Missing properties read as `undefined`. Method calls
+//!   whose callee is a member expression receive the object as `this`.
+//! - Classes and `super` run only through the bytecode compiler and
+//!   [`crate::vm::Vm`]. Ordinary function construction with `new` works here,
+//!   but script functions have no `prototype` property.
 //! - There is no garbage collector yet. A function stored in the scope it
 //!   closes over forms an `Arc` cycle, so its scope is never freed.
 //! - Evaluation runs on a dedicated engine thread with a large stack. Deep
@@ -28,28 +36,42 @@
 //!   endless loops fail with an error instead of running forever.
 
 mod array;
+pub(crate) mod builtins;
 mod conversions;
+mod core;
+mod errors;
+mod expressions;
+mod global_functions;
 mod object;
 mod operators;
+mod primitives;
+pub(crate) mod regexp;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::ast::{
-    ArrowBody, Expr, LogicalOperator, MemberProperty, Program, PropertyKey, Statement, VarKind,
+    ArrowBody, AssignmentOperator, BinaryOperator, Expr, LogicalOperator, MemberProperty, Program,
+    PropertyKey, Statement, UnaryOperator, UpdateOperator, VarKind,
 };
 use crate::bytecode::FunctionTemplate;
 use crate::stack::{StackGuard, with_engine_stack};
 use crate::{HostFunction, JsError, JsResult, Value};
 pub use array::MAX_ARRAY_LENGTH;
-pub(crate) use array::{array_to_string, get_array_property, set_array_property};
+pub(crate) use array::{array_len, array_to_string, get_array_property, set_array_property};
 pub(crate) use conversions::{is_truthy, number_to_string, to_property_key};
+pub(crate) use expressions::{copy_data_properties, delete_property, is_nullish, spread_values};
 pub use object::{
-    HostGetter, HostPropertyGetter, HostPropertyKeys, HostPropertySetter, HostSetter, Object,
-    WeakObject,
+    HostGetter, HostPropertyDeleter, HostPropertyGetter, HostPropertyKeys, HostPropertySetter,
+    HostSetter, Object, WeakObject,
 };
 pub(crate) use operators::{binary, unary};
+pub(crate) use primitives::{
+    get_number_property as primitives_get_number_property,
+    get_string_property as primitives_get_string_property,
+};
 
 const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
@@ -113,6 +135,13 @@ struct Binding {
     setter: Option<HostSetter>,
 }
 
+/// A shared bytecode binding cell retained by closures.
+#[derive(Clone, Debug)]
+pub(crate) struct BytecodeCapture {
+    pub(crate) value: Arc<Mutex<Option<Value>>>,
+    pub(crate) kind: Option<VarKind>,
+}
+
 #[derive(Default)]
 struct Scope {
     bindings: HashMap<String, Binding>,
@@ -151,6 +180,58 @@ fn read(scope: &ScopeRef, name: &str) -> JsResult<Value> {
     with_binding(scope, name, |binding| {
         binding.value.clone().ok_or_else(|| uninitialized(name))
     })
+}
+
+/// Whether `name` is bound in `scope` or an enclosing one, even if it is
+/// still uninitialized.
+fn is_declared(scope: &ScopeRef, name: &str) -> bool {
+    with_binding(scope, name, |_| Ok(())).is_ok()
+}
+
+/// Reads `target[key]` for an object, array, string, or number; any other
+/// value is an error.
+fn read_member(target: &Value, key: &str) -> JsResult<Value> {
+    match target {
+        Value::Object(target) => Ok(target.get_property(key)?.unwrap_or(Value::Undefined)),
+        Value::Array(target) => Ok(get_array_property(target, key)),
+        Value::String(text) => primitives::get_string_property(text, key),
+        Value::Number(_) => primitives::get_number_property(key),
+        Value::Function(function) => Ok(function.get_own(key).unwrap_or(Value::Undefined)),
+        target => Err(non_object(target, "read", key, "property access")),
+    }
+}
+
+thread_local! {
+    static HOST_THIS: RefCell<Value> = const { RefCell::new(Value::Undefined) };
+}
+
+/// Runs `body` with `this` visible to host functions through [`host_this`].
+pub(crate) fn with_host_this<T>(this: Value, body: impl FnOnce() -> T) -> T {
+    HOST_THIS.with(|slot| {
+        let previous = std::mem::replace(&mut *slot.borrow_mut(), this);
+        let result = body();
+        *slot.borrow_mut() = previous;
+        result
+    })
+}
+
+/// Returns an owned handle to the JavaScript receiver of the native callback
+/// currently running on this thread. Native prototype methods can use this to
+/// validate their receiver and operate on different instances. Outside a native
+/// call this is undefined; nested calls restore the previous receiver.
+pub fn host_this() -> Value {
+    HOST_THIS.with(|slot| slot.borrow().clone())
+}
+
+/// Writes `target[key] = value` for an object or array; any other value is
+/// an error.
+fn write_member(target: &Value, key: String, value: Value) -> JsResult<()> {
+    match target {
+        Value::Object(target) => target.set_property(key, value),
+        Value::Array(target) => set_array_property(target, &key, value),
+        Value::Function(function) if function.set_own(&key, value.clone()) => Ok(()),
+        target => Err(non_object(target, "set", &key, "property assignment")),
+    }
 }
 
 fn assign(scope: &ScopeRef, name: &str, value: Value) -> JsResult<()> {
@@ -291,14 +372,21 @@ enum FunctionKind {
         params: Vec<String>,
         body: Vec<Statement>,
         closure: ScopeRef,
+        /// Ordinary expressions bind `this` even in legacy interpreter mode.
+        ordinary_this: bool,
     },
     Host {
         name: String,
         function: HostFunction,
+        constructor: Option<HostFunction>,
+        /// Own properties such as a constructor's `prototype`.
+        properties: Object,
     },
     /// A function compiled to bytecode; only the VM can run it.
     Bytecode {
         template: Arc<FunctionTemplate>,
+        captures: Arc<Vec<BytecodeCapture>>,
+        lexical_this: Option<Value>,
         /// Own properties, such as a constructor's `prototype`.
         properties: Object,
         /// The prototype object that `super.name` is looked up from. It owns
@@ -315,6 +403,24 @@ impl Function {
         Self(Arc::new(FunctionKind::Host {
             name: name.into(),
             function,
+            constructor: None,
+            properties: Object::new(),
+        }))
+    }
+
+    /// Wraps a Rust callback as a callable and constructible JavaScript
+    /// function. The constructor callback receives the arguments passed to
+    /// `new` and must return the constructed value.
+    pub fn from_host_constructor(
+        name: impl Into<String>,
+        function: HostFunction,
+        constructor: HostFunction,
+    ) -> Self {
+        Self(Arc::new(FunctionKind::Host {
+            name: name.into(),
+            function,
+            constructor: Some(constructor),
+            properties: Object::new(),
         }))
     }
 
@@ -336,9 +442,30 @@ impl Function {
         parent: Option<Function>,
         prototype: Option<Object>,
     ) -> Self {
+        Self::from_template_with_captures(
+            template,
+            home_object,
+            parent,
+            prototype,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Creates a bytecode function with captured lexical bindings.
+    pub(crate) fn from_template_with_captures(
+        template: Arc<FunctionTemplate>,
+        home_object: Option<Object>,
+        parent: Option<Function>,
+        prototype: Option<Object>,
+        captures: Vec<BytecodeCapture>,
+        lexical_this: Option<Value>,
+    ) -> Self {
         let constructible = template.kind.is_constructor();
         let function = Self(Arc::new(FunctionKind::Bytecode {
             template,
+            captures: Arc::new(captures),
+            lexical_this,
             properties: Object::new(),
             home_object: home_object.as_ref().map(Object::downgrade),
             parent,
@@ -355,6 +482,20 @@ impl Function {
     pub(crate) fn template(&self) -> Option<&Arc<FunctionTemplate>> {
         match &*self.0 {
             FunctionKind::Bytecode { template, .. } => Some(template),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn captures(&self) -> Option<&Arc<Vec<BytecodeCapture>>> {
+        match &*self.0 {
+            FunctionKind::Bytecode { captures, .. } => Some(captures),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lexical_this(&self) -> Option<Value> {
+        match &*self.0 {
+            FunctionKind::Bytecode { lexical_this, .. } => lexical_this.clone(),
             _ => None,
         }
     }
@@ -382,28 +523,46 @@ impl Function {
         }
     }
 
-    /// Reads an own property; only bytecode functions have any.
+    /// Reads an own property of a host or bytecode function.
     pub(crate) fn get_own(&self, key: &str) -> Option<Value> {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } => properties.get_own(key),
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.get_own(key)
+            }
             _ => None,
         }
     }
 
-    /// Returns an own property of a function, such as a class's `prototype`.
+    /// Returns an own property of a function, such as a constructor's
+    /// `prototype`.
     ///
-    /// Functions created by the bytecode VM expose own properties. Functions
-    /// created by the tree-walk evaluator or host API currently do not.
+    /// Host constructors and bytecode functions expose own properties. Script
+    /// functions created by the tree-walk evaluator do not.
     pub fn get_own_property(&self, key: &str) -> Option<Value> {
         self.get_own(key)
     }
 
-    /// Sets an own property on a bytecode function.
+    /// Sets an own property on a host or bytecode function.
     ///
-    /// Returns `false` for host and tree-walk functions, whose properties are
-    /// not currently modeled.
+    /// Returns `false` for tree-walk script functions, which do not model
+    /// own properties.
     pub fn set_own_property(&self, key: &str, value: Value) -> bool {
         self.set_own(key, value)
+    }
+
+    /// Defines a read-only own property on a host or bytecode function.
+    ///
+    /// The function retains the supplied value; cloning a value handle preserves
+    /// its identity. Returns false for tree-walk functions, which have no own
+    /// property table. Script assignment cannot replace the property.
+    pub fn set_read_only_property(&self, key: &str, value: Value) -> bool {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.set_read_only(key, value);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Returns whether this function was compiled for the bytecode VM.
@@ -411,13 +570,28 @@ impl Function {
         self.template().is_some()
     }
 
-    /// Constructs an instance by running this bytecode function with `new`.
+    /// Constructs an instance by applying `new` to this function.
     ///
-    /// Returns an error for host and tree-walk functions. A standalone
+    /// Host functions use their constructor callback and fail if they have
+    /// none. Bytecode functions run in a fresh VM; that standalone
     /// construction does not retain the VM's global environment, so a
-    /// constructor that reads global variables may also fail.
+    /// constructor that reads global variables may fail. Tree-walk functions
+    /// run in a fresh interpreter with a new plain object as `this`; they have
+    /// no `prototype` property, so the instance has no prototype.
     pub fn construct(&self, arguments: &[Value]) -> JsResult<Value> {
-        crate::Vm::construct_function(self.clone(), arguments)
+        match &*self.0 {
+            FunctionKind::Host {
+                constructor: Some(constructor),
+                ..
+            } => constructor(arguments),
+            FunctionKind::Host { .. } => Err(JsError::runtime("function is not a constructor")),
+            FunctionKind::Script { .. } => with_engine_stack(|| {
+                Interpreter::new(ExecutionLimits::default()).construct(self, arguments)
+            }),
+            // The VM only hands bytecode functions back to this method's
+            // callers, so this cannot recurse into another `construct`.
+            FunctionKind::Bytecode { .. } => crate::Vm::construct_function(self.clone(), arguments),
+        }
     }
 
     /// Calls this function with an explicit receiver using a fresh bytecode
@@ -435,10 +609,10 @@ impl Function {
     }
 
     /// Writes an own property, returning `false` for functions that cannot
-    /// hold properties (script and host functions).
+    /// hold properties (tree-walk script functions).
     pub(crate) fn set_own(&self, key: &str, value: Value) -> bool {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } => {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
                 properties.set(key, value);
                 true
             }
@@ -446,10 +620,17 @@ impl Function {
         }
     }
 
-    /// Calls a host function directly. Returns `None` for any other kind.
-    pub(crate) fn call_host(&self, arguments: &[Value]) -> Option<JsResult<Value>> {
+    /// Calls a host function with `receiver` as `this`. Returns `None` for any
+    /// other kind.
+    pub(crate) fn call_host(
+        &self,
+        receiver: &Value,
+        arguments: &[Value],
+    ) -> Option<JsResult<Value>> {
         match &*self.0 {
-            FunctionKind::Host { function, .. } => Some(function(arguments)),
+            FunctionKind::Host { function, .. } => {
+                Some(with_host_this(receiver.clone(), || function(arguments)))
+            }
             _ => None,
         }
     }
@@ -558,22 +739,56 @@ impl GlobalState {
     pub(crate) fn new() -> Self {
         let object: ScopeRef = Arc::default();
         let lexical = child_scope(&object);
-        Self { object, lexical }
+        let state = Self { object, lexical };
+        builtins::install(&state);
+        global_functions::install(&state);
+        state
     }
 
     /// Binds a host-provided global, replacing any binding in the object
     /// layer. A script `let`/`const` of the same name still shadows it.
     pub(crate) fn install_host(&self, name: &str, value: Value) {
-        self.object.lock_scope().bindings.insert(
-            name.to_owned(),
-            Binding {
-                value: Some(value),
-                mutable: true,
-                lexical: false,
-                host: true,
-                setter: None,
-            },
-        );
+        let global_this = {
+            let mut scope = self.object.lock_scope();
+            scope.bindings.insert(
+                name.to_owned(),
+                Binding {
+                    value: Some(value.clone()),
+                    mutable: true,
+                    lexical: false,
+                    host: true,
+                    setter: None,
+                },
+            );
+            (name != "globalThis")
+                .then(|| {
+                    scope
+                        .bindings
+                        .get("globalThis")
+                        .and_then(|binding| binding.value.clone())
+                })
+                .flatten()
+        };
+        if let Some(Value::Object(global)) = global_this {
+            let _ = global.set_property(name.to_owned(), value);
+        }
+    }
+
+    pub(crate) fn install_global_this(&self) {
+        let global = Object::new();
+        let values = self
+            .object
+            .lock_scope()
+            .bindings
+            .iter()
+            .filter_map(|(name, binding)| binding.value.clone().map(|value| (name.clone(), value)))
+            .collect::<Vec<_>>();
+        for (name, value) in values {
+            let _ = global.set_property(name, value);
+        }
+        let value = Value::Object(global.clone());
+        let _ = global.set_property("globalThis", value.clone());
+        self.install_host("globalThis", value);
     }
 
     /// Sets the host hook that handles assignment to a registered global.
@@ -588,6 +803,102 @@ impl GlobalState {
         }
         binding.setter = Some(setter);
         Ok(())
+    }
+
+    /// Declares a global binding emitted by the bytecode compiler.
+    pub(crate) fn bytecode_declare(&self, name: &str, kind: VarKind) -> JsResult<()> {
+        match kind {
+            VarKind::Var => {
+                if self.lexical.lock_scope().bindings.contains_key(name) {
+                    return Err(already_declared(name));
+                }
+                declare_var(&self.object, name)
+            }
+            VarKind::Let | VarKind::Const => {
+                let lexical = self.lexical.lock_scope();
+                let object = self.object.lock_scope();
+                if lexical.bindings.contains_key(name)
+                    || object
+                        .bindings
+                        .get(name)
+                        .is_some_and(|binding| !binding.host)
+                {
+                    return Err(already_declared(name));
+                }
+                drop(object);
+                drop(lexical);
+                declare_lexical(&self.lexical, name, kind == VarKind::Let, None)
+            }
+        }
+    }
+
+    /// Reads a global binding for bytecode, including host-provided globals.
+    pub(crate) fn bytecode_load(&self, name: &str) -> JsResult<Value> {
+        if self.lexical.lock_scope().bindings.contains_key(name) {
+            read(&self.lexical, name)
+        } else {
+            read(&self.object, name)
+        }
+    }
+
+    /// Returns whether a global binding exists, including an uninitialized
+    /// lexical binding in its temporal dead zone.
+    pub(crate) fn bytecode_has(&self, name: &str) -> bool {
+        self.lexical.lock_scope().bindings.contains_key(name)
+            || self.object.lock_scope().bindings.contains_key(name)
+    }
+
+    /// Initializes a global binding for bytecode.
+    pub(crate) fn bytecode_initialize(&self, name: &str, value: Value) -> JsResult<()> {
+        if self.lexical.lock_scope().bindings.contains_key(name) {
+            initialize(&self.lexical, name, value);
+            Ok(())
+        } else if self.object.lock_scope().bindings.contains_key(name) {
+            initialize(&self.object, name, value);
+            Ok(())
+        } else {
+            Err(JsError::runtime(format!(
+                "global binding `{name}` is unavailable"
+            )))
+        }
+    }
+
+    /// Assigns a global binding for bytecode, honoring host setters.
+    pub(crate) fn bytecode_store(&self, name: &str, value: Value) -> JsResult<Value> {
+        if is_declared(&self.lexical, name) {
+            assign(&self.lexical, name, value.clone())?;
+        } else {
+            assign(&self.object, name, value.clone())?;
+        }
+        Ok(value)
+    }
+
+    /// Returns the registered host-global name referring to `value`.
+    pub(crate) fn host_global_name(&self, value: &Value) -> Option<String> {
+        self.object
+            .lock_scope()
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.host && binding.value.as_ref() == Some(value))
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Finds a global name currently referring to `value`, for call errors.
+    pub(crate) fn bytecode_name_for_value(&self, value: &Value) -> Option<String> {
+        let lexical = self.lexical.lock_scope();
+        if let Some((name, _)) = lexical
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.value.as_ref() == Some(value))
+        {
+            return Some(name.clone());
+        }
+        let object = self.object.lock_scope();
+        object
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.value.as_ref() == Some(value))
+            .map(|(name, _)| name.clone())
     }
 
     /// Evaluates `program` against the persistent globals.
@@ -638,7 +949,7 @@ impl GlobalState {
         hoist_var_declarations(&probe, statements)?;
         let mut var_names: Vec<String> = probe.lock_scope().bindings.keys().cloned().collect();
         let mut lexical_names: Vec<&str> = Vec::new();
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::FunctionDeclaration { name, .. } => var_names.push(name.clone()),
                 Statement::VariableDeclaration {
@@ -676,7 +987,7 @@ impl GlobalState {
         for name in &var_names {
             declare_var(&self.object, name)?;
         }
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::VariableDeclaration {
                     kind: kind @ (VarKind::Let | VarKind::Const),
@@ -689,6 +1000,7 @@ impl GlobalState {
                         params: params.clone(),
                         body: body.clone(),
                         closure: Arc::clone(&self.lexical),
+                        ordinary_this: false,
                     })));
                     initialize(&self.object, name, function);
                 }
@@ -794,7 +1106,7 @@ impl Interpreter {
         statements: &[Statement],
     ) -> JsResult<Completion> {
         let mut value = None;
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match self.execute_statement(scope, statement)? {
                 Completion::Normal(Some(result)) => value = Some(result),
                 Completion::Normal(None) => {}
@@ -818,6 +1130,7 @@ impl Interpreter {
         statement: &Statement,
     ) -> JsResult<Completion> {
         match statement {
+            Statement::Empty => Ok(Completion::Normal(None)),
             Statement::Expression(expression) => {
                 Ok(Completion::Normal(Some(self.evaluate(expression, scope)?)))
             }
@@ -834,6 +1147,9 @@ impl Interpreter {
                     }
                 }
                 Ok(Completion::Normal(None))
+            }
+            Statement::VariableDeclarationList(statements) => {
+                self.execute_statements(scope, statements)
             }
             Statement::Block(statements) => {
                 let block_scope = child_scope(scope);
@@ -891,13 +1207,20 @@ impl Interpreter {
                 let value = self.evaluate(expression, scope)?;
                 Err(JsError::rethrown(value))
             }
-            Statement::Break => Ok(Completion::Break),
-            Statement::Continue => Ok(Completion::Continue),
+            Statement::Break(_) => Ok(Completion::Break),
+            Statement::Continue(_) => Ok(Completion::Continue),
             Statement::Try {
                 block,
                 handler,
                 finalizer,
             } => self.execute_try(scope, block, handler.as_ref(), finalizer.as_deref()),
+            Statement::DoWhile { .. }
+            | Statement::ForOf { .. }
+            | Statement::ForIn { .. }
+            | Statement::Switch { .. }
+            | Statement::Labeled { .. } => {
+                Err(unsupported_here("additional control-flow statements"))
+            }
         }
     }
 
@@ -909,7 +1232,10 @@ impl Interpreter {
         update: &Option<Expr>,
         body: &Statement,
     ) -> JsResult<Completion> {
-        let loop_scope = match init.as_deref() {
+        let loop_scope = match init
+            .as_deref()
+            .and_then(|init| init.declaration_entries().first())
+        {
             Some(Statement::VariableDeclaration {
                 kind: VarKind::Let | VarKind::Const,
                 ..
@@ -1016,9 +1342,42 @@ impl Interpreter {
             // any other undeclared name.
             Expr::This if self.this_enabled => Ok(self.this_value.clone()),
             Expr::This => Err(JsError::new("`this` is not defined")),
-            Expr::New { .. } => Err(unsupported_here("`new`")),
+            Expr::New { callee, arguments } => {
+                let constructor = self.evaluate(callee, scope)?;
+                let Value::Function(function) = constructor else {
+                    return Err(JsError::with_context(
+                        crate::JsErrorCategory::Runtime,
+                        format!("`{constructor}` is not a constructor"),
+                        "new expression",
+                    ));
+                };
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.evaluate(argument, scope))
+                    .collect::<JsResult<Vec<_>>>()?;
+                self.construct(&function, &arguments)
+            }
             Expr::SuperCall { .. } | Expr::SuperMember { .. } => Err(unsupported_here("`super`")),
             Expr::Identifier(name) => read(scope, name),
+            Expr::FunctionExpression { name, params, body } => {
+                let closure = if name.is_some() {
+                    child_scope(scope)
+                } else {
+                    Arc::clone(scope)
+                };
+                let function = Value::Function(Function(Arc::new(FunctionKind::Script {
+                    name: name.clone().unwrap_or_default(),
+                    params: params.clone(),
+                    body: body.clone(),
+                    closure: Arc::clone(&closure),
+                    ordinary_this: true,
+                })));
+                if let Some(name) = name {
+                    declare_lexical(&closure, name, false, None)?;
+                    initialize(&closure, name, function.clone());
+                }
+                Ok(function)
+            }
             Expr::ArrowFunction { params, body } => {
                 let body = match body {
                     ArrowBody::Expression(expression) => {
@@ -1031,6 +1390,7 @@ impl Interpreter {
                     params: params.clone(),
                     body,
                     closure: Arc::clone(scope),
+                    ordinary_this: false,
                 }))))
             }
             Expr::Assign { name, value } => {
@@ -1040,10 +1400,18 @@ impl Interpreter {
             }
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::String(text) => Ok(Value::String(text.clone())),
+            Expr::RegExp { pattern, flags } => regexp::create(pattern, flags).map(Value::Object),
             Expr::Boolean(value) => Ok(Value::Boolean(*value)),
             Expr::Null => Ok(Value::Null),
             Expr::Undefined => Ok(Value::Undefined),
             Expr::Unary { operator, operand } => {
+                // `typeof missing` is `"undefined"`, not a reference error.
+                if *operator == UnaryOperator::Typeof
+                    && let Expr::Identifier(name) = &**operand
+                    && !is_declared(scope, name)
+                {
+                    return Ok(Value::String("undefined".to_owned()));
+                }
                 let value = self.evaluate(operand, scope)?;
                 Ok(unary(*operator, &value))
             }
@@ -1054,7 +1422,7 @@ impl Interpreter {
             } => {
                 let left = self.evaluate(left, scope)?;
                 let right = self.evaluate(right, scope)?;
-                Ok(binary(*operator, &left, &right))
+                binary(*operator, &left, &right)
             }
             Expr::Logical {
                 left,
@@ -1065,6 +1433,7 @@ impl Interpreter {
                 let use_right = match operator {
                     LogicalOperator::And => is_truthy(&left),
                     LogicalOperator::Or => !is_truthy(&left),
+                    LogicalOperator::Nullish => is_nullish(&left),
                 };
                 if use_right {
                     self.evaluate(right, scope)
@@ -1073,34 +1442,14 @@ impl Interpreter {
                 }
             }
             Expr::Call { callee, arguments } => {
-                let function = self.evaluate(callee, scope)?;
-                let arguments = arguments
-                    .iter()
-                    .map(|argument| self.evaluate(argument, scope))
-                    .collect::<JsResult<Vec<_>>>()?;
-                let Value::Function(function) = function else {
-                    let description = match describe(callee) {
-                        Some(path) => format!("`{path}`"),
-                        None => "expression".to_owned(),
-                    };
-                    return Err(JsError::with_context(
-                        crate::JsErrorCategory::Runtime,
-                        format!("{description} is not a function"),
-                        "function call",
-                    ));
-                };
-                self.call(&function, &arguments)
+                let (function, receiver) = self.evaluate_callee(callee, scope)?;
+                let arguments = self.evaluate_arguments(arguments, scope)?;
+                self.call_value_with_this(function, callee, receiver, &arguments)
             }
             Expr::Member { object, property } => {
                 let target = self.evaluate(object, scope)?;
                 let key = self.property_key(property, scope)?;
-                match target {
-                    Value::Object(target) => {
-                        Ok(target.get_property(&key)?.unwrap_or(Value::Undefined))
-                    }
-                    Value::Array(target) => Ok(get_array_property(&target, &key)),
-                    target => Err(non_object(&target, "read", &key, "property access")),
-                }
+                read_member(&target, &key)
             }
             Expr::MemberAssign {
                 object,
@@ -1110,11 +1459,7 @@ impl Interpreter {
                 let target = self.evaluate(object, scope)?;
                 let key = self.property_key(property, scope)?;
                 let value = self.evaluate(value, scope)?;
-                match target {
-                    Value::Object(target) => target.set_property(key, value.clone())?,
-                    Value::Array(target) => set_array_property(&target, &key, value.clone())?,
-                    target => return Err(non_object(&target, "set", &key, "property assignment")),
-                }
+                write_member(&target, key, value.clone())?;
                 Ok(value)
             }
             Expr::Object(properties) => {
@@ -1123,6 +1468,11 @@ impl Interpreter {
                     let key = match &property.key {
                         PropertyKey::Named(name) => name.clone(),
                         PropertyKey::Computed(key) => to_property_key(&self.evaluate(key, scope)?),
+                        PropertyKey::Spread => {
+                            let source = self.evaluate(&property.value, scope)?;
+                            copy_data_properties(&object, &source)?;
+                            continue;
+                        }
                     };
                     let value = self.evaluate(&property.value, scope)?;
                     object.set(key, value);
@@ -1131,15 +1481,332 @@ impl Interpreter {
             }
             Expr::Array(elements) => {
                 let array = Object::new();
-                for (index, element) in elements.iter().enumerate() {
-                    let value = match element {
-                        Some(element) => self.evaluate(element, scope)?,
-                        None => Value::Undefined,
-                    };
-                    array.set(index.to_string(), value);
+                // A literal with a spread is built incrementally by the VM
+                // from an empty array, whose `length` is already defined.
+                // Define it first here too so both engines produce the same
+                // property order.
+                if elements
+                    .iter()
+                    .any(|element| matches!(element, Some(Expr::Spread(_))))
+                {
+                    array.set("length", Value::Number(0.0));
                 }
-                array.set("length", Value::Number(elements.len() as f64));
+                let mut length = 0usize;
+                for element in elements {
+                    match element {
+                        Some(Expr::Spread(source)) => {
+                            let source = self.evaluate(source, scope)?;
+                            for value in spread_values(&source)? {
+                                set_array_property(&array, &length.to_string(), value)?;
+                                length += 1;
+                            }
+                        }
+                        Some(element) => {
+                            let value = self.evaluate(element, scope)?;
+                            array.set(length.to_string(), value);
+                            length += 1;
+                        }
+                        None => {
+                            array.set(length.to_string(), Value::Undefined);
+                            length += 1;
+                        }
+                    }
+                }
+                array.set("length", Value::Number(length as f64));
                 Ok(Value::Array(array))
+            }
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let test = self.evaluate(test, scope)?;
+                if is_truthy(&test) {
+                    self.evaluate(consequent, scope)
+                } else {
+                    self.evaluate(alternate, scope)
+                }
+            }
+            Expr::Sequence(operands) => {
+                let mut result = Value::Undefined;
+                for operand in operands {
+                    result = self.evaluate(operand, scope)?;
+                }
+                Ok(result)
+            }
+            Expr::Template {
+                quasis,
+                expressions,
+            } => {
+                let mut parts = quasis.iter();
+                let mut text = parts.next().cloned().unwrap_or_default();
+                for (expression, quasi) in expressions.iter().zip(parts) {
+                    let value = self.evaluate(expression, scope)?;
+                    text = binary(BinaryOperator::Add, &Value::String(text), &value)?.to_string();
+                    text.push_str(quasi);
+                }
+                Ok(Value::String(text))
+            }
+            Expr::Update {
+                target,
+                operator,
+                prefix,
+            } => self.evaluate_update(target, *operator, *prefix, scope),
+            Expr::CompoundAssign {
+                target,
+                operator,
+                value,
+            } => self.evaluate_compound(target, *operator, value, scope),
+            Expr::Delete(operand) => match &**operand {
+                Expr::Member { object, property } => {
+                    let target = self.evaluate(object, scope)?;
+                    let key = self.property_key(property, scope)?;
+                    delete_property(&target, &key).map(Value::Boolean)
+                }
+                other => {
+                    self.evaluate(other, scope)?;
+                    Ok(Value::Boolean(true))
+                }
+            },
+            Expr::OptionalChain(chain) => Ok(self
+                .evaluate_chain(chain, scope)?
+                .unwrap_or(Value::Undefined)),
+            Expr::OptionalMember { .. } | Expr::OptionalCall { .. } => Err(JsError::runtime(
+                "optional access outside an optional chain",
+            )),
+            Expr::Spread(_) => Err(JsError::runtime(
+                "spread outside an array, call, or object literal",
+            )),
+        }
+    }
+
+    /// Evaluates the call arguments in order, expanding each spread.
+    fn evaluate_arguments(&mut self, arguments: &[Expr], scope: &ScopeRef) -> JsResult<Vec<Value>> {
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            if let Expr::Spread(source) = argument {
+                let source = self.evaluate(source, scope)?;
+                values.extend(spread_values(&source)?);
+            } else {
+                values.push(self.evaluate(argument, scope)?);
+            }
+        }
+        Ok(values)
+    }
+
+    /// Calls an already-evaluated callee, describing `callee` in the error
+    /// when the value is not a function.
+    fn call_value_with_this(
+        &mut self,
+        function: Value,
+        callee: &Expr,
+        receiver: Value,
+        arguments: &[Value],
+    ) -> JsResult<Value> {
+        let Value::Function(function) = function else {
+            let description = match describe(callee) {
+                Some(path) => format!("`{path}`"),
+                None => "expression".to_owned(),
+            };
+            return Err(JsError::with_context(
+                crate::JsErrorCategory::Runtime,
+                format!("{description} is not a function"),
+                "function call",
+            ));
+        };
+        self.call_with_this(&function, receiver, arguments)
+    }
+
+    /// Evaluates a call's callee, returning the function value and the
+    /// receiver when the callee is a member expression.
+    fn evaluate_callee(&mut self, callee: &Expr, scope: &ScopeRef) -> JsResult<(Value, Value)> {
+        match callee {
+            Expr::Member { object, property } => {
+                let receiver = self.evaluate(object, scope)?;
+                let key = self.property_key(property, scope)?;
+                let function = read_member(&receiver, &key)?;
+                Ok((function, receiver))
+            }
+            Expr::OptionalMember { object, property } => {
+                let receiver = self.evaluate(object, scope)?;
+                if is_nullish(&receiver) {
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let key = self.property_key(property, scope)?;
+                let function = read_member(&receiver, &key)?;
+                Ok((function, receiver))
+            }
+            other => Ok((self.evaluate(other, scope)?, Value::Undefined)),
+        }
+    }
+
+    /// Like [`Self::evaluate_callee`], but for a link inside an optional chain:
+    /// returns `None` when a `?.` base was nullish.
+    fn evaluate_chain_callee(
+        &mut self,
+        callee: &Expr,
+        scope: &ScopeRef,
+    ) -> JsResult<Option<(Value, Value)>> {
+        match callee {
+            Expr::Member { object, property } => {
+                let Some(receiver) = self.evaluate_chain(object, scope)? else {
+                    return Ok(None);
+                };
+                let key = self.property_key(property, scope)?;
+                let function = read_member(&receiver, &key)?;
+                Ok(Some((function, receiver)))
+            }
+            Expr::OptionalMember { object, property } => {
+                let Some(receiver) = self.evaluate_chain(object, scope)? else {
+                    return Ok(None);
+                };
+                if is_nullish(&receiver) {
+                    return Ok(None);
+                }
+                let key = self.property_key(property, scope)?;
+                let function = read_member(&receiver, &key)?;
+                Ok(Some((function, receiver)))
+            }
+            other => {
+                let Some(function) = self.evaluate_chain(other, scope)? else {
+                    return Ok(None);
+                };
+                Ok(Some((function, Value::Undefined)))
+            }
+        }
+    }
+
+    /// Evaluates a link of an optional chain, returning `None` when a `?.`
+    /// inside it found a `null` or `undefined` base.
+    fn evaluate_chain(&mut self, expression: &Expr, scope: &ScopeRef) -> JsResult<Option<Value>> {
+        match expression {
+            Expr::OptionalMember { object, property } => {
+                let Some(target) = self.evaluate_chain(object, scope)? else {
+                    return Ok(None);
+                };
+                if is_nullish(&target) {
+                    return Ok(None);
+                }
+                let key = self.property_key(property, scope)?;
+                read_member(&target, &key).map(Some)
+            }
+            Expr::Member { object, property } => {
+                let Some(target) = self.evaluate_chain(object, scope)? else {
+                    return Ok(None);
+                };
+                let key = self.property_key(property, scope)?;
+                read_member(&target, &key).map(Some)
+            }
+            Expr::OptionalCall { callee, arguments } => {
+                let Some((function, receiver)) = self.evaluate_chain_callee(callee, scope)? else {
+                    return Ok(None);
+                };
+                if is_nullish(&function) {
+                    return Ok(None);
+                }
+                let arguments = self.evaluate_arguments(arguments, scope)?;
+                self.call_value_with_this(function, callee, receiver, &arguments)
+                    .map(Some)
+            }
+            Expr::Call { callee, arguments } => {
+                let Some((function, receiver)) = self.evaluate_chain_callee(callee, scope)? else {
+                    return Ok(None);
+                };
+                let arguments = self.evaluate_arguments(arguments, scope)?;
+                self.call_value_with_this(function, callee, receiver, &arguments)
+                    .map(Some)
+            }
+            other => self.evaluate(other, scope).map(Some),
+        }
+    }
+
+    /// Evaluates `++x`, `x++`, `--x`, or `x--`.
+    fn evaluate_update(
+        &mut self,
+        target: &Expr,
+        operator: UpdateOperator,
+        prefix: bool,
+        scope: &ScopeRef,
+    ) -> JsResult<Value> {
+        let step = match operator {
+            UpdateOperator::Increment => BinaryOperator::Add,
+            UpdateOperator::Decrement => BinaryOperator::Subtract,
+        };
+        match target {
+            Expr::Identifier(name) => {
+                let old = unary(UnaryOperator::Plus, &read(scope, name)?);
+                let new = binary(step, &old, &Value::Number(1.0))?;
+                assign(scope, name, new.clone())?;
+                Ok(if prefix { new } else { old })
+            }
+            Expr::Member { object, property } => {
+                let target = self.evaluate(object, scope)?;
+                let key = self.property_key(property, scope)?;
+                let old = unary(UnaryOperator::Plus, &read_member(&target, &key)?);
+                let new = binary(step, &old, &Value::Number(1.0))?;
+                write_member(&target, key, new.clone())?;
+                Ok(if prefix { new } else { old })
+            }
+            _ => Err(JsError::runtime("Invalid update target")),
+        }
+    }
+
+    /// Evaluates a compound assignment such as `x += 1` or `o.a ??= 2`.
+    fn evaluate_compound(
+        &mut self,
+        target: &Expr,
+        operator: AssignmentOperator,
+        value: &Expr,
+        scope: &ScopeRef,
+    ) -> JsResult<Value> {
+        match target {
+            Expr::Identifier(name) => {
+                let old = read(scope, name)?;
+                let Some(new) = self.combine(&old, operator, value, scope)? else {
+                    return Ok(old);
+                };
+                assign(scope, name, new.clone())?;
+                Ok(new)
+            }
+            Expr::Member { object, property } => {
+                let target = self.evaluate(object, scope)?;
+                let key = self.property_key(property, scope)?;
+                let old = read_member(&target, &key)?;
+                let Some(new) = self.combine(&old, operator, value, scope)? else {
+                    return Ok(old);
+                };
+                write_member(&target, key, new.clone())?;
+                Ok(new)
+            }
+            _ => Err(JsError::runtime("Invalid assignment target")),
+        }
+    }
+
+    /// Computes the value a compound assignment stores, or `None` when a
+    /// logical operator leaves the target alone without evaluating `value`.
+    fn combine(
+        &mut self,
+        old: &Value,
+        operator: AssignmentOperator,
+        value: &Expr,
+        scope: &ScopeRef,
+    ) -> JsResult<Option<Value>> {
+        match operator {
+            AssignmentOperator::Binary(operator) => {
+                let right = self.evaluate(value, scope)?;
+                binary(operator, old, &right).map(Some)
+            }
+            AssignmentOperator::Logical(operator) => {
+                let assigns = match operator {
+                    LogicalOperator::And => is_truthy(old),
+                    LogicalOperator::Or => !is_truthy(old),
+                    LogicalOperator::Nullish => is_nullish(old),
+                };
+                if assigns {
+                    self.evaluate(value, scope).map(Some)
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
@@ -1156,6 +1823,26 @@ impl Interpreter {
         self.call_with_this(function, Value::Undefined, arguments)
     }
 
+    /// Applies `new` to `function`.
+    ///
+    /// Script functions run in this interpreter, so the call depth and stack
+    /// limits keep covering them, with a fresh plain object as `this`. An
+    /// object returned by the body replaces that instance, as in JavaScript.
+    /// Other kinds are delegated to [`Function::construct`].
+    fn construct(&mut self, function: &Function, arguments: &[Value]) -> JsResult<Value> {
+        if !matches!(&*function.0, FunctionKind::Script { .. }) {
+            return function.construct(arguments);
+        }
+        let instance = Value::Object(Object::new());
+        let previous_this_enabled = std::mem::replace(&mut self.this_enabled, true);
+        let result = self.call_with_this(function, instance.clone(), arguments);
+        self.this_enabled = previous_this_enabled;
+        Ok(match result? {
+            returned @ (Value::Object(_) | Value::Array(_) | Value::Function(_)) => returned,
+            _ => instance,
+        })
+    }
+
     fn call_with_this(
         &mut self,
         function: &Function,
@@ -1165,7 +1852,7 @@ impl Interpreter {
         match &*function.0 {
             FunctionKind::Host { function, .. } => {
                 log::trace!("calling host function with {} arguments", arguments.len());
-                function(arguments)
+                with_host_this(receiver, || function(arguments))
             }
             FunctionKind::Bytecode { .. } => {
                 log::debug!("tree-walk interpreter asked to call a bytecode function");
@@ -1177,6 +1864,7 @@ impl Interpreter {
                 params,
                 body,
                 closure,
+                ordinary_this,
                 ..
             } => self.guarded(|interpreter| {
                 if interpreter.call_depth >= interpreter.call_depth_limit {
@@ -1198,6 +1886,8 @@ impl Interpreter {
                 );
                 let scope = child_scope(closure);
                 let previous_this = std::mem::replace(&mut interpreter.this_value, receiver);
+                let previous_this_enabled = interpreter.this_enabled;
+                interpreter.this_enabled |= ordinary_this;
                 for (index, param) in params.iter().enumerate() {
                     declare_var(&scope, param)?;
                     initialize(
@@ -1210,6 +1900,7 @@ impl Interpreter {
                 // `catch` can resume execution in the caller.
                 let result = interpreter.run_body(&scope, body);
                 interpreter.this_value = previous_this;
+                interpreter.this_enabled = previous_this_enabled;
                 interpreter.call_depth -= 1;
                 Ok(match result? {
                     Completion::Return(value) => value,
@@ -1265,7 +1956,7 @@ pub(crate) fn non_object(value: &Value, action: &str, key: &str, context: &str) 
 /// Declares every `var` in a function or script body, including those nested
 /// in blocks and control flow, but not those inside nested functions.
 fn hoist_var_declarations(scope: &ScopeRef, statements: &[Statement]) -> JsResult<()> {
-    for statement in statements {
+    for statement in statements.iter().flat_map(Statement::declaration_entries) {
         match statement {
             Statement::VariableDeclaration {
                 kind: VarKind::Var,
@@ -1320,7 +2011,7 @@ fn hoist_lexical_declarations(
     statements: &[Statement],
     function_body: bool,
 ) -> JsResult<()> {
-    for statement in statements {
+    for statement in statements.iter().flat_map(Statement::declaration_entries) {
         match statement {
             Statement::VariableDeclaration {
                 kind: kind @ (VarKind::Let | VarKind::Const),
@@ -1333,6 +2024,7 @@ fn hoist_lexical_declarations(
                     params: params.clone(),
                     body: body.clone(),
                     closure: Arc::clone(scope),
+                    ordinary_this: false,
                 })));
                 if function_body {
                     declare_var(scope, name)?;
