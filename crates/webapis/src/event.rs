@@ -485,14 +485,6 @@ fn invoke_listeners(
         );
         if let Err(error) = invoke_event_listener(evaluator, &listener.callback, event) {
             log::warn!("{event_type} listener threw: {error}");
-            if let Some(console) = &document.console {
-                let message = error.to_string();
-                if message.starts_with("Uncaught ") {
-                    console.0.error(&message);
-                } else {
-                    console.0.error(&format!("Uncaught {message}"));
-                }
-            }
         }
         event.set("__passiveListener", Value::Boolean(false));
     }

@@ -230,6 +230,12 @@ pub(crate) enum UserEvent {
         url: Url,
         behavior: NavigationBehavior,
     },
+    /// A page script completed a Fetch API request.
+    FetchRequestCompleted {
+        tab: TabId,
+        document: u64,
+        record: webapis::FetchRecord,
+    },
     /// A page script changed its document's DOM; the tab lays out `dom`.
     DomChanged {
         tab: TabId,
@@ -244,10 +250,6 @@ pub(crate) enum UserEvent {
         id: u64,
         report: Box<devtools::compat::AuditReport>,
     },
-    /// A console command completed and its output is ready to paint.
-    ConsoleUpdated,
-    /// A console command changed the live document tree.
-    LiveDomUpdated(String),
 }
 
 /// Maps CSS keyword fallbacks to the native cursor.
@@ -591,6 +593,50 @@ impl App {
                     self.with_tab(tab, |app| {
                         app.start_navigation_with_behavior(url.as_str(), behavior)
                     });
+                }
+            }
+            UserEvent::FetchRequestCompleted {
+                tab,
+                document,
+                record,
+            } => {
+                if self
+                    .tab_state(tab)
+                    .is_some_and(|state| state.document_id == document)
+                {
+                    self.with_tab(tab, |app| {
+                        app.tab.network_log.record(
+                            devtools::network::RequestEntry::new(
+                                record.url,
+                                record.status,
+                                devtools::network::ResourceType::Other,
+                                record.duration_ms,
+                            )
+                            .with_details(
+                                devtools::network::RequestDetails {
+                                    method: record.method,
+                                    request_headers: record.request_headers,
+                                    request_payload: record.request_payload,
+                                    status_text: record.status_text,
+                                    response_headers: record.response_headers,
+                                    response_payload: record.response_payload,
+                                    response_size: record.response_size,
+                                    failure: record.failure,
+                                },
+                            ),
+                        );
+                        if let Some(panel) = &mut app.tab.elements {
+                            sync_devtools_panel(
+                                panel,
+                                &app.tab.network_log,
+                                &app.tab.console,
+                                &app.tab.performance,
+                            );
+                        }
+                    });
+                    if self.tab.id == tab {
+                        self.redraw();
+                    }
                 }
             }
             UserEvent::DomChanged { tab, document, dom } => {
@@ -3269,170 +3315,6 @@ impl App {
             }
             && toolbar::hit_test(x, y, width).is_none()
     }
-
-    /// Handles text entry and command history while the Console tab is active.
-    fn handle_console_key(&mut self, event: &KeyEvent, standalone: bool) -> bool {
-        let panel = if standalone {
-            self.devtools_panel.as_ref()
-        } else {
-            self.elements.as_ref()
-        };
-        if panel.is_some_and(|panel| panel.tab() == DockTab::Elements && panel.styles_view()) {
-            let mut submit = false;
-            let handled = match event.logical_key.as_ref() {
-                Key::Named(NamedKey::Enter) => {
-                    submit = true;
-                    true
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    if let Some(panel) = if standalone {
-                        self.devtools_panel.as_mut()
-                    } else {
-                        self.elements.as_mut()
-                    } {
-                        panel.backspace_style_text();
-                    }
-                    true
-                }
-                Key::Named(NamedKey::Space)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.alt_key()
-                        && !self.modifiers.super_key() =>
-                {
-                    if let Some(panel) = if standalone {
-                        self.devtools_panel.as_mut()
-                    } else {
-                        self.elements.as_mut()
-                    } {
-                        panel.insert_style_text(" ");
-                    }
-                    true
-                }
-                Key::Character(character)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.alt_key()
-                        && !self.modifiers.super_key() =>
-                {
-                    let text = event.text.as_deref().unwrap_or(character);
-                    if let Some(panel) = if standalone {
-                        self.devtools_panel.as_mut()
-                    } else {
-                        self.elements.as_mut()
-                    } {
-                        panel.insert_style_text(text);
-                    }
-                    true
-                }
-                _ => false,
-            };
-            if submit {
-                let rule = if standalone {
-                    self.devtools_panel.as_mut()
-                } else {
-                    self.elements.as_mut()
-                }
-                .and_then(ElementsPanel::submit_style_override);
-                if let (Some(page), Some((selector, declaration))) = (&mut self.loaded_page, rule) {
-                    page.stylesheets
-                        .push(format!("{selector} {{ {declaration} }}"));
-                    self.page = None;
-                    self.page_layout = None;
-                }
-            }
-            if handled {
-                self.redraw();
-            }
-            return handled;
-        }
-        if panel.is_none_or(|panel| panel.tab() != DockTab::Console) {
-            return false;
-        }
-        let mut handled = true;
-        let mut command = None;
-        match event.logical_key.as_ref() {
-            Key::Named(NamedKey::Enter) => {
-                let panel = if standalone {
-                    self.devtools_panel.as_mut()
-                } else {
-                    self.elements.as_mut()
-                };
-                command = panel.and_then(ElementsPanel::submit_console_command);
-            }
-            Key::Named(NamedKey::Backspace) => {
-                let panel = if standalone {
-                    self.devtools_panel.as_mut()
-                } else {
-                    self.elements.as_mut()
-                };
-                if let Some(panel) = panel {
-                    panel.backspace_console();
-                }
-            }
-            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {
-                let older = matches!(event.logical_key.as_ref(), Key::Named(NamedKey::ArrowUp));
-                let panel = if standalone {
-                    self.devtools_panel.as_mut()
-                } else {
-                    self.elements.as_mut()
-                };
-                if let Some(panel) = panel {
-                    panel.console_history(older);
-                }
-            }
-            Key::Named(NamedKey::Space)
-                if !self.modifiers.control_key()
-                    && !self.modifiers.alt_key()
-                    && !self.modifiers.super_key() =>
-            {
-                let panel = if standalone {
-                    self.devtools_panel.as_mut()
-                } else {
-                    self.elements.as_mut()
-                };
-                if let Some(panel) = panel {
-                    panel.insert_console_text(" ");
-                }
-            }
-            Key::Character(character)
-                if !self.modifiers.control_key()
-                    && !self.modifiers.alt_key()
-                    && !self.modifiers.super_key() =>
-            {
-                let text = event.text.as_deref().unwrap_or(character);
-                if !text.chars().all(char::is_control)
-                    && let Some(panel) = if standalone {
-                        self.devtools_panel.as_mut()
-                    } else {
-                        self.elements.as_mut()
-                    }
-                {
-                    panel.insert_console_text(text);
-                }
-            }
-            _ => handled = false,
-        }
-        if let Some(source) = command {
-            if let Ok(mut console) = self.console.lock() {
-                console.log(devtools::Level::Log, &format!("> {source}"));
-            }
-            let proxy = self.proxy.clone();
-            let page_events = self.page_events.clone();
-            self.page_events
-                .evaluate_console(source, Arc::clone(&self.console), move || {
-                    if let Some(proxy) = &proxy {
-                        let _ = proxy.send_event(UserEvent::ConsoleUpdated);
-                        let proxy = proxy.clone();
-                        let page_events = page_events.clone();
-                        std::thread::spawn(move || {
-                            if let Some(html) = page_events.snapshot_html() {
-                                let _ = proxy.send_event(UserEvent::LiveDomUpdated(html));
-                            }
-                        });
-                    }
-                });
-        }
-        handled
-    }
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -3493,12 +3375,6 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
-                    if self.handle_console_key(&event, true) {
-                        if let Some(window) = &self.devtools_window {
-                            window.request_redraw();
-                        }
-                        return;
-                    }
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             if let Some(panel) = &mut self.tab.devtools_panel
@@ -3545,18 +3421,6 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(window) = &self.devtools_window {
                         let position = position.to_logical::<f64>(window.scale_factor());
                         self.devtools_cursor = Some((position.x, position.y));
-                        let hovered = self
-                            .devtools_panel
-                            .as_ref()
-                            .and_then(|panel| panel.node_at(self.devtools_cursor));
-                        if let Some(panel) = &mut self.devtools_panel {
-                            panel.set_hovered_node(hovered);
-                        }
-                        if let Some(panel) = &mut self.elements
-                            && panel.set_hovered_node(hovered)
-                        {
-                            self.redraw();
-                        }
                         window.request_redraw();
                     }
                 }
@@ -3584,15 +3448,6 @@ impl ApplicationHandler<UserEvent> for App {
                         if changed && let Some(window) = &self.devtools_window {
                             window.request_redraw();
                         }
-                    }
-                    let highlighted = self
-                        .devtools_panel
-                        .as_ref()
-                        .and_then(ElementsPanel::highlighted_node);
-                    if let Some(panel) = &mut self.elements
-                        && panel.set_hovered_node(highlighted)
-                    {
-                        self.redraw();
                     }
                 }
                 WindowEvent::MouseInput {
@@ -3653,10 +3508,6 @@ impl ApplicationHandler<UserEvent> for App {
                 is_synthetic: false,
                 ..
             } => {
-                if event.state == ElementState::Pressed && self.handle_console_key(&event, false) {
-                    self.redraw();
-                    return;
-                }
                 log::trace!("key event: {:?}", event.state);
                 if event.state == ElementState::Released {
                     let modifiers = self.modifiers;
@@ -3926,7 +3777,17 @@ impl ApplicationHandler<UserEvent> for App {
                 });
             }
         }));
-        self.tab.page_events.load_with_viewport(
+        let fetch_proxy = self.proxy.clone();
+        let fetch_observer: Option<webapis::FetchObserver> = fetch_proxy.map(|proxy| {
+            Arc::new(move |record| {
+                let _ = proxy.send_event(UserEvent::FetchRequestCompleted {
+                    tab,
+                    document,
+                    record,
+                });
+            }) as webapis::FetchObserver
+        });
+        self.tab.page_events.load_with_viewport_and_fetch_observer(
             &page,
             Arc::new(crate::content::DevtoolsConsole(Arc::clone(
                 &self.tab.console,
@@ -3937,6 +3798,7 @@ impl ApplicationHandler<UserEvent> for App {
             viewport,
             navigate,
             Some(Arc::clone(&self.tab.performance)),
+            fetch_observer,
         );
         // A dock left on Compatibility across navigation audits the new
         // page now that its scripts are queued ahead of the audit.

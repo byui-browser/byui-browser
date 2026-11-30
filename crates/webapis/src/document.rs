@@ -666,7 +666,6 @@ pub struct Document {
     pub(crate) source_document: Option<HTMLDocument>,
     pub(crate) event_target: Arc<Mutex<EventTarget>>,
     pub(crate) event_targets: Arc<Mutex<HashMap<usize, EventTargetRef>>>,
-    pub(crate) console: Option<DocumentConsole>,
     custom_element_nodes: HashSet<NodeID>,
     script_elements: HashMap<NodeID, Object>,
     /// The element last passed to `Element.focus()`, retained until another
@@ -697,15 +696,6 @@ pub(crate) struct ScriptBindings {
     pub(crate) document_prototype: Object,
 }
 
-#[derive(Clone)]
-pub(crate) struct DocumentConsole(pub(crate) Arc<dyn crate::ConsoleSink>);
-
-impl std::fmt::Debug for DocumentConsole {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("DocumentConsole")
-    }
-}
-
 impl PartialEq for Document {
     fn eq(&self, other: &Self) -> bool {
         self.elements == other.elements
@@ -732,7 +722,6 @@ impl Document {
             source_document: Some(HTMLDocument::new()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
-            console: None,
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             focused: None,
@@ -768,7 +757,6 @@ impl Document {
             source_document: Some(document.clone()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
-            console: None,
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             focused: None,

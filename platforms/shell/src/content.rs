@@ -15,46 +15,25 @@ use tiny_skia::Pixmap;
 use unicode_segmentation::UnicodeSegmentation;
 use webapis::{AlertSink, ConsoleSink, LocationNavigate, ViewportSize};
 
-pub(crate) struct DevtoolsConsole {
-    pub(crate) console: Arc<Mutex<devtools::Console>>,
-    pub(crate) notify: Box<dyn Fn() + Send + Sync>,
-}
-
-impl DevtoolsConsole {
-    fn write(&self, level: devtools::Level, message: &str) {
-        match self.console.lock() {
-            Ok(mut console) => console.log(level, message),
-            Err(error) => {
-                log::error!("could not record console message: {error}");
-                return;
-            }
-        }
-        (self.notify)();
-    }
-}
+pub(crate) struct DevtoolsConsole(pub(crate) Arc<Mutex<devtools::Console>>);
 
 impl ConsoleSink for DevtoolsConsole {
     fn log(&self, message: &str) {
-        self.write(devtools::Level::Log, message);
+        if let Ok(mut console) = self.0.lock() {
+            console.log(devtools::Level::Log, message);
+        }
     }
 
     fn warn(&self, message: &str) {
-        self.write(devtools::Level::Warn, message);
+        if let Ok(mut console) = self.0.lock() {
+            console.log(devtools::Level::Warn, message);
+        }
     }
 
     fn error(&self, message: &str) {
-        self.write(devtools::Level::Error, message);
-    }
-
-    fn clear(&self) {
-        match self.console.lock() {
-            Ok(mut console) => console.clear(),
-            Err(error) => {
-                log::error!("could not clear console: {error}");
-                return;
-            }
+        if let Ok(mut console) = self.0.lock() {
+            console.log(devtools::Level::Error, message);
         }
-        (self.notify)();
     }
 }
 
@@ -915,6 +894,7 @@ enum PageCommand {
         viewport: Option<ViewportSize>,
         navigate: LocationNavigate,
         performance: Option<Arc<Mutex<PerformanceLog>>>,
+        fetch_observer: Option<webapis::FetchObserver>,
     },
     Resize(ViewportSize),
     ScrollY(f64),
@@ -954,7 +934,6 @@ enum PageCommand {
 /// a click listener on the UI thread would deadlock that wait. Commands are
 /// applied in order, so a click is delivered only after the load that
 /// registered its listener has finished.
-#[derive(Clone)]
 pub(crate) struct PageEvents {
     commands: mpsc::Sender<PageCommand>,
     /// The first startup script error in the most recently loaded page, if
@@ -1042,6 +1021,33 @@ impl PageEvents {
         navigate: LocationNavigate,
         performance: Option<Arc<Mutex<PerformanceLog>>>,
     ) {
+        self.load_with_viewport_and_fetch_observer(
+            page,
+            console,
+            alert_sink,
+            runtime,
+            device_pixel_ratio,
+            viewport,
+            navigate,
+            performance,
+            None,
+        );
+    }
+
+    /// Loads a page and forwards completed Fetch API requests to DevTools.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_viewport_and_fetch_observer(
+        &self,
+        page: &Page,
+        console: Arc<dyn ConsoleSink>,
+        alert_sink: Arc<dyn AlertSink>,
+        runtime: BrowserRuntime,
+        device_pixel_ratio: f64,
+        viewport: Option<ViewportSize>,
+        navigate: LocationNavigate,
+        performance: Option<Arc<Mutex<PerformanceLog>>>,
+        fetch_observer: Option<webapis::FetchObserver>,
+    ) {
         if self
             .commands
             .send(PageCommand::Load {
@@ -1053,6 +1059,7 @@ impl PageEvents {
                 viewport,
                 navigate,
                 performance,
+                fetch_observer,
             })
             .is_err()
         {
@@ -1247,17 +1254,16 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 viewport,
                 navigate,
                 performance: log,
+                fetch_observer,
             } => {
                 log::debug!("page session loading {}", page.url);
                 performance = log;
-                session = None;
-                page_console = Some(Arc::clone(&console));
                 // A previous page's failure must not be blamed on this one.
                 set_script_error(script_error, None);
                 let controller = browser::request_controller(None);
                 let (result, event) =
                     TimelineEvent::measure(EventCategory::Script, "Evaluate scripts", || {
-                        runtime.open_page_with_viewport_and_navigation(
+                        runtime.open_page_with_fetch_observer(
                             &page,
                             console,
                             alert_sink,
@@ -1266,6 +1272,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             device_pixel_ratio,
                             viewport,
                             navigate,
+                            fetch_observer,
                         )
                     });
                 record(&performance, event);
@@ -1282,9 +1289,6 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     }
                     Err(error) => {
                         log::debug!("page script failed: {error}");
-                        if let Some(console) = &page_console {
-                            console.error(&uncaught_error(&error));
-                        }
                         set_script_error(script_error, Some(error.to_string()));
                     }
                 }
@@ -1322,9 +1326,6 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 record(&performance, event);
                 if let Err(error) = result {
                     log::warn!("page click failed: {error}");
-                    if let Some(console) = &page_console {
-                        console.error(&uncaught_error(&error));
-                    }
                 }
                 report_dom_change(session, &mut shown, watcher.as_ref());
             }
