@@ -59,6 +59,7 @@
 //! stay in program order; lowering never reorders or removes them.
 
 mod deopt;
+mod engine;
 mod guard;
 mod ir;
 mod lower;
@@ -66,6 +67,10 @@ mod lower;
 pub use deopt::{
     DeoptError, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState, HandlerState,
     MaterializedFrame, RemainingBudget, ReturnKind, SlotState,
+};
+pub use engine::{
+    ArtifactState, BackendOutcome, CallRequest, CodeKey, CompiledArtifact, ExecutionTier,
+    JitEngine, JitStats, OptimizedBackend, TierDecision, TierInput, TierPolicy,
 };
 pub use guard::{
     CodeValidity, Guard, GuardFailure, GuardFailureReason, GuardPoint, PropertyAssumption,

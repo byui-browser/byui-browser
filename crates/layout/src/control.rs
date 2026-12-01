@@ -250,6 +250,7 @@ impl Context<'_> {
                         let advance = self
                             .fonts
                             .font_advance(text.font, character, text.font_size);
+                        let advance = advance + text.letter_spacing;
                         if width + advance > room {
                             break;
                         }
@@ -282,7 +283,7 @@ impl Context<'_> {
         };
         let style = &block.style;
         let fonts = self.fonts;
-        let character = fonts.font_advance(style.font, '0', style.font_size);
+        let character = fonts.font_advance(style.font, '0', style.font_size) + style.letter_spacing;
         let metrics = fonts.font_vertical_metrics(style.font, style.font_size);
         let line = metrics.ascent + metrics.descent + metrics.line_gap;
         let (width, height) = match control {
@@ -293,7 +294,10 @@ impl Context<'_> {
             FormControl::Select { options, rows, .. } => {
                 let widest = options
                     .iter()
-                    .map(|option| fonts.font_text_width(style.font, option, style.font_size))
+                    .map(|option| {
+                        fonts.font_text_width(style.font, option, style.font_size)
+                            + option.chars().count() as f32 * style.letter_spacing
+                    })
                     .fold(0.0_f32, f32::max);
                 (Some(widest + SELECT_ARROW_ROOM), Some(*rows as f32 * line))
             }
