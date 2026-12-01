@@ -507,12 +507,14 @@ impl Context<'_> {
                         && style.ellipsis
                         && text.rect.right() > clip.right()
                     {
-                        let marker = self.fonts.font_text_width(text.font, "…", text.font_size);
+                        let marker = self.fonts.font_text_width(text.font, "…", text.font_size)
+                            + text.letter_spacing;
                         let available = (clip.right() - text.rect.x - marker).max(0.0);
                         while !text.text.is_empty()
                             && self
                                 .fonts
                                 .font_text_width(text.font, &text.text, text.font_size)
+                                + text.text.chars().count() as f32 * text.letter_spacing
                                 > available
                         {
                             text.text.pop();
@@ -520,7 +522,8 @@ impl Context<'_> {
                         text.text.push('…');
                         text.rect.width =
                             self.fonts
-                                .font_text_width(text.font, &text.text, text.font_size);
+                                .font_text_width(text.font, &text.text, text.font_size)
+                                + text.text.chars().count() as f32 * text.letter_spacing;
                     }
                 }
             }

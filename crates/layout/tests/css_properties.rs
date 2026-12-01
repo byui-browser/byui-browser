@@ -186,6 +186,36 @@ fn break_all_wraps_long_words_but_nowrap_disables_it() {
 }
 
 #[test]
+fn letter_spacing_expands_inline_advance_and_reaches_paint() {
+    let (_, tree) = lay_out(
+        "<p>ab</p>",
+        "body { margin: 0 } p { margin: 0; font-size: 16px; letter-spacing: 2px; white-space: nowrap }",
+        200.0,
+    );
+    let text = tree
+        .paint_order()
+        .into_iter()
+        .find_map(|item| match item {
+            PaintItem::Text(text) => Some(text),
+            _ => None,
+        })
+        .expect("text fragment");
+
+    assert_eq!(text.letter_spacing, 2.0);
+    assert_eq!(text.rect.width, 20.0);
+    assert!(
+        paint::paint_document(&tree)
+            .items
+            .iter()
+            .any(|item| matches!(
+                item,
+                paint::DisplayItem::Text { text, letter_spacing, .. }
+                    if text == "ab" && *letter_spacing == 2.0
+            ))
+    );
+}
+
+#[test]
 fn keep_all_prevents_cjk_breaks_and_break_all_keeps_graphemes() {
     for (mode, count) in [("normal", 3), ("keep-all", 1)] {
         let (doc, tree) = lay_out(

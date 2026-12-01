@@ -135,6 +135,12 @@ impl Chunk {
 }
 
 impl Context<'_> {
+    fn measured_text_width(&self, style: &ComputedStyle, text: &str) -> f32 {
+        self.fonts
+            .font_text_width(style.font, text, style.font_size)
+            + text.chars().count() as f32 * style.letter_spacing
+    }
+
     /// Lays out an inline formatting context into line boxes `available_width`
     /// wide, stacked from y = 0 in the container's content-box coordinates.
     ///
@@ -341,8 +347,7 @@ impl Context<'_> {
                                 run.to_owned()
                             };
                             let run = run.as_str();
-                            let width =
-                                self.fonts.font_text_width(style.font, run, style.font_size);
+                            let width = self.measured_text_width(style, run);
                             prepared.pieces.push(if is_space {
                                 Piece::Space {
                                     source,
@@ -368,9 +373,7 @@ impl Context<'_> {
                             } else {
                                 text.clone()
                             };
-                            let width =
-                                self.fonts
-                                    .font_text_width(style.font, &text, style.font_size);
+                            let width = self.measured_text_width(style, &text);
                             prepared.pieces.push(Piece::Word {
                                 source,
                                 text,
@@ -392,11 +395,7 @@ impl Context<'_> {
                             if !after_space {
                                 prepared.pieces.push(Piece::Space {
                                     source,
-                                    width: self.fonts.font_text_width(
-                                        style.font,
-                                        " ",
-                                        style.font_size,
-                                    ),
+                                    width: self.measured_text_width(style, " "),
                                     text: None,
                                 });
                                 after_space = true;
@@ -405,8 +404,7 @@ impl Context<'_> {
                             let break_all = style.word_break == "break-all"
                                 || (style.word_break == "break-word"
                                     && cb_width.is_some_and(|width| {
-                                        self.fonts.font_text_width(style.font, run, style.font_size)
-                                            > width
+                                        self.measured_text_width(style, run) > width
                                     }));
                             let mut start = 0;
                             for (offset, grapheme) in run.grapheme_indices(true) {
@@ -421,11 +419,7 @@ impl Context<'_> {
                                     prepared.pieces.push(Piece::Word {
                                         source,
                                         text: part.to_owned(),
-                                        width: self.fonts.font_text_width(
-                                            style.font,
-                                            part,
-                                            style.font_size,
-                                        ),
+                                        width: self.measured_text_width(style, part),
                                     });
                                     prepared.pieces.push(Piece::Space {
                                         source,
@@ -439,11 +433,7 @@ impl Context<'_> {
                             prepared.pieces.push(Piece::Word {
                                 source,
                                 text: part.to_owned(),
-                                width: self.fonts.font_text_width(
-                                    style.font,
-                                    part,
-                                    style.font_size,
-                                ),
+                                width: self.measured_text_width(style, part),
                             });
                             after_space = false;
                         }
@@ -900,6 +890,7 @@ impl Context<'_> {
             baseline: 0.0,
             text: text.to_owned(),
             font_size: source.style.font_size,
+            letter_spacing: source.style.letter_spacing,
             font: source.style.font,
             color: source.style.color,
             synthetic_bold: source.style.font_synthesis.0,

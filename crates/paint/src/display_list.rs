@@ -52,6 +52,8 @@ pub enum DisplayItem {
         baseline: f32,
         /// Font size; the renderer scales its glyphs to it.
         font_size: f32,
+        /// Extra advance after each character, in CSS pixels.
+        letter_spacing: f32,
         /// The face layout measured the run with
         /// ([`layout::TextFragment::font`]); [`FontId::DEFAULT`] for the
         /// renderer's default font.
