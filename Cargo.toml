@@ -15,6 +15,7 @@ members = [
     "crates/chrome",
     "crates/devtools",
     "crates/browser",
+    "crates/mcp",
     "platforms/shell",
     "platforms/macos",
     "platforms/windows",
@@ -44,6 +45,7 @@ storage = { path = "crates/storage" }
 security = { path = "crates/security" }
 chrome = { path = "crates/chrome" }
 devtools = { path = "crates/devtools" }
+browser = { path = "crates/browser" }
 # Logging facade used by every crate; `common::logging` installs the logger.
 log = { version = "0.4", features = ["std"] }
 psl = "2"
