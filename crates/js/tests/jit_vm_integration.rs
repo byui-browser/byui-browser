@@ -121,6 +121,7 @@ fn the_policy_table_selects_one_tier_per_state() {
         let decision = policy.select(TierInput {
             bytecode_available,
             calls,
+            loop_iterations: 0,
             artifact,
         });
         (decision.tier, decision.compile)
@@ -241,6 +242,7 @@ fn the_cache_is_bounded() {
         TierPolicy {
             promote_after_calls: 1,
             max_tracked_functions: 1,
+            ..TierPolicy::default()
         },
         Arc::new(Straight),
     );
