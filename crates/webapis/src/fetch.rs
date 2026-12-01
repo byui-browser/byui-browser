@@ -1,12 +1,89 @@
 //! JavaScript `fetch` binding.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use js::{Function, HostFunction, JsError, JsResult, Object, Realm, Value};
 use net::{
     CacheMode, CredentialsMode, FetchEnvironment, RedirectMode, Request, RequestController,
     RequestMode, ResponseType,
 };
+
+/// Request and response details captured for one JavaScript `fetch()` call.
+///
+/// Bodies are truncated to 32 KiB for inspection. Credential-bearing headers
+/// and URL userinfo are redacted before these details leave the Web API layer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FetchRecord {
+    /// Redacted request URL.
+    pub url: String,
+    /// HTTP method used by the request.
+    pub method: String,
+    /// Request headers visible to the Fetch API, with credentials redacted.
+    pub request_headers: Vec<(String, String)>,
+    /// Text request body when provided, truncated to 32 KiB.
+    pub request_payload: Option<String>,
+    /// Response status, or `None` if the request failed before a response.
+    pub status: Option<u16>,
+    /// Response reason phrase when available.
+    pub status_text: Option<String>,
+    /// Response headers exposed to the Fetch API, with credentials redacted.
+    pub response_headers: Vec<(String, String)>,
+    /// UTF-8 decoded response body preview, truncated to 32 KiB.
+    pub response_payload: Option<String>,
+    /// Total response body size in bytes, when a response body was read.
+    pub response_size: Option<usize>,
+    /// Elapsed request and body-read time in milliseconds.
+    pub duration_ms: u64,
+    /// Network or body-read error, if the request failed.
+    pub failure: Option<String>,
+}
+
+/// Receives completed JavaScript `fetch()` request details.
+///
+/// Observers run synchronously on the calling page's script thread and should
+/// enqueue work quickly rather than blocking.
+pub type FetchObserver = Arc<dyn Fn(FetchRecord) + Send + Sync>;
+
+const MAX_CAPTURED_BODY: usize = 32 * 1024;
+
+fn preview(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_CAPTURED_BODY)]);
+    Some(if bytes.len() > MAX_CAPTURED_BODY {
+        format!("{text}\n… body truncated after {MAX_CAPTURED_BODY} bytes")
+    } else {
+        text.into_owned()
+    })
+}
+
+fn redact_url(value: &str) -> String {
+    let Ok(mut url) = net::Url::parse(value) else {
+        return value.to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string()
+}
+
+fn capture_headers(headers: &net::Headers) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = if matches!(
+                name.as_str().to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+            ) {
+                "[redacted]".to_owned()
+            } else {
+                value
+            };
+            (name.to_string(), value)
+        })
+        .collect()
+}
 
 /// JavaScript-facing `fetch` implementation.
 ///
@@ -18,6 +95,15 @@ pub fn fetch(
     controller: &RequestController,
     base_url: Option<&str>,
     arguments: &[Value],
+) -> JsResult<Value> {
+    fetch_with_observer(controller, base_url, arguments, None)
+}
+
+fn fetch_with_observer(
+    controller: &RequestController,
+    base_url: Option<&str>,
+    arguments: &[Value],
+    observer: Option<&FetchObserver>,
 ) -> JsResult<Value> {
     let Some(input) = arguments.first() else {
         return rejected("TypeError: fetch() requires a URL");
@@ -43,11 +129,43 @@ pub fn fetch(
     request.set_initiator(net::InitiatorType::Fetch);
     apply_init(&mut request, arguments.get(1))?;
 
+    let url = redact_url(request.url());
+    let method = request.method().as_str().to_owned();
+    let request_headers = capture_headers(request.headers());
+    let request_payload = arguments
+        .get(1)
+        .and_then(|init| match init {
+            Value::Object(init) => init.get("body"),
+            _ => None,
+        })
+        .and_then(|body| match body {
+            Value::String(body) => preview(body.as_bytes()),
+            _ => None,
+        });
+    let started = Instant::now();
+
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| JsError::new(format!("unable to start network runtime: {error}")))?;
     let response = match runtime.block_on(controller.fetch(request)) {
         Ok(response) => response,
-        Err(error) => return rejected(error.to_string()),
+        Err(error) => {
+            if let Some(observer) = observer {
+                observer(FetchRecord {
+                    url: redact_url(&url),
+                    method,
+                    request_headers,
+                    request_payload,
+                    status: None,
+                    status_text: None,
+                    response_headers: Vec::new(),
+                    response_payload: None,
+                    response_size: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    failure: Some(error.to_string()),
+                });
+            }
+            return rejected(error.to_string());
+        }
     };
     let net::Response {
         response_type,
@@ -59,9 +177,43 @@ pub fn fetch(
         body: response_body,
         ..
     } = response;
-    let body = runtime
-        .block_on(response_body.bytes())
-        .map_err(|error| JsError::new(error.to_string()))?;
+    let response_headers = capture_headers(&headers);
+    let body = match runtime.block_on(response_body.bytes()) {
+        Ok(body) => body,
+        Err(error) => {
+            if let Some(observer) = observer {
+                observer(FetchRecord {
+                    url,
+                    method,
+                    request_headers,
+                    request_payload,
+                    status: Some(status),
+                    status_text: Some(status_text),
+                    response_headers,
+                    response_payload: None,
+                    response_size: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    failure: Some(error.to_string()),
+                });
+            }
+            return rejected(error.to_string());
+        }
+    };
+    if let Some(observer) = observer {
+        observer(FetchRecord {
+            url: redact_url(&url),
+            method,
+            request_headers,
+            request_payload,
+            status: Some(status),
+            status_text: Some(status_text.clone()),
+            response_headers,
+            response_payload: preview(&body),
+            response_size: Some(body.len()),
+            duration_ms: started.elapsed().as_millis() as u64,
+            failure: None,
+        });
+    }
     Ok(fulfilled(Value::Object(response_object(
         response_type,
         status,
@@ -273,9 +425,25 @@ pub fn register_fetch_with_url(
     controller: Arc<RequestController>,
     base_url: Option<&str>,
 ) -> JsResult<()> {
+    register_fetch_with_url_and_observer(realm, controller, base_url, None)
+}
+
+/// Installs `fetch` with the document URL and an optional DevTools observer.
+pub fn register_fetch_with_url_and_observer(
+    realm: &mut Realm,
+    controller: Arc<RequestController>,
+    base_url: Option<&str>,
+    observer: Option<FetchObserver>,
+) -> JsResult<()> {
     let base_url = base_url.map(str::to_owned);
-    let function: HostFunction =
-        Arc::new(move |arguments| fetch(controller.as_ref(), base_url.as_deref(), arguments));
+    let function: HostFunction = Arc::new(move |arguments| {
+        fetch_with_observer(
+            controller.as_ref(),
+            base_url.as_deref(),
+            arguments,
+            observer.as_ref(),
+        )
+    });
     let window_function = Function::from_host("fetch", Arc::clone(&function));
     realm.register_global_function("fetch", function)?;
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
@@ -317,6 +485,63 @@ mod tests {
         assert_eq!(request.method().as_str(), "POST");
         assert_eq!(request.headers().get("x-test").as_deref(), Some("yes"));
         assert_eq!(request.body().unwrap().length(), Some(7));
+    }
+
+    #[test]
+    fn fetch_observer_reports_request_details_and_redacts_credentials_on_failure() {
+        let controller = RequestController::builder(Config::default())
+            .build()
+            .unwrap();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&records);
+        let observer: FetchObserver = Arc::new(move |record| {
+            observed.lock().unwrap().push(record);
+        });
+        let init = Object::new();
+        init.set("method", Value::String("POST".into()));
+        init.set("body", Value::String("{\"hello\":true}".into()));
+        let headers = Object::new();
+        headers.set("authorization", Value::String("secret".into()));
+        headers.set("content-type", Value::String("application/json".into()));
+        init.set("headers", Value::Object(headers));
+
+        fetch_with_observer(
+            &controller,
+            None,
+            &[
+                Value::String("data:text/plain,hello".into()),
+                Value::Object(init),
+            ],
+            Some(&observer),
+        )
+        .unwrap();
+
+        let records = records.lock().unwrap();
+        let record = records.first().expect("fetch should be reported");
+        assert_eq!(record.method, "POST");
+        assert_eq!(record.status, None);
+        assert_eq!(record.request_payload.as_deref(), Some("{\"hello\":true}"));
+        assert!(record.failure.is_some());
+        assert!(record.response_payload.is_none());
+        assert_eq!(
+            record
+                .request_headers
+                .iter()
+                .find(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("[redacted]")
+        );
+    }
+
+    #[test]
+    fn captured_url_and_body_previews_are_redacted_and_bounded() {
+        assert_eq!(
+            redact_url("https://user:secret@example.test/path"),
+            "https://example.test/path"
+        );
+        let preview = preview(&vec![b'x'; MAX_CAPTURED_BODY + 1]).unwrap();
+        assert!(preview.len() <= MAX_CAPTURED_BODY + 80);
+        assert!(preview.ends_with("body truncated after 32768 bytes"));
     }
 
     #[test]

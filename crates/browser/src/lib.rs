@@ -24,9 +24,8 @@ use webapis::local_storage::register_local_storage_with_url;
 use webapis::session_storage::register_session_storage;
 use webapis::{
     AlertSink, ConsoleSink, Document, LocationNavigate, ViewportSize, dispatch_window_keydown,
-    dispatch_window_keyup, register_alert, register_console, register_fetch_with_url,
-    register_location_with_navigation, register_print, register_shared_document_with_location,
-    register_window_with_security_context,
+    dispatch_window_keyup, register_alert, register_console, register_location_with_navigation,
+    register_print, register_shared_document_with_location, register_window_with_security_context,
     register_window_with_url_device_pixel_ratio_and_viewport, report_window_error,
 };
 
@@ -37,8 +36,9 @@ mod load;
 pub mod refresh;
 
 pub use load::{
-    LoadError, Navigation, PageLoader, error_page, load_page, load_page_observed, load_page_timed,
-    normalize_address, security_context_for_url, security_context_for_url_with_policy,
+    LoadError, Navigation, PageLoader, error_page, error_page_stylesheet, load_page,
+    load_page_observed, load_page_timed, normalize_address, security_context_for_url,
+    security_context_for_url_with_policy,
 };
 
 /// Browser-owned resource limits for one local-file session.
@@ -576,8 +576,23 @@ impl BrowserRuntime {
             .deny(origin, permission);
     }
 
-    /// Removes the recorded decision for `origin` and `permission`.
+    /// Revokes access for existing and future documents by recording a denial.
+    ///
+    /// Use [`Self::reset_permission`] to forget a preference and restore the
+    /// browser default instead. Operations already authorized may finish.
     pub fn revoke_permission(&self, origin: &Origin, permission: PermissionKind) {
+        self.permission_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .deny(origin.clone(), permission);
+    }
+
+    /// Forgets a recorded permission preference, restoring document defaults.
+    ///
+    /// Ordinary HTTP(S) and internal pages default to allowing storage; cookies
+    /// and geolocation default to denied. This can restore storage access, so
+    /// use [`Self::deny_permission`] or [`Self::revoke_permission`] to block it.
+    pub fn reset_permission(&self, origin: &Origin, permission: PermissionKind) {
         self.permission_policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -594,17 +609,14 @@ impl BrowserRuntime {
     }
 
     /// Creates a renderer security context using this runtime's shared
-    /// permission policy.
+    /// permission policy. Existing contexts observe subsequent policy changes
+    /// on each operation without changing their document identity.
     ///
     /// Same-document URL changes do not call this method; a new document
     /// navigation should call it with the final document URL.
     #[must_use]
     pub fn security_context_for_url(&self, url: &str) -> RendererSecurityContext {
-        let policy = self
-            .permission_policy
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        security_context_for_url_with_policy(url, &policy)
+        security_context_for_url(url).with_permission_policy(self.permission_policy())
     }
 
     /// Parses a page, installs its Web APIs, and evaluates its scripts.
@@ -640,6 +652,7 @@ impl BrowserRuntime {
             controller,
             security_context,
             1.0,
+            None,
             None,
         )
         .and_then(
@@ -678,6 +691,7 @@ impl BrowserRuntime {
             controller,
             security_context,
             1.0,
+            None,
             None,
         )
         .map(|booted| booted.session)
@@ -768,6 +782,40 @@ impl BrowserRuntime {
             security_context,
             device_pixel_ratio,
             viewport,
+            None,
+        )
+        .map(|booted| booted.session)
+    }
+
+    /// Opens a loaded page and reports JavaScript `fetch()` details to an
+    /// optional observer for DevTools inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_page_with_fetch_observer(
+        &self,
+        page: &Page,
+        console: Arc<dyn ConsoleSink>,
+        alert_sink: Arc<dyn AlertSink>,
+        controller: Arc<RequestController>,
+        security_context: RendererSecurityContext,
+        device_pixel_ratio: f64,
+        viewport: Option<ViewportSize>,
+        navigate: LocationNavigate,
+        fetch_observer: Option<webapis::FetchObserver>,
+    ) -> JsResult<PageSession> {
+        self.boot_page(
+            PageInput {
+                html_source: &page.html,
+                scripts: Some(&page.scripts),
+                url: Some(&page.url),
+            },
+            navigate,
+            console,
+            alert_sink,
+            controller,
+            security_context,
+            device_pixel_ratio,
+            viewport,
+            fetch_observer,
         )
         .map(|booted| booted.session)
     }
@@ -844,7 +892,9 @@ impl BrowserRuntime {
         security_context: RendererSecurityContext,
         device_pixel_ratio: f64,
         viewport: Option<ViewportSize>,
+        fetch_observer: Option<webapis::FetchObserver>,
     ) -> JsResult<BootedPage> {
+        let security_context = security_context.with_permission_policy(self.permission_policy());
         log::trace!("booting page: {} bytes of html", input.html_source.len());
         let html_document = html::parse_raw_html(input.html_source.to_owned());
         // Scripts and this session share one document, so the shell can lay
@@ -865,7 +915,12 @@ impl BrowserRuntime {
             device_pixel_ratio,
             viewport,
         )?;
-        register_fetch_with_url(&mut realm, controller, Some(initial_url))?;
+        webapis::register_fetch_with_url_and_observer(
+            &mut realm,
+            controller,
+            Some(initial_url),
+            fetch_observer,
+        )?;
         let document_url = net::Url::parse(initial_url)
             .unwrap_or_else(|_| net::Url::parse("about:blank").expect("valid about:blank URL"));
         // Installs the live `Location` accessor on the window registered above.

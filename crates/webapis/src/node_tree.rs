@@ -274,6 +274,87 @@ impl Document {
         Ok(())
     }
 
+    /// Implements `Element.replaceWith(...nodes)` for `node`.
+    ///
+    /// Node arguments are moved into the former element's position and string
+    /// arguments become text nodes. Document fragments contribute their
+    /// children and are emptied. A detached element is unchanged, and passing
+    /// the element itself contributes no replacement node, matching the DOM
+    /// `ChildNode.replaceWith()` algorithm.
+    pub fn replace_with(&mut self, node: NodeID, nodes: &[NodeInput]) -> Result<(), DomException> {
+        let (parent, original_children, target_position) = {
+            let Some(source) = &self.source_document else {
+                return Ok(());
+            };
+            let Some(parent) = source.get_node(node).and_then(|data| data.get_parent()) else {
+                return Ok(());
+            };
+            let original_children = source
+                .get_node(parent)
+                .ok_or(DomException::NotFoundError)?
+                .get_children()
+                .clone();
+            let target_position = original_children
+                .iter()
+                .position(|child| *child == node)
+                .ok_or(DomException::NotFoundError)?;
+            (parent, original_children, target_position)
+        };
+
+        let materialized = self.materialize(nodes);
+        let source = self.source_document.as_ref().unwrap();
+        let mut replacement = Vec::new();
+        let mut fragments = Vec::new();
+        for id in materialized {
+            if id == node {
+                continue;
+            }
+            let data = source.get_node(id).ok_or(DomException::NotFoundError)?;
+            if matches!(data.get_kind(), NodeKind::DocumentFragment) {
+                fragments.push(id);
+                replacement.extend(data.get_children().iter().copied());
+            } else {
+                replacement.push(id);
+            }
+        }
+        let has_text = replacement.iter().any(|id| {
+            source
+                .get_node(*id)
+                .is_some_and(|data| matches!(data.get_kind(), NodeKind::Text(_)))
+        });
+        self.ensure_pre_insert_validity(parent, &replacement, has_text, &[node])?;
+
+        let insertion_index = original_children[..target_position]
+            .iter()
+            .filter(|child| !replacement.contains(child))
+            .count();
+        let mut children = original_children;
+        children.retain(|child| *child != node && !replacement.contains(child));
+        children.splice(
+            insertion_index..insertion_index,
+            replacement.iter().copied(),
+        );
+
+        let source = self.source_document.as_mut().unwrap();
+        for id in &replacement {
+            source.remove(*id);
+        }
+        source.remove(node);
+        source.get_mut_node(node).unwrap().set_parent(None);
+        for id in &replacement {
+            source.get_mut_node(*id).unwrap().set_parent(Some(parent));
+        }
+        source.get_mut_node(parent).unwrap().set_children(children);
+        for fragment in fragments {
+            source
+                .get_mut_node(fragment)
+                .unwrap()
+                .set_children(Vec::new());
+        }
+        self.elements = collect_elements(source);
+        Ok(())
+    }
+
     /// Implements `ParentNode.append(...nodes)` for `parent`.
     ///
     /// Appends `nodes` after `parent`'s existing children, in argument order.
@@ -398,7 +479,7 @@ impl Document {
         let parent_node = source.get_node(parent).ok_or(DomException::NotFoundError)?;
         let parent_is_document = match parent_node.get_kind() {
             NodeKind::Document => true,
-            NodeKind::Element(_) => false,
+            NodeKind::Element(_) | NodeKind::DocumentFragment => false,
             _ => return Err(DomException::HierarchyRequestError),
         };
         for node in nodes {

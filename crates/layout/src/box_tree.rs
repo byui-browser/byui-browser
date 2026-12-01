@@ -11,7 +11,8 @@ use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::control::{CHECKBOX_RADIO_SIZE, ControlKind, FormControl, ToggleControl};
 use crate::replaced::{
-    ImageKey, ImageMetrics, NaturalSize, ReplacedBox, parse_dimension_attribute, view_box_ratio,
+    Embed, ImageKey, ImageMetrics, NaturalSize, ReplacedBox, is_video_host,
+    parse_dimension_attribute, view_box_ratio,
 };
 use crate::style::{ComputedStyle, Dimension, Display, DisplayInside, DisplayOutside};
 
@@ -858,6 +859,7 @@ impl Builder<'_> {
         };
         let hint = |name: &str| attribute(name).map_or(Dimension::Auto, parse_dimension_attribute);
         let mut control = None;
+        let mut embed = None;
         let (key, natural) = match (element.get_name().as_str(), element.get_namespace()) {
             ("input", html::Namespace::Html) => {
                 let kind = match attribute("type") {
@@ -912,6 +914,32 @@ impl Builder<'_> {
                 };
                 (Some(key), natural)
             }
+            ("video", html::Namespace::Html) => {
+                // A video without decoded frames is sized by its poster, or
+                // the 300x150 default object size without one.
+                let poster = attribute("poster").map(str::trim).unwrap_or_default();
+                let key = ImageKey::Src(poster.to_owned());
+                let size = (!poster.is_empty())
+                    .then(|| self.images.natural_size(&key))
+                    .flatten();
+                embed = Some(Embed::Video {
+                    controls: attribute("controls").is_some(),
+                    autoplay: attribute("autoplay").is_some(),
+                });
+                match size {
+                    Some(size) => (Some(key), NaturalSize::from_size(size)),
+                    None => (None, NaturalSize::default()),
+                }
+            }
+            ("iframe" | "embed", html::Namespace::Html) => {
+                // Nested browsing contexts are not loaded; the box keeps its
+                // 300x150 default (or specified) size and paints a placeholder.
+                let src = attribute("src").map(str::trim).unwrap_or_default();
+                embed = Some(Embed::Frame {
+                    video_host: is_video_host(src),
+                });
+                (None, NaturalSize::default())
+            }
             ("svg", html::Namespace::Svg) => {
                 let nested = self
                     .document
@@ -959,6 +987,7 @@ impl Builder<'_> {
             centers_lines: false,
             contents: BlockContents::Replaced(ReplacedBox {
                 key,
+                embed,
                 control,
                 natural,
                 // The `width` and `height` attributes do not apply to

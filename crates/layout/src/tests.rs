@@ -2081,3 +2081,77 @@ fn toggles_survive_floats_positioning_borders_and_pseudo_elements() {
     }
     assert_eq!(texts(box_for(&tree, &document, "p")), ["after "]);
 }
+
+#[test]
+fn video_iframe_and_embed_are_300_by_150_replaced_boxes_unless_sized() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><video id=v></video><iframe id=f width=560 height=315></iframe>\
+         <embed id=e style='width:100px;height:40px'><video id=a controls autoplay></video></body>",
+        "",
+        800.0,
+    );
+    let size = |name: &str| {
+        let b = box_for(&tree, &document, name);
+        assert_eq!(b.kind, crate::BoxKind::Replaced, "{name}");
+        let r = b.content_rect();
+        (r.width, r.height)
+    };
+    assert_eq!(size("v"), (300.0, 150.0));
+    assert_eq!(size("f"), (560.0, 315.0));
+    assert_eq!(size("e"), (100.0, 40.0));
+    assert_eq!(
+        box_for(&tree, &document, "a").embed,
+        Some(crate::Embed::Video {
+            controls: true,
+            autoplay: true
+        })
+    );
+    assert_eq!(
+        box_for(&tree, &document, "f").embed,
+        Some(crate::Embed::Frame { video_host: false })
+    );
+}
+
+#[test]
+fn iframes_pointing_at_video_hosts_are_marked_as_players() {
+    let (document, tree) = lay_out(
+        "<body><iframe id=y src='https://www.youtube.com/embed/abc'></iframe>\
+         <iframe id=n src='https://notyoutube.com/embed'></iframe>\
+         <iframe id=v src='//player.vimeo.com/video/1'></iframe></body>",
+        "",
+        800.0,
+    );
+    let host = |name: &str| box_for(&tree, &document, name).embed;
+    assert_eq!(host("y"), Some(crate::Embed::Frame { video_host: true }));
+    assert_eq!(host("n"), Some(crate::Embed::Frame { video_host: false }));
+    assert_eq!(host("v"), Some(crate::Embed::Frame { video_host: true }));
+}
+
+#[test]
+fn absolutely_positioned_background_video_fills_its_container_with_object_fit() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div style='position:relative;width:400px;height:200px'>\
+         <video id=bg autoplay muted loop style='position:absolute;top:0;left:0;\
+         width:100%;height:100%;object-fit:cover'></video></div></body>",
+        "",
+        800.0,
+    );
+    let b = box_for(&tree, &document, "bg");
+    let r = b.content_rect();
+    assert_eq!((r.x, r.y, r.width, r.height), (0.0, 0.0, 400.0, 200.0));
+    assert_eq!(b.style.object_fit, crate::ObjectFit::Cover);
+}
+
+#[test]
+fn object_fit_places_the_picture_inside_the_content_box() {
+    use crate::ObjectFit::*;
+    // A 100x50 picture in a 200x200 box.
+    let place = |fit: crate::ObjectFit| fit.destination((100.0, 50.0), 200.0, 200.0);
+    assert_eq!(place(Fill), (0.0, 0.0, 200.0, 200.0));
+    assert_eq!(place(Contain), (0.0, 50.0, 200.0, 100.0));
+    assert_eq!(place(Cover), (-100.0, 0.0, 400.0, 200.0));
+    assert_eq!(place(None), (50.0, 75.0, 100.0, 50.0));
+    assert_eq!(place(ScaleDown), (50.0, 75.0, 100.0, 50.0));
+    assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
+    assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
+}

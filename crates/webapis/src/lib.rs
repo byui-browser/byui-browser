@@ -39,11 +39,14 @@ pub use document::{
 pub use dom_exception::DomException;
 pub use element::{Element, get_attribute};
 pub use event::{
-    abort_controller_constructor, add_event_listener, dispatch_click, dispatch_click_at,
-    dispatch_click_at_live, dispatch_event, event_constructor, hashchange_event_constructor,
-    remove_event_listener, report_window_error,
+    abort_controller_constructor, add_event_listener, custom_event_constructor, dispatch_click,
+    dispatch_click_at, dispatch_click_at_live, dispatch_event, event_constructor,
+    hashchange_event_constructor, remove_event_listener, report_window_error,
 };
-pub use fetch::{fetch, register_fetch, register_fetch_with_url};
+pub use fetch::{
+    FetchObserver, FetchRecord, fetch, register_fetch, register_fetch_with_url,
+    register_fetch_with_url_and_observer,
+};
 pub use location::{
     LocationNavigate, NavigationBehavior, register_location, register_location_with_navigation,
 };

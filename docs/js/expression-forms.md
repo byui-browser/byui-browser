@@ -49,8 +49,8 @@ with a line and column) and never reaches the evaluator:
   (`1++`, `(a + b) += 1`).
 - Rest parameters and rest in literals (`function f(...a)`), and spread
   anywhere but an array literal, call/`new` arguments, or an object literal.
-- `async`/`await`, generators, destructuring, getters
-  and setters, `label:` statements, and other syntax not listed here remain
+- `async`/`await`, generators, destructuring, private class names, `label:`
+  statements, and other syntax not listed here remain unsupported as before.
   unsupported as before.
 
 ## Known limitations
@@ -72,3 +72,7 @@ to its implementation:
 - **`delete` on functions** is a runtime error instead of a property removal.
 - **Large array literals**: a literal with 65,536 or more elements without
   spread is not compiled; build it with spread or a loop.
+- **Class members**: the VM supports static/instance methods and fields,
+  computed names, accessors, and class expressions. Private names remain
+  unsupported because the runtime object model has no private-name identity;
+  they are rejected explicitly.

@@ -334,6 +334,20 @@ impl Realm {
         self.jit = engine;
     }
 
+    /// Sets the profiling and tier-up thresholds for this realm's scripts.
+    ///
+    /// If an engine is attached, it is replaced by one with `policy`, the
+    /// same backend, and an empty cache (counters restart). Otherwise a
+    /// profiling-only engine with no backend is attached. See
+    /// [`jit::TierPolicy`] for the fields and their defaults.
+    pub fn set_jit_policy(&mut self, policy: jit::TierPolicy) {
+        let engine = match &self.jit {
+            Some(engine) => engine.with_policy(policy),
+            None => jit::JitEngine::new(policy),
+        };
+        self.set_jit_engine(Some(engine));
+    }
+
     /// The attached engine, if any.
     pub fn jit_engine(&self) -> Option<&jit::JitEngine> {
         self.jit.as_ref()

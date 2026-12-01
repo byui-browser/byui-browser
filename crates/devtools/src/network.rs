@@ -25,6 +25,22 @@ pub struct RequestEntry {
     pub queue_ms: Option<u64>,
     /// Time from transport start until response headers, in milliseconds.
     pub headers_ms: Option<u64>,
+    /// HTTP method, when the request source exposed it.
+    pub method: String,
+    /// Request headers visible to the inspector.
+    pub request_headers: Vec<(String, String)>,
+    /// Request body preview, when available.
+    pub request_payload: Option<String>,
+    /// Response reason phrase, when available.
+    pub status_text: Option<String>,
+    /// Response headers visible to the inspector.
+    pub response_headers: Vec<(String, String)>,
+    /// Response body preview, when available.
+    pub response_payload: Option<String>,
+    /// Full response body size in bytes, when available.
+    pub response_size: Option<usize>,
+    /// Error text when a Fetch API request failed.
+    pub failure: Option<String>,
 }
 
 impl RequestEntry {
@@ -41,6 +57,14 @@ impl RequestEntry {
             duration_ms,
             queue_ms: None,
             headers_ms: None,
+            method: "GET".to_owned(),
+            request_headers: Vec::new(),
+            request_payload: None,
+            status_text: None,
+            response_headers: Vec::new(),
+            response_payload: None,
+            response_size: None,
+            failure: None,
         }
     }
 
@@ -50,6 +74,40 @@ impl RequestEntry {
         self.headers_ms = headers_ms;
         self
     }
+
+    /// Adds the request and response details captured for a Fetch API call.
+    pub fn with_details(mut self, details: RequestDetails) -> Self {
+        self.method = details.method;
+        self.request_headers = details.request_headers;
+        self.request_payload = details.request_payload;
+        self.status_text = details.status_text;
+        self.response_headers = details.response_headers;
+        self.response_payload = details.response_payload;
+        self.response_size = details.response_size;
+        self.failure = details.failure;
+        self
+    }
+}
+
+/// Details available for a request initiated by JavaScript `fetch()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestDetails {
+    /// HTTP method.
+    pub method: String,
+    /// Request headers, with credential values redacted.
+    pub request_headers: Vec<(String, String)>,
+    /// Truncated request body preview.
+    pub request_payload: Option<String>,
+    /// Response reason phrase.
+    pub status_text: Option<String>,
+    /// Response headers, with credential values redacted.
+    pub response_headers: Vec<(String, String)>,
+    /// Truncated response body preview.
+    pub response_payload: Option<String>,
+    /// Full response body size in bytes.
+    pub response_size: Option<usize>,
+    /// Error text when the request failed.
+    pub failure: Option<String>,
 }
 
 /// Session-local request history for the Network panel.

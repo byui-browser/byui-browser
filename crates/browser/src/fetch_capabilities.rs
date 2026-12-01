@@ -356,6 +356,36 @@ mod tests {
     }
 
     #[test]
+    fn cookie_denial_blocks_existing_reads_and_future_writes_until_granted() {
+        let runtime = crate::BrowserRuntime::in_memory();
+        let capabilities =
+            BrowserFetchCapabilities::with_permission_policy("test", runtime.permission_policy());
+        let site = Origin::new("https", "site.test", None);
+        let mut request = Request::get("https://site.test/data");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
+        );
+        runtime.grant_permission(site.clone(), PermissionKind::Cookies);
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=original")])
+            .unwrap();
+        runtime.deny_permission(site.clone(), PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=blocked")])
+            .unwrap();
+        runtime.grant_permission(site.clone(), PermissionKind::Cookies);
+        assert_eq!(
+            capabilities.cookie_header(&request).unwrap().as_deref(),
+            Some("sid=original")
+        );
+        runtime.revoke_permission(&site, PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        runtime.reset_permission(&site, PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+    }
+
+    #[test]
     fn cookies_require_the_initiating_origin_permission() {
         let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
         let capabilities = BrowserFetchCapabilities::with_permission_policy("test", policy.clone());
