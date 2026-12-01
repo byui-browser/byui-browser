@@ -7,14 +7,17 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
 use devtools::performance::{EventCategory, TimelineEvent};
 
 use futures_util::future::join_all;
-use net::{NetworkEvent, NetworkObserver, Request, RequestController, Url};
+use net::{NetworkEvent, NetworkObserver, NetworkPhase, Request, RequestController, Url};
 use security::{
     Origin, RendererSecurityContext, StoragePermission,
     permissions::{PermissionKind, PermissionPolicy, PermissionState},
@@ -104,9 +107,20 @@ struct Fetched<B = String> {
 }
 
 /// Fetches `url` as text, failing on a non-2xx status.
-async fn fetch_document(controller: &RequestController, url: Url) -> Result<Fetched, LoadError> {
+///
+/// `on_request`, when given, receives the request's ID before it is sent so a
+/// caller can match the request's network events (such as redirects).
+async fn fetch_document(
+    controller: &RequestController,
+    url: Url,
+    on_request: Option<&(dyn Fn(u64) + Sync)>,
+) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
-    let response = controller.fetch(Request::get(url.as_str())).await?;
+    let request = Request::get(url.as_str());
+    if let Some(on_request) = on_request {
+        on_request(request.id());
+    }
+    let response = controller.fetch(request).await?;
     log::debug!("GET {url} -> {}", response.status);
     if !(200..300).contains(&response.status) {
         return Err(LoadError::Status {
@@ -183,10 +197,29 @@ pub async fn load_page_timed(
     controller: &RequestController,
     address: &str,
 ) -> (Result<Page, LoadError>, Vec<TimelineEvent>) {
+    load_page_observed(controller, address, None).await
+}
+
+/// [`load_page_timed`] that also reports the ID of the main document's
+/// request through `on_main_request` before it is sent.
+///
+/// Callers use the ID to match the document's network events, such as the
+/// redirects that should update the address bar. Subresource requests are
+/// never reported.
+pub async fn load_page_observed(
+    controller: &RequestController,
+    address: &str,
+    on_main_request: Option<&(dyn Fn(u64) + Sync)>,
+) -> (Result<Page, LoadError>, Vec<TimelineEvent>) {
     let timeline = Mutex::new(Vec::new());
+    // The main document is always the first text fetch; subresources follow.
+    let main_pending = std::sync::atomic::AtomicBool::new(true);
     let result = load_page_with(
         address,
-        |url| fetch_document(controller, url),
+        |url| {
+            let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+            fetch_document(controller, url, on_main_request.filter(|_| is_main))
+        },
         |url| fetch_bytes(controller, url),
         &timeline,
     )
@@ -728,19 +761,62 @@ pub struct Navigation {
     pub network_events: Vec<NetworkEvent>,
 }
 
+/// Reports the redirects of one navigation's main document request.
+struct RedirectWatch {
+    /// ID of the main document request; 0 until it is known.
+    request_id: AtomicU64,
+    /// The most recent redirect target, if any hop was followed.
+    last_target: Mutex<Option<String>>,
+    /// Called with each redirect target, in order, on a runtime thread.
+    on_redirect: Box<dyn Fn(String) + Send + Sync>,
+}
+
 /// Thread-safe, best-effort collection of one loader's diagnostic events.
 #[derive(Default)]
-struct NetworkEventCollector(Mutex<Vec<NetworkEvent>>);
+struct NetworkEventCollector {
+    events: Mutex<Vec<NetworkEvent>>,
+    watches: Mutex<Vec<Arc<RedirectWatch>>>,
+}
 
 impl NetworkEventCollector {
     fn take(&self) -> Vec<NetworkEvent> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|poison| poison.into_inner()))
+        std::mem::take(
+            &mut *self
+                .events
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+
+    fn watch(&self, watch: &Arc<RedirectWatch>) {
+        if let Ok(mut watches) = self.watches.lock() {
+            watches.push(Arc::clone(watch));
+        }
+    }
+
+    fn unwatch(&self, watch: &Arc<RedirectWatch>) {
+        if let Ok(mut watches) = self.watches.lock() {
+            watches.retain(|known| !Arc::ptr_eq(known, watch));
+        }
     }
 }
 
 impl NetworkObserver for NetworkEventCollector {
     fn observe(&self, event: NetworkEvent) {
-        if let Ok(mut events) = self.0.lock() {
+        if event.phase == NetworkPhase::Redirect
+            && let Some(target) = &event.redirect_target
+            && let Ok(watches) = self.watches.lock()
+        {
+            for watch in watches.iter() {
+                if watch.request_id.load(Ordering::SeqCst) == event.request_id {
+                    if let Ok(mut last) = watch.last_target.lock() {
+                        *last = Some(target.clone());
+                    }
+                    (watch.on_redirect)(target.clone());
+                }
+            }
+        }
+        if let Ok(mut events) = self.events.lock() {
             events.push(event);
         }
     }
@@ -782,6 +858,23 @@ impl PageLoader {
     /// `on_done` runs once, on a runtime thread, with the [`Navigation`]. It
     /// must not block; typically it forwards the result to the UI thread.
     pub fn load(&self, address: &str, on_done: impl FnOnce(Navigation) + Send + 'static) {
+        self.load_with_redirects(address, |_| {}, on_done);
+    }
+
+    /// [`PageLoader::load`] that also reports every redirect the main
+    /// document follows.
+    ///
+    /// `on_redirect` runs once per hop, in order, on a runtime thread, with
+    /// the (credential-free) URL being redirected to, so a UI can show where
+    /// the navigation is heading before it finishes. It must not block.
+    /// Subresource redirects are not reported. A redirect chain that fails
+    /// midway has still reported the hops it followed.
+    pub fn load_with_redirects(
+        &self,
+        address: &str,
+        on_redirect: impl Fn(String) + Send + Sync + 'static,
+        on_done: impl FnOnce(Navigation) + Send + 'static,
+    ) {
         let controller = Arc::clone(&self.controller);
         let network_events = Arc::clone(&self.network_events);
         let typed = address.trim().to_owned();
@@ -789,10 +882,25 @@ impl PageLoader {
         log::debug!("page load scheduled: {typed}");
         self.runtime.spawn(async move {
             let shown = normalize_address(&address).map_or(typed, |url| url.to_string());
-            let (result, timeline) = load_page_timed(&controller, &address).await;
+            let watch = Arc::new(RedirectWatch {
+                request_id: AtomicU64::new(0),
+                last_target: Mutex::new(None),
+                on_redirect: Box::new(on_redirect),
+            });
+            network_events.watch(&watch);
+            let record_id = |id: u64| watch.request_id.store(id, Ordering::SeqCst);
+            let (result, timeline) =
+                load_page_observed(&controller, &address, Some(&record_id)).await;
+            network_events.unwatch(&watch);
             let shown = match &result {
                 Ok(page) => page.url.clone(),
-                Err(_) => shown,
+                // A failure after redirects names the last hop reached.
+                Err(_) => watch
+                    .last_target
+                    .lock()
+                    .ok()
+                    .and_then(|last| last.clone())
+                    .unwrap_or(shown),
             };
             on_done(Navigation {
                 address: shown,

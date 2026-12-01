@@ -311,6 +311,96 @@ fn node_mutations_move_nodes_and_fail_without_changing_the_tree() {
 }
 
 #[test]
+fn remove_child_matches_dom_return_errors_and_reuses_the_removed_node() {
+    let mut realm = realm("<main id='p'><b id='child'></b></main><aside id='other'></aside>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var child = document.getElementById('child');
+        var other = document.getElementById('other');
+        var calls = 0;
+        child.addEventListener('check', function() { calls = calls + 1; });
+        var returned = p.removeChild(child);
+        var removed = returned === child && child.parentNode === null &&
+            p.childNodes.length === 0 && !child.isConnected;
+        child.dispatchEvent(Event('check'));
+        var reusable = other.appendChild(child) === child && child.parentNode === other &&
+            child.isConnected && calls === 1;
+        var notFound = false;
+        try { p.removeChild(child); } catch (error) {
+            notFound = error.name === 'NotFoundError';
+        }
+        var nullError = false;
+        try { other.removeChild(null); } catch (error) {
+            nullError = error.name === 'TypeError';
+        }
+        removed && reusable && notFound && nullError
+    ",
+    );
+}
+
+#[test]
+fn remove_child_rejects_a_node_from_another_document_as_not_found() {
+    let mut realm = realm("<main id='p'></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var child = document.createElement('child');
+        var other = document.cloneNode(true);
+        var foreign = other.lastChild;
+        var notFound = false;
+        try { p.removeChild(foreign); } catch (error) {
+            notFound = error.name === 'NotFoundError';
+        }
+        notFound
+    ",
+    );
+}
+
+#[test]
+fn replace_child_expands_fragments_and_returns_the_removed_node() {
+    let mut realm = realm("<main id='p'><old id='old'></old><tail></tail></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var old = document.getElementById('old');
+        var fragment = document.createDocumentFragment();
+        var first = document.createElement('first');
+        var text = document.createTextNode('text');
+        fragment.appendChild(first);
+        fragment.appendChild(text);
+        var returned = p.replaceChild(fragment, old);
+        returned === old && old.parentNode === null &&
+            fragment.childNodes.length === 0 &&
+            p.childNodes.length === 3 && p.firstChild === first &&
+            first.nextSibling === text && text.nextSibling === p.lastChild &&
+            first.parentNode === p && text.parentNode === p
+    ",
+    );
+}
+
+#[test]
+fn replace_child_rejects_invalid_document_content_without_mutation() {
+    let mut realm = realm("<main id='p'><old id='old'></old></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var old = document.getElementById('old');
+        var text = document.createTextNode('invalid');
+        var rejected = false;
+        try { document.replaceChild(text, p); } catch (error) {
+            rejected = error.name === 'HierarchyRequestError';
+        }
+        rejected && document.lastChild === p && old.parentNode === p
+    ",
+    );
+}
+
+#[test]
 fn document_mutation_enforces_doctype_order_and_disallows_text() {
     let mut realm = realm("<!doctype html><main id='p'></main>");
     assert_script(&mut realm, "
