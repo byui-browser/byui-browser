@@ -69,6 +69,12 @@ pub struct BoxStyle {
     /// Whether the legacy `-webkit-overflow-scrolling: touch` value creates
     /// a stacking context. Touch momentum scrolling is not modeled.
     pub webkit_overflow_scrolling_touch: bool,
+    /// Whether the box is a form control drawn with the platform's native
+    /// look instead of its CSS border: the painter replaces the border with
+    /// a 1px `#767676` frame with 2px rounded corners at the outer edge of
+    /// the border area, filling the rest with the background, as Chromium's
+    /// light theme does. Geometry still uses [`Self::border_width`].
+    pub native_control_frame: bool,
 }
 
 impl Default for BoxStyle {
@@ -95,6 +101,7 @@ impl Default for BoxStyle {
             clip_x: false,
             clip_y: false,
             webkit_overflow_scrolling_touch: false,
+            native_control_frame: false,
         }
     }
 }

@@ -111,8 +111,9 @@ impl Display {
     /// Parses `display`, including the multi-keyword syntax.
     ///
     /// `list-item` is accepted as a block box; list markers are not generated
-    /// yet. Internal table values are laid out as independent blocks and ruby
-    /// values as inlines.
+    /// yet. Internal table values generate block containers whose
+    /// [`TableRole`] the table layout reads; ruby values are laid out as
+    /// inlines.
     fn parse(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
         let block = |inside| Self::Box {
@@ -133,9 +134,8 @@ impl Display {
             | "ruby-text"
             | "ruby-base-container"
             | "ruby-text-container" => Some(inline(DisplayInside::Flow)),
-            "inline-block" | "inline-table" | "inline-grid" => {
-                Some(inline(DisplayInside::FlowRoot))
-            }
+            "inline-block" | "inline-grid" => Some(inline(DisplayInside::FlowRoot)),
+            "inline-table" => Some(inline(DisplayInside::Table)),
             "inline-flex" => Some(inline(DisplayInside::Flex)),
             "flex" => Some(block(DisplayInside::Flex)),
             "grid" => Some(block(DisplayInside::Grid)),
@@ -146,10 +146,7 @@ impl Display {
             _ => None,
         };
         if single.is_some() {
-            if matches!(
-                value.as_str(),
-                "table" | "inline-table" | "flex" | "inline-flex" | "grid" | "inline-grid"
-            ) {
+            if matches!(value.as_str(), "grid" | "inline-grid") {
                 log::trace!("display: {value} is not implemented; laying out as flow-root");
             }
             return single;
@@ -190,6 +187,107 @@ impl Display {
             },
         }
     }
+}
+
+/// The role a box plays inside a table (CSS 2.2 §17.2), from the internal
+/// table `display` values. Boxes outside tables have [`TableRole::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TableRole {
+    /// Not a table-internal box.
+    #[default]
+    None,
+    /// `table-row-group`.
+    RowGroup,
+    /// `table-header-group`: laid out before the other row groups.
+    HeaderGroup,
+    /// `table-footer-group`: laid out after the other row groups.
+    FooterGroup,
+    /// `table-row`.
+    Row,
+    /// `table-cell`.
+    Cell,
+    /// `table-caption`.
+    Caption,
+    /// `table-column`; generates no box of its own.
+    Column,
+    /// `table-column-group`; generates no box of its own.
+    ColumnGroup,
+}
+
+impl TableRole {
+    /// The role an internal table `display` value gives a box.
+    fn parse(display: &str) -> Self {
+        match display.trim().to_ascii_lowercase().as_str() {
+            "table-row-group" => Self::RowGroup,
+            "table-header-group" => Self::HeaderGroup,
+            "table-footer-group" => Self::FooterGroup,
+            "table-row" => Self::Row,
+            "table-cell" => Self::Cell,
+            "table-caption" => Self::Caption,
+            "table-column" => Self::Column,
+            "table-column-group" => Self::ColumnGroup,
+            _ => Self::None,
+        }
+    }
+
+    /// Whether the role is one of the three row group roles.
+    pub(crate) fn is_row_group(self) -> bool {
+        matches!(self, Self::RowGroup | Self::HeaderGroup | Self::FooterGroup)
+    }
+}
+
+/// How a block container places block-level children narrower than itself,
+/// from the legacy `-webkit-left`, `-webkit-center`, and `-webkit-right`
+/// values of `text-align`. The HTML rendering rules use them for `<center>`
+/// and the `align` attribute, which align block-level descendants as well as
+/// text (HTML §15.3.3). With [`BlockAlign::Auto`], margins alone decide
+/// (CSS 2.2 §10.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BlockAlign {
+    /// Ordinary placement by margins.
+    #[default]
+    Auto,
+    /// Against the left edge.
+    Left,
+    /// Centered in the leftover space.
+    Center,
+    /// Against the right edge.
+    Right,
+}
+
+impl BlockAlign {
+    /// The block alignment a computed `text-align` value implies.
+    fn parse(text_align: Option<&str>) -> Self {
+        match text_align.map(str::to_ascii_lowercase).as_deref() {
+            Some("-webkit-left" | "-moz-left") => Self::Left,
+            Some("-webkit-center" | "-moz-center") => Self::Center,
+            Some("-webkit-right" | "-moz-right") => Self::Right,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// The keyword of a computed `vertical-align` (CSS 2.2 §10.8.1). Table cells
+/// use it to place their content (§17.5.3), treating `text-top` and
+/// `text-bottom` as `baseline`; atomic inline-level boxes use it to sit in
+/// their line. Baseline shifts (`sub`, `super`, lengths, percentages) are
+/// [`VerticalAlign::Baseline`] plus
+/// [`ComputedStyle::vertical_align_offset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum VerticalAlign {
+    /// `baseline`, and the baseline shifts.
+    #[default]
+    Baseline,
+    /// `top`: aligned with the top of the line box.
+    Top,
+    /// `middle`: centered on the baseline plus half the x-height.
+    Middle,
+    /// `bottom`: aligned with the bottom of the line box.
+    Bottom,
+    /// `text-top`: aligned with the top of the parent's content area.
+    TextTop,
+    /// `text-bottom`: aligned with the bottom of the parent's content area.
+    TextBottom,
 }
 
 /// The computed `position` value (CSS Positioned Layout 3 §2).
@@ -577,6 +675,28 @@ pub(crate) struct ComputedStyle {
     /// Approximate baseline shift for inline boxes using `vertical-align`.
     pub vertical_align_offset: f32,
     pub text_align: TextAlign,
+    /// How block-level children narrower than this box are placed, from the
+    /// legacy `-webkit-*` `text-align` values; inherited with `text-align`.
+    pub block_align: BlockAlign,
+    /// The `vertical-align` keyword, which places a table cell's content.
+    pub vertical_align: VerticalAlign,
+    /// The box's role inside a table, from its `display` value.
+    pub table_role: TableRole,
+    /// The number of columns and rows a table cell spans, from the `colspan`
+    /// and `rowspan` attributes of `td` and `th`; `(1, 1)` otherwise.
+    pub table_span: (u32, u32),
+    /// The computed `border-spacing`, horizontal then vertical, in CSS
+    /// pixels. Used by tables with separated borders.
+    pub border_spacing: (f32, f32),
+    /// Whether `border-collapse` is `collapse`, which removes the spacing
+    /// between cells. Borders are not merged.
+    pub border_collapse: bool,
+    /// Whether `caption-side` is `bottom`.
+    pub caption_bottom: bool,
+    /// Whether a form control is drawn with the platform's native look: its
+    /// `appearance` is not `none` and no author-origin declaration sets its
+    /// border or background (HTML §15.5.1). Meaningless for other elements.
+    pub native_appearance: bool,
     pub background_color: Option<CssColor>,
     pub borders: crate::BoxStyle,
     /// Outline color; `currentcolor` resolves to the computed text color.
@@ -798,6 +918,14 @@ impl ComputedStyle {
             text_decoration: parent.map_or_else(Vec::new, |parent| parent.text_decoration.clone()),
             vertical_align_offset: 0.0,
             text_align: parent.map_or(TextAlign::Start, |parent| parent.text_align),
+            block_align: parent.map_or(BlockAlign::Auto, |parent| parent.block_align),
+            vertical_align: VerticalAlign::Baseline,
+            table_role: TableRole::None,
+            table_span: (1, 1),
+            border_spacing: parent.map_or((0.0, 0.0), |parent| parent.border_spacing),
+            border_collapse: parent.is_some_and(|parent| parent.border_collapse),
+            caption_bottom: parent.is_some_and(|parent| parent.caption_bottom),
+            native_appearance: true,
             background_color: None,
             content: None,
             borders: crate::BoxStyle::default(),
@@ -966,6 +1094,27 @@ impl ComputedStyle {
                 .collect();
         }
         style.text_align = TextAlign::compute(get("text-align"), parent_text_align);
+        style.block_align = BlockAlign::parse(get("text-align"));
+        style.native_appearance = !get("appearance")
+            .or_else(|| get("-webkit-appearance"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+            && get(css::AUTHOR_STYLED_PROPERTY).is_none_or(str::is_empty);
+        style.table_role = get("display").map_or(TableRole::None, TableRole::parse);
+        style.border_collapse =
+            get("border-collapse").is_some_and(|value| value.eq_ignore_ascii_case("collapse"));
+        style.caption_bottom =
+            get("caption-side").is_some_and(|value| value.eq_ignore_ascii_case("bottom"));
+        style.vertical_align = match get("vertical-align")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("top") => VerticalAlign::Top,
+            Some("middle") => VerticalAlign::Middle,
+            Some("bottom") => VerticalAlign::Bottom,
+            Some("text-top") => VerticalAlign::TextTop,
+            Some("text-bottom") => VerticalAlign::TextBottom,
+            _ => VerticalAlign::Baseline,
+        };
         if let Some(value) = get("position") {
             match Position::parse(value) {
                 Some(position) => style.position = position,
@@ -1054,6 +1203,18 @@ impl ComputedStyle {
             viewport_width: viewport.width,
             viewport_height: viewport.height,
         };
+        if let Some(value) = get("border-spacing") {
+            let lengths: Vec<f32> = value
+                .split_ascii_whitespace()
+                .map(|part| parse_length(part).map(|length| length.to_px(&context)))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            match lengths.as_slice() {
+                [both] if *both >= 0.0 => style.border_spacing = (*both, *both),
+                [x, y] if *x >= 0.0 && *y >= 0.0 => style.border_spacing = (*x, *y),
+                _ => log::debug!("ignoring invalid border-spacing value {value:?}"),
+            }
+        }
         style.vertical_align_offset =
             get("vertical-align").map_or(0.0, |value| match value.to_ascii_lowercase().as_str() {
                 "baseline" | "initial" | "inherit" | "unset" => 0.0,

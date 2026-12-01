@@ -25,7 +25,7 @@ use crate::block::{BlockResult, ContainingBlock};
 use crate::box_tree::{BlockBox, InlineItem, WhiteSpace, is_document_white_space};
 use crate::layout::Context;
 use crate::positioned::{FloatScope, PendingAbsolute, relative_offset};
-use crate::style::{ComputedStyle, Position, TextAlign};
+use crate::style::{ComputedStyle, Position, TextAlign, VerticalAlign};
 use crate::tree::{InlineBoxFragment, LayoutBox, LineBox, LineFragment, Placement, TextFragment};
 
 /// Tolerance for floating-point error when testing whether content fits.
@@ -100,6 +100,8 @@ struct AtomicInfo {
     width: f32,
     /// The min-content contribution.
     min_width: f32,
+    /// The box's `vertical-align` keyword and baseline shift.
+    vertical_align: (VerticalAlign, f32),
 }
 
 struct Prepared<'a> {
@@ -517,6 +519,10 @@ impl Context<'_> {
                     result: Some(result),
                     width,
                     min_width: width,
+                    vertical_align: (
+                        block.style.vertical_align,
+                        block.style.vertical_align_offset,
+                    ),
                 }
             }
             None => {
@@ -525,6 +531,10 @@ impl Context<'_> {
                     result: None,
                     width,
                     min_width,
+                    vertical_align: (
+                        block.style.vertical_align,
+                        block.style.vertical_align_offset,
+                    ),
                 }
             }
         }
@@ -758,21 +768,44 @@ impl Context<'_> {
                 include(leaded(source.style));
             }
         }
+        // Atomic inlines sit by their `vertical-align` (CSS 2.2 §10.8.1):
+        // baseline-relative ones contribute an ascent and descent, while
+        // `top` and `bottom` ones align with the finished line box.
+        let container_metrics = self
+            .fonts
+            .font_vertical_metrics(container.font, container.font_size);
+        // The CSS fallback x-height of 0.5em; font metrics do not expose it.
+        let half_x_height = container.font_size * 0.25;
+        let mut line_relative = Vec::new();
         let atomic_ascents = atomics_on_line
             .iter()
-            .map(|(_, fragment)| {
+            .map(|(atomic_index, fragment)| {
                 let LineFragment::Atomic(atomic) = &fragments[*fragment] else {
                     unreachable!("atomic indices point at atomic fragments");
                 };
-                let margin_box_height =
-                    atomic.margin.top + atomic.rect.height + atomic.margin.bottom;
-                let ascent = atomic.margin.top
+                let height = atomic.margin.top + atomic.rect.height + atomic.margin.bottom;
+                let natural = atomic.margin.top
                     + last_baseline(atomic).unwrap_or(atomic.rect.height + atomic.margin.bottom);
-                (ascent, margin_box_height - ascent)
+                let (align, shift) = prepared.atomics[*atomic_index].vertical_align;
+                let ascent = match align {
+                    VerticalAlign::Baseline => natural - shift,
+                    VerticalAlign::Middle => height / 2.0 + half_x_height,
+                    VerticalAlign::TextTop => container_metrics.ascent,
+                    VerticalAlign::TextBottom => height - container_metrics.descent,
+                    VerticalAlign::Top | VerticalAlign::Bottom => {
+                        line_relative.push(height);
+                        return None;
+                    }
+                };
+                Some((ascent, height - ascent))
             })
             .collect::<Vec<_>>();
-        for extent in &atomic_ascents {
+        for extent in atomic_ascents.iter().flatten() {
             include(*extent);
+        }
+        // A line-relative box taller than the line grows it downward.
+        for height in line_relative {
+            below = below.max(height - above);
         }
         let baseline = y + above;
 
@@ -795,10 +828,19 @@ impl Context<'_> {
                     metrics.ascent + metrics.descent + info.padding_top + info.padding_bottom;
             }
         }
-        for ((_, fragment), (ascent, _)) in atomics_on_line.iter().zip(atomic_ascents) {
+        for ((atomic_index, fragment), extent) in atomics_on_line.iter().zip(atomic_ascents) {
             if let LineFragment::Atomic(atomic) = &mut fragments[*fragment] {
-                let top = baseline - ascent + atomic.margin.top;
-                atomic.translate(0.0, top);
+                let height = atomic.margin.top + atomic.rect.height + atomic.margin.bottom;
+                let margin_top = match extent {
+                    Some((ascent, _)) => baseline - ascent,
+                    None if prepared.atomics[*atomic_index].vertical_align.0
+                        == VerticalAlign::Bottom =>
+                    {
+                        y + above + below - height
+                    }
+                    None => y,
+                };
+                atomic.translate(0.0, margin_top + atomic.margin.top);
             }
         }
         for (fragment, (dx, dy), nested) in atomic_extras {
@@ -811,10 +853,7 @@ impl Context<'_> {
             }
         }
         // Relatively positioned inline boxes move with their content.
-        let cb = ContainingBlock {
-            width: available_width,
-            height: None,
-        };
+        let cb = ContainingBlock::new(available_width, None);
         for (box_index, start, end) in box_ranges {
             let style = prepared.boxes[box_index].style;
             if style.vertical_align_offset != 0.0 {

@@ -152,6 +152,38 @@ fn parent_text_align(
     crate::style::TextAlign::Start
 }
 
+/// The columns and rows a `td` or `th` element spans, from its `colspan`
+/// (1–1000) and `rowspan` (1–65534) attributes, parsed as non-negative
+/// integers (HTML §4.9.11). Other elements, missing or invalid values, and
+/// `rowspan="0"` span one; a zero row span ("to the end of the row group")
+/// is not supported.
+fn cell_span(document: &HTMLDocument, node: NodeID) -> (u32, u32) {
+    let Some(NodeKind::Element(element)) = document.get_node(node).map(|node| node.get_kind())
+    else {
+        return (1, 1);
+    };
+    if !matches!(element.get_name().as_str(), "td" | "th") {
+        return (1, 1);
+    }
+    let span = |name: &str, max: u32| {
+        element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == name)
+            .and_then(|attribute| {
+                let value = attribute.get_value().trim_start();
+                let value = value.strip_prefix('+').unwrap_or(value);
+                let digits = value
+                    .find(|character: char| !character.is_ascii_digit())
+                    .unwrap_or(value.len());
+                value[..digits].parse::<u32>().ok()
+            })
+            .filter(|span| *span > 0)
+            .map_or(1, |span| span.min(max))
+    };
+    (span("colspan", 1000), span("rowspan", 65534))
+}
+
 /// Fades `color` by `alpha` (0 to 1).
 fn fade(color: css::CssColor, alpha: f32) -> css::CssColor {
     css::CssColor {
@@ -294,6 +326,7 @@ impl StyleMap {
                 if Some(node) == root {
                     style.display = style.display.blockified();
                 }
+                style.table_span = cell_span(document, node);
                 style.font =
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =

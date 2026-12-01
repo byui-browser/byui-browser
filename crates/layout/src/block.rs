@@ -10,7 +10,7 @@ use crate::layout::Context;
 use std::sync::Arc;
 
 use crate::positioned::{FloatContext, FloatScope, PendingAbsolute, relative_offset};
-use crate::style::{BoxSizing, ComputedStyle, Dimension, Position};
+use crate::style::{BlockAlign, BoxSizing, ComputedStyle, Dimension, Position};
 use crate::tree::{BoxKind, BoxStyle, LayoutBox, LineBox, LineFragment, Placement};
 use crate::{Edges, Rect};
 
@@ -47,6 +47,21 @@ pub(crate) struct ContainingBlock {
     /// `None` when the height is not definite, which makes percentage
     /// heights behave as `auto` (CSS 2.2 §10.5).
     pub height: Option<f32>,
+    /// How the containing block aligns block-level children narrower than
+    /// it, from its legacy `-webkit-*` `text-align` value.
+    pub block_align: BlockAlign,
+}
+
+impl ContainingBlock {
+    /// A containing block `width` wide with an optional definite `height`
+    /// that leaves block-level children to their margins.
+    pub(crate) fn new(width: f32, height: Option<f32>) -> Self {
+        Self {
+            width,
+            height,
+            block_align: BlockAlign::Auto,
+        }
+    }
 }
 
 /// A laid-out block-level box together with the margins its parent collapses.
@@ -92,10 +107,58 @@ impl Context<'_> {
             BlockContents::Replaced(replaced) => {
                 Some(replaced.used_size(style, basis, cb.height).0)
             }
+            _ if crate::table::is_table(block) => Some(
+                self.table_used_width(
+                    block,
+                    style.content_width(basis),
+                    (cb.width - margin_left.unwrap_or(0.0) - margin_right.unwrap_or(0.0) - padding)
+                        .max(0.0),
+                ),
+            ),
             _ => style
                 .content_width(basis)
                 .or_else(|| self.intrinsic_content_width(block, (cb.width - padding).max(0.0)))
                 .or(self.control_size(block, basis, cb.height).width),
+        };
+        // Margins for a definite `width` (CSS 2.2 §10.3.3). A box whose
+        // margins are both non-`auto` is aligned by its containing block's
+        // legacy `-webkit-*` `text-align`, as `<center>` and `align`
+        // require (HTML §15.3.3).
+        let margins_for = |width: f32| -> (f32, f32) {
+            let remaining = cb.width - padding - width;
+            let fixed = margin_left.unwrap_or(0.0) + margin_right.unwrap_or(0.0);
+            match (margin_left, margin_right) {
+                _ if fixed + width + padding > cb.width => {
+                    log::trace!(
+                        "node {:?}: over-constrained width {width} in containing block {}; right margin absorbs the difference",
+                        block.node,
+                        cb.width
+                    );
+                    // Over-constrained with `auto` margins treated as 0:
+                    // the right margin absorbs the difference.
+                    let left = margin_left.unwrap_or(0.0);
+                    (left, remaining - left)
+                }
+                (None, None) => {
+                    log::trace!(
+                        "node {:?}: auto left and right margins centered at {}",
+                        block.node,
+                        remaining / 2.0
+                    );
+                    (remaining / 2.0, remaining / 2.0)
+                }
+                (None, Some(right)) => (remaining - right, right),
+                (Some(left), Some(right)) => {
+                    let free = (remaining - left - right).max(0.0);
+                    let shift = match cb.block_align {
+                        BlockAlign::Center => free / 2.0,
+                        BlockAlign::Right => free,
+                        BlockAlign::Auto | BlockAlign::Left => 0.0,
+                    };
+                    (left + shift, remaining - left - shift)
+                }
+                (Some(left), None) => (left, remaining - left),
+            }
         };
         let (mut left, mut width, mut right) = match used_width {
             None => {
@@ -111,32 +174,8 @@ impl Context<'_> {
                 (left, width, cb.width - left - padding - width)
             }
             Some(width) => {
-                let fixed =
-                    margin_left.unwrap_or(0.0) + margin_right.unwrap_or(0.0) + padding + width;
-                let remaining = cb.width - padding - width;
-                match (margin_left, margin_right) {
-                    _ if fixed > cb.width => {
-                        log::trace!(
-                            "node {:?}: over-constrained width {width} in containing block {}; right margin absorbs the difference",
-                            block.node,
-                            cb.width
-                        );
-                        // Over-constrained with `auto` margins treated as 0:
-                        // the right margin absorbs the difference.
-                        let left = margin_left.unwrap_or(0.0);
-                        (left, width, remaining - left)
-                    }
-                    (None, None) => {
-                        log::trace!(
-                            "node {:?}: auto left and right margins centered at {}",
-                            block.node,
-                            remaining / 2.0
-                        );
-                        (remaining / 2.0, width, remaining / 2.0)
-                    }
-                    (None, Some(right)) => (remaining - right, width, right),
-                    (Some(left), _) => (left, width, remaining - left),
-                }
+                let (left, right) = margins_for(width);
+                (left, width, right)
             }
         };
         // CSS 2.2 §10.4: clamp to `max-width`, then `min-width`, and redo
@@ -151,25 +190,7 @@ impl Context<'_> {
         }
         if clamped != width {
             width = clamped;
-            let remaining = cb.width - padding - width;
-            match (margin_left, margin_right) {
-                (None, None) if remaining >= 0.0 => {
-                    left = remaining / 2.0;
-                    right = remaining / 2.0;
-                }
-                (None, Some(right_margin)) => {
-                    left = remaining - right_margin;
-                    right = right_margin;
-                }
-                (Some(left_margin), _) => {
-                    left = left_margin;
-                    right = remaining - left_margin;
-                }
-                (None, None) => {
-                    left = 0.0;
-                    right = remaining;
-                }
-            }
+            (left, right) = margins_for(width);
         }
         let kind = if block.node.is_some() {
             BoxKind::Block
@@ -205,7 +226,15 @@ impl Context<'_> {
             BlockContents::Replaced(replaced) => Some(replaced.used_size(style, basis, None).0),
             _ => None,
         };
+        let table_width = crate::table::is_table(block).then(|| {
+            self.table_used_width(
+                block,
+                style.content_width(basis),
+                (cb_width - margin_left - margin_right - padding).max(0.0),
+            )
+        });
         let mut width = replaced_width
+            .or(table_width)
             .or(style.content_width(basis))
             .or_else(|| {
                 self.intrinsic_content_width(
@@ -233,10 +262,7 @@ impl Context<'_> {
         }
         self.layout_block_container(
             block,
-            ContainingBlock {
-                width: cb_width,
-                height: None,
-            },
+            ContainingBlock::new(cb_width, None),
             kind,
             width,
             (margin_left, margin_right),
@@ -278,6 +304,7 @@ impl Context<'_> {
                     list,
                     viewport.width,
                     Some(viewport.height),
+                    block.style.block_align,
                     FlowEdges::isolated(),
                     &mut children,
                     &mut floats,
@@ -370,12 +397,22 @@ impl Context<'_> {
         };
         let mut floats = scope.offset(padding.left, padding.top);
         let mut flow = match &block.contents {
+            _ if crate::table::is_table(block) => {
+                let (height, has_content, absolutes) =
+                    self.layout_table(block, content_width, &mut children);
+                FlowResult {
+                    height,
+                    margin_top: edges.own_top,
+                    margin_bottom: edges.own_bottom,
+                    has_content,
+                    absolutes,
+                }
+            }
             BlockContents::Blocks(list) => {
                 if matches!(
                     style.display,
                     crate::style::Display::Box {
-                        inside: crate::style::DisplayInside::Flex
-                            | crate::style::DisplayInside::Table,
+                        inside: crate::style::DisplayInside::Flex,
                         ..
                     }
                 ) {
@@ -385,6 +422,7 @@ impl Context<'_> {
                         list,
                         content_width,
                         specified_height,
+                        style.block_align,
                         edges,
                         &mut children,
                         &mut floats,
@@ -579,7 +617,7 @@ impl Context<'_> {
                     left: margin_left,
                 },
                 padding: style.padding.map(|v| v.resolve_or_zero(basis)),
-                style: box_style(style),
+                style: control_box_style(block, style),
                 placement: placement(style),
                 children,
                 lines,
@@ -607,11 +645,13 @@ impl Context<'_> {
     /// Floats are placed in `floats` and absolutely positioned children are
     /// returned as pending, both at the position the next in-flow box would
     /// take.
+    #[allow(clippy::too_many_arguments)]
     fn layout_flow(
         &self,
         list: &[BlockBox],
         content_width: f32,
         definite_height: Option<f32>,
+        block_align: BlockAlign,
         edges: FlowEdges,
         children: &mut Vec<LayoutBox>,
         floats: &mut FloatScope<'_>,
@@ -619,6 +659,7 @@ impl Context<'_> {
         let cb = ContainingBlock {
             width: content_width,
             height: definite_height,
+            block_align,
         };
         let mut margin_top = edges.own_top;
         let mut pending = CollapsibleMargin::default();
@@ -782,14 +823,7 @@ impl Context<'_> {
         // converted to a content-box height.
         let natural_content_height = |item: &BlockBox| {
             let border_box = self
-                .layout_block_level(
-                    item,
-                    ContainingBlock {
-                        width,
-                        height: None,
-                    },
-                    None,
-                )
+                .layout_block_level(item, ContainingBlock::new(width, None), None)
                 .fragment
                 .rect
                 .height;
@@ -876,17 +910,17 @@ impl Context<'_> {
                 .map(|(item, target)| target + main_padding(item))
                 .sum::<f32>();
         let count = list.len() as f32;
-        let (leading_space, extra_gap) = if remaining <= 0.0 {
-            (0.0, 0.0)
-        } else {
-            match style.flex_justify_content.as_str() {
-                "center" => (remaining / 2.0, 0.0),
-                "flex-end" | "end" => (remaining, 0.0),
-                "space-between" if count > 1.0 => (0.0, remaining / (count - 1.0)),
-                "space-around" => (remaining / (2.0 * count), remaining / count),
-                "space-evenly" => (remaining / (count + 1.0), remaining / (count + 1.0)),
-                _ => (0.0, 0.0),
-            }
+        // `center` and `end` overflow both ways when the items do not fit
+        // (unsafe alignment, the default); the `space-*` values fall back
+        // to safe alignment at the start (CSS Box Alignment 3 §5.3, §6.1).
+        let (leading_space, extra_gap) = match style.flex_justify_content.as_str() {
+            "center" => (remaining / 2.0, 0.0),
+            "flex-end" | "end" => (remaining, 0.0),
+            _ if remaining <= 0.0 => (0.0, 0.0),
+            "space-between" if count > 1.0 => (0.0, remaining / (count - 1.0)),
+            "space-around" => (remaining / (2.0 * count), remaining / count),
+            "space-evenly" => (remaining / (count + 1.0), remaining / (count + 1.0)),
+            _ => (0.0, 0.0),
         };
         let cross_available = if column {
             Some(width)
@@ -929,19 +963,13 @@ impl Context<'_> {
             } else {
                 target + item.style.outer_edges(Some(width)).horizontal()
             };
-            let result = self.layout_block_level(
-                &item,
-                ContainingBlock {
-                    width: item_width,
-                    height,
-                },
-                None,
-            );
+            let result =
+                self.layout_block_level(&item, ContainingBlock::new(item_width, height), None);
             let (margin, size) = (result.fragment.margin, result.fragment.rect);
+            // Negative when the item is larger than the line: `center` and
+            // `end` then overflow both ways or upward (unsafe alignment).
             let cross_free = cross_available
-                .map(|available| {
-                    (available - if column { size.width } else { size.height }).max(0.0)
-                })
+                .map(|available| available - if column { size.width } else { size.height })
                 .unwrap_or(0.0);
             let cross_offset = match style.flex_align_items.as_str() {
                 "center" => cross_free / 2.0,
@@ -980,7 +1008,34 @@ impl Context<'_> {
         if let Some(width) = self.control_size(block, None, None).width {
             return (width, width);
         }
+        if crate::table::is_table(block) {
+            return self.table_intrinsic_sizes(block);
+        }
+        let row_flex = !block.style.flex_column
+            && matches!(
+                block.style.display,
+                crate::style::Display::Box {
+                    inside: crate::style::DisplayInside::Flex,
+                    ..
+                }
+            );
         match &block.contents {
+            // A single-line row flex container places its items side by
+            // side, so its intrinsic widths are the sums of theirs plus the
+            // gaps (CSS Flexbox 1 §9.9.1).
+            BlockContents::Blocks(list) if row_flex => {
+                let items: Vec<(f32, f32)> = list
+                    .iter()
+                    .filter(|child| !child.style.is_absolutely_positioned())
+                    .map(|child| self.intrinsic_outer_sizes(child))
+                    .collect();
+                let gaps = block.style.gap * items.len().saturating_sub(1) as f32;
+                items
+                    .into_iter()
+                    .fold((gaps, gaps), |(min, max), (child_min, child_max)| {
+                        (min + child_min, max + child_max)
+                    })
+            }
             BlockContents::Blocks(list) => list
                 .iter()
                 .filter(|child| !child.style.is_absolutely_positioned())
@@ -1047,8 +1102,9 @@ impl Context<'_> {
     }
 
     /// The min-content and max-content contributions of a box: its intrinsic
-    /// content size, or its fixed `width`, plus horizontal margins and
-    /// padding. Percentages and `auto` count as zero here.
+    /// content size, or its fixed `width`, clamped by fixed `min-width` and
+    /// `max-width`, plus horizontal margins, borders, and padding.
+    /// Percentages and `auto` count as zero here.
     pub(crate) fn intrinsic_outer_sizes(&self, block: &BlockBox) -> (f32, f32) {
         let style = &block.style;
         let fixed = |value: Dimension| match value {
@@ -1067,7 +1123,23 @@ impl Context<'_> {
             }
             _ => self.intrinsic_content_sizes(block),
         };
-        (min + outer, max + outer)
+        // Fixed `min-width` and `max-width` clamp the contributions, with the
+        // minimum winning (CSS Sizing 3 §5.2, CSS 2.2 §10.4).
+        let clamp = |size: f32| {
+            let size = match style.max_width {
+                Dimension::Px(_) => style
+                    .content_width_for(style.max_width, None)
+                    .map_or(size, |limit| size.min(limit)),
+                _ => size,
+            };
+            match style.min_width {
+                Dimension::Px(_) => style
+                    .content_width_for(style.min_width, None)
+                    .map_or(size, |limit| size.max(limit)),
+                _ => size,
+            }
+        };
+        (clamp(min) + outer, clamp(max) + outer)
     }
 }
 
@@ -1110,7 +1182,7 @@ struct FlowResult {
 }
 
 /// The fragment placement for a box with `style`.
-fn placement(style: &ComputedStyle) -> Placement {
+pub(crate) fn placement(style: &ComputedStyle) -> Placement {
     match style.position {
         Position::Relative => Placement::Relative,
         Position::Sticky => Placement::Sticky,
@@ -1148,6 +1220,17 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// The paint style of `block`: [`box_style`], marked to draw the native
+/// form-control frame when `block` is a text field, text area, drop-down,
+/// or button with its native appearance (see
+/// [`ComputedStyle::native_appearance`] and
+/// [`BoxStyle::native_control_frame`]).
+fn control_box_style(block: &BlockBox, style: &ComputedStyle) -> BoxStyle {
+    let mut paint = box_style(style);
+    paint.native_control_frame = block.control.is_some() && style.native_appearance;
+    paint
+}
+
 pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
     BoxStyle {
         hidden: style.hidden,
@@ -1172,5 +1255,6 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         clip_x: style.clip_x,
         clip_y: style.clip_y,
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,
+        native_control_frame: false,
     }
 }

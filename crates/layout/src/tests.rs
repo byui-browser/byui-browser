@@ -2081,3 +2081,151 @@ fn toggles_survive_floats_positioning_borders_and_pseudo_elements() {
     }
     assert_eq!(texts(box_for(&tree, &document, "p")), ["after "]);
 }
+
+/// The top of `layout_box`'s first line box.
+fn first_line_y(layout_box: &LayoutBox) -> f32 {
+    layout_box.lines.first().expect("a line box").rect.y
+}
+
+#[test]
+fn auto_tables_shrink_to_their_columns_max_content_widths() {
+    // Default `border-spacing: 2px` and `td { padding: 1px }`.
+    let (document, tree) = lay_out(
+        "<table id=t><tr><td id=a>AAAA</td><td id=b>BB</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let (table, a, b) = (
+        box_for(&tree, &document, "t"),
+        box_for(&tree, &document, "a"),
+        box_for(&tree, &document, "b"),
+    );
+    // Columns of 32 + 2 and 16 + 2 pixels, with three 2px gaps.
+    assert_close(table.rect.width, 58.0);
+    assert_close(a.rect.x, 2.0);
+    assert_close(a.rect.width, 34.0);
+    assert_close(b.rect.x, 38.0);
+    assert_close(b.rect.width, 18.0);
+    assert_close(a.rect.y, b.rect.y);
+    assert_close(a.rect.height, LINE + 2.0);
+}
+
+#[test]
+fn percentage_columns_size_the_table_and_get_their_share() {
+    let (document, tree) = lay_out(
+        "<center><table id=t cellspacing=0 cellpadding=0><tr>\
+         <td width=25%>x</td><td id=mid><div style='width:200px'></div></td>\
+         <td id=last width=25%>y</td></tr></table></center>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let table = box_for(&tree, &document, "t");
+    // The auto column needs 200px and gets the other half: 400px in all.
+    assert_close(table.rect.width, 400.0);
+    // `<center>` centers the table.
+    assert_close(table.rect.x, 200.0);
+    assert_close(box_for(&tree, &document, "mid").rect.x, 300.0);
+    assert_close(box_for(&tree, &document, "mid").rect.width, 200.0);
+    assert_close(box_for(&tree, &document, "last").rect.x, 500.0);
+}
+
+#[test]
+fn column_and_row_spans_take_grid_slots_and_widen_what_they_cover() {
+    let (document, tree) = lay_out(
+        "<table cellspacing=0 cellpadding=0>\
+         <tr><td id=a colspan=2>AAAAAA</td><td id=r rowspan=2>R</td></tr>\
+         <tr><td id=b>B</td><td id=c>C</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let rect = |name| box_for(&tree, &document, name).rect;
+    // The 48px spanning cell widens its two 8px columns equally.
+    assert_close(rect("a").width, 48.0);
+    assert_close(rect("b").x, 0.0);
+    assert_close(rect("c").x, 24.0);
+    assert_close(rect("r").x, 48.0);
+    assert_close(rect("b").y, LINE);
+    // The row-spanning cell is as tall as both rows.
+    assert_close(rect("r").height, 2.0 * LINE);
+}
+
+#[test]
+fn cells_stretch_to_the_row_and_place_content_by_vertical_align() {
+    let (document, tree) = lay_out(
+        "<table cellspacing=0 cellpadding=0><tr>\
+         <td id=tall>A<br>B<br>C</td><td id=default>D</td><td id=top valign=top>T</td>\
+         <td id=bottom style='vertical-align: bottom'>Y</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let cell = |name| box_for(&tree, &document, name);
+    for name in ["tall", "default", "top", "bottom"] {
+        assert_close(cell(name).rect.height, 3.0 * LINE);
+    }
+    // Cells inherit `vertical-align: middle` from the implied `tbody`.
+    assert_close(first_line_y(cell("default")), LINE);
+    assert_close(first_line_y(cell("top")), 0.0);
+    assert_close(first_line_y(cell("bottom")), 2.0 * LINE);
+}
+
+#[test]
+fn header_and_footer_groups_are_moved_around_the_body_below_captions() {
+    let (document, tree) = lay_out(
+        "<table cellspacing=0 cellpadding=0><caption id=cap>Cap</caption>\
+         <tfoot><tr><td id=f>F</td></tr></tfoot>\
+         <tbody><tr><td id=b>B</td></tr></tbody>\
+         <thead><tr><td id=h>H</td></tr></thead></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let y = |name| box_for(&tree, &document, name).rect.y;
+    assert_close(y("cap"), 0.0);
+    assert_close(y("h"), LINE);
+    assert_close(y("b"), 2.0 * LINE);
+    assert_close(y("f"), 3.0 * LINE);
+}
+
+#[test]
+fn tables_never_shrink_below_their_min_content_width() {
+    let (document, tree) = lay_out(
+        "<table id=t style='width: 10px' cellspacing=0 cellpadding=0>\
+         <tr><td nowrap>AAAA BBBB</td></tr></table>\
+         <table id=wide style='width: 300px' cellspacing=0 cellpadding=0>\
+         <tr><td id=fixed width=50>A</td><td id=auto>B</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    assert_close(box_for(&tree, &document, "t").rect.width, 72.0);
+    // Extra width goes to the auto column, not the fixed one.
+    assert_close(box_for(&tree, &document, "fixed").rect.width, 50.0);
+    assert_close(box_for(&tree, &document, "auto").rect.width, 250.0);
+}
+
+#[test]
+fn collapsed_borders_remove_cell_spacing() {
+    let (document, tree) = lay_out(
+        "<table id=t style='border-collapse: collapse; border-spacing: 9px' cellpadding=0>\
+         <tr><td id=a>A</td><td id=b>B</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.x, 0.0);
+    assert_close(box_for(&tree, &document, "b").rect.x, 8.0);
+    assert_close(box_for(&tree, &document, "t").rect.width, 16.0);
+}
+
+#[test]
+fn legacy_alignment_places_fixed_width_blocks_but_not_auto_margins() {
+    let (document, tree) = lay_out(
+        "<center><div id=c style='width: 100px; margin: 0 10px'>x</div></center>\
+         <div align=right><div id=r style='width: 100px'>x</div></div>\
+         <center><div id=auto style='width: 100px; margin-left: auto; margin-right: 0'>x</div></center>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // 680px of free space split around the box, after its own margins.
+    assert_close(box_for(&tree, &document, "c").rect.x, 350.0);
+    assert_close(box_for(&tree, &document, "r").rect.x, 700.0);
+    // An `auto` margin still wins over the legacy alignment.
+    assert_close(box_for(&tree, &document, "auto").rect.x, 700.0);
+}

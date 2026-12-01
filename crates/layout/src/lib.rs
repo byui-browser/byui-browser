@@ -25,6 +25,7 @@ mod rectangle;
 mod replaced;
 mod shadow;
 mod style;
+mod table;
 mod transform;
 mod tree;
 
