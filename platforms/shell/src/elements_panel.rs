@@ -11,6 +11,7 @@ use network_table::NetworkView;
 
 mod network_table;
 use crate::toolbar;
+use devtools::elements::{details::ElementDetails, inspect::InspectController, tree::ElementTree};
 use devtools::network::NetworkLog;
 use devtools::performance::{EventCategory, PerformanceLog};
 use devtools::{Console, Level};
@@ -61,6 +62,12 @@ enum DockPosition {
 /// scrolling state. Each tab keeps its own scroll position.
 pub(crate) struct ElementsPanel {
     rows: Vec<(usize, String)>,
+    row_nodes: Vec<html::NodeID>,
+    element_tree: Option<ElementTree>,
+    inspect: InspectController,
+    details: Option<ElementDetails>,
+    box_model: Option<([f32; 2], [f32; 4], [f32; 4])>,
+    details_tab: ElementDetailsTab,
     message: Option<&'static str>,
     offset: usize,
     visible: usize,
@@ -82,11 +89,25 @@ pub(crate) struct ElementsPanel {
     pub(crate) performance: PerformanceLog,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ElementDetailsTab {
+    #[default]
+    Styles,
+    Computed,
+    Layout,
+}
+
 impl ElementsPanel {
     /// Parses only the loaded HTML snapshot. No network requests or scripts run.
     pub(crate) fn new(html: Option<&str>) -> Self {
         let mut panel = Self {
             rows: Vec::new(),
+            row_nodes: Vec::new(),
+            element_tree: None,
+            inspect: InspectController::new(),
+            details: None,
+            box_model: None,
+            details_tab: ElementDetailsTab::Styles,
             message: None,
             offset: 0,
             visible: 0,
@@ -118,6 +139,11 @@ impl ElementsPanel {
     /// supplies the new page's Network, Console, and Performance data.
     pub(crate) fn load_document(&mut self, html: Option<&str>) {
         self.rows.clear();
+        self.row_nodes.clear();
+        self.element_tree = None;
+        self.inspect = InspectController::new();
+        self.details = None;
+        self.box_model = None;
         self.message = None;
         self.offset = 0;
         self.wheel_remainder = 0.0;
@@ -125,6 +151,70 @@ impl ElementsPanel {
         self.network_view.close_menu();
         // The next `draw` resizes, re-fitting rows around any new footer.
         self.parse_rows(html);
+    }
+
+    pub(crate) fn selected_element(&self) -> Option<html::NodeID> {
+        self.inspect.selected()
+    }
+
+    pub(crate) fn highlighted_element(&self) -> Option<html::NodeID> {
+        self.inspect.highlighted_node()
+    }
+
+    pub(crate) fn inspect_enabled(&self) -> bool {
+        self.inspect.is_inspect_enabled()
+    }
+
+    pub(crate) fn toggle_inspect(&mut self) {
+        self.inspect.toggle_inspect();
+    }
+
+    pub(crate) fn set_page_hovered(&mut self, node: Option<html::NodeID>) -> bool {
+        self.inspect.set_page_hovered(node)
+    }
+
+    pub(crate) fn hover_tree_at(&mut self, cursor: Option<(f64, f64)>) -> Option<html::NodeID> {
+        let node = self
+            .row_at(cursor)
+            .and_then(|row| self.row_nodes.get(self.offset + row).copied());
+        self.inspect.set_tree_hovered(node);
+        node
+    }
+
+    pub(crate) fn select_element(&mut self, node: Option<html::NodeID>) {
+        if let Some(node) = node {
+            if let Some(tree) = &mut self.element_tree {
+                tree.select(node);
+                self.rebuild_element_rows();
+            }
+        }
+        self.inspect.set_selected(node);
+    }
+
+    pub(crate) fn set_element_details(&mut self, details: Option<ElementDetails>) {
+        self.details = details;
+    }
+
+    pub(crate) fn set_box_model(&mut self, model: Option<([f32; 2], [f32; 4], [f32; 4])>) {
+        self.box_model = model;
+    }
+
+    pub(crate) fn page_inspection_active_at(&self, cursor: Option<(f64, f64)>) -> bool {
+        self.inspect.is_inspect_enabled() && !self.contains(cursor)
+    }
+
+    fn rebuild_element_rows(&mut self) {
+        self.rows.clear();
+        self.row_nodes.clear();
+        if let Some(tree) = &self.element_tree {
+            self.rows = tree
+                .rows()
+                .iter()
+                .map(|row| (row.depth, row.label()))
+                .collect();
+            self.row_nodes = tree.rows().iter().map(|row| row.node).collect();
+        }
+        self.offset = self.offset.min(self.max_offset());
     }
 
     /// Fills the Elements rows from `html`, or sets the status message
@@ -143,27 +233,25 @@ impl ElementsPanel {
             self.message = Some("Could not parse loaded HTML");
             return;
         };
-        let mut stack = vec![(*document.get_root(), 0)];
-        while let Some((id, depth)) = stack.pop() {
-            let Some(node) = document.get_node(id) else {
-                continue;
-            };
-            let child_depth = if let html::NodeKind::Element(element) = node.get_kind() {
-                self.rows.push((depth, format!("<{}>", element.get_name())));
-                depth + 1
-            } else {
-                depth
-            };
-            if self.rows.len() >= 20_000 {
-                self.message = Some("Element list limited to 20,000 entries");
-                break;
-            }
-            stack.extend(
-                node.get_children()
-                    .iter()
-                    .rev()
-                    .map(|child| (*child, child_depth)),
-            );
+        let mut tree = ElementTree::new(document);
+        if let Some(body) = tree
+            .rows()
+            .iter()
+            .find(|row| row.tag_name == "body")
+            .map(|row| row.node)
+        {
+            tree.select(body);
+            self.inspect.set_selected(Some(body));
+        }
+        self.rows = tree
+            .rows()
+            .iter()
+            .map(|row| (row.depth, row.label()))
+            .collect();
+        self.row_nodes = tree.rows().iter().map(|row| row.node).collect();
+        self.element_tree = Some(tree);
+        if self.rows.len() >= devtools::elements::tree::MAX_TREE_ROWS {
+            self.message = Some("Element list limited to 20,000 entries");
         }
         if self.rows.is_empty() {
             self.message = Some("No HTML elements found in the loaded snapshot");
@@ -197,7 +285,12 @@ impl ElementsPanel {
         self.bounds = Rect::from_xywh(x, y, w, h);
         let dock_height = f64::from(h);
         let footer = if self.message.is_some() { FOOTER } else { 0.0 };
-        let tree = dock_height - f64::from(HEADER + 2.0 * TREE_PAD + footer);
+        let element_header = if self.tab == DockTab::Elements {
+            SUBHEADER
+        } else {
+            0.0
+        };
+        let tree = dock_height - f64::from(HEADER + element_header + 2.0 * TREE_PAD + footer);
         self.visible = (tree / f64::from(ROW)).max(0.0) as usize;
         self.offset = self.offset.min(self.max_offset());
         let body = dock_height - f64::from(HEADER + 2.0 * TREE_PAD);
@@ -401,6 +494,9 @@ impl ElementsPanel {
             self.network_view.close_menu();
             return true;
         }
+        if self.tab == DockTab::Elements {
+            return self.click_elements(cursor);
+        }
         if self.tab == DockTab::Network
             && let Some(table) = self.network_table()
             && let Some(column) = self.network_view.heading_at(table, cursor)
@@ -425,6 +521,81 @@ impl ElementsPanel {
             }
         }
         false
+    }
+
+    fn click_elements(&mut self, cursor: Option<(f64, f64)>) -> bool {
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        let Some((x, y)) = cursor else { return false };
+        let top = bounds.top() + HEADER;
+        let inspect = Rect::from_xywh(bounds.left() + 8.0, top + 3.0, 88.0, 22.0);
+        if Self::in_rect(inspect, cursor) {
+            self.toggle_inspect();
+            return true;
+        }
+        let (_, styles, _) = Self::element_panes(bounds);
+        let tabs_y0 = f64::from(top);
+        let tabs_y1 = tabs_y0 + f64::from(SUBHEADER);
+        if y >= tabs_y0 && y < tabs_y1 && x >= f64::from(styles.left()) {
+            let left = f64::from(styles.left() + 8.0);
+            self.details_tab = if x < left + 92.0 {
+                ElementDetailsTab::Styles
+            } else if x < left + 198.0 {
+                ElementDetailsTab::Computed
+            } else {
+                ElementDetailsTab::Layout
+            };
+            return true;
+        }
+        let Some(row_index) = self.row_at(cursor) else {
+            return false;
+        };
+        let index = self.offset + row_index;
+        let Some(node_id) = self.row_nodes.get(index).copied() else {
+            return false;
+        };
+        if let Some(tree) = &mut self.element_tree
+            && let Some(row) = tree.row(node_id)
+            && row.has_children
+        {
+            let tree_left = Self::element_panes(bounds).0.left();
+            let indent = tree_left + 10.0 + row.depth as f32 * INDENT;
+            if x < f64::from(indent + 18.0) {
+                tree.toggle_collapsed(node_id);
+                self.rebuild_element_rows();
+                return true;
+            }
+        }
+        self.select_element(Some(node_id));
+        true
+    }
+
+    fn element_panes(bounds: Rect) -> (Rect, Rect, Rect) {
+        let left_width = (bounds.width() * 0.36)
+            .clamp(220.0, 440.0)
+            .min(bounds.width() * 0.55);
+        let details_width = bounds.width() - left_width;
+        let center_width = details_width * 0.55;
+        let top = bounds.top() + HEADER;
+        let bottom = bounds.bottom();
+        (
+            Rect::from_ltrb(bounds.left(), top, bounds.left() + left_width, bottom).unwrap(),
+            Rect::from_ltrb(
+                bounds.left() + left_width,
+                top,
+                bounds.left() + left_width + center_width,
+                bottom,
+            )
+            .unwrap(),
+            Rect::from_ltrb(
+                bounds.left() + left_width + center_width,
+                top,
+                bounds.right(),
+                bottom,
+            )
+            .unwrap(),
+        )
     }
 
     /// Handles a secondary (right) click. On the Network table it opens the
@@ -668,10 +839,14 @@ impl ElementsPanel {
     fn row_at(&self, cursor: Option<(f64, f64)>) -> Option<usize> {
         let bounds = self.bounds?;
         let (x, y) = cursor?;
-        if !self.contains(cursor) || x >= f64::from(bounds.right() - SCROLLBAR_GUTTER) {
+        let (tree_pane, _, _) = Self::element_panes(bounds);
+        if self.tab != DockTab::Elements
+            || !Self::in_rect(Some(tree_pane), cursor)
+            || x >= f64::from(tree_pane.right() - SCROLLBAR_GUTTER)
+        {
             return None;
         }
-        let top = f64::from(bounds.top() + HEADER + TREE_PAD);
+        let top = f64::from(bounds.top() + HEADER + SUBHEADER + TREE_PAD);
         let index = ((y - top) / f64::from(ROW)).floor();
         (index >= 0.0
             && (index as usize)
@@ -1025,6 +1200,25 @@ impl ElementsPanel {
             return;
         }
 
+        if self.tab == DockTab::Elements {
+            if let Some(ui_font) = ui_font.or(mono_font) {
+                self.draw_elements_view(
+                    frame,
+                    s,
+                    palette,
+                    colors,
+                    bounds,
+                    cursor,
+                    ui_font,
+                    mono_font.unwrap_or(ui_font),
+                );
+            }
+            if let Some(font) = header_font {
+                self.draw_header(frame, s, dark, cursor, font);
+            }
+            return;
+        }
+
         // Indent guides connect each element to its ancestors' columns.
         for (index, (depth, _)) in self
             .rows
@@ -1129,6 +1323,496 @@ impl ElementsPanel {
                 );
             }
         }
+    }
+
+    fn draw_elements_view(
+        &self,
+        frame: &mut Pixmap,
+        s: f32,
+        palette: toolbar::Palette,
+        colors: Colors,
+        bounds: Rect,
+        _cursor: Option<(f64, f64)>,
+        ui_font: &FontVec,
+        mono_font: &FontVec,
+    ) {
+        let transform = Transform::from_scale(s, s);
+        let device = |value: f32| value * s;
+        let (tree_pane, styles_pane, layout_pane) = Self::element_panes(bounds);
+        for pane in [tree_pane, styles_pane, layout_pane] {
+            hairline(
+                frame,
+                pane.left(),
+                pane.right(),
+                pane.top() + SUBHEADER,
+                colors.separator,
+                transform,
+            );
+        }
+        for x in [styles_pane.left(), layout_pane.left()] {
+            hairline_vertical(
+                frame,
+                x,
+                bounds.top() + HEADER,
+                bounds.bottom(),
+                colors.separator,
+                transform,
+            );
+        }
+
+        let inspect = Rect::from_xywh(tree_pane.left() + 8.0, tree_pane.top() + 3.0, 88.0, 22.0);
+        if let Some(inspect) = inspect {
+            if self.inspect.is_inspect_enabled() {
+                toolbar::fill(
+                    frame,
+                    &PathBuilder::from_rect(inspect),
+                    palette.accent,
+                    transform,
+                );
+            }
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(SMALL_SIZE),
+                device(inspect.left() + 8.0),
+                device(inspect.top() + 15.0),
+                device(inspect.right() - 6.0),
+                if self.inspect.is_inspect_enabled() {
+                    toolbar::rgba(255, 255, 255, 255)
+                } else {
+                    palette.text
+                },
+                "⌖ Inspect",
+            );
+        }
+        if let Some(node) = self.inspect.current_node()
+            && let Some(row) = self.element_tree.as_ref().and_then(|tree| tree.row(node))
+        {
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(SMALL_SIZE),
+                device(tree_pane.left() + 108.0),
+                device(tree_pane.top() + 17.0),
+                device(tree_pane.right() - 8.0),
+                palette.text_muted,
+                &format!("<{}>", row.tag_name),
+            );
+        }
+
+        for (index, label, tab) in [
+            (0, "Styles", ElementDetailsTab::Styles),
+            (1, "Computed", ElementDetailsTab::Computed),
+            (2, "Layout", ElementDetailsTab::Layout),
+        ] {
+            let x = styles_pane.left() + 12.0 + [0.0, 92.0, 198.0][index];
+            let active = tab == self.details_tab;
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(13.0),
+                device(x),
+                device(styles_pane.top() + 21.0),
+                device(x + 94.0),
+                if active {
+                    palette.accent
+                } else {
+                    palette.text_muted
+                },
+                label,
+            );
+            if active {
+                hairline(
+                    frame,
+                    x,
+                    (x + 86.0).min(styles_pane.right()),
+                    styles_pane.top() + SUBHEADER - 2.0,
+                    palette.accent,
+                    transform,
+                );
+            }
+        }
+
+        let row_top = tree_pane.top() + SUBHEADER + TREE_PAD;
+        let row_count = self
+            .visible
+            .min(self.rows.len().saturating_sub(self.offset));
+        let selected = self.inspect.selected();
+        for (shown, row_index) in (self.offset..self.offset + row_count).enumerate() {
+            let (depth, label) = &self.rows[row_index];
+            let node = self.row_nodes.get(row_index).copied();
+            let top = row_top + shown as f32 * ROW;
+            let active = selected == node;
+            let hovered = self.inspect.tree_hovered() == node;
+            if (active || hovered)
+                && let Some(rect) = Rect::from_xywh(tree_pane.left(), top, tree_pane.width(), ROW)
+            {
+                toolbar::fill(
+                    frame,
+                    &PathBuilder::from_rect(rect),
+                    if active {
+                        palette.hover
+                    } else {
+                        colors.row_hover
+                    },
+                    transform,
+                );
+            }
+            let indent =
+                tree_pane.left() + 8.0 + (*depth as f32 * INDENT).min(tree_pane.width() - 140.0);
+            let row = node.and_then(|node| self.element_tree.as_ref()?.row(node));
+            if let Some(row) = row {
+                if row.has_children {
+                    draw_disclosure(
+                        frame,
+                        indent,
+                        top + ROW * 0.5,
+                        row.collapsed,
+                        palette.text_muted,
+                        transform,
+                    );
+                }
+                let base = indent + 14.0;
+                let baseline = top + ROW / 2.0 + 4.0;
+                let tag = format!("<{}", row.tag_name);
+                let pen = toolbar::draw_text(
+                    frame,
+                    mono_font,
+                    device(TREE_SIZE),
+                    device(base),
+                    device(baseline),
+                    device(tree_pane.right() - 10.0),
+                    colors.punctuation,
+                    &tag,
+                );
+                let mut pen = pen;
+                for (name, value) in &row.attributes {
+                    let text = format!(" {name}=\"{value}\"");
+                    pen = toolbar::draw_text(
+                        frame,
+                        mono_font,
+                        device(TREE_SIZE),
+                        pen,
+                        device(baseline),
+                        device(tree_pane.right() - 10.0),
+                        palette.text_muted,
+                        &text,
+                    );
+                }
+                toolbar::draw_text(
+                    frame,
+                    mono_font,
+                    device(TREE_SIZE),
+                    pen,
+                    device(baseline),
+                    device(tree_pane.right() - 10.0),
+                    colors.punctuation,
+                    ">",
+                );
+            } else {
+                toolbar::draw_text(
+                    frame,
+                    mono_font,
+                    device(TREE_SIZE),
+                    device(indent + 14.0),
+                    device(top + ROW / 2.0 + 4.0),
+                    device(tree_pane.right() - 10.0),
+                    colors.tag,
+                    label,
+                );
+            }
+        }
+        if self.rows.len() > self.visible && self.visible > 0 {
+            let track_height = (tree_pane.bottom() - TREE_PAD - row_top).max(0.0);
+            let thumb_height =
+                (track_height * self.visible as f32 / self.rows.len() as f32).max(24.0);
+            let progress = self.offset as f32 / self.max_offset().max(1) as f32;
+            if let Some(path) = toolbar::rounded_rect(
+                tree_pane.right() - 8.0,
+                row_top + (track_height - thumb_height).max(0.0) * progress,
+                4.0,
+                thumb_height.min(track_height),
+                2.0,
+            ) {
+                toolbar::fill(frame, &path, colors.scrollbar, transform);
+            }
+        }
+
+        let style_top = styles_pane.top() + SUBHEADER + TREE_PAD;
+        let filter = Rect::from_xywh(
+            styles_pane.left() + 8.0,
+            style_top,
+            styles_pane.width() - 16.0,
+            24.0,
+        );
+        if let Some(filter) = filter {
+            toolbar::stroke(
+                frame,
+                &PathBuilder::from_rect(filter),
+                colors.separator,
+                1.0,
+                transform,
+            );
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(12.0),
+                device(filter.left() + 8.0),
+                device(filter.top() + 16.0),
+                device(filter.right() - 6.0),
+                palette.text_muted,
+                "Filter styles",
+            );
+        }
+        let detail_top = style_top + 34.0;
+        if let Some(details) = &self.details {
+            if self.details_tab == ElementDetailsTab::Styles
+                || self.details_tab == ElementDetailsTab::Computed
+            {
+                let html_line = details
+                    .outer_html
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(120)
+                    .collect::<String>();
+                toolbar::draw_text(
+                    frame,
+                    mono_font,
+                    device(TREE_SIZE),
+                    device(styles_pane.left() + 10.0),
+                    device(detail_top + 10.0),
+                    device(styles_pane.right() - 10.0),
+                    palette.text_muted,
+                    &html_line,
+                );
+                for (index, property) in details.computed_styles.iter().take(26).enumerate() {
+                    let y = detail_top + 22.0 + index as f32 * 22.0;
+                    let name = format!("{}:", property.name);
+                    let pen = toolbar::draw_text(
+                        frame,
+                        mono_font,
+                        device(TREE_SIZE),
+                        device(styles_pane.left() + 10.0),
+                        device(y + 13.0),
+                        device(styles_pane.right() - 10.0),
+                        toolbar::rgba(210, 70, 60, 255),
+                        &name,
+                    );
+                    toolbar::draw_text(
+                        frame,
+                        mono_font,
+                        device(TREE_SIZE),
+                        pen + device(4.0),
+                        device(y + 13.0),
+                        device(styles_pane.right() - 10.0),
+                        palette.text,
+                        &property.value,
+                    );
+                }
+            } else {
+                toolbar::draw_text(
+                    frame,
+                    mono_font,
+                    device(TREE_SIZE),
+                    device(styles_pane.left() + 10.0),
+                    device(detail_top + 16.0),
+                    device(styles_pane.right() - 10.0),
+                    palette.text,
+                    &details
+                        .outer_html
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(160)
+                        .collect::<String>(),
+                );
+            }
+        } else {
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(12.0),
+                device(styles_pane.left() + 10.0),
+                device(detail_top + 15.0),
+                device(styles_pane.right() - 10.0),
+                palette.text_muted,
+                "Select an element to view its styles",
+            );
+        }
+
+        let model_top = layout_pane.top() + SUBHEADER + 24.0;
+        self.draw_box_model(
+            frame,
+            s,
+            layout_pane,
+            model_top,
+            &palette,
+            colors,
+            transform,
+            mono_font,
+        );
+        let label_y = layout_pane.bottom() - 36.0;
+        toolbar::draw_text(
+            frame,
+            ui_font,
+            device(12.0),
+            device(layout_pane.left() + 10.0),
+            device(label_y),
+            device(layout_pane.right() - 10.0),
+            palette.text_muted,
+            "Computed properties",
+        );
+    }
+
+    fn draw_box_model(
+        &self,
+        frame: &mut Pixmap,
+        s: f32,
+        pane: Rect,
+        top: f32,
+        palette: &toolbar::Palette,
+        colors: Colors,
+        transform: Transform,
+        font: &FontVec,
+    ) {
+        let device = |value: f32| value * s;
+        let width = (pane.width() - 46.0).max(96.0).min(270.0);
+        let height = 208.0_f32.min((pane.bottom() - top - 45.0).max(130.0));
+        let left = pane.left() + (pane.width() - width) / 2.0;
+        let margin = Rect::from_xywh(left, top, width, height).unwrap();
+        let border = Rect::from_xywh(left + 22.0, top + 24.0, width - 44.0, height - 48.0).unwrap();
+        let padding =
+            Rect::from_xywh(left + 42.0, top + 48.0, width - 84.0, height - 96.0).unwrap();
+        let content = Rect::from_xywh(
+            left + width * 0.32,
+            top + height * 0.39,
+            width * 0.36,
+            height * 0.22,
+        )
+        .unwrap();
+        toolbar::fill(
+            frame,
+            &PathBuilder::from_rect(margin),
+            toolbar::rgba(249, 204, 164, 255),
+            transform,
+        );
+        toolbar::stroke(
+            frame,
+            &PathBuilder::from_rect(margin),
+            colors.punctuation,
+            1.0,
+            transform,
+        );
+        toolbar::fill(
+            frame,
+            &PathBuilder::from_rect(border),
+            toolbar::rgba(255, 226, 171, 255),
+            transform,
+        );
+        toolbar::stroke(
+            frame,
+            &PathBuilder::from_rect(border),
+            colors.punctuation,
+            1.0,
+            transform,
+        );
+        toolbar::fill(
+            frame,
+            &PathBuilder::from_rect(padding),
+            toolbar::rgba(196, 205, 143, 255),
+            transform,
+        );
+        toolbar::stroke(
+            frame,
+            &PathBuilder::from_rect(padding),
+            colors.punctuation,
+            1.0,
+            transform,
+        );
+        toolbar::fill(
+            frame,
+            &PathBuilder::from_rect(content),
+            toolbar::rgba(151, 187, 197, 255),
+            transform,
+        );
+        toolbar::stroke(
+            frame,
+            &PathBuilder::from_rect(content),
+            colors.punctuation,
+            1.0,
+            transform,
+        );
+        for (label, y) in [
+            ("margin", top + 16.0),
+            ("border", top + 40.0),
+            ("padding", top + 64.0),
+        ] {
+            toolbar::draw_text(
+                frame,
+                font,
+                device(12.0),
+                device(left + 8.0),
+                device(y),
+                device(left + width - 8.0),
+                palette.text,
+                label,
+            );
+        }
+        let size = self.box_model.map_or_else(
+            || "— × —".to_owned(),
+            |(size, _, _)| format!("{} × {}", size[0].round(), size[1].round()),
+        );
+        toolbar::draw_text(
+            frame,
+            font,
+            device(12.0),
+            device(content.left() + 3.0),
+            device(content.top() + content.height() / 2.0 + 4.0),
+            device(content.right() - 3.0),
+            palette.text,
+            &size,
+        );
+        if let Some((_, margins, paddings)) = self.box_model {
+            toolbar::draw_text(
+                frame,
+                font,
+                device(10.0),
+                device(margin.left() + margin.width() / 2.0 - 4.0),
+                device(margin.top() + 17.0),
+                device(margin.right() - 4.0),
+                palette.text_muted,
+                &format!("{}", margins[0].round()),
+            );
+            toolbar::draw_text(
+                frame,
+                font,
+                device(10.0),
+                device(padding.left() + padding.width() / 2.0 - 4.0),
+                device(padding.top() + 16.0),
+                device(padding.right() - 4.0),
+                palette.text_muted,
+                &format!("{}", paddings[0].round()),
+            );
+        }
+        let properties_top = margin.bottom() + 18.0;
+        if let Some(details) = &self.details {
+            for (index, property) in details.computed_styles.iter().skip(26).take(6).enumerate() {
+                toolbar::draw_text(
+                    frame,
+                    font,
+                    device(11.5),
+                    device(pane.left() + 10.0),
+                    device(properties_top + index as f32 * 18.0),
+                    device(pane.right() - 10.0),
+                    palette.text_muted,
+                    &format!("{}: {}", property.name, property.value),
+                );
+            }
+        }
+        let _ = transform;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1594,6 +2278,7 @@ fn category_color(category: EventCategory) -> Color {
 const INSET: f32 = 8.0;
 /// Header strip height in logical pixels.
 const HEADER: f32 = 36.0;
+const SUBHEADER: f32 = 28.0;
 /// Element row height in logical pixels.
 const ROW: f32 = 20.0;
 /// Horizontal step per tree depth in logical pixels.
@@ -1677,6 +2362,43 @@ fn docked_rect(rect: Rect, radius: f32) -> Option<Path> {
 fn hairline(frame: &mut Pixmap, left: f32, right: f32, y: f32, color: Color, transform: Transform) {
     if let Some(rect) = Rect::from_ltrb(left, y, right, y + 1.0) {
         toolbar::fill(frame, &PathBuilder::from_rect(rect), color, transform);
+    }
+}
+
+fn hairline_vertical(
+    frame: &mut Pixmap,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    color: Color,
+    transform: Transform,
+) {
+    if let Some(rect) = Rect::from_xywh(x, top, 1.0, bottom - top) {
+        toolbar::fill(frame, &PathBuilder::from_rect(rect), color, transform);
+    }
+}
+
+fn draw_disclosure(
+    frame: &mut Pixmap,
+    x: f32,
+    center_y: f32,
+    collapsed: bool,
+    color: Color,
+    transform: Transform,
+) {
+    let mut triangle = PathBuilder::new();
+    if collapsed {
+        triangle.move_to(x + 2.0, center_y - 4.0);
+        triangle.line_to(x + 2.0, center_y + 4.0);
+        triangle.line_to(x + 7.0, center_y);
+    } else {
+        triangle.move_to(x, center_y - 2.0);
+        triangle.line_to(x + 8.0, center_y - 2.0);
+        triangle.line_to(x + 4.0, center_y + 3.0);
+    }
+    triangle.close();
+    if let Some(path) = triangle.finish() {
+        toolbar::fill(frame, &path, color, transform);
     }
 }
 

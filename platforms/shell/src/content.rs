@@ -329,6 +329,7 @@ pub(crate) struct PageLayout {
     /// The viewport width and height in CSS pixels.
     css_size: (u32, u32),
     tree: LayoutTree,
+    computed_styles: css::ComputedStyles,
     selection: std::cell::Cell<Option<Selection>>,
     /// Elements that can take focus from a click, in document order.
     focusable: Vec<NodeID>,
@@ -466,7 +467,7 @@ impl PageLayout {
             timeline.push(event);
         }
         let fonts = page_fonts(page);
-        let (tree, running_animations, events) = style_and_layout(
+        let (tree, running_animations, computed_styles, events) = style_and_layout(
             &document,
             &stylesheets,
             (&fonts, &images),
@@ -479,6 +480,7 @@ impl PageLayout {
         Self {
             css_size: (width, height),
             tree,
+            computed_styles,
             focusable,
             images,
             fonts,
@@ -500,7 +502,7 @@ impl PageLayout {
     /// Restyles and lays out the page with CSS animations sampled `elapsed`
     /// after the page was first shown. The viewport size is unchanged.
     pub(crate) fn animate(&mut self, elapsed: Duration) {
-        let (tree, running_animations, events) = style_and_layout(
+        let (tree, running_animations, computed_styles, events) = style_and_layout(
             &self.document,
             &self.stylesheets,
             (&self.fonts, &self.images),
@@ -510,6 +512,7 @@ impl PageLayout {
             "Animation frame: recalculate style",
         );
         self.tree = tree;
+        self.computed_styles = computed_styles;
         self.running_animations = running_animations;
         self.timeline.extend(events);
     }
@@ -638,6 +641,85 @@ impl PageLayout {
     /// same page, because both parse `page.html` the same way.
     pub(crate) fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeID> {
         self.tree.hit_test(x, y + scroll_y)
+    }
+
+    pub(crate) fn element_details(
+        &self,
+        node: NodeID,
+    ) -> Option<devtools::elements::details::ElementDetails> {
+        devtools::elements::details::ElementDetails::from_document(
+            &self.document,
+            node,
+            Some(&self.computed_styles),
+        )
+    }
+
+    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
+            if box_.node == Some(node) {
+                return Some((
+                    [box_.rect.width, box_.rect.height],
+                    [
+                        box_.margin.top,
+                        box_.margin.right,
+                        box_.margin.bottom,
+                        box_.margin.left,
+                    ],
+                    [
+                        box_.padding.top,
+                        box_.padding.right,
+                        box_.padding.bottom,
+                        box_.padding.left,
+                    ],
+                ));
+            }
+            for line in &box_.lines {
+                for fragment in &line.fragments {
+                    match fragment {
+                        layout::LineFragment::InlineBox(inline) if inline.node == node => {
+                            return Some((
+                                [inline.rect.width, inline.rect.height],
+                                [0.0; 4],
+                                [0.0; 4],
+                            ));
+                        }
+                        layout::LineFragment::Atomic(child) => {
+                            if let Some(result) = find(child, node) {
+                                return Some(result);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            box_.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.tree.root, node)
+    }
+
+    pub(crate) fn node_rect(&self, node: NodeID) -> Option<layout::Rect> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<layout::Rect> {
+            if box_.node == Some(node) {
+                return Some(box_.rect);
+            }
+            for line in &box_.lines {
+                for fragment in &line.fragments {
+                    match fragment {
+                        layout::LineFragment::InlineBox(inline) if inline.node == node => {
+                            return Some(inline.rect);
+                        }
+                        layout::LineFragment::Atomic(child) => {
+                            if let Some(rect) = find(child, node) {
+                                return Some(rect);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            box_.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.tree.root, node)
     }
 
     /// Returns the CSS cursor at a document point.
@@ -815,7 +897,7 @@ fn style_and_layout(
     state: css::SelectorState,
     elapsed: Duration,
     style_label: &str,
-) -> (LayoutTree, usize, [TimelineEvent; 2]) {
+) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
         css::style_document_with_state_at(document, stylesheets, state, elapsed)
     });
@@ -835,7 +917,12 @@ fn style_and_layout(
             )
         },
     );
-    (tree, styles.running_animations, [style_event, layout_event])
+    (
+        tree,
+        styles.running_animations,
+        styles,
+        [style_event, layout_event],
+    )
 }
 
 /// Advance-cell bounds measured with the exact font used by layout and rendering.
