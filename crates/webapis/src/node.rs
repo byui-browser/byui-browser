@@ -419,6 +419,17 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
             None,
         );
     }
+    if matches!(
+        &kind,
+        Some(NodeKind::Element(_) | NodeKind::Text(_) | NodeKind::Comment(_))
+    ) {
+        let getter_document = document.clone();
+        object.define_accessor(
+            "nextElementSibling",
+            Arc::new(move || property(&getter_document, id, "nextElementSibling")),
+            None,
+        );
+    }
     let list = child_list(document, id);
     object.set_read_only("childNodes", Value::Object(list));
     if matches!(kind, Some(NodeKind::Text(_) | NodeKind::Comment(_))) {
@@ -491,6 +502,9 @@ fn property(document: &SharedDocument, id: NodeID, name: &str) -> JsResult<Value
             "firstElementChild" => first_element_child(source, id),
             "lastChild" => last_child(source, id),
             "lastElementChild" => last_element_child(source, id),
+            "nextElementSibling" => {
+                next_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
             "previousSibling" => previous_sibling(siblings.map(Vec::as_slice), position),
             "nextSibling" => next_sibling(siblings.map(Vec::as_slice), position),
             _ => None,
@@ -610,6 +624,28 @@ fn next_sibling(siblings: Option<&[NodeID]>, position: Option<usize>) -> Option<
             .checked_add(1)
             .and_then(|next| siblings?.get(next).copied())
     })
+}
+
+/// Returns the first following Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.nextElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no following Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn next_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(position?.checked_add(1)?..)?
+        .iter()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
 }
 
 /// Returns the first Element child in a node's current children collection.
