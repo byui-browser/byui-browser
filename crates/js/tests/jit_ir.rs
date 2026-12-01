@@ -149,6 +149,7 @@ fn verify_rejects_use_before_definition() {
         entry: BlockId(0),
         locals: vec![],
         value_count: 2,
+        deopt_sites: vec![],
     };
     assert_eq!(
         function.verify(),

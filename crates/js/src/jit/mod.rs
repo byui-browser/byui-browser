@@ -41,6 +41,15 @@
 //! binding. Each such decision is explicit and tested; widening the subset
 //! is a later change.
 //!
+//! # Guards, deoptimization, and VM fallback
+//!
+//! Optimized code may rely only on facts checked by a [`Guard`]. On failure
+//! the VM continues, via [`Vm::resume`](crate::Vm::resume), from a safe point
+//! described by a [`DeoptState`], and runs the guarded instruction itself, so
+//! no error or side effect is lost or repeated. Guards never run user or host
+//! code. Limit errors are never turned into fallback. The full boundary is
+//! documented in `crates/js/docs/jit-deopt-fallback.md`.
+//!
 //! # What IR operations mean
 //!
 //! IR operations are *generic*: [`IrOp::Binary`] has the exact semantics of
@@ -49,9 +58,19 @@
 //! throw or run user code ([`IrOp::Unary`], [`IrOp::Binary`], [`IrOp::Call`])
 //! stay in program order; lowering never reorders or removes them.
 
+mod deopt;
+mod guard;
 mod ir;
 mod lower;
 
+pub use deopt::{
+    DeoptError, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState, HandlerState,
+    MaterializedFrame, RemainingBudget, ReturnKind, SlotState,
+};
+pub use guard::{
+    CodeValidity, Guard, GuardFailure, GuardFailureReason, GuardPoint, PropertyAssumption,
+    RuntimeEnv, ValueKind, check_guards,
+};
 pub use ir::{
     BlockId, Constant, Edge, IrBlock, IrBuilder, IrFunction, IrInst, IrLocal, IrOp, LocalId,
     Terminator, ValueId, VerifyError,

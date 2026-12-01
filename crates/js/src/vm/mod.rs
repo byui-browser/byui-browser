@@ -15,6 +15,8 @@ use crate::runtime::{
 use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
 
+mod resume;
+
 /// Executes a [`Chunk`] using an owned operand stack.
 #[derive(Default)]
 pub struct Vm {
@@ -262,7 +264,13 @@ impl Vm {
         self.call_depth_limit = usize::try_from(limits.call_depth_limit).unwrap_or(usize::MAX);
         self.globals = globals;
         self.persistent_globals = self.globals.is_some();
-        let result = self.run();
+        self.run_and_reset(0)
+    }
+
+    /// Runs from `start` in the running frame, logs the outcome, and clears
+    /// all execution state so no script value outlives the run.
+    fn run_and_reset(&mut self, start: usize) -> JsResult<Value> {
+        let result = self.run(start);
         match &result {
             Ok(_) => log::debug!("chunk finished with {} steps left", self.steps_remaining),
             Err(error) => log::debug!("chunk failed ({:?}): {}", error.category, error.message),
@@ -282,8 +290,7 @@ impl Vm {
     /// Exceptions are resolved here, entirely inside the VM: an error raised
     /// by an instruction, a callee, or a host function is delivered to the
     /// innermost active handler, and execution resumes at its target.
-    fn run(&mut self) -> JsResult<Value> {
-        let mut start = 0;
+    fn run(&mut self, mut start: usize) -> JsResult<Value> {
         loop {
             match self.run_from(start) {
                 Ok(value) => return Ok(value),

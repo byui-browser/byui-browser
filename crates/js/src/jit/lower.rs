@@ -6,6 +6,7 @@
 //! arguments. Lexical scopes are tracked statically so that
 //! `LoadLocal { depth, slot }` resolves to a single [`LocalId`].
 
+use super::deopt::DeoptSite;
 use super::ir::{
     BlockId, Constant, Edge, IrBuilder, IrFunction, IrLocal, IrOp, LocalId, Terminator, ValueId,
     VerifyError,
@@ -315,6 +316,13 @@ impl Lowerer<'_> {
                 .code
                 .get(pc)
                 .ok_or_else(|| malformed(pc, MalformedReason::FallsOffEnd))?;
+            // Every reachable instruction is a safe point: nothing has run
+            // yet, so the VM can take over here and execute it.
+            self.builder.add_deopt_site(DeoptSite {
+                bytecode_offset: pc,
+                stack: stack.clone(),
+                scopes: scopes.clone(),
+            });
             match instruction {
                 Instruction::Constant(index) => {
                     let value = self
