@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ab_glyph::FontVec;
@@ -245,6 +246,12 @@ pub(crate) enum UserEvent {
         document: u64,
         record: webapis::FetchRecord,
     },
+    /// A JavaScript command finished in the tab's live page realm.
+    ConsoleCommandCompleted {
+        tab: TabId,
+        document: u64,
+        result: Result<String, String>,
+    },
     /// A page script changed its document's DOM; the tab lays out `dom`.
     DomChanged {
         tab: TabId,
@@ -457,6 +464,7 @@ impl App {
     }
 
     fn reset_tab_interaction(&mut self) {
+        self.tab.console_input.focused = false;
         self.dismiss_context_menu();
         self.dismiss_site_info();
         self.find_pressed = None;
@@ -651,6 +659,38 @@ impl App {
                     if self.tab.id == tab {
                         self.redraw();
                     }
+                }
+            }
+            UserEvent::ConsoleCommandCompleted {
+                tab,
+                document,
+                result,
+            } => {
+                let active = self.tab.id == tab;
+                self.with_tab(tab, |app| {
+                    if app.tab.document_id != document {
+                        return;
+                    }
+                    if let Ok(mut console) = app.tab.console.lock() {
+                        match result {
+                            Ok(value) if !value.is_empty() => {
+                                console.log(devtools::Level::Log, &value)
+                            }
+                            Ok(_) => {}
+                            Err(error) => console.log(devtools::Level::Error, &error),
+                        }
+                    }
+                    if let Some(panel) = &mut app.tab.elements {
+                        sync_devtools_panel(
+                            panel,
+                            &app.tab.network_log,
+                            &app.tab.console,
+                            &app.tab.performance,
+                        );
+                    }
+                });
+                if active {
+                    self.redraw();
                 }
             }
             UserEvent::DomChanged { tab, document, dom } => {
@@ -931,6 +971,9 @@ impl App {
             let html = self.tab.loaded_page.as_ref().map(|page| page.html.as_str());
             self.tab.devtools_panel = Some(ElementsPanel::new(html));
         }
+        if let Some(panel) = &mut self.tab.devtools_panel {
+            panel.set_console_prompt(self.tab.console_input.text().to_owned());
+        }
     }
 
     fn sync_navigation_controls(&mut self) {
@@ -1195,6 +1238,7 @@ impl App {
         if let Ok(mut console) = self.tab.console.lock() {
             console.clear();
         }
+        self.tab.console_input.reset();
         self.clear_performance();
         self.tab
             .network_log
@@ -1256,6 +1300,9 @@ impl App {
             transport_started: Option<Instant>,
             headers_ms: Option<u64>,
             status: Option<u16>,
+            method: String,
+            request_headers: Vec<(String, String)>,
+            response_headers: Vec<(String, String)>,
         }
 
         let mut requests: HashMap<u64, RequestTiming> = HashMap::new();
@@ -1264,6 +1311,15 @@ impl App {
             let request = requests.entry(event.request_id).or_default();
             request.url = event.url.clone();
             request.status = event.status.or(request.status);
+            if let Some(method) = &event.method {
+                request.method = method.clone();
+            }
+            if !event.request_headers.is_empty() {
+                request.request_headers = event.request_headers.clone();
+            }
+            if !event.response_headers.is_empty() {
+                request.response_headers = event.response_headers.clone();
+            }
             match event.phase {
                 NetworkPhase::Started => request.started = Some(event.at),
                 NetworkPhase::QueueStarted => request.queue_started = Some(event.at),
@@ -1309,7 +1365,17 @@ impl App {
                     resource_type,
                     duration_ms,
                 )
-                .with_network_timing(request.queue_ms, request.headers_ms),
+                .with_network_timing(request.queue_ms, request.headers_ms)
+                .with_details(devtools::network::RequestDetails {
+                    method: if request.method.is_empty() {
+                        "GET".to_owned()
+                    } else {
+                        request.method
+                    },
+                    request_headers: request.request_headers,
+                    response_headers: request.response_headers,
+                    ..Default::default()
+                }),
             );
         }
     }
@@ -1553,6 +1619,48 @@ impl App {
 
     fn key_input(&mut self, event: KeyEvent) {
         if event.state == ElementState::Pressed {
+            if self.tab.console_input.focused {
+                if let Some(source) = self.tab.console_input.key(&event.logical_key.as_ref()) {
+                    if let Ok(mut console) = self.tab.console.lock() {
+                        console.log(devtools::Level::Log, &format!("> {source}"));
+                    }
+                    match self.tab.page_events.evaluate_console(source) {
+                        Ok(receiver) => {
+                            let proxy = self.proxy.clone();
+                            let tab = self.tab.id;
+                            let document = self.tab.document_id;
+                            thread::spawn(move || {
+                                let result = receiver
+                                    .recv_timeout(Duration::from_secs(10))
+                                    .unwrap_or_else(|_| {
+                                        Err("page session did not respond".to_owned())
+                                    });
+                                if let Some(proxy) = proxy {
+                                    let _ = proxy.send_event(UserEvent::ConsoleCommandCompleted {
+                                        tab,
+                                        document,
+                                        result,
+                                    });
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            if let Ok(mut console) = self.tab.console.lock() {
+                                console.log(devtools::Level::Error, &error);
+                            }
+                        }
+                    }
+                }
+                let prompt = self.tab.console_input.text().to_owned();
+                if let Some(panel) = &mut self.tab.elements {
+                    panel.set_console_prompt(prompt.clone());
+                }
+                if let Some(panel) = &mut self.tab.devtools_panel {
+                    panel.set_console_prompt(prompt);
+                }
+                self.redraw();
+                return;
+            }
             self.key_down(event.logical_key.as_ref());
         }
     }
@@ -2196,6 +2304,7 @@ impl App {
             .or_else(|| self.tab.loaded_page.as_ref().map(|page| page.html.as_str()));
         self.tab.elements = Some(ElementsPanel::new(html));
         if let Some(panel) = &mut self.tab.elements {
+            panel.set_console_prompt(self.tab.console_input.text().to_owned());
             sync_devtools_panel(
                 panel,
                 &self.tab.network_log,
@@ -2771,6 +2880,11 @@ impl App {
                         {
                             self.redraw();
                         }
+                        self.tab.console_input.focused = self
+                            .tab
+                            .elements
+                            .as_ref()
+                            .is_some_and(|panel| panel.tab() == DockTab::Console);
                     }
                     ElementState::Released => {
                         if self.elements_close_pressed && close {
@@ -2784,7 +2898,10 @@ impl App {
             }
         }
         match state {
-            ElementState::Pressed => self.pressed(),
+            ElementState::Pressed => {
+                self.tab.console_input.focused = false;
+                self.pressed();
+            }
             ElementState::Released => {
                 let page_press = self.page_press;
                 self.page_press = false;
@@ -3554,6 +3671,10 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
+                    if self.tab.console_input.focused {
+                        self.key_input(event);
+                        return;
+                    }
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             if let Some(panel) = &mut self.tab.devtools_panel
@@ -3624,6 +3745,8 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             None => panel.click(Some(cursor)),
                         };
+                        self.tab.console_input.focused = panel.tab() == DockTab::Console;
+                        panel.set_console_prompt(self.tab.console_input.text().to_owned());
                         if changed && let Some(window) = &self.devtools_window {
                             window.request_redraw();
                         }
@@ -3688,6 +3811,10 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 log::trace!("key event: {:?}", event.state);
+                if self.tab.console_input.focused && event.state == ElementState::Pressed {
+                    self.key_input(event);
+                    return;
+                }
                 if event.state == ElementState::Released {
                     let modifiers = self.modifiers;
                     let page_has_focus = !self.tab.chrome.address_focused
@@ -4220,6 +4347,9 @@ mod tests {
             from_cache: false,
             redirect_count: 0,
             redirect_target: None,
+            method: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
         };
         let timeline = network_phase_timeline(&[
             event(NetworkPhase::Started, 0),
@@ -6870,6 +7000,9 @@ mod tab_tests {
                 from_cache: false,
                 redirect_count: 0,
                 redirect_target: None,
+                method: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
             },
             NetworkEvent {
                 request_id: 1,
@@ -6880,6 +7013,9 @@ mod tab_tests {
                 from_cache: false,
                 redirect_count: 0,
                 redirect_target: None,
+                method: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
             },
         ];
         app.handle_user_event(UserEvent::Navigated {

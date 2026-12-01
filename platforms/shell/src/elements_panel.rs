@@ -86,6 +86,7 @@ pub(crate) struct ElementsPanel {
     /// How the Network tab shows `network`: columns, sort, column menu.
     network_view: NetworkView,
     pub(crate) console: Console,
+    console_prompt: String,
     pub(crate) performance: PerformanceLog,
 }
 
@@ -124,6 +125,7 @@ impl ElementsPanel {
             network: NetworkLog::new(),
             network_view: NetworkView::new(),
             console: Console::new(),
+            console_prompt: String::new(),
             performance: PerformanceLog::new(),
         };
         panel.parse_rows(html);
@@ -654,6 +656,10 @@ impl ElementsPanel {
         self.offset = self.offset.min(self.max_offset());
     }
 
+    pub(crate) fn set_console_prompt(&mut self, prompt: String) {
+        self.console_prompt = prompt;
+    }
+
     pub(crate) fn set_performance(&mut self, performance: PerformanceLog) {
         self.performance = performance;
         self.offset = self.offset.min(self.max_offset());
@@ -1159,6 +1165,7 @@ impl ElementsPanel {
         let hovered_row = self.row_at(cursor);
         let rows_shown = self
             .visible
+            .saturating_sub(usize::from(self.tab == DockTab::Console))
             .min(self.active_row_count().saturating_sub(self.offset));
         let indent_x = |depth: usize| {
             bounds.left() + 14.0 + (depth as f32 * INDENT).min((bounds.width() - 120.0).max(0.0))
@@ -1865,6 +1872,16 @@ impl ElementsPanel {
                 &text,
             );
         }
+        toolbar::draw_text(
+            frame,
+            font,
+            device(TREE_SIZE),
+            device(bounds.left() + 14.0),
+            device((bottom - 10.0).max(top + 14.0)),
+            clip,
+            palette.text,
+            &format!("> {}", self.console_prompt),
+        );
         if self.console.entries().len() > self.visible && self.visible > 0 {
             let track_height = (bottom - TREE_PAD - top).max(0.0);
             let thumb_height = (track_height * self.visible as f32

@@ -18,6 +18,8 @@
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod compat_panel;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+mod console_input;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod content;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod context_menu;

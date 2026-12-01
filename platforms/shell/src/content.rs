@@ -1010,6 +1010,10 @@ enum PageCommand {
     ScrollY(f64),
     DevicePixelRatio(f64),
     Click(Option<NodeID>),
+    EvaluateConsole {
+        source: String,
+        response: mpsc::Sender<Result<String, String>>,
+    },
     Keydown {
         key: String,
         code: String,
@@ -1197,6 +1201,18 @@ impl PageEvents {
         if self.commands.send(PageCommand::Click(target)).is_err() {
             log::warn!("page session is not running; dropped click");
         }
+    }
+
+    /// Evaluates a DevTools command in the live page realm and returns its value.
+    pub(crate) fn evaluate_console(
+        &self,
+        source: String,
+    ) -> Result<mpsc::Receiver<Result<String, String>>, String> {
+        let (response, receiver) = mpsc::channel();
+        self.commands
+            .send(PageCommand::EvaluateConsole { source, response })
+            .map_err(|_| "page session is not running".to_owned())?;
+        Ok(receiver)
     }
 
     /// Dispatches a trusted native `keydown` event to the current page.
@@ -1442,6 +1458,19 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     log::warn!("page click failed: {error}");
                 }
                 report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::EvaluateConsole { source, response } => {
+                let result = if let Some(session) = &mut session {
+                    let result = session
+                        .evaluate_script(&source)
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string());
+                    report_dom_change(session, &mut shown, watcher.as_ref());
+                    result
+                } else {
+                    Err("no page is loaded".to_owned())
+                };
+                let _ = response.send(result);
             }
             PageCommand::Keydown {
                 key,
@@ -1704,6 +1733,49 @@ mod tests {
 
     fn test_runtime() -> BrowserRuntime {
         BrowserRuntime::in_memory()
+    }
+
+    #[test]
+    fn console_commands_share_the_live_page_realm() {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<script>var pageValue = 40;</script>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec!["var pageValue = 40;".into()],
+            resources: Default::default(),
+        };
+        events.load_with_viewport(
+            &page,
+            Arc::new(NoopConsole),
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+            None,
+            Arc::new(|_, _| {}),
+            None,
+        );
+        let first = events.evaluate_console("pageValue + 2".into()).unwrap();
+        assert_eq!(
+            first
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("42".into())
+        );
+        let mutation = events.evaluate_console("pageValue = 100".into()).unwrap();
+        assert_eq!(
+            mutation
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("100".into())
+        );
+        let read_back = events.evaluate_console("pageValue".into()).unwrap();
+        assert_eq!(
+            read_back
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("100".into())
+        );
     }
 
     /// The color the welcome stylesheet gives `property` in its rule for
