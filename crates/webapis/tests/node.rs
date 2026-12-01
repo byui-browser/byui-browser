@@ -311,6 +311,55 @@ fn node_mutations_move_nodes_and_fail_without_changing_the_tree() {
 }
 
 #[test]
+fn remove_child_matches_dom_return_errors_and_reuses_the_removed_node() {
+    let mut realm = realm("<main id='p'><b id='child'></b></main><aside id='other'></aside>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var child = document.getElementById('child');
+        var other = document.getElementById('other');
+        var calls = 0;
+        child.addEventListener('check', function() { calls = calls + 1; });
+        var returned = p.removeChild(child);
+        var removed = returned === child && child.parentNode === null &&
+            p.childNodes.length === 0 && !child.isConnected;
+        child.dispatchEvent(Event('check'));
+        var reusable = other.appendChild(child) === child && child.parentNode === other &&
+            child.isConnected && calls === 1;
+        var notFound = false;
+        try { p.removeChild(child); } catch (error) {
+            notFound = error.name === 'NotFoundError';
+        }
+        var nullError = false;
+        try { other.removeChild(null); } catch (error) {
+            nullError = error.name === 'TypeError';
+        }
+        removed && reusable && notFound && nullError
+    ",
+    );
+}
+
+#[test]
+fn remove_child_rejects_a_node_from_another_document_as_not_found() {
+    let mut realm = realm("<main id='p'></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var child = document.createElement('child');
+        var other = document.cloneNode(true);
+        var foreign = other.lastChild;
+        var notFound = false;
+        try { p.removeChild(foreign); } catch (error) {
+            notFound = error.name === 'NotFoundError';
+        }
+        notFound
+    ",
+    );
+}
+
+#[test]
 fn document_mutation_enforces_doctype_order_and_disallows_text() {
     let mut realm = realm("<!doctype html><main id='p'></main>");
     assert_script(&mut realm, "
