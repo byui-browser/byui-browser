@@ -327,6 +327,68 @@ pub(crate) enum TextTransform {
     Capitalize,
 }
 
+/// The `object-fit` property: how a replaced element's picture is fitted into
+/// its content box (CSS Images 3 §5.5).
+///
+/// Limitation: `object-position` is not supported; the picture is always
+/// centered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum ObjectFit {
+    /// Stretch the picture to the content box, ignoring its aspect ratio.
+    #[default]
+    Fill,
+    /// Scale the picture to fit inside the content box, keeping its ratio.
+    Contain,
+    /// Scale the picture to cover the content box, keeping its ratio; the
+    /// overflow is clipped. Typical for background videos.
+    Cover,
+    /// Draw the picture at its natural size, clipped to the content box.
+    None,
+    /// The smaller of [`ObjectFit::None`] and [`ObjectFit::Contain`].
+    ScaleDown,
+}
+
+impl ObjectFit {
+    /// Parses an `object-fit` keyword, or `None` when unsupported.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "fill" => Self::Fill,
+            "contain" => Self::Contain,
+            "cover" => Self::Cover,
+            "none" => Self::None,
+            "scale-down" => Self::ScaleDown,
+            _ => return None,
+        })
+    }
+
+    /// The rectangle, relative to the content box's top-left corner, that a
+    /// picture of `natural` (width, height) occupies inside a `width` x
+    /// `height` content box. It may extend past the content box; callers clip.
+    pub fn destination(self, natural: (f32, f32), width: f32, height: f32) -> (f32, f32, f32, f32) {
+        let (nw, nh) = natural;
+        if nw <= 0.0 || nh <= 0.0 {
+            return (0.0, 0.0, width, height);
+        }
+        let (w, h) = match self {
+            Self::Fill => (width, height),
+            Self::None => (nw, nh),
+            Self::Contain => {
+                let scale = (width / nw).min(height / nh);
+                (nw * scale, nh * scale)
+            }
+            Self::Cover => {
+                let scale = (width / nw).max(height / nh);
+                (nw * scale, nh * scale)
+            }
+            Self::ScaleDown => {
+                let scale = (width / nw).min(height / nh).min(1.0);
+                (nw * scale, nh * scale)
+            }
+        };
+        ((width - w) / 2.0, (height - h) / 2.0, w, h)
+    }
+}
+
 /// Computed `line-height`; unitless values remain multipliers so descendants
 /// apply them to their own font size, while lengths and percentages inherit as lengths.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -574,6 +636,8 @@ pub(crate) struct ComputedStyle {
     pub font_synthesis: (bool, bool),
     pub color: CssColor,
     pub text_transform: TextTransform,
+    /// The computed `object-fit` (not inherited).
+    pub object_fit: ObjectFit,
     /// Lines painted over this element's text by `text-decoration`.
     pub text_decoration: Vec<String>,
     /// Approximate baseline shift for inline boxes using `vertical-align`.
@@ -798,6 +862,7 @@ impl ComputedStyle {
                 |parent| parent.color,
             ),
             text_transform: parent.map_or(TextTransform::None, |parent| parent.text_transform),
+            object_fit: ObjectFit::Fill,
             text_decoration: parent.map_or_else(Vec::new, |parent| parent.text_decoration.clone()),
             vertical_align_offset: 0.0,
             text_align: parent.map_or(TextAlign::Start, |parent| parent.text_align),
@@ -972,6 +1037,12 @@ impl ComputedStyle {
                 }
                 None if is_no_color_keyword(value) => {}
                 None => log::debug!("ignoring invalid color value {value:?}; using the default"),
+            }
+        }
+        if let Some(value) = get("object-fit") {
+            match ObjectFit::parse(value) {
+                Some(fit) => style.object_fit = fit,
+                None => log::debug!("ignoring unsupported object-fit value {value:?}"),
             }
         }
         if let Some(value) = get("text-transform") {

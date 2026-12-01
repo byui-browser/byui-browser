@@ -308,6 +308,14 @@ where
                 }
             }
             "style" => sheet_slots.push(Slot::Inline(inline())),
+            "video" if *element.get_namespace() == html::Namespace::Html => {
+                // A video's `poster` is the only picture it shows; layout
+                // looks it up by the trimmed attribute text, like `<img src>`.
+                let poster = attribute(attributes, "poster").map_or("", str::trim);
+                if !poster.is_empty() && !image_sources.iter().any(|known| known == poster) {
+                    image_sources.push(poster.to_owned());
+                }
+            }
             "img" if *element.get_namespace() == html::Namespace::Html => {
                 // Layout looks images up by the trimmed attribute text.
                 let src = attribute(attributes, "src").unwrap_or_default().trim();
@@ -1099,6 +1107,28 @@ mod tests {
         );
         assert!(requested.contains(&"https://example.test/pages/css/base.css".to_owned()));
         assert!(requested.contains(&"https://example.test/pages/nested.css".to_owned()));
+    }
+
+    #[test]
+    fn video_posters_are_fetched_as_images() {
+        let (result, _) = load(
+            &[
+                (
+                    "https://example.test/dir/page.html",
+                    r#"<video poster="p.png" src="movie.mp4"></video><video poster=" p.png ">"#,
+                ),
+                ("https://example.test/dir/p.png", "PNG"),
+            ],
+            "https://example.test/dir/page.html",
+        );
+        let page = result.expect("page loads");
+        let images: Vec<_> = page
+            .resources
+            .images
+            .iter()
+            .map(|i| i.src.as_str())
+            .collect();
+        assert_eq!(images, ["p.png"]);
     }
 
     #[test]

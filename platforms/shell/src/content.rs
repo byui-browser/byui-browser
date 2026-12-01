@@ -350,6 +350,23 @@ pub(crate) struct PageLayout {
     /// How long each stage of building this layout took, until the app moves
     /// them to the Performance panel with [`Self::take_timeline`].
     timeline: Vec<TimelineEvent>,
+    /// Pixels rasterized for a band taller than the viewport, so scrolling
+    /// within it only copies rows; see [`render_cached`].
+    band: std::cell::RefCell<Option<RasterBand>>,
+}
+
+/// A rasterized stretch of the document, opaque over white, in device pixels.
+struct RasterBand {
+    /// Device-pixel width the band was drawn at.
+    width: u32,
+    /// `f32` bits of the device scale it was drawn at.
+    scale: u32,
+    /// Document y, in device pixels, of the band's first row.
+    top: u32,
+    /// Band height in device pixels.
+    height: u32,
+    /// `width * height * 4` bytes of opaque RGBA.
+    pixels: Vec<u8>,
 }
 
 impl PageLayout {
@@ -488,6 +505,7 @@ impl PageLayout {
             selection: std::cell::Cell::new(None),
             running_animations,
             timeline,
+            band: std::cell::RefCell::new(None),
         }
     }
 
@@ -510,6 +528,7 @@ impl PageLayout {
             "Animation frame: recalculate style",
         );
         self.tree = tree;
+        *self.band.get_mut() = None;
         self.running_animations = running_animations;
         self.timeline.extend(events);
     }
@@ -1420,6 +1439,11 @@ pub(crate) fn render_page_with_find(
     dark: bool,
 ) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(width, height)?;
+    if find.is_none() && layout.selection.get().is_none() && layout.fonts.default_font().is_some() {
+        render_cached(&mut pixmap, layout, scale_factor, scroll_y);
+        draw_scrollbar(&mut pixmap, layout, scale_factor, scroll_y);
+        return Some(pixmap);
+    }
     log::trace!("rendering page {width}x{height} at scale {scale_factor}, scroll {scroll_y}");
     let frame = compose_frame_with_find(layout, width, height, scale_factor, scroll_y, find, dark);
     // Device pixels per frame pixel: 1 when the frame is already at device
@@ -1448,6 +1472,64 @@ pub(crate) fn render_page_with_find(
     }
     draw_scrollbar(&mut pixmap, layout, scale_factor, scroll_y);
     Some(pixmap)
+}
+
+/// Fills `pixmap` with the viewport at `scroll_y` from the layout's cached
+/// raster band, rasterizing a new band (the viewport plus half a viewport
+/// of margin above and below) only when the viewport leaves the old one.
+///
+/// The result matches a direct render: the band is painted at a whole
+/// device-pixel offset, as [`compose_frame_with_find`] snaps the scroll.
+/// Only used without find highlights or a selection, which paint extra
+/// content on top of the page.
+fn render_cached(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, scroll_y: f32) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let scale = scale_factor as f32;
+    let offset = (scroll_y.max(0.0) * scale).round() as u32;
+    let mut slot = layout.band.borrow_mut();
+    let fits = |band: &RasterBand| {
+        band.width == width
+            && band.scale == scale.to_bits()
+            && band.top <= offset
+            && offset + height <= band.top + band.height
+    };
+    if !slot.as_ref().is_some_and(fits) {
+        let top = offset.saturating_sub(height / 2);
+        let band_height = height * 2;
+        log::trace!("rasterizing band at {top}, {band_height} tall");
+        let list = paint::paint_document_band(
+            &layout.tree,
+            top as f32 / scale,
+            band_height as f32 / scale,
+            |_| Vec::new(),
+        );
+        let mut frame = Compositor::new(width, band_height).compose_page(
+            &list,
+            &layout.fonts,
+            &layout.images,
+            scale,
+        );
+        // Composite onto the white page once so every scroll step is a copy.
+        for rgba in frame.pixels.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(rgba[3]);
+            for value in &mut rgba[..3] {
+                *value = ((u32::from(*value) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+            rgba[3] = 255;
+        }
+        *slot = Some(RasterBand {
+            width,
+            scale: scale.to_bits(),
+            top,
+            height: band_height,
+            pixels: frame.pixels,
+        });
+    }
+    let band = slot.as_ref().expect("the band was just rasterized");
+    let row_bytes = width as usize * 4;
+    let first = (offset - band.top) as usize * row_bytes;
+    let rows = &band.pixels[first..first + height as usize * row_bytes];
+    pixmap.data_mut().copy_from_slice(rows);
 }
 
 /// Draws an overlay scrollbar thumb along the right edge of the page when
@@ -2356,6 +2438,45 @@ mod tests {
         let top_node = document.get_element_by_id("top").unwrap();
         assert_eq!(layout.hit_test(10.0, 60.0, 0.0), Some(top_node));
         assert_eq!(layout.hit_test(10.0, 60.0, 400.0), Some(bottom));
+    }
+
+    #[test]
+    fn cached_band_scrolling_matches_direct_rendering() {
+        let Some(font) = OutlineFont::load_first([
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ]) else {
+            return;
+        };
+        let mut layout = PageLayout::new(&long_page(), 160, 120);
+        layout.fonts = FontCollection::new(Some(font));
+        // Steps stay inside the first band, then leave it and re-rasterize.
+        for scroll in [0.0, 1.0, 30.0, 59.0, 400.0, 401.0, 380.0, 480.0, 0.0] {
+            let cached = render_page(&layout, 160, 120, 1.0, scroll).unwrap();
+            assert!(
+                layout.band.borrow().is_some(),
+                "the cached path was not used"
+            );
+            let mut direct = Pixmap::new(160, 120).unwrap();
+            let frame = compose_frame(&layout, 160, 120, 1.0, scroll);
+            for (target, source) in direct
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(frame.pixels.as_chunks::<4>().0)
+            {
+                let alpha = u32::from(source[3]);
+                for c in 0..3 {
+                    target[c] = ((u32::from(source[c]) * alpha + 255 * (255 - alpha)) / 255) as u8;
+                }
+                target[3] = 255;
+            }
+            draw_scrollbar(&mut direct, &layout, 1.0, scroll);
+            assert_eq!(cached.data(), direct.data(), "scroll {scroll}");
+        }
     }
 
     #[test]
