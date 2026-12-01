@@ -229,7 +229,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
 /// tree, walking from `root` in tree order:
 ///
 /// - inline opacity folding ([`apply_inline_alpha`]);
-/// - whether each element is a flex or grid item, for `z-index`;
+/// - whether each element is a flex or grid item, for `z-index`, and the
+///   blockification of flex and grid items' `display`;
 /// - `overflow` propagation: the root element's, or if that is `visible`,
 ///   `body`'s, applies to the viewport (CSS Overflow 3 §3.3), so that
 ///   element itself does not clip. Viewport clipping needs no work since
@@ -264,8 +265,14 @@ fn apply_tree_context(
         let mut passed = (inherited, flex_parent);
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
-            let alpha = apply_inline_alpha(style, inherited);
             style.flex_item = flex_parent;
+            // Flex and grid items are blockified (CSS Display 3 §2.7): an
+            // inline-block or inline child becomes a block-level item of its
+            // own rather than part of an anonymous inline run.
+            if flex_parent && let Display::Box { .. } = style.display {
+                style.display = style.display.blockified();
+            }
+            let alpha = apply_inline_alpha(style, inherited);
             if !root_clips
                 && is_element(node, "body")
                 && document.get_node(node).and_then(|body| body.get_parent()) == Some(root)

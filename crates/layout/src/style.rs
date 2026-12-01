@@ -382,6 +382,11 @@ pub(crate) enum Dimension {
     Auto,
     Px(f32),
     Percent(f32),
+    /// A `calc()` length-percentage: `px` plus `percent` of the basis.
+    Calc {
+        px: f32,
+        percent: f32,
+    },
     MinContent,
     MaxContent,
     FitContent,
@@ -395,6 +400,7 @@ impl Dimension {
             Self::Auto => None,
             Self::Px(px) => Some(px),
             Self::Percent(percent) => basis.map(|basis| basis * percent / 100.0),
+            Self::Calc { px, percent } => basis.map(|basis| px + basis * percent / 100.0),
             Self::MinContent | Self::MaxContent | Self::FitContent => None,
         }
     }
@@ -714,6 +720,9 @@ pub(crate) struct ComputedStyle {
     /// Cross-axis placement for flex items; partial support includes start,
     /// center, and end alignment when the container has a definite cross size.
     pub flex_align_items: String,
+    /// This flex item's `align-self`; `auto` defers to the container's
+    /// `align-items`.
+    pub flex_align_self: String,
     /// Main-axis distribution for flex items when free space remains.
     pub flex_justify_content: String,
     pub flex_grow: f32,
@@ -938,6 +947,7 @@ impl ComputedStyle {
             box_shadow: Arc::from(Vec::new()),
             flex_column: false,
             flex_align_items: "stretch".to_owned(),
+            flex_align_self: "auto".to_owned(),
             flex_justify_content: "flex-start".to_owned(),
             flex_grow: 0.0,
             flex_basis: Dimension::Auto,
@@ -1163,11 +1173,39 @@ impl ComputedStyle {
         }
         style.flex_column =
             get("flex-direction").is_some_and(|value| value.eq_ignore_ascii_case("column"));
+        style.flex_align_self = get("align-self")
+            .filter(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "auto"
+                        | "normal"
+                        | "stretch"
+                        | "flex-start"
+                        | "start"
+                        | "self-start"
+                        | "center"
+                        | "flex-end"
+                        | "end"
+                        | "self-end"
+                        | "baseline"
+                )
+            })
+            .unwrap_or("auto")
+            .to_ascii_lowercase();
         style.flex_align_items = get("align-items")
             .filter(|value| {
                 matches!(
                     value.to_ascii_lowercase().as_str(),
-                    "stretch" | "flex-start" | "start" | "center" | "flex-end" | "end" | "baseline"
+                    "normal"
+                        | "stretch"
+                        | "flex-start"
+                        | "start"
+                        | "self-start"
+                        | "center"
+                        | "flex-end"
+                        | "end"
+                        | "self-end"
+                        | "baseline"
                 )
             })
             .unwrap_or("stretch")
@@ -1246,6 +1284,19 @@ impl ComputedStyle {
                     log::debug!("ignoring invalid {property} value {value:?}; using 0");
                 }
                 return allow_auto.then_some(Dimension::Auto);
+            }
+            if value
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("))
+            {
+                return match css::values::parse_calc_length_percentage(value, &context) {
+                    Some((px, 0.0)) => (allow_negative || px >= 0.0).then_some(Dimension::Px(px)),
+                    Some((px, percent)) => Some(Dimension::Calc { px, percent }),
+                    None => {
+                        log::debug!("ignoring unsupported {property} value {value:?}");
+                        None
+                    }
+                };
             }
             let (parsed, amount) = match parse_percentage(value) {
                 Some(percent) => (Dimension::Percent(percent), percent),

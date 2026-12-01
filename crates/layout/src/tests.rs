@@ -2229,3 +2229,45 @@ fn legacy_alignment_places_fixed_width_blocks_but_not_auto_margins() {
     // An `auto` margin still wins over the legacy alignment.
     assert_close(box_for(&tree, &document, "auto").rect.x, 700.0);
 }
+
+#[test]
+fn column_flex_items_shrink_center_and_take_auto_margins_after_max_sizes() {
+    let (document, tree) = lay_out(
+        "<div id=c><div id=i><div id=logo></div></div></div>",
+        "body { margin: 0 }\
+         #c { display: flex; flex-direction: column; align-items: center; height: 240px }\
+         #i { height: 100%; margin-top: auto; max-height: 92px; position: relative }\
+         #logo { width: 272px; height: 92px }",
+        800.0,
+    );
+    let item = box_for(&tree, &document, "i").rect;
+    // The 100% height is clamped to 92px before free space is shared, so
+    // the `auto` top margin takes the other 148px.
+    assert_close(item.height, 92.0);
+    assert_close(item.y, 148.0);
+    // `align-items: center` sizes the item to its content and centers it.
+    assert_close(item.width, 272.0);
+    assert_close(item.x, 264.0);
+}
+
+#[test]
+fn row_flex_items_keep_their_margins_and_stretch_to_the_line() {
+    let (document, tree) = lay_out(
+        "<div id=c><span id=a>A</span><div id=b>B<br>B</div><div id=end>E</div></div>",
+        "body { margin: 0 }\
+         #c { display: flex }\
+         #a { margin-right: 10px; width: 20px }\
+         #b { width: 20px }\
+         #end { margin-left: auto; width: 20px }",
+        800.0,
+    );
+    let rect = |name| box_for(&tree, &document, name).rect;
+    // The inline `span` is blockified into an item of its own, and its right
+    // margin separates it from the next item.
+    assert_close(rect("a").x, 0.0);
+    assert_close(rect("b").x, 30.0);
+    // Items stretch to the tallest item in the line.
+    assert_close(rect("a").height, 2.0 * LINE);
+    // An `auto` margin takes the free space and pushes the item to the end.
+    assert_close(rect("end").x, 780.0);
+}
