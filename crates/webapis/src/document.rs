@@ -80,7 +80,7 @@ fn install_get_elements_by_tag_name(object: &Object, document: &Arc<Mutex<Docume
 /// methods and stable identities. Node traversal, live childNodes, text editing,
 /// normalization, cloning, comparison, namespace lookup, and tree mutation use
 /// the existing HTML arena. Cross-document adoption throws NotSupportedError.
-/// Fragment/shadow/attribute/processing-instruction nodes, MutationObserver
+/// Shadow/attribute/processing-instruction nodes, MutationObserver
 /// notifications, and live Range adjustments are not yet implemented. Node
 /// getters are own host accessors until the engine supports receiver-aware
 /// prototype accessors. CharacterData wrappers currently expose data and Node
@@ -1125,7 +1125,10 @@ impl Document {
 
         match child_node.get_kind() {
             NodeKind::Comment(_) | NodeKind::Element(_) | NodeKind::Doctype(_) => {}
-            NodeKind::Text(_) | NodeKind::Document | NodeKind::None => {
+            NodeKind::Text(_)
+            | NodeKind::Document
+            | NodeKind::DocumentFragment
+            | NodeKind::None => {
                 log::debug!("appendChild failed: node kind cannot be a document child");
                 return Err(DomException::HierarchyRequestError);
             }
