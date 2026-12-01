@@ -513,6 +513,8 @@ impl NetworkView {
     }
 
     /// Draws the selected request's metadata, headers, and body previews.
+    // This drawing helper intentionally receives the separate UI render inputs.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_details(
         &self,
         frame: &mut Pixmap,

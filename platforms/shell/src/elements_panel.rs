@@ -182,11 +182,11 @@ impl ElementsPanel {
     }
 
     pub(crate) fn select_element(&mut self, node: Option<html::NodeID>) {
-        if let Some(node) = node {
-            if let Some(tree) = &mut self.element_tree {
-                tree.select(node);
-                self.rebuild_element_rows();
-            }
+        if let Some(node) = node
+            && let Some(tree) = &mut self.element_tree
+        {
+            tree.select(node);
+            self.rebuild_element_rows();
         }
         self.inspect.set_selected(node);
     }
@@ -1325,6 +1325,8 @@ impl ElementsPanel {
         }
     }
 
+    // This renderer keeps the viewport, pointer and font inputs explicit.
+    #[allow(clippy::too_many_arguments)]
     fn draw_elements_view(
         &self,
         frame: &mut Pixmap,
@@ -1667,6 +1669,8 @@ impl ElementsPanel {
         );
     }
 
+    // The box-model renderer needs its pane, palette, transform and font.
+    #[allow(clippy::too_many_arguments)]
     fn draw_box_model(
         &self,
         frame: &mut Pixmap,
@@ -1679,7 +1683,7 @@ impl ElementsPanel {
         font: &FontVec,
     ) {
         let device = |value: f32| value * s;
-        let width = (pane.width() - 46.0).max(96.0).min(270.0);
+        let width = (pane.width() - 46.0).clamp(96.0, 270.0);
         let height = 208.0_f32.min((pane.bottom() - top - 45.0).max(130.0));
         let left = pane.left() + (pane.width() - width) / 2.0;
         let margin = Rect::from_xywh(left, top, width, height).unwrap();

@@ -3002,7 +3002,7 @@ impl App {
                         rect.width.max(1.0) * page_scale,
                         rect.height.max(1.0) * page_scale,
                     )
-                    .map(|rect| tiny_skia::PathBuilder::from_rect(rect))
+                    .map(tiny_skia::PathBuilder::from_rect)
                     {
                         toolbar::stroke(
                             &mut composed,
