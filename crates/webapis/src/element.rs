@@ -35,6 +35,7 @@ mod node_type;
 mod parent_element;
 #[cfg(test)]
 mod parent_node;
+mod prepend;
 mod query_selector;
 
 /// Script-visible view of a DOM element.
@@ -195,6 +196,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
     query_selector::install(&object, &element, &document);
+    prepend::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }

@@ -304,6 +304,34 @@ impl Document {
         Ok(())
     }
 
+    /// Implements `ParentNode.prepend(...nodes)` for `parent`.
+    ///
+    /// Inserts `nodes` before `parent`'s existing children, in argument order.
+    /// [`NodeInput::Text`] values become new text nodes. Existing nodes are
+    /// moved, and repeated nodes end up at their last position, matching the
+    /// DOM's conversion of the arguments into a `DocumentFragment`.
+    pub fn prepend(&mut self, parent: NodeID, nodes: &[NodeInput]) -> Result<(), DomException> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let (ids, has_text) = split_inputs(nodes);
+        self.ensure_pre_insert_validity(parent, &ids, has_text, &[])?;
+        let inserted = self.materialize(nodes);
+        let source = self.source_document.as_mut().unwrap();
+        for id in &inserted {
+            source.remove(*id);
+        }
+        let mut children = source.get_node(parent).unwrap().get_children().clone();
+        for id in inserted.iter().rev() {
+            children.insert(0, *id);
+            source.get_mut_node(*id).unwrap().set_parent(Some(parent));
+        }
+        source.get_mut_node(parent).unwrap().set_children(children);
+        self.elements = collect_elements(source);
+        log::debug!("Element.prepend inserted {} nodes", inserted.len());
+        Ok(())
+    }
+
     /// Implements the `Element.outerHTML` getter.
     ///
     /// Serializes `node` and its descendants with the HTML fragment
