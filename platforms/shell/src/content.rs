@@ -1502,7 +1502,7 @@ fn render_cached(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, sc
             scale,
         );
         // Composite onto the white page once so every scroll step is a copy.
-        for rgba in frame.pixels.chunks_exact_mut(4) {
+        for rgba in frame.pixels.as_chunks_mut::<4>().0 {
             let alpha = u32::from(rgba[3]);
             for value in &mut rgba[..3] {
                 *value = ((u32::from(*value) * alpha + 255 * (255 - alpha)) / 255) as u8;
@@ -2455,8 +2455,10 @@ mod tests {
             let frame = compose_frame(&layout, 160, 120, 1.0, scroll);
             for (target, source) in direct
                 .data_mut()
-                .chunks_exact_mut(4)
-                .zip(frame.pixels.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(frame.pixels.as_chunks::<4>().0)
             {
                 let alpha = u32::from(source[3]);
                 for c in 0..3 {
