@@ -4,6 +4,7 @@
 //! which rules an element is tested against lives in [`crate::rule_index`].
 
 use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
+use crate::color::parse_color;
 use crate::computed::{ComputedStyles, PseudoElement, computed_style};
 use crate::matching::{ElementTree, SelectorState, attribute};
 use crate::parser::parse_declarations;
@@ -412,7 +413,8 @@ fn expand_rule(rule: &Rule, parent: Option<&str>, output: &mut Vec<Rule>, contex
 fn at_rule_applies(at_rule: &AtRule, context: StyleContext) -> bool {
     match at_rule.name.as_str() {
         "media" => media_applies(&at_rule.prelude, context),
-        "supports" | "layer" | "starting-style" => true,
+        "supports" => supports_applies(&at_rule.prelude),
+        "layer" | "starting-style" => true,
         // These require layout, container, URL, or document state not owned
         // by the CSS crate's current public API.
         "container" | "scope" | "document" | "-moz-document" => false,
@@ -420,6 +422,191 @@ fn at_rule_applies(at_rule: &AtRule, context: StyleContext) -> bool {
         "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "font-face" | "page"
         | "property" | "counter-style" => false,
         _ => false,
+    }
+}
+
+/// Evaluates the declaration conditions supported by `@supports`.
+///
+/// This intentionally implements the declaration-condition subset that can be
+/// answered by the CSS crate without layout or document state. Unknown
+/// properties and values return false, which prevents a page from enabling a
+/// fallback rule based on a feature the engine does not understand.
+fn supports_applies(prelude: &str) -> bool {
+    let prelude = prelude.trim();
+    if let Some(parts) = split_top_level_operator(prelude, "or") {
+        return parts.into_iter().any(supports_applies);
+    }
+    if let Some(parts) = split_top_level_operator(prelude, "and") {
+        return parts.into_iter().all(supports_applies);
+    }
+    if let Some(rest) = prelude.strip_prefix("not ") {
+        return !supports_applies(rest);
+    }
+
+    let Some(condition) = strip_outer_parentheses(prelude) else {
+        return false;
+    };
+    let Some((property, value)) = condition.split_once(':') else {
+        return false;
+    };
+    supports_declaration(property.trim(), value.trim())
+}
+
+fn supports_declaration(property: &str, value: &str) -> bool {
+    let property = property.to_ascii_lowercase();
+    if value.is_empty() || !SUPPORTED_PROPERTIES.contains(&property.as_str()) {
+        return false;
+    }
+
+    match property.as_str() {
+        "display" => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "none"
+                | "contents"
+                | "inline"
+                | "block"
+                | "inline-block"
+                | "flow-root"
+                | "flex"
+                | "inline-flex"
+                | "table"
+                | "inline-table"
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-row"
+                | "table-cell"
+                | "table-column-group"
+                | "table-column"
+                | "table-caption"
+                | "list-item"
+        ),
+        "color" | "background-color" | "border-color" | "outline-color" => {
+            parse_color(value).is_some() || value.eq_ignore_ascii_case("currentcolor")
+        }
+        _ => true,
+    }
+}
+
+const SUPPORTED_PROPERTIES: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
+    "animation",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timing-function",
+    "background",
+    "background-color",
+    "border",
+    "border-color",
+    "border-radius",
+    "border-style",
+    "border-width",
+    "bottom",
+    "box-shadow",
+    "box-sizing",
+    "color",
+    "content",
+    "cursor",
+    "display",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "font",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "gap",
+    "height",
+    "justify-content",
+    "left",
+    "line-height",
+    "margin",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "opacity",
+    "order",
+    "outline",
+    "overflow",
+    "padding",
+    "position",
+    "right",
+    "text-align",
+    "text-decoration",
+    "text-overflow",
+    "text-transform",
+    "top",
+    "transform",
+    "transform-origin",
+    "user-select",
+    "visibility",
+    "white-space",
+    "width",
+    "word-break",
+    "writing-mode",
+    "z-index",
+];
+
+fn strip_outer_parentheses(input: &str) -> Option<&str> {
+    let input = input.trim();
+    if !input.starts_with('(') || !input.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0;
+    for (index, character) in input.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && index != input.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then(|| &input[1..input.len() - 1])
+}
+
+fn split_top_level_operator<'a>(input: &'a str, operator: &str) -> Option<Vec<&'a str>> {
+    let needle = format!(" {operator} ");
+    let mut depth = 0;
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < input.len() {
+        let character = input[index..].chars().next()?;
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 && input[index..].starts_with(&needle) => {
+                pieces.push(input[start..index].trim());
+                index += needle.len();
+                start = index;
+                continue;
+            }
+            _ => {}
+        }
+        index += character.len_utf8();
+    }
+    if pieces.is_empty() {
+        None
+    } else {
+        pieces.push(input[start..].trim());
+        Some(pieces)
     }
 }
 

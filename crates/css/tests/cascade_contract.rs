@@ -33,6 +33,57 @@ fn applies_matching_stylesheet_rules() {
 }
 
 #[test]
+fn supports_applies_only_supported_declarations() {
+    let document = parse_raw_html(
+        "<div id='supported'></div><div id='unsupported'></div><div id='negated'></div>".into(),
+    );
+    let sheet = parse_stylesheet(
+        "@supports (display: flex) { #supported { color: green; } }
+         @supports (display: made-up) { #unsupported { color: red; } }
+         @supports not (display: made-up) { #negated { color: blue; } }",
+    );
+    let styles = style_document(&document, &[sheet]);
+
+    assert_eq!(
+        value(&styles, &document, "supported", "color").as_deref(),
+        Some("green")
+    );
+    assert_ne!(
+        value(&styles, &document, "unsupported", "color").as_deref(),
+        Some("red")
+    );
+    assert_eq!(
+        value(&styles, &document, "negated", "color").as_deref(),
+        Some("blue")
+    );
+}
+
+#[test]
+fn supports_combines_conditions_with_and_and_or() {
+    let document =
+        parse_raw_html("<div id='and'></div><div id='or'></div><div id='failed'></div>".into());
+    let sheet = parse_stylesheet(
+        "@supports (display: flex) and (color: red) { #and { color: green; } }
+         @supports (display: made-up) or (display: flex) { #or { color: blue; } }
+         @supports (display: made-up) and (color: red) { #failed { color: red; } }",
+    );
+    let styles = style_document(&document, &[sheet]);
+
+    assert_eq!(
+        value(&styles, &document, "and", "color").as_deref(),
+        Some("green")
+    );
+    assert_eq!(
+        value(&styles, &document, "or", "color").as_deref(),
+        Some("blue")
+    );
+    assert_ne!(
+        value(&styles, &document, "failed", "color").as_deref(),
+        Some("red")
+    );
+}
+
+#[test]
 fn inline_styles_override_normal_author_styles() {
     let document = parse_raw_html("<p id='target' style='color: blue'>Hello</p>".into());
     let sheet = parse_stylesheet("p { color: red; }");
