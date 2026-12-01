@@ -16,6 +16,7 @@ use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
 
 mod resume;
+mod tier;
 
 /// Executes a [`Chunk`] using an owned operand stack.
 #[derive(Default)]
@@ -33,6 +34,8 @@ pub struct Vm {
     call_depth_limit: usize,
     globals: Option<crate::runtime::GlobalState>,
     persistent_globals: bool,
+    /// Tier policy, code cache, and backend; survives across executions.
+    jit: Option<crate::jit::JitEngine>,
 }
 
 /// An active exception handler registered by [`Instruction::EnterTry`].
@@ -1090,6 +1093,16 @@ impl Vm {
                 ),
                 "function call",
             ));
+        }
+        // Hot, capture-free functions may run in the optimized tier; any
+        // decline or absence of an engine leaves the call to the VM.
+        if function
+            .captures()
+            .is_none_or(|captures| captures.is_empty())
+            && let Some(value) = self.try_optimized_call(&template, &receiver, &arguments)?
+        {
+            self.push(value);
+            return Ok(false);
         }
         let method_without_receiver = template.kind == CallableKind::Function
             && self

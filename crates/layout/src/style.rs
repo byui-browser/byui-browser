@@ -556,6 +556,8 @@ pub(crate) struct ComputedStyle {
     /// `max-height`, with `none` stored as Auto; blocks and replaced elements honor it.
     pub max_height: Dimension,
     pub font_size: f32,
+    /// Computed `letter-spacing` in CSS pixels; zero represents `normal`.
+    pub letter_spacing: f32,
     pub line_height: LineHeight,
     /// The computed `font-family` list, unquoted, in order of preference.
     /// Empty means the user agent's default font.
@@ -778,6 +780,7 @@ impl ComputedStyle {
             max_width: Dimension::Auto,
             max_height: Dimension::Auto,
             font_size: parent.map_or(css::values::MEDIUM_FONT_SIZE, |parent| parent.font_size),
+            letter_spacing: parent.map_or(0.0, |parent| parent.letter_spacing),
             line_height: parent.map_or(LineHeight::Normal, |parent| parent.line_height),
             font_families: parent.map_or_else(
                 || Rc::from(Vec::new()),
@@ -911,6 +914,25 @@ impl ComputedStyle {
                     "ignoring invalid font-size value {value:?}; using {}px",
                     style.font_size
                 ),
+            }
+        }
+        if let Some(value) = get("letter-spacing") {
+            if value.eq_ignore_ascii_case("normal") {
+                style.letter_spacing = 0.0;
+            } else if let Some(spacing) = parse_length(value)
+                .map(|length| {
+                    length.to_px(&LengthContext {
+                        font_size: style.font_size,
+                        root_font_size,
+                        viewport_width: viewport.width,
+                        viewport_height: viewport.height,
+                    })
+                })
+                .filter(|spacing| spacing.is_finite())
+            {
+                style.letter_spacing = spacing;
+            } else {
+                log::debug!("ignoring invalid letter-spacing value {value:?}");
             }
         }
         if let Some(value) = get("line-height")

@@ -319,6 +319,7 @@ impl Compositor {
                     *x,
                     *baseline,
                     *font_size,
+                    0.0,
                     text,
                     *rgba,
                     None,
@@ -589,6 +590,7 @@ impl Compositor {
         x: f32,
         baseline: f32,
         font_size: f32,
+        letter_spacing: f32,
         text: &str,
         rgba: [u8; 4],
         clip: Option<PixelBounds>,
@@ -648,7 +650,7 @@ impl Compositor {
             } else {
                 log::trace!("no bitmap glyph for {character:?}; leaving a blank cell");
             }
-            cell_x += BitmapFont::ADVANCE * scale;
+            cell_x += BitmapFont::ADVANCE * scale + letter_spacing;
         }
     }
 
@@ -1022,6 +1024,7 @@ impl Compositor {
                 x,
                 baseline,
                 font_size,
+                letter_spacing,
                 font,
                 text,
                 color,
@@ -1053,6 +1056,7 @@ impl Compositor {
                         frame,
                         font,
                         *font_size * scale,
+                        *letter_spacing * scale,
                         *x * scale,
                         (*baseline * scale).round(),
                         text,
@@ -1066,6 +1070,7 @@ impl Compositor {
                         (*x * scale).round(),
                         (*baseline * scale).round(),
                         *font_size * scale,
+                        *letter_spacing * scale,
                         text,
                         rgba,
                         clip,
@@ -1201,6 +1206,7 @@ impl Compositor {
         frame: &mut Canvas,
         font: &OutlineFont,
         font_size: f32,
+        letter_spacing: f32,
         x: f32,
         baseline: f32,
         text: &str,
@@ -1226,7 +1232,7 @@ impl Compositor {
                 scaled.scale(),
                 ab_glyph::point(if snap_glyphs { caret.round() } else { caret }, baseline),
             );
-            caret += scaled.h_advance(id);
+            caret += scaled.h_advance(id) + letter_spacing;
             let Some(outline) = font.font().outline_glyph(glyph) else {
                 log::trace!("no outline for {character:?}; nothing drawn");
                 continue;
@@ -1468,6 +1474,34 @@ mod tests {
         assert_eq!(dark, 15 * 4);
     }
 
+    #[test]
+    fn paint_letter_spacing_moves_the_next_bitmap_glyph() {
+        let list = paint::DisplayList {
+            items: vec![paint::DisplayItem::Text {
+                snap_glyphs: false,
+                x: 0.0,
+                baseline: 8.0,
+                font_size: BitmapFont::UNITS_PER_EM,
+                letter_spacing: 4.0,
+                font: paint::FontId::DEFAULT,
+                text: "II".into(),
+                color: paint::Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                synthetic_bold: false,
+                synthetic_italic: false,
+                clip: None,
+            }],
+        };
+        let frame = Compositor::new(16, 10).compose_paint(&list);
+
+        assert_eq!(pixel(&frame, 6, 1), Compositor::CLEAR_COLOR);
+        assert_eq!(pixel(&frame, 10, 1), [0, 0, 0, 255]);
+    }
+
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
         let offset = ((y * frame.width + x) * 4) as usize;
         frame.pixels[offset..offset + 4].try_into().unwrap()
@@ -1497,6 +1531,7 @@ mod tests {
             x: 4.0,
             baseline: 30.0,
             font_size: 24.0,
+            letter_spacing: 0.0,
             font: paint::FontId::DEFAULT,
             text: text.into(),
             color: color(0, 0, 0, 255),
@@ -1679,6 +1714,7 @@ mod tests {
                 x: 4.0,
                 baseline: 20.0,
                 font_size: 16.0,
+                letter_spacing: 0.0,
                 font: paint::FontId::DEFAULT,
                 text: "Hi".into(),
                 color: black,
@@ -2017,6 +2053,7 @@ mod image_tests {
                     x: 1.2,
                     baseline: 9.4,
                     font_size: 10.0,
+                    letter_spacing: 0.0,
                     font: paint::FontId::DEFAULT,
                     text: "HI".into(),
                     color: paint::Color {
@@ -2062,6 +2099,7 @@ mod image_tests {
                     x: 0.0,
                     baseline: 12.0,
                     font_size: 12.0,
+                    letter_spacing: 0.0,
                     font: paint::FontId::DEFAULT,
                     text: "HHHH".into(),
                     color: paint::Color {
