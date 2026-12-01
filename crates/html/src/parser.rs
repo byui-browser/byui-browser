@@ -3,23 +3,26 @@ use crate::{
     escape_characters::decode_html_entities,
 };
 
+struct OpenElement {
+    id: NodeID,
+    is_svg: bool,
+}
+
 /// Parses raw HTML into an arena-backed document tree.
 pub fn parse_raw_html(raw: String) -> HTMLDocument {
     log::debug!("parsing html document: {} bytes", raw.len());
     let mut document = HTMLDocument::new();
     let root = *document.get_root();
-    let mut stack = Vec::<NodeID>::new(); // Keeps track of open elements. elements that have not been closed with '</___>' yet.
-    let mut cursor = 0; // Current byte.
+    let mut stack = Vec::<OpenElement>::new();
+    let mut svg_depth = 0;
+    let mut cursor = 0;
 
-    // Loops for every found open '<' position.
     while let Some(relative_open) = find_next_open(&raw, cursor) {
         let open = cursor + relative_open;
         let parent = current_parent(&stack, root);
 
-        // Appends text prior to open to parent node
         append_text(&mut document, parent, &raw[cursor..open], cursor, open);
 
-        // Finds next close '>', else append rest of text to parent.
         let Some(relative_close) = find_tag_close(&raw, open) else {
             log::debug!("unterminated tag at byte {open}; treating rest as text");
             append_text(&mut document, parent, &raw[open..], open, raw.len());
@@ -28,40 +31,28 @@ pub fn parse_raw_html(raw: String) -> HTMLDocument {
         };
         let close = open + relative_close;
 
-        // Every character between open and close.
         let tag = raw[open + 1..close].trim();
         cursor = close + 1;
 
-        // A '<' followed by whitespace is not the start of a tag. Preserve
-        // this malformed markup as text instead of dropping it as an element.
         if is_whitespace_after_open(&raw[open + 1..close]) {
             log::debug!("`<` followed by whitespace at byte {open}; treating as text");
             append_text(&mut document, parent, &raw[open..cursor], open, cursor);
             continue;
         }
-        // Parse ordinary elements before checking the less-common special tokens.
-        if append_start_element(&mut document, &mut stack, parent, tag, open) {
+        if append_start_element(&mut document, &mut stack, &mut svg_depth, parent, tag, open) {
             continue;
         }
-        // Attempts to close current element on stack.
-        if close_element(&document, &mut stack, tag, open) {
+        if close_element(&document, &mut stack, &mut svg_depth, tag, open) {
             continue;
         }
-        // Attempts to parse comment.
         if append_comment(&mut document, parent, tag, open) {
             continue;
         }
-        // Attempts to parse doctype.
         if append_doctype(&mut document, root, tag, open) {
             continue;
         }
-        // // Continues if unsupported. (Currently serves no function)
-        // if is_unsupported_markup(tag) {
-        //     log::debug!("ignoring unsupported markup declaration at byte {open}");
-        //     continue;
-        // }
     }
-    // Appends remaining text to root.
+
     if cursor < raw.len() {
         append_text(
             &mut document,
@@ -90,8 +81,8 @@ fn find_tag_close(raw: &str, open: usize) -> Option<usize> {
 }
 
 /// Returns the currently open element or the document root.
-fn current_parent(stack: &[NodeID], root: NodeID) -> NodeID {
-    stack.last().copied().unwrap_or(root)
+fn current_parent(stack: &[OpenElement], root: NodeID) -> NodeID {
+    stack.last().map_or(root, |element| element.id)
 }
 
 /// Decodes and appends a non-empty text segment to its parent.
@@ -103,15 +94,25 @@ fn append_text(document: &mut HTMLDocument, parent: NodeID, text: &str, start: u
     let id = document.push_node(
         // Decode after tokenizing markup so a decoded `<` remains text and
         // cannot introduce new elements into the tree.
-        NodeKind::Text(decode_html_entities(text, false)),
+        NodeKind::Text(decode_entities_if_needed(text, false)),
     );
     document.append_child(parent, id);
+}
+
+/// Decodes entities only when the source contains an entity marker.
+fn decode_entities_if_needed(value: &str, in_attribute: bool) -> String {
+    if value.as_bytes().contains(&b'&') {
+        decode_html_entities(value, in_attribute)
+    } else {
+        value.to_owned()
+    }
 }
 
 /// Parses and appends an ordinary start-tag element when the token is one.
 fn append_start_element(
     document: &mut HTMLDocument,
-    stack: &mut Vec<NodeID>,
+    stack: &mut Vec<OpenElement>,
+    svg_depth: &mut usize,
     parent: NodeID,
     tag: &str,
     open: usize,
@@ -126,12 +127,12 @@ fn append_start_element(
         log::debug!("ignoring tag with empty name at byte {open}");
         return true;
     }
-    let namespace = element_namespace(document, stack, &name);
+    let namespace = element_namespace(*svg_depth, &name);
     log::trace!(
         "start tag <{name}> at byte {open} ({} attributes, self_closing={self_closing})",
         attributes.len()
     );
-    append_element(
+    if append_element(
         document,
         stack,
         parent,
@@ -139,7 +140,9 @@ fn append_start_element(
         namespace,
         attributes,
         self_closing,
-    );
+    ) {
+        *svg_depth += 1;
+    }
     true
 }
 
@@ -179,7 +182,13 @@ fn append_doctype(document: &mut HTMLDocument, root: NodeID, tag: &str, open: us
 }
 
 /// Closes the matching open element and reports whether the token was closing markup.
-fn close_element(document: &HTMLDocument, stack: &mut Vec<NodeID>, tag: &str, open: usize) -> bool {
+fn close_element(
+    document: &HTMLDocument,
+    stack: &mut Vec<OpenElement>,
+    svg_depth: &mut usize,
+    tag: &str,
+    open: usize,
+) -> bool {
     let Some(closing) = tag.strip_prefix('/') else {
         return false;
     };
@@ -190,20 +199,19 @@ fn close_element(document: &HTMLDocument, stack: &mut Vec<NodeID>, tag: &str, op
         .to_ascii_lowercase();
     if let Some(position) = stack
         .iter()
-        .rposition(|id| element_name(document, *id) == Some(name.as_str()))
+        .rposition(|element| element_name(document, element.id) == Some(name.as_str()))
     {
         log::trace!("end tag </{name}> closes element at depth {position}");
+        *svg_depth -= stack[position..]
+            .iter()
+            .filter(|element| element.is_svg)
+            .count();
         stack.truncate(position);
     } else {
         log::debug!("ignoring unmatched end tag </{name}> at byte {open}");
     }
     true
 }
-
-// /// Checks whether a token is an unsupported declaration or processing instruction.
-// fn is_unsupported_markup(tag: &str) -> bool {
-//     tag.starts_with('!') || tag.starts_with('?')
-// }
 
 /// Parses an opening tag into its normalized name and attributes.
 fn parse_start_tag(tag: &str) -> (String, Vec<Attribute>) {
@@ -228,17 +236,17 @@ fn parse_start_tag(tag: &str) -> (String, Vec<Attribute>) {
             {
                 rest = &rest[quote.len_utf8()..];
                 if let Some(end) = rest.find(quote) {
-                    value = decode_html_entities(&rest[..end], true);
+                    value = decode_entities_if_needed(&rest[..end], true);
                     rest = &rest[end + quote.len_utf8()..];
                 } else {
-                    value = decode_html_entities(rest, true);
+                    value = decode_entities_if_needed(rest, true);
                     rest = "";
                 }
             } else if let Some(end) = rest.find(char::is_whitespace) {
-                value = decode_html_entities(&rest[..end], true);
+                value = decode_entities_if_needed(&rest[..end], true);
                 rest = &rest[end..];
             } else {
-                value = decode_html_entities(rest, true);
+                value = decode_entities_if_needed(rest, true);
                 rest = "";
             }
         }
@@ -250,20 +258,11 @@ fn parse_start_tag(tag: &str) -> (String, Vec<Attribute>) {
 }
 
 /// Determines the namespace for a newly parsed element.
-fn element_namespace(document: &HTMLDocument, stack: &[NodeID], name: &str) -> Namespace {
+fn element_namespace(svg_depth: usize, name: &str) -> Namespace {
     match name {
         "svg" => Namespace::Svg,
         "math" => Namespace::MathMl,
-        _ if stack.iter().any(|id| {
-            matches!(
-                document.get_node(*id).map(|node| node.get_kind()),
-                Some(NodeKind::Element(element))
-                    if *element.get_namespace() == Namespace::Svg
-            )
-        }) =>
-        {
-            Namespace::Svg
-        }
+        _ if svg_depth > 0 => Namespace::Svg,
         _ => Namespace::Html,
     }
 }
@@ -271,13 +270,13 @@ fn element_namespace(document: &HTMLDocument, stack: &[NodeID], name: &str) -> N
 /// Creates, attaches, and optionally opens an element node.
 fn append_element(
     document: &mut HTMLDocument,
-    stack: &mut Vec<NodeID>,
+    stack: &mut Vec<OpenElement>,
     parent: NodeID,
     name: String,
     namespace: Namespace,
     attributes: Vec<Attribute>,
     self_closing: bool,
-) {
+) -> bool {
     let id = document.push_node(NodeKind::Element(ElementData::new(
         name.clone(),
         namespace,
@@ -285,8 +284,11 @@ fn append_element(
     )));
     document.append_child(parent, id);
     if !self_closing && !is_void_element(&name) {
-        stack.push(id);
+        let is_svg = namespace == Namespace::Svg;
+        stack.push(OpenElement { id, is_svg });
+        return is_svg;
     }
+    false
 }
 
 /// Returns the element name for a node ID when the node is an element.
