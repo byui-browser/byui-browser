@@ -296,6 +296,46 @@ fn document_mutation_enforces_doctype_order_and_disallows_text() {
 }
 
 #[test]
+fn append_child_moves_fragment_children_and_returns_the_empty_fragment() {
+    let mut realm = realm("<main id='p'></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var fragment = document.createDocumentFragment();
+        var first = document.createElement('section');
+        var text = document.createTextNode('hello');
+        fragment.appendChild(first).appendChild(text);
+        var returned = p.appendChild(fragment);
+        returned === fragment && fragment.nodeType === Node.DOCUMENT_FRAGMENT_NODE &&
+            fragment.childNodes.length === 0 && p.childNodes.length === 1 &&
+            p.firstChild === first && first.firstChild === text &&
+            first.parentNode === p && text.parentNode === first
+    ",
+    );
+}
+
+#[test]
+fn append_child_rejects_invalid_fragment_contents_without_mutation() {
+    let mut realm = realm("<main id='p'></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var fragment = document.createDocumentFragment();
+        fragment.appendChild(document.createElement('a'));
+        fragment.appendChild(document.createElement('b'));
+        var rejected = false;
+        try { document.appendChild(fragment); } catch (error) {
+            rejected = error.name === 'HierarchyRequestError';
+        }
+        rejected && fragment.childNodes.length === 2 && document.childNodes.length === 1 &&
+            document.lastChild === p
+    ",
+    );
+}
+
+#[test]
 fn namespace_and_base_uri_queries_use_the_associated_document() {
     let mut realm = realm("<main id='p' xmlns:example='urn:example'>text</main>");
     assert_script(
