@@ -85,13 +85,14 @@ with the browser-lifecycle work in step 3.
 
 ### 3. Implement browser credentials and policy integrations
 
-The current browser composition installs explicit no-op policy hooks: it sends
-no cookies, stores no `Set-Cookie` values, always selects the network for
-service workers, and uses a process-local cache partition. These defaults are
-intentional for the current slice, but they are not browser-complete. Replace
-them with browser-owned implementations for:
+The current browser composition installs a profile-namespace and top-level-site
+partitioned cookie store. It validates separate `Set-Cookie` fields, applies
+host/domain/path/secure/SameSite/expiry matching, preserves session-versus-
+persistent records, and exposes persistent records for the profile/storage
+owner to restore before controller construction. It still always selects the
+network for service workers and uses a process-local cache partition. Replace
+the remaining defaults with browser-owned implementations for:
 
-- partitioned cookie storage and `Set-Cookie` processing;
 - TLS client certificates and HTTP authentication;
 - CSP, mixed-content, Upgrade Insecure Requests, CORP, MIME/nosniff, and SRI;
 - service-worker interception and bypass decisions;

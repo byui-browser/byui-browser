@@ -35,7 +35,7 @@ cancellation branch does not emit that phase.
 | URL and scheme fetch        | HTTP(S), relative URLs, `data:`, provider-backed `blob:`, authorized `file:`, `byui:`, and `about:blank` fetch work; other `about:` URLs are rejected                                                                                            | Medium       |
 | Request headers and methods | Method validation, request/no-CORS guards, internal generated-header channels, and response filtering exist; later redirect/header rules remain                                                                                                  | Medium       |
 | Request and response bodies | Authoritative buffered/streaming `Body`, helpers, metadata, fallible cloning, bounded teeing, and null-body handling exist in the committed slice; JavaScript conversion, keepalive lifetime, and the in-progress body ownership refactor remain | Medium       |
-| Credentials and cookies     | `CookieService` exposes selection/storage hooks, but the current browser capability selects no cookies and stores none; matching, persistence, and policy remain provider work                                                               | Critical     |
+| Credentials and cookies     | Browser composition has a profile/top-level-site partitioned cookie store with host/domain/path/secure/SameSite/expiry matching and profile-owned persistent records; TLS client certificates and HTTP authentication remain absent                  | High         |
 | CORS and response tainting  | Simple and preflighted CORS checks, URL-list-derived redirect taint, a partitioned preflight cache, and filtered views exist on every HTTP redirect hop; browser-generated headers participate in the same per-hop preflight decision, while browser policy values remain partial | High         |
 | Redirects                   | Controller follows validated HTTP(S) redirects with per-hop policy, credentials, origin/referrer transitions, cache lookup, and `follow`, `error`, and `manual` modes; broader browser subsystems remain partial                                  | Medium       |
 | HTTP cache                  | Process-local bounded cache with network-key-derived partitions, `Vary` variants, validators, revalidation, stale extensions, cache modes, and invalidation; durable persistence and complete shared HTTP admission/freshness policy remain absent | High |
@@ -123,7 +123,14 @@ add aggregate keepalive quotas when keepalive lifetime support is integrated.
 
 Fetch credentials include cookies, TLS client certificates, and HTTP authentication entries. The engine delegates cookie matching, persistence, and policy to its provider; it does not implement those rules. TLS client certificate selection and HTTP authentication entries are still absent. `omit`, `same-origin`, and `include` now determine whether provider credential methods are invoked.
 
-This remains a critical integration gap: the provider-owned cookie store must be keyed by the request's network partition/origin context and integrated with CORS credentials checks rather than simply attaching every matching cookie.
+Browser composition now uses a profile-namespace and top-level-site-partitioned
+cookie store. It parses separate `Set-Cookie` fields after response approval,
+matches host-only/domain/path/secure/SameSite rules at selection time, prunes
+expired records, and provides profile-owned persistent records while retaining
+session-only records in memory. `net` continues to gate both selection and
+storage on credentials mode and CORS approval. Remaining credential work is
+TLS client-certificate and HTTP-authentication selection, plus integrating a
+durable partition-identity owner across cookies and both cache types.
 
 ### 5. CORS, no-CORS, and response filtering
 
@@ -229,9 +236,10 @@ keepalive request currently fails with `UnsupportedFeature` before network I/O,
 including an in-quota request, until lifetime handling exists. Integrity still
 fails explicitly. Navigation is currently permitted only for the authorized
 `file:` provider path; other navigation fetches fail explicitly. The browser's
-current `BrowserFetchCapabilities` is deliberately conservative: it supplies no
-cookies, ignores `Set-Cookie`, and always selects the network path for service
-workers. Browser policy, durable cookie/cache state, worker-network,
+current `BrowserFetchCapabilities` supplies partitioned cookie selection and
+`Set-Cookie` storage through a profile-owned record store, and always selects
+the network path for service workers. Browser policy, durable cache state,
+worker-network,
 diagnostics, and scheme-provider inputs remain outside this crate.
 
 ### 10. Cancellation and fetch lifecycle

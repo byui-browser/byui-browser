@@ -1,9 +1,11 @@
 # Plan: complete browser Fetch capabilities
 
-Status: browser identity, language, and Fetch Metadata headers are generated
-per validated HTTP hop through `BrowserFetchCapabilities`. The remaining work
-is browser-owned capability integration: cookie state, service-worker
-decisions, security policy, and durable network-partition identity.
+Status: browser identity, language, Fetch Metadata headers, and partitioned
+cookie selection/storage are generated through `BrowserFetchCapabilities`.
+Cookies use a browser-owned store keyed by profile namespace and top-level
+site; callers may persist only non-session records and restore them before
+controller construction. The remaining work is service-worker decisions,
+security policy, and durable network-partition identity.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -41,7 +43,7 @@ Acceptance: a test double can independently provide, deny, or fail each
 capability without changing Fetch ordering or leaking credentials into another
 capability.
 
-## 2. Replace the partial cookie jar
+## 2. Replace the partial cookie jar — complete
 
 1. Move cookie parsing and storage behind a browser/security-owned store whose
    key includes the browser profile and network partition identity.
@@ -73,6 +75,16 @@ Tests:
 Acceptance: authenticated multi-resource pages retain the correct cookie
 state across controller recreation without cross-site or cross-partition
 credential leakage.
+
+Implemented boundary: the browser store accepts separate raw `Set-Cookie`
+fields only after `net` response approval, keeps `HttpOnly` as browser-owned
+metadata, and supplies a deterministic HTTP `Cookie` field only after `net`
+has authorized credentials for the hop. It supports host-only and domain
+cookies, paths, `Secure`, `SameSite`, `Max-Age`, a supported HTTP-date
+`Expires` form, replacement, deletion, partition isolation, and persistent
+record snapshots. Invalid fields and missing partitions have no storage side
+effect. Disk I/O remains the browser profile/storage owner's responsibility;
+session records are intentionally excluded from snapshots.
 
 ## 3. Add service-worker matching and execution
 

@@ -183,12 +183,13 @@ partitioning, stale-if-error/stale-while-revalidate, body capture, and all six
 Fetch cache modes. Cache integration coverage also exercises redirect and
 response-policy paths.
 
-When browser providers exist, add browser-owned partitioned cookie matching,
-persistence, expiry, SameSite/secure behavior, credentials modes,
-`Set-Cookie` handling, and CORS credential checks. Remaining cache conformance
-work is durable storage, complete shared-cache admission/freshness policy,
-range-aware partial-response handling, and a final audit of complete HTTP
-admission and invalidation rules.
+Browser composition now has focused coverage for partitioned cookie matching,
+persistent-record restoration, expiry, SameSite/secure behavior, replacement,
+and raw `Set-Cookie` handling. Keep credentials-mode and CORS approval tests
+at the `net` service boundary, where selection and storage are gated. Remaining
+cache conformance work is durable storage, complete shared-cache
+admission/freshness policy, range-aware partial-response handling, and a final
+audit of complete HTTP admission and invalidation rules.
 
 ### 6. Policy, transport, and scheduling
 

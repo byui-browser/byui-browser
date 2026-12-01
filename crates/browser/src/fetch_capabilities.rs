@@ -6,10 +6,12 @@ use net::{
     ServiceWorkerService, Url,
 };
 use security::{
-    CookieJar, Origin,
+    Origin,
     permissions::{PermissionKind, PermissionPolicy},
 };
 use std::sync::{Arc, Mutex, RwLock};
+
+use crate::{CookieStore, cookies::CookieRequest};
 
 /// Browser identity and language preferences used for generated HTTP headers.
 ///
@@ -49,16 +51,17 @@ impl Default for BrowserFetchProfile {
 /// Browser-owned Fetch policy defaults for the current composition slice.
 ///
 /// The service permits requests and responses after the engine's own Fetch
-/// validation. Cookies and service workers are not implemented by browser
-/// composition yet, so it selects no cookies, accepts no-op cookie storage,
-/// and always continues on the network path. HTTP cache partitions combine a
-/// process-local namespace with the request's network partition key; they are
-/// not durable cache identities.
+/// validation. Cookie records are browser-owned, permission-gated, and
+/// partitioned by this profile namespace plus the request's top-level site.
+/// Service workers are not implemented by browser composition yet and always
+/// continue on the network path. HTTP cache partitions combine a process-local
+/// namespace with the request's network partition key; they are not durable
+/// cache identities.
 #[derive(Clone, Debug)]
 pub struct BrowserFetchCapabilities {
     cache_partition_namespace: String,
     profile: BrowserFetchProfile,
-    cookies: Arc<Mutex<CookieJar>>,
+    cookies: Arc<Mutex<CookieStore>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
 }
 
@@ -69,7 +72,7 @@ impl BrowserFetchCapabilities {
         Self {
             cache_partition_namespace: cache_partition_namespace.into(),
             profile: BrowserFetchProfile::default(),
-            cookies: Arc::new(Mutex::new(CookieJar::new())),
+            cookies: Arc::new(Mutex::new(CookieStore::new())),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
         }
     }
@@ -95,6 +98,17 @@ impl BrowserFetchCapabilities {
         self
     }
 
+    /// Reuses browser-owned cookie state across controller recreation.
+    ///
+    /// Profile storage restores persistent [`crate::CookieRecord`] values into
+    /// a [`CookieStore`] before passing it here. The shared store deliberately
+    /// remains outside `net`, which receives only cookie header decisions.
+    #[must_use]
+    pub fn with_cookie_store(mut self, cookies: Arc<Mutex<CookieStore>>) -> Self {
+        self.cookies = cookies;
+        self
+    }
+
     fn request_origin(&self, request: &Request) -> Option<Origin> {
         let url = request.environment().base_url.as_ref()?;
         let host = url.host_str()?;
@@ -109,6 +123,20 @@ impl BrowserFetchCapabilities {
                 .check(&origin, PermissionKind::Cookies)
                 == security::permissions::PermissionState::Granted
         })
+    }
+
+    fn cookie_partition(&self, request: &Request) -> Option<String> {
+        request
+            .environment()
+            .network_partition_key
+            .as_ref()
+            .map(|key| {
+                format!(
+                    "{}|{}",
+                    self.cache_partition_namespace,
+                    key.top_level_origin.as_str()
+                )
+            })
     }
 }
 
@@ -192,18 +220,44 @@ impl CookieService for BrowserFetchCapabilities {
         if !self.cookies_allowed(request) {
             return Ok(None);
         }
+        let Some(partition) = self.cookie_partition(request) else {
+            return Ok(None);
+        };
         let Some(url) = net::Url::parse(request.active_url()).ok() else {
             return Ok(None);
         };
         let Some(host) = url.host_str() else {
             return Ok(None);
         };
-        let origin = Origin::new(url.scheme(), host, url.port());
+        let same_site = request
+            .environment()
+            .network_partition_key
+            .as_ref()
+            .is_some_and(|key| key.top_level_origin.is_same_site_url(&url))
+            && request
+                .environment()
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.is_same_site_url(&url));
+        let top_level_navigation = request.mode() == RequestMode::Navigate
+            && request.destination() == RequestDestination::Document;
+        let safe_method = matches!(
+            request.method().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "TRACE"
+        );
         Ok(self
             .cookies
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .header_for(&origin))
+            .header_for(CookieRequest {
+                partition: &partition,
+                scheme: url.scheme(),
+                host,
+                path: url.path(),
+                same_site,
+                top_level_navigation,
+                safe_method,
+            }))
     }
 
     fn store_set_cookie(
@@ -214,51 +268,20 @@ impl CookieService for BrowserFetchCapabilities {
         if !self.cookies_allowed(request) {
             return Ok(());
         }
+        let Some(partition) = self.cookie_partition(request) else {
+            return Ok(());
+        };
         let Some(url) = net::Url::parse(request.active_url()).ok() else {
             return Ok(());
         };
         let Some(host) = url.host_str() else {
             return Ok(());
         };
-        let origin = Origin::new(url.scheme(), host, url.port());
-        let mut jar = self
+        let mut cookies = self
             .cookies
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for value in values {
-            let Ok(value) = value.to_str() else { continue };
-            let mut parts = value.split(';').map(str::trim);
-            let Some((name, cookie_value)) = parts.next().and_then(|part| part.split_once('='))
-            else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let mut domain = host.to_ascii_lowercase();
-            let mut secure = false;
-            for attribute in parts {
-                if attribute.eq_ignore_ascii_case("secure") {
-                    secure = true;
-                } else if let Some((key, value)) = attribute.split_once('=')
-                    && key.trim().eq_ignore_ascii_case("domain")
-                {
-                    domain = value.trim().trim_start_matches('.').to_ascii_lowercase();
-                }
-            }
-            if domain != host {
-                continue;
-            }
-            jar.store(
-                &origin,
-                security::Cookie {
-                    name: name.trim().to_owned(),
-                    value: cookie_value.trim().to_owned(),
-                    domain,
-                    secure,
-                },
-            );
-        }
+        cookies.store_response(&partition, url.scheme(), host, url.path(), values);
         Ok(())
     }
 }
@@ -352,6 +375,48 @@ mod tests {
                 PermissionKind::Cookies
             )
         );
+    }
+
+    #[test]
+    fn shared_cookie_store_survives_controller_recreation_without_partition_leakage() {
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let site = security::Origin::new("https", "site.test", None);
+        let other_site = security::Origin::new("https", "other.test", None);
+        policy.write().unwrap().grant(site, PermissionKind::Cookies);
+        policy
+            .write()
+            .unwrap()
+            .grant(other_site, PermissionKind::Cookies);
+        let store = Arc::new(Mutex::new(CookieStore::new()));
+        let first = BrowserFetchCapabilities::new("profile")
+            .with_permission_policy(policy.clone())
+            .with_cookie_store(store.clone());
+        let mut request = Request::get("https://site.test/account/data");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/page").unwrap()).unwrap(),
+        );
+        first
+            .store_set_cookie(
+                &request,
+                &[net::HeaderValue::from_static(
+                    "sid=one; Path=/account; Secure",
+                )],
+            )
+            .unwrap();
+
+        let recreated = BrowserFetchCapabilities::new("profile")
+            .with_permission_policy(policy)
+            .with_cookie_store(store);
+        assert_eq!(
+            recreated.cookie_header(&request).unwrap().as_deref(),
+            Some("sid=one")
+        );
+
+        let mut other_partition = request.try_clone().unwrap();
+        other_partition.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://other.test/page").unwrap()).unwrap(),
+        );
+        assert_eq!(recreated.cookie_header(&other_partition).unwrap(), None);
     }
 
     #[test]
