@@ -141,13 +141,17 @@ pub(crate) fn get_number_property(key: &str) -> JsResult<Value> {
 }
 
 fn install_string_methods(prototype: &Object) {
-    for name in ["match", "search"] {
+    // Each dispatches through its argument's Symbol method (regular
+    // expressions have them all); `replace` and `replaceAll` also handle
+    // plain-string patterns.
+    for name in ["match", "matchAll", "replace", "replaceAll", "search"] {
         set_method(
             prototype,
             name,
             Arc::new(move |args| {
                 let text = this_string()?;
-                Ok(super::regexp::string_method(name, &text, args)?.expect("match/search handled"))
+                Ok(super::regexp::string_method(name, &text, args)?
+                    .expect("string_method handles every pattern for this method"))
             }),
         );
     }
@@ -383,19 +387,6 @@ fn install_string_methods(prototype: &Object) {
             }
             array.set("length", Value::Number(length as f64));
             Ok(Value::Array(array))
-        }),
-    );
-    set_method(
-        prototype,
-        "replace",
-        Arc::new(|args| {
-            let text = this_string()?;
-            if let Some(value) = super::regexp::string_method("replace", &text, args)? {
-                return Ok(value);
-            }
-            let search = to_string_arg(args.first());
-            let replacement = to_string_arg(args.get(1));
-            Ok(Value::String(text.replacen(&search, &replacement, 1)))
         }),
     );
     set_method(

@@ -622,11 +622,18 @@ fn set_constructor() -> Function {
     )
 }
 
+/// Well-known symbols that act as property keys, by name after `Symbol.`.
+/// [`super::conversions::to_property_key`] turns each into the key `@@name`.
+pub(crate) const KEYED_WELL_KNOWN_SYMBOLS: [&str; 6] = [
+    "iterator", "match", "matchAll", "replace", "search", "split",
+];
+
 // Well-known symbols share identity across constructors and realms.
 // Limitation: like Symbol(), symbols are object handles rather than a distinct
-// primitive variant. The well-known iterator key is supported by property
-// access; automatic resource disposal is not modeled.
+// primitive variant. The iterator and regular-expression keys are supported
+// by property access; automatic resource disposal is not modeled.
 fn symbol_constructor() -> Function {
+    static KEYED: OnceLock<Vec<(&'static str, Object)>> = OnceLock::new();
     static DISPOSE: OnceLock<Object> = OnceLock::new();
     static TO_PRIMITIVE: OnceLock<Object> = OnceLock::new();
     static ASYNC_DISPOSE: OnceLock<Object> = OnceLock::new();
@@ -667,6 +674,20 @@ fn symbol_constructor() -> Function {
             properties.set_read_only("toPrimitive", Value::Object(to_primitive.clone()));
             properties.set_read_only("asyncDispose", Value::Object(async_dispose.clone()));
             properties.set_read_only("iterator", Value::Object(iterator.clone()));
+            let keyed = KEYED.get_or_init(|| {
+                KEYED_WELL_KNOWN_SYMBOLS[1..]
+                    .iter()
+                    .map(|name| {
+                        let symbol = Object::new();
+                        symbol
+                            .set_read_only("description", Value::String(format!("Symbol.{name}")));
+                        (*name, symbol)
+                    })
+                    .collect()
+            });
+            for (name, symbol) in keyed {
+                properties.set_read_only(*name, Value::Object(symbol.clone()));
+            }
             let prototype = Object::new();
             properties.set_read_only("prototype", Value::Object(prototype));
         }
