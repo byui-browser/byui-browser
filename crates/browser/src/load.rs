@@ -106,6 +106,33 @@ struct Fetched<B = String> {
     body: B,
 }
 
+// Browser-owned loader metadata. Cross-origin passive/classic subresources
+// retain the existing readable loader path but explicitly omit credentials:
+// the current Fetch API cannot expose opaque bodies to this trusted loader.
+fn resource_request(url: &Url, document_url: Option<&Url>, is_main: bool) -> Request {
+    let mut request = Request::get(url.as_str());
+    let client = document_url.unwrap_or(url);
+    if let Ok(mut environment) = net::FetchEnvironment::from_url(client.clone()) {
+        if is_main {
+            environment.referrer = None;
+            request.set_environment(environment);
+            request
+                .set_mode(net::RequestMode::Navigate)
+                .expect("GET navigation");
+            request.set_credentials_mode(net::CredentialsMode::Include);
+            request.set_destination(net::RequestDestination::Document);
+            request.set_initiator(net::InitiatorType::Document);
+        } else if document_url.is_some() && client.origin() == url.origin() {
+            request.set_environment(environment);
+        } else {
+            request.set_credentials_mode(net::CredentialsMode::Omit);
+        }
+    } else {
+        request.set_credentials_mode(net::CredentialsMode::Omit);
+    }
+    request
+}
+
 /// Fetches `url` as text, failing on a non-2xx status.
 ///
 /// `on_request`, when given, receives the request's ID before it is sent so a
@@ -114,9 +141,11 @@ async fn fetch_document(
     controller: &RequestController,
     url: Url,
     on_request: Option<&(dyn Fn(u64) + Sync)>,
+    document_url: Option<&Url>,
+    is_main: bool,
 ) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
-    let request = Request::get(url.as_str());
+    let request = resource_request(&url, document_url, is_main);
     if let Some(on_request) = on_request {
         on_request(request.id());
     }
@@ -142,9 +171,12 @@ async fn fetch_document(
 async fn fetch_bytes(
     controller: &RequestController,
     url: Url,
+    document_url: Option<&Url>,
 ) -> Result<Fetched<Vec<u8>>, LoadError> {
     log::trace!("fetching {url} as bytes");
-    let response = controller.fetch(Request::get(url.as_str())).await?;
+    let response = controller
+        .fetch(resource_request(&url, document_url, false))
+        .await?;
     log::debug!("GET {url} -> {}", response.status);
     if !(200..300).contains(&response.status) {
         return Err(LoadError::Status {
@@ -160,7 +192,10 @@ async fn fetch_bytes(
     })
 }
 
-/// Loads the page at `address` through `controller`.
+/// Loads a direct browser-UI navigation at `address` through `controller`.
+///
+/// For page-initiated navigations, use [`PageLoader::load_with_redirects_from`]
+/// so the browser can preserve the initiating site for SameSite cookie checks.
 ///
 /// `address` is normalized with [`normalize_address`]. The main document must
 /// load with a 2xx status or this returns a [`LoadError`]; callers show
@@ -205,22 +240,60 @@ pub async fn load_page_timed(
 ///
 /// Callers use the ID to match the document's network events, such as the
 /// redirects that should update the address bar. Subresource requests are
-/// never reported.
+/// never reported. HTTP(S) navigations and same-origin subresources use session
+/// cookies when permission allows. Cross-origin subresource cookies remain
+/// disabled until the loader can consume trusted no-CORS bodies separately
+/// from script-visible opaque responses.
 pub async fn load_page_observed(
     controller: &RequestController,
     address: &str,
     on_main_request: Option<&(dyn Fn(u64) + Sync)>,
 ) -> (Result<Page, LoadError>, Vec<TimelineEvent>) {
+    load_page_observed_from(controller, address, on_main_request, None).await
+}
+
+async fn load_page_observed_from(
+    controller: &RequestController,
+    address: &str,
+    on_main_request: Option<&(dyn Fn(u64) + Sync)>,
+    initiating_document: Option<&Url>,
+) -> (Result<Page, LoadError>, Vec<TimelineEvent>) {
     let timeline = Mutex::new(Vec::new());
     // The main document is always the first text fetch; subresources follow.
     let main_pending = std::sync::atomic::AtomicBool::new(true);
+    let document_url: Mutex<Option<Url>> = Mutex::new(None);
     let result = load_page_with(
         address,
         |url| {
             let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
-            fetch_document(controller, url, on_main_request.filter(|_| is_main))
+            let document_url = &document_url;
+            async move {
+                let client = document_url.lock().expect("document URL lock").clone();
+                let fetched = fetch_document(
+                    controller,
+                    url,
+                    on_main_request.filter(|_| is_main),
+                    if is_main {
+                        initiating_document
+                    } else {
+                        client.as_ref()
+                    },
+                    is_main,
+                )
+                .await?;
+                if is_main {
+                    *document_url.lock().expect("document URL lock") = Some(fetched.url.clone());
+                }
+                Ok(fetched)
+            }
         },
-        |url| fetch_bytes(controller, url),
+        |url| {
+            let document_url = &document_url;
+            async move {
+                let client = document_url.lock().expect("document URL lock").clone();
+                fetch_bytes(controller, url, client.as_ref()).await
+            }
+        },
         &timeline,
     )
     .await;
@@ -836,10 +909,18 @@ impl PageLoader {
     ///
     /// Fails only if the operating system refuses to start the runtime.
     pub fn new() -> io::Result<Self> {
+        Self::with_runtime(&crate::BrowserRuntime::in_memory())
+    }
+
+    /// Creates a loader sharing the runtime's session cookies and permissions.
+    /// Keep the runtime for subsequent navigations and script controllers.
+    /// Fails when the operating system cannot start the background runtime.
+    pub fn with_runtime(runtime: &crate::BrowserRuntime) -> io::Result<Self> {
         let network_events = Arc::new(NetworkEventCollector::default());
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            controller: crate::request_controller_with_observer(None, Some(network_events.clone())),
+            controller: runtime
+                .request_controller_with_observer(None, Some(network_events.clone())),
             network_events,
         })
     }
@@ -853,7 +934,8 @@ impl PageLoader {
         self.controller.clear_cache();
     }
 
-    /// Starts loading `address` and returns immediately.
+    /// Starts a direct browser-UI navigation to `address` and returns immediately.
+    /// Page-initiated navigations must use [`Self::load_with_redirects_from`].
     ///
     /// `on_done` runs once, on a runtime thread, with the [`Navigation`]. It
     /// must not block; typically it forwards the result to the UI thread.
@@ -875,6 +957,24 @@ impl PageLoader {
         on_redirect: impl Fn(String) + Send + Sync + 'static,
         on_done: impl FnOnce(Navigation) + Send + 'static,
     ) {
+        self.load_with_redirects_from(address, None, on_redirect, on_done);
+    }
+
+    /// Loads a navigation using its initiating document for SameSite checks.
+    ///
+    /// Pass the currently displayed document's URL for links, script navigation,
+    /// history, and reloads. Use None only for direct browser-UI navigations,
+    /// such as an address typed by the user. An opaque/non-HTTP(S) initiating
+    /// document disables navigation cookies. The URL must come from browser
+    /// state, never a page-supplied referrer string. Redirect and completion
+    /// callbacks have the same threading rules as [`Self::load_with_redirects`].
+    pub fn load_with_redirects_from(
+        &self,
+        address: &str,
+        initiating_document: Option<Url>,
+        on_redirect: impl Fn(String) + Send + Sync + 'static,
+        on_done: impl FnOnce(Navigation) + Send + 'static,
+    ) {
         let controller = Arc::clone(&self.controller);
         let network_events = Arc::clone(&self.network_events);
         let typed = address.trim().to_owned();
@@ -889,8 +989,13 @@ impl PageLoader {
             });
             network_events.watch(&watch);
             let record_id = |id: u64| watch.request_id.store(id, Ordering::SeqCst);
-            let (result, timeline) =
-                load_page_observed(&controller, &address, Some(&record_id)).await;
+            let (result, timeline) = load_page_observed_from(
+                &controller,
+                &address,
+                Some(&record_id),
+                initiating_document.as_ref(),
+            )
+            .await;
             network_events.unwatch(&watch);
             let shown = match &result {
                 Ok(page) => page.url.clone(),
@@ -919,6 +1024,35 @@ mod tests {
     use crate::request_controller;
 
     use super::*;
+
+    #[test]
+    fn loader_uses_document_context_for_same_origin_resources_and_omits_cross_origin_credentials() {
+        let document = Url::parse("https://site.test/final/page").unwrap();
+        let same_origin = resource_request(
+            &Url::parse("https://site.test/script.js").unwrap(),
+            Some(&document),
+            false,
+        );
+        assert_eq!(same_origin.environment().base_url.as_ref(), Some(&document));
+        assert_eq!(
+            same_origin.credentials_mode(),
+            net::CredentialsMode::SameOrigin
+        );
+        let cross_origin = resource_request(
+            &Url::parse("https://other.test/script.js").unwrap(),
+            Some(&document),
+            false,
+        );
+        assert_eq!(cross_origin.credentials_mode(), net::CredentialsMode::Omit);
+        assert!(cross_origin.environment().origin.is_none());
+        let navigation = resource_request(&document, None, true);
+        assert!(navigation.is_document_navigation());
+        let target = Url::parse("https://other.test/").unwrap();
+        let link = resource_request(&target, Some(&document), true);
+        assert_eq!(link.environment().base_url.as_ref(), Some(&document));
+        assert!(link.is_document_navigation());
+        assert_eq!(navigation.credentials_mode(), net::CredentialsMode::Include);
+    }
 
     /// Serves `pages` by exact URL and records which URLs were requested.
     async fn serve(

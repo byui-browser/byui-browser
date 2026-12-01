@@ -332,6 +332,9 @@ impl App {
         alerts.set_document(id, 0);
         let mut tab = TabState::new(id);
         tab.chrome.dark = appearance.is_dark(None);
+        let loader = browser::PageLoader::with_runtime(&runtime)
+            .map_err(|error| log::error!("page loader initialization failed: {error}"))
+            .ok();
         Self {
             refresh,
             platform,
@@ -369,9 +372,7 @@ impl App {
             source_close_pressed: false,
             elements_close_pressed: false,
             auditor: None,
-            loader: browser::PageLoader::new()
-                .map_err(|error| log::error!("page loader initialization failed: {error}"))
-                .ok(),
+            loader,
             proxy: None,
             exit_requested: false,
         }
@@ -1281,10 +1282,24 @@ impl App {
     /// [`UserEvent::Navigated`]; the UI keeps showing the current page until
     /// then.
     fn start_navigation(&mut self, address: &str) {
-        self.start_navigation_with_behavior(address, NavigationBehavior::Auto);
+        self.start_navigation_from(address, NavigationBehavior::Auto, None);
     }
 
     fn start_navigation_with_behavior(&mut self, address: &str, behavior: NavigationBehavior) {
+        let initiating_document = self
+            .tab
+            .loaded_page
+            .as_ref()
+            .and_then(|page| net::Url::parse(&page.url).ok());
+        self.start_navigation_from(address, behavior, initiating_document);
+    }
+
+    fn start_navigation_from(
+        &mut self,
+        address: &str,
+        behavior: NavigationBehavior,
+        initiating_document: Option<net::Url>,
+    ) {
         if behavior != NavigationBehavior::History
             && let Some(previous) = self.tab.history_rollback.take()
         {
@@ -1308,8 +1323,9 @@ impl App {
         log::debug!("navigating to {address}");
         let tab = self.tab.id;
         let redirect_proxy = proxy.clone();
-        loader.load_with_redirects(
+        loader.load_with_redirects_from(
             address,
+            initiating_document,
             move |url| {
                 let _ = redirect_proxy.send_event(UserEvent::Redirected { tab, id, url });
             },

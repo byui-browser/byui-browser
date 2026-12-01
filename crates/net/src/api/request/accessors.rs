@@ -102,6 +102,24 @@ impl Request {
     pub fn mode(&self) -> RequestMode {
         self.context.mode
     }
+    /// Returns whether trusted loader metadata identifies a GET navigation.
+    ///
+    /// Requires Navigate mode, Document destination and initiator, GET, and a
+    /// nonopaque client origin. JavaScript Fetch bindings must never populate
+    /// these document fields from page input. This is in-process bookkeeping,
+    /// not an authorization token for future untrusted renderer IPC. POST/frame
+    /// navigations and document lifecycle handling remain unsupported here.
+    pub fn is_document_navigation(&self) -> bool {
+        self.mode() == RequestMode::Navigate
+            && self.method == Method::GET
+            && self.destination == RequestDestination::Document
+            && self.initiator == InitiatorType::Document
+            && self
+                .environment()
+                .origin
+                .as_ref()
+                .is_some_and(|origin| !origin.is_opaque())
+    }
     /// Returns the configured credentials mode.
     pub fn credentials_mode(&self) -> CredentialsMode {
         self.context.credentials

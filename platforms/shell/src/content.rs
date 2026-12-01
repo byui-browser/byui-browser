@@ -864,7 +864,7 @@ fn text_range_rect(
 #[cfg(test)]
 fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: BrowserRuntime) {
     log::debug!("evaluating page script for {}", page.url);
-    let controller = browser::request_controller(None);
+    let controller = runtime.request_controller(None);
     runtime
         .open_page(
             page,
@@ -1230,7 +1230,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 performance = log;
                 // A previous page's failure must not be blamed on this one.
                 set_script_error(script_error, None);
-                let controller = browser::request_controller(None);
+                let controller = runtime.request_controller(None);
                 let (result, event) =
                     TimelineEvent::measure(EventCategory::Script, "Evaluate scripts", || {
                         runtime.open_page_with_viewport_and_navigation(
