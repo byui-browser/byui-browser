@@ -10,9 +10,9 @@ use std::sync::{
 use common::{TestServer, collect_body, runtime};
 use net::{
     Body, CachePartitionService, Config, CookieService, CredentialsMode, FetchEnvironment,
-    HeaderName, HeaderValue, RedirectMode, Request, RequestController, RequestError,
-    RequestPolicyService, ResponseInfo, ResponsePolicyService, ResponseType, ServiceWorkerDecision,
-    ServiceWorkerService,
+    HeaderName, HeaderValue, NetworkEvent, NetworkObserver, NetworkPhase, RedirectMode, Request,
+    RequestController, RequestError, RequestPolicyService, ResponseInfo, ResponsePolicyService,
+    ResponseType, ServiceWorkerDecision, ServiceWorkerService,
 };
 
 #[derive(Default)]
@@ -111,6 +111,57 @@ fn follow_mode_follows_redirect_and_exposes_final_response() {
     assert_eq!(response.status, 200);
     assert!(response.redirected);
     assert_eq!(runtime().block_on(collect_body(response)).unwrap(), b"ok");
+}
+
+#[derive(Default)]
+struct RedirectTargets(Mutex<Vec<(NetworkPhase, Option<String>)>>);
+
+impl NetworkObserver for RedirectTargets {
+    fn observe(&self, event: NetworkEvent) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((event.phase, event.redirect_target));
+    }
+}
+
+#[test]
+fn observers_see_every_redirect_target_in_order() {
+    let server = TestServer::start(3, |request| {
+        if request.starts_with("GET /a HTTP") {
+            b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        } else if request.starts_with("GET /b HTTP") {
+            b"HTTP/1.1 301 Moved\r\nLocation: /c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        }
+    });
+    let observer = Arc::new(RedirectTargets::default());
+    let controller = RequestController::builder(Config::default())
+        .with_network_observer(observer.clone())
+        .build()
+        .unwrap();
+
+    runtime()
+        .block_on(controller.fetch(Request::get(format!("{}/a", server.url()))))
+        .unwrap();
+
+    let base = server.url();
+    server.join();
+    let targets: Vec<_> = observer
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(phase, _)| *phase == NetworkPhase::Redirect)
+        .map(|(_, target)| target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        [Some(format!("{base}/b")), Some(format!("{base}/c"))]
+    );
 }
 
 #[test]
@@ -468,7 +519,7 @@ fn redirect_response_is_finalized_before_target_policy_rejection() {
 #[test]
 fn redirect_rejects_embedded_credentials_before_following() {
     let server = TestServer::start(1, |_| {
-        b"HTTP/1.1 302 Found\r\nLocation: http://user:secret@127.0.0.1:9/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        b"HTTP/1.1 302 Found\r\nLocation: http://user:secret@127.0.0.1:0/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
     });
     let controller = RequestController::builder(Config::default())
         .build()
@@ -739,7 +790,7 @@ fn error_redirect_does_not_run_response_policy_or_store_cookies() {
 #[test]
 fn cors_rejects_an_unapproved_redirect_response_before_following() {
     let server = TestServer::start(1, |_| {
-        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:0/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
     });
     let controller = RequestController::builder(Config::default())
         .with_browser_capabilities(Arc::new(RedirectServices::default()))
@@ -892,10 +943,10 @@ fn redirect_policy_cannot_restore_referrer_detail_removed_on_an_earlier_hop() {
 }
 
 #[test]
-fn post_to_get_redirect_reuses_the_target_cache_entry() {
+fn post_to_get_redirect_invalidates_the_target_cache_entry() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&requests);
-    let server = TestServer::start(2, move |request| {
+    let server = TestServer::start(3, move |request| {
         observed.lock().unwrap().push(request.to_owned());
         if request.starts_with("GET /next HTTP") {
             b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncached".to_vec()
@@ -917,20 +968,20 @@ fn post_to_get_redirect_reuses_the_target_cache_entry() {
         )
         .unwrap();
     assert!(redirected.redirected);
-    assert!(redirected.from_cache);
+    assert!(!redirected.from_cache);
     assert_eq!(
         runtime().block_on(collect_body(redirected)).unwrap(),
         b"cached"
     );
 
     server.join();
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 #[test]
 fn same_origin_mode_blocks_a_cross_origin_redirect_before_transport() {
     let server = TestServer::start(1, |_| {
-        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:0/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
     });
     let controller = RequestController::builder(Config::default())
         .with_browser_capabilities(Arc::new(RedirectServices::default()))

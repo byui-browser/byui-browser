@@ -14,6 +14,16 @@ pub enum Expr {
     Number(f64),
     /// Owned decoded string literal.
     String(String),
+    /// Regular expression literal, creating a fresh object on each evaluation.
+    /// Matching uses Unicode scalar values rather than UTF-16 surrogate
+    /// halves; full ECMAScript Unicode/legacy syntax is not implemented.
+    /// See `docs/js/regular-expressions.md` for supported syntax and limits.
+    RegExp {
+        /// Owned pattern text with escapes preserved.
+        pattern: String,
+        /// Owned flags, validated during parsing.
+        flags: String,
+    },
     /// Boolean literal.
     Boolean(bool),
     /// The null literal.
@@ -22,6 +32,20 @@ pub enum Expr {
     Undefined,
     /// Owned name to resolve in the execution environment.
     Identifier(String),
+    /// Ordinary function expression, evaluated to a fresh closure each time.
+    ///
+    /// An optional name is immutable and visible only inside the function,
+    /// allowing recursion without declaring a name in the enclosing scope.
+    /// Parameters currently accept unique identifiers only; defaults, rest,
+    /// destructuring, async functions, and generators are unsupported.
+    FunctionExpression {
+        /// Owned optional name for recursion and diagnostics.
+        name: Option<String>,
+        /// Owned parameter names in argument order.
+        params: Vec<String>,
+        /// Owned statements executed when the function is called.
+        body: Vec<Statement>,
+    },
     /// Arrow function with positional parameters and an expression or block body.
     ///
     /// The bytecode VM supports expression and block bodies, lexical captures,
@@ -302,6 +326,11 @@ pub enum Statement {
         /// Optional initializer; constants require one when parsed.
         init: Option<Expr>,
     },
+    /// Comma-separated variable declarations in source order, sharing the
+    /// surrounding scope. Parser-produced entries are single
+    /// `VariableDeclaration`s with the same keyword; this introduces no block.
+    /// Destructuring declarations are not yet supported.
+    VariableDeclarationList(Vec<Statement>),
     /// Conditional statement with an optional alternative.
     If {
         /// Owned expression tested for truthiness.
@@ -588,4 +617,14 @@ pub enum LogicalOperator {
     /// `??`: evaluate the right operand only if the left is `null` or
     /// `undefined`.
     Nullish,
+}
+
+impl Statement {
+    /// Views a declaration list as its entries without introducing a scope.
+    pub(crate) fn declaration_entries(&self) -> &[Statement] {
+        match self {
+            Self::VariableDeclarationList(entries) => entries,
+            _ => std::slice::from_ref(self),
+        }
+    }
 }

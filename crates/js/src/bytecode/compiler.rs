@@ -176,6 +176,10 @@ impl Compiler {
 
     /// Creates the compiler for a function body nested in this compiler's code.
     fn child(&self, kind: CallableKind) -> Self {
+        self.child_with_captures(kind, kind == CallableKind::Arrow)
+    }
+
+    fn child_with_captures(&self, kind: CallableKind, capture_locals: bool) -> Self {
         let mut enclosing = self.enclosing.clone();
         for (scope_index, scope) in self.scopes.iter().enumerate() {
             if !self.is_global_scope(scope_index) {
@@ -185,7 +189,7 @@ impl Compiler {
         let mut captures = HashMap::new();
         let mut capture_sources = Vec::new();
         for (scope_index, scope) in self.scopes.iter().enumerate().rev() {
-            if kind != CallableKind::Arrow {
+            if !capture_locals {
                 break;
             }
             if self.is_global_scope(scope_index) {
@@ -212,7 +216,7 @@ impl Compiler {
                 );
             }
         }
-        if kind == CallableKind::Arrow {
+        if capture_locals {
             for (name, binding) in &self.captures {
                 if captures.contains_key(name) {
                     continue;
@@ -265,6 +269,17 @@ impl Compiler {
         params: &[String],
         body: &[Statement],
     ) -> Result<FunctionTemplate, CompileError> {
+        self.compile_function_with_captures(name, kind, params, body, kind == CallableKind::Arrow)
+    }
+
+    fn compile_function_with_captures(
+        &self,
+        name: &str,
+        kind: CallableKind,
+        params: &[String],
+        body: &[Statement],
+        capture_locals: bool,
+    ) -> Result<FunctionTemplate, CompileError> {
         let too_many = || CompileError {
             message: "function has too many parameters".into(),
             unsupported: false,
@@ -272,7 +287,7 @@ impl Compiler {
         };
         let param_count = u16::try_from(params.len()).map_err(|_| too_many())?;
         log::trace!("compiling function `{name}` ({} params)", params.len());
-        let mut compiler = self.child(kind);
+        let mut compiler = self.child_with_captures(kind, capture_locals);
         for param in params {
             compiler.add_binding(0, param, VarKind::Var)?;
         }
@@ -379,7 +394,7 @@ impl Compiler {
     /// Creates the top-level function declarations before the body runs, so
     /// they can be called above their declaration, as in JavaScript.
     fn hoist_functions(&mut self, statements: &[Statement]) -> Result<(), CompileError> {
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             if let Statement::FunctionDeclaration { name, params, body } = statement {
                 let template = self.compile_function(name, CallableKind::Function, params, body)?;
                 let index = self.add_function(template)?;
@@ -439,8 +454,8 @@ impl Compiler {
             } => {
                 self.add_binding(0, name, VarKind::Var)?;
             }
-            Statement::Block(statements) => {
-                for statement in statements {
+            Statement::Block(statements) | Statement::VariableDeclarationList(statements) => {
+                for statement in statements.iter().flat_map(Statement::declaration_entries) {
                     self.collect_vars(statement)?;
                 }
             }
@@ -567,7 +582,7 @@ impl Compiler {
         scope: usize,
         statements: &[Statement],
     ) -> Result<(), CompileError> {
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::VariableDeclaration { kind, name, .. } if *kind != VarKind::Var => {
                     self.add_binding(scope, name, *kind)?;
@@ -602,6 +617,7 @@ impl Compiler {
             .rev()
             .find_map(|scope| scope.bindings.get(name).copied());
         if own.is_none()
+            && !self.captures.contains_key(name)
             && self.function != Some(CallableKind::Arrow)
             && self.enclosing.contains(name)
         {
@@ -629,7 +645,7 @@ impl Compiler {
     ) -> Result<bool, CompileError> {
         let mut has_value = false;
         let base = self.live;
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             self.live = base + usize::from(has_value);
             let produced = self.compile_statement(statement, true)?;
             if produced {
@@ -674,15 +690,23 @@ impl Compiler {
                 }
                 Ok(is_completion)
             }
+            Statement::VariableDeclarationList(statements) => {
+                for statement in statements {
+                    self.compile_statement(statement, false)?;
+                }
+                Ok(false)
+            }
             Statement::Block(statements) => self.compile_block(statements, is_completion),
             Statement::VariableDeclaration { kind, name, init } => {
+                if *kind == VarKind::Var && init.is_none() {
+                    return Ok(false);
+                }
                 if let Some(init) = init {
                     self.compile_expression(init)?;
                 } else {
                     self.constant(Value::Undefined)?;
                 }
                 self.emit_initialize(name)?;
-                let _ = kind;
                 Ok(false)
             }
             Statement::If {
@@ -805,6 +829,32 @@ impl Compiler {
 
     fn compile_expression(&mut self, expression: &Expr) -> Result<(), CompileError> {
         match expression {
+            Expr::FunctionExpression { name, params, body } => {
+                // The private recursive name lives outside the call's parameter
+                // scope, so a parameter or local may shadow it.
+                if let Some(name) = name {
+                    let scope = self.enter_block()?;
+                    self.add_binding(scope, name, VarKind::Const)?;
+                    self.chunk.emit(Instruction::EnterScope(1));
+                    self.emit_scope_declarations(scope)?;
+                }
+                let template = self.compile_function_with_captures(
+                    name.as_deref().unwrap_or("<anonymous>"),
+                    CallableKind::Function,
+                    params,
+                    body,
+                    true,
+                )?;
+                let index = self.add_function(template)?;
+                self.chunk.emit(Instruction::MakeFunction(index));
+                if let Some(name) = name {
+                    self.chunk.emit(Instruction::Dup);
+                    self.emit_initialize(name)?;
+                    self.chunk.emit(Instruction::ExitScope);
+                    self.scopes.pop();
+                }
+                Ok(())
+            }
             Expr::ArrowFunction { params, body } => {
                 let template = match body {
                     ArrowBody::Block(statements) => {
@@ -821,6 +871,26 @@ impl Compiler {
             Expr::Class(class) => self.compile_class_value(class),
             Expr::Number(value) => self.constant(Value::Number(*value)),
             Expr::String(value) => self.constant(Value::String(value.clone())),
+            Expr::RegExp { pattern, flags } => {
+                let pattern = self
+                    .chunk
+                    .add_constant(Value::String(pattern.clone()))
+                    .map_err(|message| CompileError {
+                        message: message.into(),
+                        unsupported: false,
+                        location: None,
+                    })?;
+                let flags = self
+                    .chunk
+                    .add_constant(Value::String(flags.clone()))
+                    .map_err(|message| CompileError {
+                        message: message.into(),
+                        unsupported: false,
+                        location: None,
+                    })?;
+                self.chunk.emit(Instruction::NewRegExp { pattern, flags });
+                Ok(())
+            }
             Expr::Boolean(value) => self.constant(Value::Boolean(*value)),
             Expr::Null => self.constant(Value::Null),
             Expr::Undefined => self.constant(Value::Undefined),

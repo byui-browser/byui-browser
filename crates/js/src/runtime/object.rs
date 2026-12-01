@@ -65,6 +65,7 @@ pub struct Object(Arc<ObjectData>);
 
 #[derive(Default)]
 struct ObjectData {
+    regexp: Mutex<Option<Arc<super::regexp::RegExpData>>>,
     properties: Mutex<Vec<(String, Value)>>,
     accessors: Mutex<Vec<(String, HostGetter, Option<HostSetter>)>>,
     script_accessors: Mutex<Vec<ScriptAccessor>>,
@@ -94,6 +95,18 @@ impl WeakObject {
 }
 
 impl Object {
+    pub(crate) fn regexp_data(&self) -> Option<Arc<super::regexp::RegExpData>> {
+        self.0
+            .regexp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_regexp_data(&self, data: Arc<super::regexp::RegExpData>) {
+        *self.0.regexp.lock().unwrap_or_else(PoisonError::into_inner) = Some(data);
+    }
+
     /// Creates an empty object with a new identity and no prototype.
     pub fn new() -> Self {
         Self::default()
@@ -321,6 +334,26 @@ impl Object {
                 Some(setter) => setter(value),
                 None => Ok(()),
             };
+        }
+        // An inherited non-writable data property prevents creation of an
+        // own shadowing property through ordinary assignment.
+        if self.get_own(&key).is_none() {
+            let mut prototype = self.prototype();
+            while let Some(object) = prototype {
+                if object
+                    .0
+                    .read_only_properties
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&key)
+                {
+                    return Ok(());
+                }
+                if object.get_own(&key).is_some() {
+                    break;
+                }
+                prototype = object.prototype();
+            }
         }
         if !self.contains_key(&key)
             && let Some(setter) = self
@@ -602,6 +635,26 @@ impl Object {
         keys
     }
 
+    /// Whether this object has host accessors or property hooks, whose
+    /// results can only be known by running host code. Never runs any.
+    pub(crate) fn has_host_hooks(&self) -> bool {
+        fn set<T>(slot: &Mutex<Option<T>>) -> bool {
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        }
+        !self
+            .0
+            .accessors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+            || set(&self.0.property_getter)
+            || set(&self.0.property_setter)
+            || set(&self.0.property_keys)
+            || set(&self.0.property_deleter)
+    }
+
     /// Returns the number of own properties.
     pub fn len(&self) -> usize {
         self.keys().len()
@@ -633,6 +686,10 @@ impl fmt::Debug for Object {
 /// The JavaScript string form of a plain object.
 impl fmt::Display for Object {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[object Object]")
+        if let Some(data) = self.regexp_data() {
+            formatter.write_str(&data.display())
+        } else {
+            formatter.write_str("[object Object]")
+        }
     }
 }

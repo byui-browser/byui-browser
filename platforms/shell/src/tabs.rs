@@ -22,6 +22,10 @@ pub(crate) struct TabState {
     pub title: String,
     pub chrome: ChromeState,
     pub browser_state: BrowserState,
+    /// Local session completions: label, target URL, optional open tab.
+    pub suggestions: Vec<(String, String, Option<TabId>)>,
+    /// Highlighted row; none keeps Enter submitting the typed text.
+    pub suggestion_selected: Option<usize>,
     pub address: String,
     pub address_before_edit: String,
     pub loaded_page: Option<browser::Page>,
@@ -45,6 +49,8 @@ pub(crate) struct TabState {
     pub animation_clock: Option<Instant>,
     /// Next visible animation sample. Hidden tabs keep their clock without frame wakeups.
     pub next_animation_frame: Option<Instant>,
+    /// Selection endpoints in document CSS pixels, reset on navigation.
+    pub selection: Option<crate::content::Selection>,
     pub scroll_y: f32,
     pub page_zoom: f64,
     pub page_events: PageEvents,
@@ -77,6 +83,8 @@ impl TabState {
             title: "Welcome".into(),
             chrome: ChromeState::default(),
             browser_state: BrowserState::new(),
+            suggestions: Vec::new(),
+            suggestion_selected: None,
             address: "byui://welcome".into(),
             address_before_edit: "byui://welcome".into(),
             loaded_page: None,
@@ -87,6 +95,7 @@ impl TabState {
             selector_state: css::SelectorState::default(),
             animation_clock: None,
             next_animation_frame: None,
+            selection: None,
             scroll_y: 0.0,
             page_zoom: 1.0,
             page_events: PageEvents::new(),
@@ -127,7 +136,7 @@ pub(crate) fn page_title(page: &browser::Page, address: &str) -> String {
         return "Welcome".into();
     }
     let document = html::parse_raw_html(page.html.clone());
-    if let Some((index,_))=document.nodes.iter().enumerate().find(|(_,node)| {
+    if let Some((index,_))=document.get_nodes().iter().enumerate().find(|(_,node)| {
         matches!(node.get_kind(),html::NodeKind::Element(element) if element.get_name().eq_ignore_ascii_case("title"))
     }) {
         let text=document.text_content(html::NodeID::new(index)).unwrap_or_default();

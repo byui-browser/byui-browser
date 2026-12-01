@@ -97,6 +97,46 @@ fn window_onload_runs_after_page_scripts_finish() {
 }
 
 #[test]
+fn inline_scripts_continue_after_errors_and_keep_diagnostics_in_order() {
+    let session = BrowserRuntime::in_memory().open_page_session(
+        "<script>var state = 'before'; throw 'first'; state = 'unreachable';</script>\
+         <script>var invalid = ;</script>\
+         <script>state += '|after'; window.onload = function () { state += '|load'; }; throw 'second';</script>",
+        Arc::new(TestConsole::default()),
+        Arc::new(TestAlert::default()),
+        browser::request_controller(None),
+        security_context(),
+    ).expect("script errors must not discard the session");
+
+    assert_eq!(
+        session.evaluate_script("state"),
+        Ok(js::Value::String("before|after|load".into()))
+    );
+    let errors = session.initial_script_errors();
+    assert_eq!(errors.len(), 3);
+    assert_eq!(errors[0].message, "Uncaught first");
+    assert_eq!(errors[1].category, js::JsErrorCategory::Syntax);
+    assert_eq!(errors[2].message, "Uncaught second");
+}
+
+#[test]
+fn evaluating_scripts_reports_the_first_error_after_attempting_later_scripts() {
+    let console = Arc::new(TestConsole::default());
+    let error = BrowserRuntime::in_memory()
+        .evaluate_page_scripts(
+            "<script>throw 'first';</script><script>console.log('later'); throw 'second';</script>",
+            console.clone(),
+            Arc::new(TestAlert::default()),
+            browser::request_controller(None),
+            security_context(),
+        )
+        .expect_err("the evaluation helper still reports errors to its caller");
+
+    assert_eq!(error.message, "Uncaught first");
+    assert_eq!(console.messages.lock().unwrap().as_slice(), ["later"]);
+}
+
+#[test]
 fn policy_context_controls_runtime_local_storage() {
     let controller = Arc::new(
         net::RequestController::builder(net::Config::default())
@@ -124,6 +164,39 @@ fn policy_context_controls_runtime_local_storage() {
         error.to_string(),
         "Uncaught SecurityError: localStorage write access denied"
     );
+}
+
+#[test]
+fn runtime_policy_is_shared_by_cloned_handles_and_can_be_revoked() {
+    let runtime = BrowserRuntime::in_memory();
+    let cloned_runtime = runtime.clone();
+    let example = Origin::new("https", "example.com", None);
+    cloned_runtime.deny_permission(example.clone(), PermissionKind::Storage);
+
+    let denied = runtime.security_context_for_url("https://example.com/page");
+    assert!(!denied.can_read_storage());
+    assert!(!denied.can_write_storage());
+
+    runtime.revoke_permission(&example, PermissionKind::Storage);
+
+    let restored = runtime.security_context_for_url("https://example.com/other");
+    assert!(restored.can_read_storage());
+    assert!(restored.can_write_storage());
+}
+
+#[test]
+fn runtime_policy_is_scoped_by_origin() {
+    let runtime = BrowserRuntime::in_memory();
+    runtime.deny_permission(
+        Origin::new("https", "example.com", None),
+        PermissionKind::Storage,
+    );
+
+    let denied = runtime.security_context_for_url("https://example.com/");
+    let allowed = runtime.security_context_for_url("https://other.example/");
+
+    assert!(!denied.can_read_storage());
+    assert!(allowed.can_read_storage());
 }
 
 #[test]
@@ -369,6 +442,66 @@ fn window_location_shares_the_window_with_viewport_and_device_scale() {
 }
 
 #[test]
+fn viewport_resize_updates_inner_dimensions_and_dispatches_onresize() {
+    let controller = Arc::new(
+        net::RequestController::builder(net::Config::default())
+            .build()
+            .expect("network client"),
+    );
+    let mut session = BrowserRuntime::in_memory()
+        .open_page_with_viewport(
+            &browser::Page {
+                url: "https://example.com/resize".into(),
+                html: String::new(),
+                stylesheets: Vec::new(),
+                scripts: vec![
+                    "var resizeCalls = 0; var resizeSeen = null; \
+                     function resizeHandler(event) { resizeCalls++; resizeSeen = \
+                     [this === window, event.type, event.target === window, \
+                      event.currentTarget === window, event.bubbles, event.cancelable, \
+                      window.innerWidth, window.innerHeight]; } \
+                     window.onresize = resizeHandler"
+                        .into(),
+                ],
+                resources: Default::default(),
+            },
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            controller,
+            security_context(),
+            1.0,
+            webapis::ViewportSize {
+                width: 800,
+                height: 600,
+            },
+        )
+        .expect("page script should evaluate");
+
+    session.set_viewport(webapis::ViewportSize {
+        width: 1024,
+        height: 768,
+    });
+    assert_eq!(
+        session.evaluate_script(
+            "resizeCalls === 1 && resizeSeen[0] && resizeSeen[1] === 'resize' && \
+             resizeSeen[2] && resizeSeen[3] && !resizeSeen[4] && !resizeSeen[5] && \
+             resizeSeen[6] === 1024 && resizeSeen[7] === 768 && \
+             window.innerWidth === 1024 && window.innerHeight === 768",
+        ),
+        Ok(js::Value::Boolean(true))
+    );
+
+    session.set_viewport(webapis::ViewportSize {
+        width: 1024,
+        height: 768,
+    });
+    assert_eq!(
+        session.evaluate_script("resizeCalls === 1"),
+        Ok(js::Value::Boolean(true))
+    );
+}
+
+#[test]
 fn document_click_listener_runs_after_the_page_loads() {
     let console = Arc::new(TestConsole::default());
     let alert = Arc::new(TestAlert::default());
@@ -435,7 +568,7 @@ fn linked_script_finds_page_elements_and_handles_their_clicks() {
     let document = html::parse_raw_html(page.html.clone());
     let button = document.get_element_by_id("btn").expect("#btn");
     let main = document
-        .node(button)
+        .get_node(button)
         .and_then(|node| node.get_parent())
         .expect("main");
     session
@@ -447,4 +580,73 @@ fn linked_script_finds_page_elements_and_handles_their_clicks() {
         .dispatch_click_at(button)
         .expect("button click should dispatch");
     assert_eq!(alert.messages.lock().unwrap().as_slice(), ["Clicked"]);
+}
+
+#[test]
+fn page_script_initializes_dom_with_declaration_lists_and_hex_numbers() {
+    let controller = Arc::new(
+        net::RequestController::builder(net::Config::default())
+            .build()
+            .expect("network client"),
+    );
+    let session = BrowserRuntime::in_memory()
+        .open_page_session(
+            "<main id='status'></main><script>\
+                var mask = 0xffff, value = 0X2a;\
+                let element = document.getElementById('status'), text = 'Ready';\
+                element.textContent = text + ': ' + (value & mask);\
+             </script>",
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            controller,
+            security_context(),
+        )
+        .expect("page session");
+    assert!(session.initial_script_errors().is_empty());
+    assert_eq!(
+        session
+            .evaluate_script("document.getElementById('status').textContent")
+            .unwrap(),
+        js::Value::String("Ready: 42".into()),
+    );
+}
+
+#[test]
+fn page_scripts_use_regular_expressions_to_build_and_update_the_dom() {
+    let controller = Arc::new(
+        net::RequestController::builder(net::Config::default())
+            .build()
+            .expect("network client"),
+    );
+    let session = BrowserRuntime::in_memory()
+        .open_page_session(
+            r#"<main id="status"></main>
+               <script>
+                 var email = /^\S+@\S+\.\S+$/i;
+                 var label = ' SIGN IN '.replace(/^\s+|\s+$/g, '');
+                 if (email.test('student@example.com')) {
+                   document.getElementById('status').textContent = label;
+                 }
+               </script>
+               <script>
+                 var parts = 'one,two'.split(/\s*,\s*/);
+                 document.getElementById('status').textContent += ': ' + parts[1];
+               </script>"#,
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            controller,
+            security_context(),
+        )
+        .expect("page session");
+    assert!(
+        session.initial_script_errors().is_empty(),
+        "{:?}",
+        session.initial_script_errors()
+    );
+    assert_eq!(
+        session
+            .evaluate_script("document.getElementById('status').textContent")
+            .unwrap(),
+        js::Value::String("SIGN IN: two".into()),
+    );
 }

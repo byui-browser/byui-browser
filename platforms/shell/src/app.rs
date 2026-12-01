@@ -74,8 +74,37 @@ enum CaretMove {
     Right,
     /// Before the first character.
     Start,
+    WordLeft,
+    WordRight,
     /// After the last character.
     End,
+}
+
+/// Finds a URL word edge, treating punctuation as separators and preserving UTF-8.
+fn word_boundary(text: &str, caret: usize, forward: bool) -> usize {
+    if forward {
+        let mut end = caret;
+        let mut word = false;
+        for (offset, ch) in text[caret..].char_indices() {
+            if word && !ch.is_alphanumeric() {
+                break;
+            }
+            word |= ch.is_alphanumeric();
+            end = caret + offset + ch.len_utf8();
+        }
+        end
+    } else {
+        let mut start = caret;
+        let mut word = false;
+        for (offset, ch) in text[..caret].char_indices().rev() {
+            if word && !ch.is_alphanumeric() {
+                break;
+            }
+            word |= ch.is_alphanumeric();
+            start = offset;
+        }
+        start
+    }
 }
 
 /// A press in the address field that has not been released yet.
@@ -161,6 +190,7 @@ struct App {
     context_menu: Option<ContextMenu>,
     appearance: Appearance,
     appearance_path: Option<PathBuf>,
+    address_history: crate::address_history::AddressHistory,
     system_dark: Option<bool>,
     site_info_open: bool,
     menu_pressed: Option<MenuAction>,
@@ -193,6 +223,15 @@ pub(crate) enum UserEvent {
         /// History behavior selected by the initiating navigation.
         behavior: NavigationBehavior,
     },
+    /// The main document of a background load was redirected; the address
+    /// bar shows `url` while the load continues.
+    Redirected {
+        tab: TabId,
+        /// The navigation this redirect belongs to; stale ones are dropped.
+        id: u64,
+        /// Where the navigation is being redirected to.
+        url: String,
+    },
     /// A page script requested navigation through its `Location` object.
     LocationNavigate {
         tab: TabId,
@@ -216,13 +255,56 @@ pub(crate) enum UserEvent {
     },
 }
 
+/// Maps CSS keyword fallbacks to the native cursor.
+fn css_cursor_icon(keyword: &str) -> CursorIcon {
+    match keyword {
+        "pointer" => CursorIcon::Pointer,
+        "text" => CursorIcon::Text,
+        "vertical-text" => CursorIcon::VerticalText,
+        "crosshair" => CursorIcon::Crosshair,
+        "help" => CursorIcon::Help,
+        "wait" => CursorIcon::Wait,
+        "progress" => CursorIcon::Progress,
+        "move" => CursorIcon::Move,
+        "grab" => CursorIcon::Grab,
+        "grabbing" => CursorIcon::Grabbing,
+        "not-allowed" => CursorIcon::NotAllowed,
+        "no-drop" => CursorIcon::NoDrop,
+        "copy" => CursorIcon::Copy,
+        "alias" => CursorIcon::Alias,
+        "context-menu" => CursorIcon::ContextMenu,
+        "cell" => CursorIcon::Cell,
+        "all-scroll" => CursorIcon::AllScroll,
+        "zoom-in" => CursorIcon::ZoomIn,
+        "zoom-out" => CursorIcon::ZoomOut,
+        "e-resize" => CursorIcon::EResize,
+        "w-resize" => CursorIcon::WResize,
+        "n-resize" => CursorIcon::NResize,
+        "s-resize" => CursorIcon::SResize,
+        "ne-resize" => CursorIcon::NeResize,
+        "nw-resize" => CursorIcon::NwResize,
+        "se-resize" => CursorIcon::SeResize,
+        "sw-resize" => CursorIcon::SwResize,
+        "ew-resize" => CursorIcon::EwResize,
+        "ns-resize" => CursorIcon::NsResize,
+        "nesw-resize" => CursorIcon::NeswResize,
+        "nwse-resize" => CursorIcon::NwseResize,
+        "col-resize" => CursorIcon::ColResize,
+        "row-resize" => CursorIcon::RowResize,
+        _ => CursorIcon::Default,
+    }
+}
+
 impl App {
     fn new(platform: Platform) -> Self {
         let root = browser::application_data_directory()
             .expect("application data directory should be available");
         let runtime =
             browser::BrowserRuntime::open(&root).expect("browser storage should initialize");
-        Self::with_runtime(platform, runtime, Some(root.join("appearance")))
+        let mut app = Self::with_runtime(platform, runtime, Some(root.join("appearance")));
+        app.address_history =
+            crate::address_history::AddressHistory::open(root.join("address-history"));
+        app
     }
 
     fn with_runtime(
@@ -279,6 +361,7 @@ impl App {
             context_menu: None,
             appearance,
             appearance_path,
+            address_history: crate::address_history::AddressHistory::default(),
             system_dark: None,
             site_info_open: false,
             menu_pressed: None,
@@ -500,6 +583,9 @@ impl App {
                 navigation,
                 behavior,
             } => self.with_tab(tab, |app| app.navigation_finished(id, navigation, behavior)),
+            UserEvent::Redirected { tab, id, url } => {
+                self.with_tab(tab, |app| app.navigation_redirected(id, &url))
+            }
             UserEvent::LocationNavigate {
                 tab,
                 document,
@@ -831,14 +917,23 @@ impl App {
         };
         window.set_title(&format!("BYUI Browser DevTools — {}", self.tab.title));
         let size = window.inner_size();
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return;
+        };
         let scale = window.scale_factor();
-        let Some(mut pixmap) = Pixmap::new(size.width.max(1), size.height.max(1)) else {
+        let Some(mut pixmap) = Pixmap::new(width.get(), height.get()) else {
             return;
         };
         self.draw_devtools(&mut pixmap, scale);
         let Some(surface) = &mut self.devtools_surface else {
             return;
         };
+        if let Err(error) = surface.resize(width, height) {
+            log::warn!("failed to resize DevTools window surface: {error}");
+            return;
+        }
         let Ok(mut buffer) = surface.buffer_mut() else {
             return;
         };
@@ -895,7 +990,7 @@ impl App {
         let mut script_index = 0;
         let nodes = (0..)
             .map(html::NodeID::new)
-            .map_while(|id| document.node(id).map(|node| (id, node)));
+            .map_while(|id| document.get_node(id).map(|node| (id, node)));
         for (_id, node) in nodes {
             let html::NodeKind::Element(element) = node.get_kind() else {
                 continue;
@@ -991,6 +1086,9 @@ impl App {
         behavior: NavigationBehavior,
     ) {
         log::debug!("page displayed: {url}");
+        if behavior != NavigationBehavior::Reload {
+            self.address_history.record(url);
+        }
         self.tab.document_id += 1;
         self.alerts.set_document(self.tab.id, self.tab.document_id);
         self.tab.page_events.unload();
@@ -998,6 +1096,7 @@ impl App {
         self.tab.loaded_page = Some(page);
         self.tab.animation_clock = None;
         self.tab.next_animation_frame = None;
+        self.tab.selection = None;
         self.tab.selector_state = css::SelectorState::default();
         self.refresh_devtools_document();
         if let Ok(mut console) = self.tab.console.lock() {
@@ -1133,6 +1232,9 @@ impl App {
     }
 
     fn cancel_address_edit(&mut self) {
+        self.tab.suggestions.clear();
+        self.tab.suggestion_selected = None;
+        self.frame_key = None;
         self.tab.address = self.tab.address_before_edit.clone();
         self.tab.chrome.address_caret = self.tab.address.len();
         self.tab.chrome.address_anchor = None;
@@ -1141,6 +1243,19 @@ impl App {
     }
 
     fn submit_address(&mut self) {
+        if let Some(index) = self.tab.suggestion_selected.take()
+            && let Some((_, target, tab)) = self.tab.suggestions.get(index).cloned()
+        {
+            self.tab.suggestions.clear();
+            if let Some(id) = tab {
+                self.cancel_address_edit();
+                self.switch_tab(id);
+                return;
+            }
+            self.tab.address = target;
+        }
+        self.tab.suggestions.clear();
+        self.frame_key = None;
         let address = self.tab.address.trim().to_owned();
         self.tab.address = address.clone();
         self.tab.chrome.address_caret = self.tab.address.len();
@@ -1192,15 +1307,42 @@ impl App {
         self.tab.navigation_loading = Some((id, loading));
         log::debug!("navigating to {address}");
         let tab = self.tab.id;
-        loader.load(address, move |navigation| {
-            // A closed event loop means the app is exiting; nothing to do.
-            let _ = proxy.send_event(UserEvent::Navigated {
-                tab,
-                id,
-                navigation,
-                behavior,
-            });
-        });
+        let redirect_proxy = proxy.clone();
+        loader.load_with_redirects(
+            address,
+            move |url| {
+                let _ = redirect_proxy.send_event(UserEvent::Redirected { tab, id, url });
+            },
+            move |navigation| {
+                // A closed event loop means the app is exiting; nothing to do.
+                let _ = proxy.send_event(UserEvent::Navigated {
+                    tab,
+                    id,
+                    navigation,
+                    behavior,
+                });
+            },
+        );
+    }
+
+    /// Shows the target of a redirect in the address bar while the load that
+    /// followed it is still in flight, so a chain of redirects is visible hop
+    /// by hop. Ignored for superseded navigations and while the user is
+    /// editing the address.
+    fn navigation_redirected(&mut self, id: u64, url: &str) {
+        if id != self.tab.navigation_id
+            || !matches!(self.tab.navigation_loading, Some((loading, _)) if loading == id)
+            || self.tab.chrome.address_focused
+        {
+            return;
+        }
+        log::debug!("navigation redirected to {url}");
+        self.tab.address = url.to_owned();
+        self.tab.address_before_edit = self.tab.address.clone();
+        self.tab.chrome.address_caret = self.tab.address.len();
+        self.tab.chrome.address_anchor = None;
+        self.frame_key = None;
+        self.redraw();
     }
 
     /// Applies a finished load. A failure shows the built-in error page and
@@ -1317,6 +1459,28 @@ impl App {
         }
     }
 
+    /// Converts winit's logical key into the UI Events `KeyboardEvent.key`
+    /// value used by page scripts.
+    fn page_key_name(key: &Key<&str>) -> String {
+        match key {
+            Key::Character(value) => (*value).to_owned(),
+            Key::Named(value) => format!("{value:?}"),
+            Key::Dead(value) => value.map_or_else(|| "Dead".into(), |value| value.to_string()),
+            Key::Unidentified(_) => "Unidentified".into(),
+        }
+    }
+
+    /// Converts winit's physical key debug name into the UI Events `code`
+    /// value. The enum's code variants intentionally use the same names.
+    fn page_key_code(event: &KeyEvent) -> String {
+        let value = format!("{:?}", event.physical_key);
+        value
+            .strip_prefix("Code(")
+            .and_then(|value| value.strip_suffix(')'))
+            .unwrap_or(&value)
+            .to_owned()
+    }
+
     /// Applies browser shortcuts and address-field editing for a pressed key.
     fn key_down(&mut self, key: Key<&str>) {
         let modifiers = self.modifiers;
@@ -1368,6 +1532,48 @@ impl App {
                     }
                     return;
                 }
+                "a" if !self.tab.chrome.address_focused => {
+                    self.tab.selection = self
+                        .tab
+                        .page_layout
+                        .as_ref()
+                        .and_then(|layout| layout.select_all_range());
+                    if let Some(layout) = &self.tab.page_layout {
+                        layout.set_selection(self.tab.selection);
+                    }
+                    self.tab.page = None;
+                    self.frame_key = None;
+                    self.redraw();
+                    return;
+                }
+                "c" if !self.tab.chrome.address_focused => {
+                    let text = self
+                        .tab
+                        .page_layout
+                        .as_ref()
+                        .map(|layout| layout.selected_text())
+                        .unwrap_or_default();
+                    if !text.is_empty()
+                        && let Err(error) = arboard::Clipboard::new()
+                            .and_then(|mut clipboard| clipboard.set_text(text))
+                    {
+                        log::warn!("failed to copy page selection: {error}");
+                    }
+                    return;
+                }
+                "x" if self.tab.chrome.address_focused => {
+                    if let Some((start, end)) = self.tab.chrome.address_selection(&self.tab.address)
+                    {
+                        let text = self.tab.address[start..end].to_owned();
+                        match arboard::Clipboard::new()
+                            .and_then(|mut clipboard| clipboard.set_text(text))
+                        {
+                            Ok(()) => self.delete_address_text(false),
+                            Err(error) => log::warn!("failed to cut address: {error}"),
+                        }
+                    }
+                    return;
+                }
                 "v" if self.tab.chrome.address_focused => {
                     match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
                         Ok(text) => self.insert_address_text(&text),
@@ -1382,10 +1588,73 @@ impl App {
             return;
         }
         match key {
+            Key::Named(NamedKey::Space) if !shortcut => self.insert_address_text(" "),
+            Key::Named(NamedKey::Escape) if !self.tab.suggestions.is_empty() => {
+                self.tab.suggestions.clear();
+                self.tab.suggestion_selected = None;
+                self.frame_key = None;
+                self.redraw();
+            }
             Key::Named(NamedKey::Enter) => self.submit_address(),
             Key::Named(NamedKey::Escape) => self.cancel_address_edit(),
-            Key::Named(NamedKey::Backspace) => self.delete_address_text(false),
-            Key::Named(NamedKey::Delete) => self.delete_address_text(true),
+            Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
+                let forward = key == Key::Named(NamedKey::Delete);
+                if self
+                    .tab
+                    .chrome
+                    .address_selection(&self.tab.address)
+                    .is_none()
+                {
+                    let movement = if cfg!(target_os = "macos") && modifiers.super_key() {
+                        Some(if forward {
+                            CaretMove::End
+                        } else {
+                            CaretMove::Start
+                        })
+                    } else if modifiers.control_key()
+                        || (cfg!(target_os = "macos") && modifiers.alt_key())
+                    {
+                        Some(if forward {
+                            CaretMove::WordRight
+                        } else {
+                            CaretMove::WordLeft
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(movement) = movement {
+                        let anchor = self.address_caret();
+                        self.move_address_caret(movement);
+                        self.tab.chrome.address_anchor = Some(anchor);
+                    }
+                }
+                self.delete_address_text(forward);
+            }
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp)
+                if !self.tab.suggestions.is_empty() =>
+            {
+                let count = self.tab.suggestions.len();
+                let next = if key == Key::Named(NamedKey::ArrowDown) {
+                    self.tab.suggestion_selected.map_or(0, |i| (i + 1) % count)
+                } else {
+                    self.tab
+                        .suggestion_selected
+                        .map_or(count - 1, |i| (i + count - 1) % count)
+                };
+                self.tab.suggestion_selected = Some(next);
+                self.frame_key = None;
+                self.redraw();
+            }
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+                if modifiers.control_key()
+                    || (cfg!(target_os = "macos") && modifiers.alt_key()) =>
+            {
+                self.move_address_caret(if key == Key::Named(NamedKey::ArrowLeft) {
+                    CaretMove::WordLeft
+                } else {
+                    CaretMove::WordRight
+                });
+            }
             // Command+Left/Right jump to the ends on macOS, like Home/End.
             Key::Named(NamedKey::ArrowLeft)
                 if cfg!(target_os = "macos") && modifiers.super_key() =>
@@ -1451,6 +1720,7 @@ impl App {
         let caret = self.address_caret();
         self.tab.address.insert_str(caret, &text);
         self.tab.chrome.address_caret = caret + text.len();
+        self.refresh_address_suggestions();
         self.redraw();
     }
 
@@ -1470,6 +1740,7 @@ impl App {
                 self.tab.chrome.address_caret = start;
             }
         }
+        self.refresh_address_suggestions();
         self.redraw();
     }
 
@@ -1479,8 +1750,18 @@ impl App {
     fn move_address_caret(&mut self, movement: CaretMove) {
         let caret = self.address_caret();
         let selection = self.tab.chrome.address_selection(&self.tab.address);
-        self.tab.chrome.address_anchor = None;
+        let extending = self.modifiers.shift_key();
+        if extending {
+            self.tab.chrome.address_anchor.get_or_insert(caret);
+        } else {
+            self.tab.chrome.address_anchor = None;
+        }
+        let selection = if extending { None } else { selection };
         self.tab.chrome.address_caret = match (movement, selection) {
+            (CaretMove::WordLeft, Some((start, _))) => start,
+            (CaretMove::WordRight, Some((_, end))) => end,
+            (CaretMove::WordLeft, None) => word_boundary(&self.tab.address, caret, false),
+            (CaretMove::WordRight, None) => word_boundary(&self.tab.address, caret, true),
             (CaretMove::Start, _) => 0,
             (CaretMove::End, _) => self.tab.address.len(),
             (CaretMove::Left, Some((start, _))) => start,
@@ -1496,6 +1777,65 @@ impl App {
         };
         log::trace!("address caret moved to {}", self.tab.chrome.address_caret);
         self.redraw();
+    }
+
+    /// Offers saved visits, session history, and open tabs without remote requests.
+    fn refresh_address_suggestions(&mut self) {
+        let query = self.tab.address.trim().to_lowercase();
+        let mut rows = Vec::new();
+        if !query.is_empty() {
+            for entry in self.tab_entries() {
+                if entry.0 == self.tab.id {
+                    continue;
+                }
+                if let Some(tab) = self.tab_state(entry.0) {
+                    let url = tab.browser_state.current_url().unwrap_or(&tab.address);
+                    if url.to_lowercase().contains(&query)
+                        || tab.title.to_lowercase().contains(&query)
+                    {
+                        rows.push((
+                            format!("{} — Switch to tab", tab.title),
+                            url.to_owned(),
+                            Some(tab.id),
+                        ));
+                    }
+                }
+            }
+            for url in self.address_history.urls().iter().rev() {
+                if url.to_lowercase().contains(&query)
+                    && !rows.iter().any(|(_, target, _)| target == url)
+                {
+                    rows.push((url.clone(), url.clone(), None));
+                }
+            }
+            for tab in std::iter::once(&self.tab).chain(self.inactive.values()) {
+                for url in tab.browser_state.visited_urls().iter().rev() {
+                    if url.to_lowercase().contains(&query)
+                        && !rows.iter().any(|(_, target, _)| target == url)
+                    {
+                        rows.push((url.clone(), url.clone(), None));
+                    }
+                }
+            }
+            rows.truncate(6);
+            let search = format!(
+                "https://www.google.com/search?q={}",
+                self.tab
+                    .address
+                    .trim()
+                    .bytes()
+                    .map(|b| format!("%{b:02X}"))
+                    .collect::<String>()
+            );
+            rows.push((
+                format!("Search Google for {}", self.tab.address.trim()),
+                search,
+                None,
+            ));
+        }
+        self.tab.suggestions = rows;
+        self.tab.suggestion_selected = None;
+        self.frame_key = None;
     }
 
     /// Returns the address byte offset under the pointer, for placing the
@@ -1597,6 +1937,19 @@ impl App {
             .to_logical::<f64>(window.scale_factor())
             .width;
         self.set_hovered(toolbar::hit_test(x, y, width));
+        if self.page_press
+            && let Some(point) = self.page_point(x, y)
+            && let Some((anchor, _)) = self.tab.selection
+        {
+            self.tab.selection = Some((anchor, point));
+            if let Some(layout) = &self.tab.page_layout {
+                layout.set_selection(self.tab.selection);
+            }
+            self.tab.page = None;
+            self.frame_key = None;
+            self.redraw();
+        }
+        self.update_page_cursor();
     }
 
     fn dismiss_context_menu(&mut self) {
@@ -2125,6 +2478,21 @@ impl App {
     }
 
     fn left_mouse_input(&mut self, state: ElementState) {
+        if self.tab.chrome.address_focused
+            && let Some(window) = &self.window
+            && let Some(index) = toolbar::suggestion_at(
+                window.inner_size().width as f32 / window.scale_factor() as f32,
+                self.cursor,
+                self.tab.suggestions.len(),
+            )
+        {
+            if state == ElementState::Pressed {
+                self.tab.suggestion_selected = Some(index);
+                self.submit_address();
+            }
+            return;
+        }
+
         let previous_tab = self.tab.elements.as_ref().map(ElementsPanel::tab);
         if let Some(panel) = &mut self.tab.elements
             && panel.dock_mouse(self.cursor, state == ElementState::Pressed)
@@ -2336,6 +2704,11 @@ impl App {
                         self.activate(control);
                     }
                 } else if page_press
+                    && self
+                        .tab
+                        .page_layout
+                        .as_ref()
+                        .is_none_or(|layout| layout.selected_text().is_empty())
                     && let Some((x, y)) = self.cursor
                     && self.pointer_is_on_page(x, y)
                 {
@@ -2413,6 +2786,7 @@ impl App {
     }
 
     fn paint(&mut self) {
+        self.update_page_cursor();
         self.sync_platform_window();
         if self.window.is_none() || self.surface.is_none() {
             return;
@@ -2511,6 +2885,7 @@ impl App {
                 // A resize or reload can leave less to scroll than before.
                 self.tab.scroll_y = self.tab.scroll_y.clamp(0.0, layout.max_scroll());
                 self.tab.page_events.set_scroll_y(self.tab.scroll_y);
+                layout.set_selection(self.tab.selection);
                 let (page, paint) = TimelineEvent::measure(EventCategory::Paint, "Paint", || {
                     crate::content::render_page_with_find(
                         layout,
@@ -2544,6 +2919,11 @@ impl App {
         }
         // Hover, press, and focus only change the toolbar strip; repainting
         // just that strip keeps pointer feedback and window drags smooth.
+        full |= !self.tab.suggestions.is_empty();
+        if !self.tab.chrome.address_focused {
+            self.tab.suggestions.clear();
+            self.tab.suggestion_selected = None;
+        }
         let composed = if full {
             toolbar::compose(
                 size.width,
@@ -2626,6 +3006,14 @@ impl App {
                 site_info_url.as_deref().unwrap_or_default(),
             );
         }
+        toolbar::draw_suggestions(
+            &mut composed,
+            scale as f32,
+            &self.tab.chrome,
+            &self.tab.suggestions,
+            self.tab.suggestion_selected,
+            self.font.as_ref(),
+        );
         if full {
             self.frame
                 .resize(size.width as usize * size.height as usize, 0);
@@ -2709,6 +3097,19 @@ impl App {
             return;
         }
         self.set_hovered(toolbar::hit_test(x, y, width));
+        if self.page_press
+            && let Some(point) = self.page_point(x, y)
+            && let Some((anchor, _)) = self.tab.selection
+        {
+            self.tab.selection = Some((anchor, point));
+            if let Some(layout) = &self.tab.page_layout {
+                layout.set_selection(self.tab.selection);
+            }
+            self.tab.page = None;
+            self.frame_key = None;
+            self.redraw();
+        }
+        self.update_page_cursor();
     }
 
     /// Sets the page's `:hover` element to the one under the pointer and
@@ -2781,6 +3182,13 @@ impl App {
             .is_some_and(|(x, y)| self.pointer_is_on_page(x, y))
         {
             self.page_press = true;
+            self.tab.selection = self
+                .cursor
+                .and_then(|(x, y)| self.page_point(x, y))
+                .map(|p| (p, p));
+            if let Some(layout) = &self.tab.page_layout {
+                layout.set_selection(self.tab.selection);
+            }
             let target = self.cursor.and_then(|(x, y)| self.page_node_at(x, y));
             self.tab.selector_state.active = target;
             self.tab.selector_state.focused = target.filter(|node| {
@@ -2803,6 +3211,53 @@ impl App {
         self.tab.page_layout_stale = true;
         self.frame_key = None;
         self.redraw();
+    }
+
+    /// Converts a window point to document CSS pixels, including zoom and scroll.
+    fn page_point(&self, x: f64, y: f64) -> Option<(f32, f32)> {
+        if !self.pointer_is_on_page(x, y) {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let card =
+            toolbar::page_rect_with_find(size.width, size.height, scale, self.tab.find.is_some())?;
+        let page_scale = scale * self.tab.page_zoom;
+        Some((
+            ((x * scale - card.x as f64) / page_scale) as f32,
+            ((y * scale - card.y as f64) / page_scale) as f32 + self.tab.scroll_y,
+        ))
+    }
+
+    fn update_page_cursor(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let overlay = self.context_menu.is_some()
+            || self.tab.page_source.is_some()
+            || self
+                .tab
+                .elements
+                .as_ref()
+                .is_some_and(|panel| panel.contains(self.cursor));
+        let keyword = self
+            .cursor
+            .filter(|_| !overlay)
+            .and_then(|(x, y)| self.page_point(x, y))
+            .and_then(|(x, y)| {
+                self.tab
+                    .page_layout
+                    .as_ref()
+                    .map(|layout| layout.cursor_at(x, y))
+            })
+            .unwrap_or(if self.tab.chrome.hovered == Some(Control::Address) {
+                "text"
+            } else {
+                "default"
+            });
+        window.set_cursor_visible(keyword != "none");
+        window.set_cursor(css_cursor_icon(keyword));
     }
 
     /// Returns the page node under a logical-pixel window point, matching the
@@ -3043,6 +3498,44 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 log::trace!("key event: {:?}", event.state);
+                if event.state == ElementState::Released {
+                    let modifiers = self.modifiers;
+                    let page_has_focus = !self.tab.chrome.address_focused
+                        && !self.tab.find.as_ref().is_some_and(|find| find.focused)
+                        && self.tab.page_source.is_none();
+                    if page_has_focus {
+                        self.tab.page_events.keyup(
+                            Self::page_key_name(&event.logical_key.as_ref()),
+                            Self::page_key_code(&event),
+                            0,
+                            modifiers.control_key(),
+                            modifiers.shift_key(),
+                            modifiers.alt_key(),
+                            modifiers.super_key(),
+                            event.repeat,
+                        );
+                    }
+                }
+                if event.state == ElementState::Pressed {
+                    let modifiers = self.modifiers;
+                    let page_has_focus = !self.tab.chrome.address_focused
+                        && !self.tab.find.as_ref().is_some_and(|find| find.focused)
+                        && self.tab.page_source.is_none();
+                    if page_has_focus
+                        && !self.tab.page_events.keydown(
+                            Self::page_key_name(&event.logical_key.as_ref()),
+                            Self::page_key_code(&event),
+                            0,
+                            modifiers.control_key(),
+                            modifiers.shift_key(),
+                            modifiers.alt_key(),
+                            modifiers.super_key(),
+                            event.repeat,
+                        )
+                    {
+                        return;
+                    }
+                }
                 if event.state == ElementState::Pressed
                     && (self.site_info_escape(&event.logical_key)
                         || self.tab_shortcut(&event.logical_key))
@@ -3525,6 +4018,7 @@ mod tests {
             status: (millis >= 9).then_some(200),
             from_cache: false,
             redirect_count: 0,
+            redirect_target: None,
         };
         let timeline = network_phase_timeline(&[
             event(NetworkPhase::Started, 0),
@@ -4532,6 +5026,106 @@ mod tests {
     }
 
     #[test]
+    fn address_word_arrows_collapse_selection_then_move_between_url_components() {
+        let mut app = app();
+        app.begin_address_edit();
+        app.insert_address_text("https://example.com/path");
+        let word_modifier = if cfg!(target_os = "macos") {
+            ModifiersState::ALT
+        } else {
+            ModifiersState::CONTROL
+        };
+        app.select_all_address();
+        app.modifiers = word_modifier;
+        app.key_down(Key::Named(NamedKey::ArrowLeft));
+        assert_eq!(app.tab.chrome.address_caret, 0);
+        assert_eq!(app.tab.chrome.address_selection(&app.tab.address), None);
+
+        app.key_down(Key::Named(NamedKey::ArrowRight));
+        assert_eq!(&app.tab.address[..app.address_caret()], "https");
+        app.key_down(Key::Named(NamedKey::ArrowRight));
+        assert_eq!(&app.tab.address[..app.address_caret()], "https://example");
+        app.key_down(Key::Named(NamedKey::ArrowLeft));
+        assert_eq!(app.address_caret(), 8);
+
+        app.modifiers |= ModifiersState::SHIFT;
+        app.key_down(Key::Named(NamedKey::ArrowRight));
+        assert_eq!(
+            app.tab.chrome.address_selection(&app.tab.address),
+            Some((8, 15))
+        );
+        app.modifiers = word_modifier;
+        app.key_down(Key::Named(NamedKey::ArrowRight));
+        assert_eq!(app.address_caret(), 15);
+        assert_eq!(app.tab.chrome.address_selection(&app.tab.address), None);
+    }
+
+    #[test]
+    fn address_word_shortcuts_and_shift_selection() {
+        let mut app = app();
+        app.begin_address_edit();
+        app.insert_address_text("https://example.com/été");
+        app.modifiers = if cfg!(target_os = "macos") {
+            ModifiersState::ALT
+        } else {
+            ModifiersState::CONTROL
+        };
+        app.key_down(Key::Named(NamedKey::Backspace));
+        assert_eq!(app.tab.address, "https://example.com/");
+        app.modifiers = ModifiersState::SHIFT;
+        app.key_down(Key::Named(NamedKey::Home));
+        assert_eq!(
+            app.tab.chrome.address_selection(&app.tab.address),
+            Some((0, app.tab.address.len()))
+        );
+        app.insert_address_text("replacement");
+        assert_eq!(app.tab.address, "replacement");
+    }
+
+    #[test]
+    fn address_suggestions_select_history_and_dismiss_without_losing_input() {
+        let mut app = app();
+        app.tab.browser_state.record_visit("byui://welcome");
+        app.tab.browser_state.record_visit("byui://welcome");
+        app.begin_address_edit();
+        app.insert_address_text("welcome");
+        assert_eq!(app.tab.suggestions.len(), 2);
+        app.key_down(Key::Named(NamedKey::ArrowDown));
+        assert_eq!(app.tab.suggestion_selected, Some(0));
+        app.key_down(Key::Named(NamedKey::Escape));
+        assert!(app.tab.suggestions.is_empty());
+        assert_eq!(app.tab.address, "welcome");
+        app.refresh_address_suggestions();
+        app.key_down(Key::Named(NamedKey::ArrowDown));
+        app.key_down(Key::Named(NamedKey::Enter));
+        assert_eq!(app.tab.address, "byui://welcome");
+        assert!(!app.tab.chrome.address_focused);
+    }
+
+    #[test]
+    fn address_completion_switches_to_existing_tab() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let original = app.tab.id;
+        app.new_tab();
+        app.insert_address_text("welcome");
+        assert_eq!(app.tab.suggestions[0].2, Some(original));
+        app.key_down(Key::Named(NamedKey::ArrowDown));
+        app.key_down(Key::Named(NamedKey::Enter));
+        assert_eq!(app.tab.id, original);
+        assert!(app.tab.suggestions.is_empty());
+    }
+
+    #[test]
+    fn url_word_boundaries_preserve_unicode_and_skip_symbols() {
+        let text = "https://été.test/path";
+        assert_eq!(&text[word_boundary(text, text.len(), false)..], "path");
+        assert_eq!(&text[..word_boundary(text, 5, true)], "https://été");
+        assert_eq!(word_boundary(text, 0, false), 0);
+        assert_eq!(word_boundary(text, text.len(), true), text.len());
+    }
+
+    #[test]
     fn arrow_keys_collapse_the_selection_and_move_the_caret() {
         let mut app = app();
         app.ensure_welcome_loaded();
@@ -4796,6 +5390,35 @@ mod tab_tests {
         }
     }
 
+    #[test]
+    fn saved_visit_autocompletes_after_tab_closure_and_browser_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "byui-completion-restart-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut first = app();
+        first.address_history = crate::address_history::AddressHistory::open(path.clone());
+        let url = "https://byui.instructure.com/";
+        first.page_loaded(url, fixture_page(url, "Canvas"));
+        let visited_tab = first.tab.id;
+        first.new_tab();
+        first.close_tab(visited_tab);
+        first.insert_address_text("byui.instr");
+        assert_eq!(first.tab.suggestions[0].1, url);
+        drop(first);
+
+        let mut reopened = app();
+        reopened.address_history = crate::address_history::AddressHistory::open(path.clone());
+        reopened.begin_address_edit();
+        reopened.insert_address_text("BYUI.INSTRUCTURE.COM");
+        assert_eq!(reopened.tab.suggestions[0].1, url);
+        assert_eq!(reopened.tab.suggestions[0].2, None);
+        reopened.key_down(Key::Named(NamedKey::ArrowDown));
+        assert_eq!(reopened.tab.suggestion_selected, Some(0));
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn navigation(
         address: &str,
         result: Result<browser::Page, browser::LoadError>,
@@ -5058,6 +5681,37 @@ mod tab_tests {
         );
         assert_ne!(app.tab.title, old_title);
         assert_eq!(app.tab.address, "https://missing.test/full/path");
+    }
+
+    #[test]
+    fn redirects_update_the_address_bar_for_the_current_navigation_only() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        app.tab.navigation_id = 4;
+        app.tab.navigation_loading = Some((4, app.begin_loading()));
+        app.tab.address = "http://start.test/".into();
+        let tab = app.tab.id;
+        for hop in ["https://middle.test/", "https://final.test/landing"] {
+            app.handle_user_event(UserEvent::Redirected {
+                tab,
+                id: 4,
+                url: hop.into(),
+            });
+            assert_eq!(app.tab.address, hop);
+        }
+        app.handle_user_event(UserEvent::Redirected {
+            tab,
+            id: 3,
+            url: "https://stale.test/".into(),
+        });
+        assert_eq!(app.tab.address, "https://final.test/landing");
+        app.tab.chrome.address_focused = true;
+        app.handle_user_event(UserEvent::Redirected {
+            tab,
+            id: 4,
+            url: "https://typing.test/".into(),
+        });
+        assert_eq!(app.tab.address, "https://final.test/landing");
     }
 
     #[test]
@@ -5758,6 +6412,7 @@ mod tab_tests {
                 status: None,
                 from_cache: false,
                 redirect_count: 0,
+                redirect_target: None,
             },
             NetworkEvent {
                 request_id: 1,
@@ -5767,6 +6422,7 @@ mod tab_tests {
                 status: Some(200),
                 from_cache: false,
                 redirect_count: 0,
+                redirect_target: None,
             },
         ];
         app.handle_user_event(UserEvent::Navigated {

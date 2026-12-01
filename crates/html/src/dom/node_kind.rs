@@ -1,13 +1,12 @@
-use super::element_data::ElementData;
+use super::{doctype::Doctype, element_data::ElementData};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
+    /// The document-fragment node, which temporarily owns children without
+    /// being connected to a document tree.
+    DocumentFragment,
     Document,
-    Doctype {
-        name: Option<String>,
-        public_id: Option<String>,
-        system_id: Option<String>,
-    },
+    Doctype(Doctype),
     Element(ElementData),
     Text(String),
     Comment(String),

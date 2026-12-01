@@ -1,7 +1,7 @@
 //! Tree-walk interpreter for parsed programs.
 //!
 //! Supports expressions, `var`/`let`/`const` declarations, blocks, `if`,
-//! `while`, function declarations with closures, calls, `return`, object
+//! `while`, function declarations and expressions with closures, calls, `return`, object
 //! literals, and member access (`object.name`, `object[key]`, and assignment
 //! to either).
 //!
@@ -23,8 +23,9 @@
 //!   Reading a property of `null`, `undefined`, a boolean, or a bare function
 //!   is a runtime error. Missing properties read as `undefined`. Method calls
 //!   whose callee is a member expression receive the object as `this`.
-//! - Classes, `new`, and `super` parse but are not evaluated here; they run
-//!   only through the bytecode compiler and [`crate::vm::Vm`].
+//! - Classes and `super` run only through the bytecode compiler and
+//!   [`crate::vm::Vm`]. Ordinary function construction with `new` works here,
+//!   but script functions have no `prototype` property.
 //! - There is no garbage collector yet. A function stored in the scope it
 //!   closes over forms an `Arc` cycle, so its scope is never freed.
 //! - Evaluation runs on a dedicated engine thread with a large stack. Deep
@@ -37,12 +38,14 @@
 mod array;
 pub(crate) mod builtins;
 mod conversions;
+mod core;
 mod errors;
 mod expressions;
 mod global_functions;
 mod object;
 mod operators;
 mod primitives;
+pub(crate) mod regexp;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -212,8 +215,11 @@ pub(crate) fn with_host_this<T>(this: Value, body: impl FnOnce() -> T) -> T {
     })
 }
 
-/// The `this` value for the host function currently running on this thread.
-pub(crate) fn host_this() -> Value {
+/// Returns an owned handle to the JavaScript receiver of the native callback
+/// currently running on this thread. Native prototype methods can use this to
+/// validate their receiver and operate on different instances. Outside a native
+/// call this is undefined; nested calls restore the previous receiver.
+pub fn host_this() -> Value {
     HOST_THIS.with(|slot| slot.borrow().clone())
 }
 
@@ -366,6 +372,8 @@ enum FunctionKind {
         params: Vec<String>,
         body: Vec<Statement>,
         closure: ScopeRef,
+        /// Ordinary expressions bind `this` even in legacy interpreter mode.
+        ordinary_this: bool,
     },
     Host {
         name: String,
@@ -403,7 +411,7 @@ impl Function {
     /// Wraps a Rust callback as a callable and constructible JavaScript
     /// function. The constructor callback receives the arguments passed to
     /// `new` and must return the constructed value.
-    pub(crate) fn from_host_constructor(
+    pub fn from_host_constructor(
         name: impl Into<String>,
         function: HostFunction,
         constructor: HostFunction,
@@ -540,6 +548,21 @@ impl Function {
     /// own properties.
     pub fn set_own_property(&self, key: &str, value: Value) -> bool {
         self.set_own(key, value)
+    }
+
+    /// Defines a read-only own property on a host or bytecode function.
+    ///
+    /// The function retains the supplied value; cloning a value handle preserves
+    /// its identity. Returns false for tree-walk functions, which have no own
+    /// property table. Script assignment cannot replace the property.
+    pub fn set_read_only_property(&self, key: &str, value: Value) -> bool {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.set_read_only(key, value);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Returns whether this function was compiled for the bytecode VM.
@@ -751,22 +774,54 @@ impl GlobalState {
         let lexical = child_scope(&object);
         let state = Self { object, lexical };
         builtins::install(&state);
+        global_functions::install(&state);
         state
     }
 
     /// Binds a host-provided global, replacing any binding in the object
     /// layer. A script `let`/`const` of the same name still shadows it.
     pub(crate) fn install_host(&self, name: &str, value: Value) {
-        self.object.lock_scope().bindings.insert(
-            name.to_owned(),
-            Binding {
-                value: Some(value),
-                mutable: true,
-                lexical: false,
-                host: true,
-                setter: None,
-            },
-        );
+        let global_this = {
+            let mut scope = self.object.lock_scope();
+            scope.bindings.insert(
+                name.to_owned(),
+                Binding {
+                    value: Some(value.clone()),
+                    mutable: true,
+                    lexical: false,
+                    host: true,
+                    setter: None,
+                },
+            );
+            (name != "globalThis")
+                .then(|| {
+                    scope
+                        .bindings
+                        .get("globalThis")
+                        .and_then(|binding| binding.value.clone())
+                })
+                .flatten()
+        };
+        if let Some(Value::Object(global)) = global_this {
+            let _ = global.set_property(name.to_owned(), value);
+        }
+    }
+
+    pub(crate) fn install_global_this(&self) {
+        let global = Object::new();
+        let values = self
+            .object
+            .lock_scope()
+            .bindings
+            .iter()
+            .filter_map(|(name, binding)| binding.value.clone().map(|value| (name.clone(), value)))
+            .collect::<Vec<_>>();
+        for (name, value) in values {
+            let _ = global.set_property(name, value);
+        }
+        let value = Value::Object(global.clone());
+        let _ = global.set_property("globalThis", value.clone());
+        self.install_host("globalThis", value);
     }
 
     /// Sets the host hook that handles assignment to a registered global.
@@ -781,6 +836,102 @@ impl GlobalState {
         }
         binding.setter = Some(setter);
         Ok(())
+    }
+
+    /// Declares a global binding emitted by the bytecode compiler.
+    pub(crate) fn bytecode_declare(&self, name: &str, kind: VarKind) -> JsResult<()> {
+        match kind {
+            VarKind::Var => {
+                if self.lexical.lock_scope().bindings.contains_key(name) {
+                    return Err(already_declared(name));
+                }
+                declare_var(&self.object, name)
+            }
+            VarKind::Let | VarKind::Const => {
+                let lexical = self.lexical.lock_scope();
+                let object = self.object.lock_scope();
+                if lexical.bindings.contains_key(name)
+                    || object
+                        .bindings
+                        .get(name)
+                        .is_some_and(|binding| !binding.host)
+                {
+                    return Err(already_declared(name));
+                }
+                drop(object);
+                drop(lexical);
+                declare_lexical(&self.lexical, name, kind == VarKind::Let, None)
+            }
+        }
+    }
+
+    /// Reads a global binding for bytecode, including host-provided globals.
+    pub(crate) fn bytecode_load(&self, name: &str) -> JsResult<Value> {
+        if self.lexical.lock_scope().bindings.contains_key(name) {
+            read(&self.lexical, name)
+        } else {
+            read(&self.object, name)
+        }
+    }
+
+    /// Returns whether a global binding exists, including an uninitialized
+    /// lexical binding in its temporal dead zone.
+    pub(crate) fn bytecode_has(&self, name: &str) -> bool {
+        self.lexical.lock_scope().bindings.contains_key(name)
+            || self.object.lock_scope().bindings.contains_key(name)
+    }
+
+    /// Initializes a global binding for bytecode.
+    pub(crate) fn bytecode_initialize(&self, name: &str, value: Value) -> JsResult<()> {
+        if self.lexical.lock_scope().bindings.contains_key(name) {
+            initialize(&self.lexical, name, value);
+            Ok(())
+        } else if self.object.lock_scope().bindings.contains_key(name) {
+            initialize(&self.object, name, value);
+            Ok(())
+        } else {
+            Err(JsError::runtime(format!(
+                "global binding `{name}` is unavailable"
+            )))
+        }
+    }
+
+    /// Assigns a global binding for bytecode, honoring host setters.
+    pub(crate) fn bytecode_store(&self, name: &str, value: Value) -> JsResult<Value> {
+        if is_declared(&self.lexical, name) {
+            assign(&self.lexical, name, value.clone())?;
+        } else {
+            assign(&self.object, name, value.clone())?;
+        }
+        Ok(value)
+    }
+
+    /// Returns the registered host-global name referring to `value`.
+    pub(crate) fn host_global_name(&self, value: &Value) -> Option<String> {
+        self.object
+            .lock_scope()
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.host && binding.value.as_ref() == Some(value))
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Finds a global name currently referring to `value`, for call errors.
+    pub(crate) fn bytecode_name_for_value(&self, value: &Value) -> Option<String> {
+        let lexical = self.lexical.lock_scope();
+        if let Some((name, _)) = lexical
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.value.as_ref() == Some(value))
+        {
+            return Some(name.clone());
+        }
+        let object = self.object.lock_scope();
+        object
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.value.as_ref() == Some(value))
+            .map(|(name, _)| name.clone())
     }
 
     /// Evaluates `program` against the persistent globals.
@@ -831,7 +982,7 @@ impl GlobalState {
         hoist_var_declarations(&probe, statements)?;
         let mut var_names: Vec<String> = probe.lock_scope().bindings.keys().cloned().collect();
         let mut lexical_names: Vec<&str> = Vec::new();
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::FunctionDeclaration { name, .. } => var_names.push(name.clone()),
                 Statement::VariableDeclaration {
@@ -869,7 +1020,7 @@ impl GlobalState {
         for name in &var_names {
             declare_var(&self.object, name)?;
         }
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::VariableDeclaration {
                     kind: kind @ (VarKind::Let | VarKind::Const),
@@ -882,6 +1033,7 @@ impl GlobalState {
                         params: params.clone(),
                         body: body.clone(),
                         closure: Arc::clone(&self.lexical),
+                        ordinary_this: false,
                     })));
                     initialize(&self.object, name, function);
                 }
@@ -987,7 +1139,7 @@ impl Interpreter {
         statements: &[Statement],
     ) -> JsResult<Completion> {
         let mut value = None;
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match self.execute_statement(scope, statement)? {
                 Completion::Normal(Some(result)) => value = Some(result),
                 Completion::Normal(None) => {}
@@ -1028,6 +1180,9 @@ impl Interpreter {
                     }
                 }
                 Ok(Completion::Normal(None))
+            }
+            Statement::VariableDeclarationList(statements) => {
+                self.execute_statements(scope, statements)
             }
             Statement::Block(statements) => {
                 let block_scope = child_scope(scope);
@@ -1110,7 +1265,10 @@ impl Interpreter {
         update: &Option<Expr>,
         body: &Statement,
     ) -> JsResult<Completion> {
-        let loop_scope = match init.as_deref() {
+        let loop_scope = match init
+            .as_deref()
+            .and_then(|init| init.declaration_entries().first())
+        {
             Some(Statement::VariableDeclaration {
                 kind: VarKind::Let | VarKind::Const,
                 ..
@@ -1235,6 +1393,25 @@ impl Interpreter {
             }
             Expr::SuperCall { .. } | Expr::SuperMember { .. } => Err(unsupported_here("`super`")),
             Expr::Identifier(name) => read(scope, name),
+            Expr::FunctionExpression { name, params, body } => {
+                let closure = if name.is_some() {
+                    child_scope(scope)
+                } else {
+                    Arc::clone(scope)
+                };
+                let function = Value::Function(Function(Arc::new(FunctionKind::Script {
+                    name: name.clone().unwrap_or_default(),
+                    params: params.clone(),
+                    body: body.clone(),
+                    closure: Arc::clone(&closure),
+                    ordinary_this: true,
+                })));
+                if let Some(name) = name {
+                    declare_lexical(&closure, name, false, None)?;
+                    initialize(&closure, name, function.clone());
+                }
+                Ok(function)
+            }
             Expr::ArrowFunction { params, body } => {
                 let body = match body {
                     ArrowBody::Expression(expression) => {
@@ -1247,6 +1424,7 @@ impl Interpreter {
                     params: params.clone(),
                     body,
                     closure: Arc::clone(scope),
+                    ordinary_this: false,
                 }))))
             }
             Expr::Assign { name, value } => {
@@ -1256,6 +1434,7 @@ impl Interpreter {
             }
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::String(text) => Ok(Value::String(text.clone())),
+            Expr::RegExp { pattern, flags } => regexp::create(pattern, flags).map(Value::Object),
             Expr::Boolean(value) => Ok(Value::Boolean(*value)),
             Expr::Null => Ok(Value::Null),
             Expr::Undefined => Ok(Value::Undefined),
@@ -1719,6 +1898,7 @@ impl Interpreter {
                 params,
                 body,
                 closure,
+                ordinary_this,
                 ..
             } => self.guarded(|interpreter| {
                 if interpreter.call_depth >= interpreter.call_depth_limit {
@@ -1740,6 +1920,8 @@ impl Interpreter {
                 );
                 let scope = child_scope(closure);
                 let previous_this = std::mem::replace(&mut interpreter.this_value, receiver);
+                let previous_this_enabled = interpreter.this_enabled;
+                interpreter.this_enabled |= ordinary_this;
                 for (index, param) in params.iter().enumerate() {
                     declare_var(&scope, param)?;
                     initialize(
@@ -1752,6 +1934,7 @@ impl Interpreter {
                 // `catch` can resume execution in the caller.
                 let result = interpreter.run_body(&scope, body);
                 interpreter.this_value = previous_this;
+                interpreter.this_enabled = previous_this_enabled;
                 interpreter.call_depth -= 1;
                 Ok(match result? {
                     Completion::Return(value) => value,
@@ -1807,7 +1990,7 @@ pub(crate) fn non_object(value: &Value, action: &str, key: &str, context: &str) 
 /// Declares every `var` in a function or script body, including those nested
 /// in blocks and control flow, but not those inside nested functions.
 fn hoist_var_declarations(scope: &ScopeRef, statements: &[Statement]) -> JsResult<()> {
-    for statement in statements {
+    for statement in statements.iter().flat_map(Statement::declaration_entries) {
         match statement {
             Statement::VariableDeclaration {
                 kind: VarKind::Var,
@@ -1862,7 +2045,7 @@ fn hoist_lexical_declarations(
     statements: &[Statement],
     function_body: bool,
 ) -> JsResult<()> {
-    for statement in statements {
+    for statement in statements.iter().flat_map(Statement::declaration_entries) {
         match statement {
             Statement::VariableDeclaration {
                 kind: kind @ (VarKind::Let | VarKind::Const),
@@ -1875,6 +2058,7 @@ fn hoist_lexical_declarations(
                     params: params.clone(),
                     body: body.clone(),
                     closure: Arc::clone(scope),
+                    ordinary_this: false,
                 })));
                 if function_body {
                     declare_var(scope, name)?;

@@ -47,7 +47,7 @@ fn reports_unsupported_javascript_syntax_with_locations() {
         .expect("for loops are not implemented by the engine");
     assert_eq!(for_loop.location.as_deref(), Some("inline script #1:2"));
     assert_eq!(for_loop.evidence, Evidence::Probed);
-    assert!(has(
+    assert!(!has(
         &report,
         Area::JavaScriptSyntax,
         "Regular expression literals"
@@ -58,12 +58,8 @@ fn reports_unsupported_javascript_syntax_with_locations() {
         Area::JavaScriptSyntax,
         "Arrow functions (=>)"
     ));
-    // The engine's own parser names the script it cannot run.
-    assert!(has(
-        &report,
-        Area::ScriptExecution,
-        "inline script #1 cannot be parsed"
-    ));
+    // Regex literals are accepted by the parser; the remaining for-loop gap
+    // is reported by the syntax probe above.
 }
 
 #[test]
@@ -154,6 +150,14 @@ fn inline_styles_and_html_elements_are_audited() {
         .find(|finding| finding.feature == "<canvas>")
         .expect("canvas is not rendered");
     assert_eq!(canvas.location.as_deref(), Some("HTML markup"));
+}
+
+#[test]
+fn a_drop_down_select_showing_its_selected_option_is_supported() {
+    let html = "<!DOCTYPE html><html><body>\
+                <select><option>One</option><option selected>Two</option></select></body></html>";
+    let report = audit(html, &[], &[], None);
+    assert!(!has(&report, Area::Html, "<select>"));
 }
 
 #[test]
@@ -291,4 +295,203 @@ fn previews_window_long_minified_lines_around_the_column() {
     // Tabs are shown as single spaces so columns stay accurate.
     let tabbed = SourcePreview::new("t.js", "\tvar a;", 1, Some(2)).unwrap();
     assert_eq!(tabbed.focus(), " var a;");
+}
+
+#[test]
+fn supported_css_properties_are_not_reported_as_missing() {
+    let report = audit(
+        "<div>example</div>",
+        &[
+            "div { animation: grow 1s linear; min-height:40px; min-width:100px; text-overflow:ellipsis; visibility:hidden } @keyframes grow { from { height:10px } to { height:40px } }",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "animation",
+        "min-height",
+        "min-width",
+        "text-overflow",
+        "visibility",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+    assert!(has(
+        &report,
+        Area::CssValue,
+        "text-overflow: ellipsis limitations"
+    ));
+    assert!(has(
+        &report,
+        Area::CssValue,
+        "Animation timeline limitations"
+    ));
+}
+
+#[test]
+fn partial_css_support_reports_the_actual_value_gaps_with_locations() {
+    let report = audit(
+        "",
+        &[
+            ".a { visibility:collapse; text-overflow:'..'; min-width:min-content; overflow:auto }
+.b { text-overflow:clip ellipsis; min-height:max-content }",
+        ],
+        &[],
+        None,
+    );
+    for feature in [
+        "visibility: collapse",
+        "text-overflow strings / two-value syntax",
+        "Intrinsic minimum sizes",
+        "Overflow scrolling limitations",
+    ] {
+        let finding = report
+            .in_area(Area::CssValue)
+            .find(|f| f.feature == feature)
+            .unwrap_or_else(|| panic!("missing {feature}"));
+        assert_eq!(finding.evidence, Evidence::Documented);
+        assert!(finding.location.is_some());
+    }
+    let intrinsic = report
+        .in_area(Area::CssValue)
+        .find(|f| f.feature == "Intrinsic minimum sizes")
+        .unwrap();
+    assert_eq!(intrinsic.occurrences, 2);
+}
+
+#[test]
+fn ordinary_css_values_do_not_trigger_partial_support_warnings() {
+    let report = audit(
+        "",
+        &[
+            ".a { visibility:visible; min-width:20px; min-height:30%; text-overflow:clip; animation:none; overflow:hidden }",
+        ],
+        &[],
+        None,
+    );
+    for feature in [
+        "visibility: collapse",
+        "text-overflow strings / two-value syntax",
+        "Intrinsic minimum sizes",
+        "text-overflow: ellipsis limitations",
+        "Animation timeline limitations",
+        "Overflow scrolling limitations",
+    ] {
+        assert!(!has(&report, Area::CssValue, feature), "{feature}");
+    }
+}
+
+#[test]
+fn new_css_layout_and_paint_properties_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[
+            ".a {word-break:break-all;padding-inline-end:20px;outline-offset:5px;max-block-size:30px;text-rendering:optimizeSpeed}",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "word-break",
+        "padding-inline-end",
+        "outline-offset",
+        "max-block-size",
+        "text-rendering",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn visual_paint_properties_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[
+            ".a {background:red;opacity:0.5;border-color:red;font:bold 12px serif;overflow:hidden;z-index:2;\
+             -webkit-box-shadow:2px 2px 3px red;vertical-align:super;font-family:monospace;\
+             font-weight:bold;-ms-transform:rotate(45deg);-webkit-transform:rotate(45deg);\
+             font-style:italic;transform:rotate(45deg)}",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "background",
+        "opacity",
+        "border-color",
+        "-webkit-box-shadow",
+        "vertical-align",
+        "font-family",
+        "font",
+        "overflow",
+        "z-index",
+        "font-weight",
+        "-ms-transform",
+        "-webkit-transform",
+        "font-style",
+        "transform",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn interaction_and_text_quality_limitations_are_reported_precisely() {
+    let report = audit(
+        "",
+        &[
+            ".a {cursor:url(cursor.png), pointer;user-select:contain;text-rendering:optimizeLegibility;word-break:auto-phrase}",
+        ],
+        &[],
+        None,
+    );
+    for feature in [
+        "Image cursors",
+        "user-select: contain",
+        "Text rendering quality limitations",
+        "Advanced word breaking",
+    ] {
+        assert!(has(&report, Area::CssValue, feature), "{feature}");
+    }
+}
+
+#[test]
+fn logical_sizing_and_clear_properties_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[
+            ".a {margin-block:4px;inline-size:40px;border-left-color:red;max-width:30px;block-size:20px;padding-inline:3px;clear:both;min-inline-size:10px;padding-block:2px}",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "margin-block",
+        "inline-size",
+        "border-left-color",
+        "max-width",
+        "block-size",
+        "padding-inline",
+        "clear",
+        "min-inline-size",
+        "padding-block",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
 }
