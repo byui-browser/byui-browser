@@ -147,6 +147,13 @@ pub struct Platform {
     /// one that loads is used; if none loads, pages use the built-in bitmap
     /// font.
     pub page_font_files: fn() -> Vec<PathBuf>,
+    /// Returns the installed faces for the generic families page text can
+    /// name (`sans-serif`, `serif`, `monospace`), each with its candidate
+    /// files. Pages that ask for one of these families, or for a platform
+    /// font name mapped onto one such as Arial or Courier New, draw with
+    /// these faces; other text uses the page font. An empty list leaves every
+    /// family on the page font.
+    pub page_font_faces: fn() -> Vec<crate::PageFontFace>,
     /// Logical width at the tab strip's left reserved for the system's window
     /// buttons when they overlap the window contents, as macOS's traffic
     /// lights do on a transparent titlebar, including the gap before the
@@ -3953,6 +3960,7 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         std::env::consts::OS
     );
     crate::content::load_page_font((platform.page_font_files)());
+    crate::page_fonts::load_page_font_faces((platform.page_font_faces)());
     log::debug!("creating event loop");
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -4016,6 +4024,7 @@ mod tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -5333,6 +5342,7 @@ mod tab_tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),

@@ -116,9 +116,34 @@ fn decoded_images(page: &Page) -> Arc<ImageStore> {
     store
 }
 
+/// Computed properties of SVG elements that the SVG renderer needs from the
+/// page's style sheets, since it only sees the serialized markup.
+const SVG_STYLE_PROPERTIES: &[&str] = &[
+    "color",
+    "fill",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "opacity",
+    "display",
+    "visibility",
+];
+
 /// Adds every outermost inline `<svg>` element of `document` to `images`,
 /// keyed by its node, serialized from the parsed tree.
-fn add_inline_svgs(document: &html::HTMLDocument, images: &mut ImageStore) {
+///
+/// Page style sheets can style SVG content (`svg { color: gray }` with
+/// `fill: currentColor`, say), but the SVG renderer only reads the markup.
+/// So each SVG element's computed paint properties from `styles` are
+/// appended to its `style` attribute before serializing; the cascade
+/// already accounted for the element's own inline style, so the computed
+/// values are the ones that must win.
+fn add_inline_svgs(
+    document: &html::HTMLDocument,
+    styles: &css::ComputedStyles,
+    images: &mut ImageStore,
+) {
     let is_svg_element = |id: NodeID| {
         matches!(
             document.get_node(id).map(|node| node.get_kind()),
@@ -126,21 +151,62 @@ fn add_inline_svgs(document: &html::HTMLDocument, images: &mut ImageStore) {
                 if *element.get_namespace() == html::Namespace::Svg
         )
     };
+    let roots: Vec<NodeID> = (0..document.get_nodes().len())
+        .map(NodeID::new)
+        .filter(|id| {
+            matches!(
+                document.get_node(*id).map(|node| node.get_kind()),
+                Some(html::NodeKind::Element(element)) if element.get_name() == "svg"
+            ) && is_svg_element(*id)
+                && !document
+                    .get_node(*id)
+                    .and_then(|node| node.get_parent())
+                    .is_some_and(is_svg_element)
+        })
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+    let mut styled = document.clone();
     for index in 0..document.get_nodes().len() {
         let id = NodeID::new(index);
-        let Some(node) = document.get_node(id) else {
+        let Some(html::NodeKind::Element(element)) = document.get_node(id).map(|n| n.get_kind())
+        else {
             continue;
         };
-        let html::NodeKind::Element(element) = node.get_kind() else {
-            continue;
-        };
-        if element.get_name() != "svg"
-            || *element.get_namespace() != html::Namespace::Svg
-            || node.get_parent().is_some_and(is_svg_element)
-        {
+        if *element.get_namespace() != html::Namespace::Svg {
             continue;
         }
-        let Some(markup) = document.outer_html(id) else {
+        let computed: String = SVG_STYLE_PROPERTIES
+            .iter()
+            .filter_map(|property| {
+                styles
+                    .value_for(id, property)
+                    .map(|value| format!("{property}:{value};"))
+            })
+            .collect();
+        if computed.is_empty() {
+            continue;
+        }
+        let inline = element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == "style")
+            .map(|attribute| {
+                attribute
+                    .get_value()
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned()
+            })
+            .filter(|style| !style.is_empty())
+            .map_or_else(String::new, |style| format!("{style};"));
+        if let Err(error) = styled.set_attribute(id, "style", &format!("{inline}{computed}")) {
+            log::debug!("could not style inline <svg> content (node {id:?}): {error:?}");
+        }
+    }
+    for id in roots {
+        let Some(markup) = styled.outer_html(id) else {
             continue;
         };
         if !images.insert_svg(ImageKey::InlineSvg(id), &markup) {
@@ -161,6 +227,7 @@ fn page_fonts(page: &Page) -> FontCollection {
     let mut fonts = FontCollection::new(page_font().cloned());
     let resources = &page.resources.fonts;
     if resources.is_empty() {
+        crate::page_fonts::add_system_faces(&mut fonts);
         return fonts;
     }
     let mut cached = DECODED_FONTS
@@ -191,6 +258,7 @@ fn page_fonts(page: &Page) -> FontCollection {
         }
     };
     fonts.extend_faces(&faces);
+    crate::page_fonts::add_system_faces(&mut fonts);
     fonts
 }
 
@@ -456,11 +524,10 @@ impl PageLayout {
                 sheet
             })
             .collect();
-        let (images, event) = TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
-            let mut images = (*decoded_images(page)).clone();
-            add_inline_svgs(&document, &mut images);
-            images
-        });
+        let (mut images, event) =
+            TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
+                (*decoded_images(page)).clone()
+            });
         // Pages without pictures leave the stage out of the panel.
         if !images.is_empty() {
             timeline.push(event);
@@ -469,7 +536,7 @@ impl PageLayout {
         let (tree, running_animations, events) = style_and_layout(
             &document,
             &stylesheets,
-            (&fonts, &images),
+            (&fonts, &mut images),
             (width, height),
             state,
             elapsed,
@@ -503,7 +570,7 @@ impl PageLayout {
         let (tree, running_animations, events) = style_and_layout(
             &self.document,
             &self.stylesheets,
-            (&self.fonts, &self.images),
+            (&self.fonts, &mut self.images),
             self.css_size,
             self.state,
             elapsed,
@@ -810,14 +877,17 @@ impl PageLayout {
 fn style_and_layout(
     document: &html::HTMLDocument,
     stylesheets: &[css::Stylesheet],
-    (fonts, images): (&FontCollection, &ImageStore),
+    (fonts, images): (&FontCollection, &mut ImageStore),
     (width, height): (u32, u32),
     state: css::SelectorState,
     elapsed: Duration,
     style_label: &str,
 ) -> (LayoutTree, usize, [TimelineEvent; 2]) {
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
-        css::style_document_with_state_at(document, stylesheets, state, elapsed)
+        let styles = css::style_document_with_state_at(document, stylesheets, state, elapsed);
+        // Inline SVG is drawn with the colors this styling gave it.
+        add_inline_svgs(document, &styles, images);
+        styles
     });
     let (tree, layout_event) = TimelineEvent::measure(
         EventCategory::Layout,
@@ -831,7 +901,7 @@ fn style_and_layout(
                     height: height as f32,
                 },
                 fonts,
-                images,
+                &*images,
             )
         },
     );
