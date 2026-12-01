@@ -28,6 +28,12 @@ using the interpreter until persistent global slots and host-value resolution
 are implemented in VM frames. Realm scripts therefore preserve their existing
 global state and host side effects during this migration.
 
+The Sprint 6 JIT contract builds on this boundary and is documented in
+[`jit-architecture.md`](jit-architecture.md). In particular, JIT compilation
+must preserve the VM's frame/stack state, error categories, host boundaries,
+and execution limits; unsupported optimized paths return to the VM rather than
+re-evaluating source.
+
 Track migration by extending `crates/js/tests/differential.rs` with programs
 that compile successfully and asserting interpreter/VM completion values,
 error categories, and shared-object effects. Keep unsupported constructs in a
