@@ -445,3 +445,251 @@ fn format_number(value: f32) -> String {
     let rounded = (value * 10_000.0).round() / 10_000.0;
     format!("{rounded}")
 }
+
+/// A `calc()` value that resolves to a length plus a percentage of some
+/// basis: `px + percent% × basis` (CSS Values 4 §10).
+///
+/// Parses `calc(...)` (or a bare length or percentage) with `+`, `-`, `*`,
+/// `/`, nested parentheses and nested `calc()`, combining lengths of any
+/// unit, percentages, and numbers. Lengths are converted to CSS pixels with
+/// `context`. Returns `(px, percent)`, or `None` when the expression is not
+/// valid or does not reduce to a length-percentage (for example
+/// `calc(2px * 3px)` or a plain number).
+///
+/// Limitation: `min()`, `max()`, and `clamp()` that mix percentages with
+/// lengths are not supported.
+pub fn parse_calc_length_percentage(input: &str, context: &LengthContext) -> Option<(f32, f32)> {
+    let mut parser = CalcParser {
+        input: input.trim().as_bytes(),
+        position: 0,
+        context,
+    };
+    let value = parser.sum()?;
+    parser.skip_whitespace();
+    if parser.position != parser.input.len() {
+        return None;
+    }
+    match value {
+        CalcValue::Length { px, percent } => Some((px, percent)),
+        // `0` alone is a valid length.
+        CalcValue::Number(0.0) => Some((0.0, 0.0)),
+        CalcValue::Number(_) => None,
+    }
+}
+
+/// An intermediate `calc()` result.
+#[derive(Debug, Clone, Copy)]
+enum CalcValue {
+    Number(f32),
+    Length { px: f32, percent: f32 },
+}
+
+struct CalcParser<'a> {
+    input: &'a [u8],
+    position: usize,
+    context: &'a LengthContext,
+}
+
+impl CalcParser<'_> {
+    fn skip_whitespace(&mut self) {
+        while self
+            .input
+            .get(self.position)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.position += 1;
+        }
+    }
+
+    /// `product (('+' | '-') product)*`
+    fn sum(&mut self) -> Option<CalcValue> {
+        let mut value = self.product()?;
+        loop {
+            self.skip_whitespace();
+            let sign = match self.input.get(self.position) {
+                Some(b'+') => 1.0,
+                Some(b'-') => -1.0,
+                _ => return Some(value),
+            };
+            self.position += 1;
+            let right = self.product()?;
+            value = match (value, right) {
+                (CalcValue::Number(a), CalcValue::Number(b)) => CalcValue::Number(a + sign * b),
+                (
+                    CalcValue::Length { px, percent },
+                    CalcValue::Length {
+                        px: right_px,
+                        percent: right_percent,
+                    },
+                ) => CalcValue::Length {
+                    px: px + sign * right_px,
+                    percent: percent + sign * right_percent,
+                },
+                // Numbers and lengths cannot be added (except a literal 0).
+                (CalcValue::Length { px, percent }, CalcValue::Number(0.0))
+                | (CalcValue::Number(0.0), CalcValue::Length { px, percent }) => {
+                    CalcValue::Length { px, percent }
+                }
+                _ => return None,
+            };
+        }
+    }
+
+    /// `unit (('*' | '/') unit)*`
+    fn product(&mut self) -> Option<CalcValue> {
+        let mut value = self.unit()?;
+        loop {
+            self.skip_whitespace();
+            let multiply = match self.input.get(self.position) {
+                Some(b'*') => true,
+                Some(b'/') => false,
+                _ => return Some(value),
+            };
+            self.position += 1;
+            let right = self.unit()?;
+            value = match (value, right, multiply) {
+                (CalcValue::Number(a), CalcValue::Number(b), true) => CalcValue::Number(a * b),
+                (CalcValue::Number(a), CalcValue::Number(b), false) if b != 0.0 => {
+                    CalcValue::Number(a / b)
+                }
+                (CalcValue::Length { px, percent }, CalcValue::Number(factor), true)
+                | (CalcValue::Number(factor), CalcValue::Length { px, percent }, true) => {
+                    CalcValue::Length {
+                        px: px * factor,
+                        percent: percent * factor,
+                    }
+                }
+                (CalcValue::Length { px, percent }, CalcValue::Number(divisor), false)
+                    if divisor != 0.0 =>
+                {
+                    CalcValue::Length {
+                        px: px / divisor,
+                        percent: percent / divisor,
+                    }
+                }
+                _ => return None,
+            };
+        }
+    }
+
+    /// A number, length, percentage, `( sum )`, or nested `calc( sum )`.
+    fn unit(&mut self) -> Option<CalcValue> {
+        self.skip_whitespace();
+        let rest = &self.input[self.position..];
+        let open = if rest.first() == Some(&b'(') {
+            1
+        } else if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"calc(") {
+            5
+        } else {
+            0
+        };
+        if open > 0 {
+            self.position += open;
+            let value = self.sum()?;
+            self.skip_whitespace();
+            if self.input.get(self.position) != Some(&b')') {
+                return None;
+            }
+            self.position += 1;
+            return Some(value);
+        }
+        // A signed number with an optional fraction and exponent, then an
+        // optional unit or `%`.
+        let start = self.position;
+        let mut end = start;
+        if matches!(self.input.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        let digits_start = end;
+        while self
+            .input
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+        {
+            end += 1;
+        }
+        if end == digits_start {
+            return None;
+        }
+        if matches!(self.input.get(end), Some(b'e' | b'E'))
+            && self
+                .input
+                .get(end + 1)
+                .is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-'))
+        {
+            end += 2;
+            while self.input.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+        }
+        let number_end = end;
+        while self.input.get(end).is_some_and(u8::is_ascii_alphabetic) {
+            end += 1;
+        }
+        let percent = number_end == end && self.input.get(end) == Some(&b'%');
+        if percent {
+            end += 1;
+        }
+        self.position = end;
+        let text = std::str::from_utf8(&self.input[start..end]).ok()?;
+        let number: f32 = std::str::from_utf8(&self.input[start..number_end])
+            .ok()?
+            .parse()
+            .ok()?;
+        if percent {
+            return Some(CalcValue::Length {
+                px: 0.0,
+                percent: number,
+            });
+        }
+        if number_end == end {
+            return Some(CalcValue::Number(number));
+        }
+        let px = parse_length(text)?.to_px(self.context);
+        Some(CalcValue::Length { px, percent: 0.0 })
+    }
+}
+
+#[cfg(test)]
+mod calc_tests {
+    use super::*;
+
+    fn context() -> LengthContext {
+        LengthContext {
+            font_size: 20.0,
+            root_font_size: 16.0,
+            viewport_width: 1000.0,
+            viewport_height: 800.0,
+        }
+    }
+
+    fn calc(input: &str) -> Option<(f32, f32)> {
+        parse_calc_length_percentage(input, &context())
+    }
+
+    #[test]
+    fn calc_mixes_lengths_and_percentages() {
+        assert_eq!(calc("calc(100% - 560px)"), Some((-560.0, 100.0)));
+        assert_eq!(
+            calc("calc(1em + 2rem - 10vw)"),
+            Some((20.0 + 32.0 - 100.0, 0.0))
+        );
+        assert_eq!(calc("calc((100% - 20px) / 2)"), Some((-10.0, 50.0)));
+        assert_eq!(calc("calc(2 * (50% + 4px))"), Some((8.0, 100.0)));
+        assert_eq!(calc("calc(calc(10px * 3) + -5px)"), Some((25.0, 0.0)));
+        assert_eq!(calc("calc(1.5e1px)"), Some((15.0, 0.0)));
+        assert_eq!(calc("25%"), Some((0.0, 25.0)));
+        assert_eq!(calc("0"), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn calc_rejects_invalid_and_non_length_results() {
+        assert_eq!(calc("calc(2px * 3px)"), None);
+        assert_eq!(calc("calc(10px / 0)"), None);
+        assert_eq!(calc("calc(1 + 2)"), None);
+        assert_eq!(calc("calc(10px + 2)"), None);
+        assert_eq!(calc("calc(10px"), None);
+        assert_eq!(calc("calc(10px) extra"), None);
+        assert_eq!(calc("auto"), None);
+    }
+}

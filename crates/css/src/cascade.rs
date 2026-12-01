@@ -177,6 +177,19 @@ pub fn style_document_with_state_at(
     style_document_with_stats_context(dom, stylesheets, state, time, StyleContext::default()).0
 }
 
+/// Styles the document like [`style_document_with_state_at`], evaluating
+/// media queries and viewport units against `context` (the real viewport
+/// size, color-scheme preference, and pixel ratio) instead of the defaults.
+pub fn style_document_with_state_context_at(
+    dom: &Dom,
+    stylesheets: &[Stylesheet],
+    state: SelectorState,
+    time: Duration,
+    context: StyleContext,
+) -> ComputedStyles {
+    style_document_with_stats_context(dom, stylesheets, state, time, context).0
+}
+
 fn style_document_with_stats_context(
     dom: &Dom,
     stylesheets: &[Stylesheet],
@@ -547,32 +560,133 @@ fn media_query_tokens(query: &str) -> Vec<String> {
     tokens
 }
 
+/// Whether one parenthesized media feature holds for `context` (Media
+/// Queries 5).
+///
+/// Supported: `width`, `height`, `aspect-ratio`, their `min-`/`max-` forms
+/// and the `device-` variants (the viewport stands in for the screen);
+/// `orientation`; `resolution` (`dppx`, `x`, `dpi`, `dpcm`) and the
+/// `-webkit-device-pixel-ratio` aliases; `prefers-color-scheme`; and the
+/// features of a desktop screen with a mouse: `hover`/`any-hover: hover`,
+/// `pointer`/`any-pointer: fine`, `color`, `scan`-less `grid: 0`,
+/// `prefers-reduced-motion`, `prefers-reduced-transparency`,
+/// `prefers-contrast: no-preference`, `forced-colors: none`, and
+/// `inverted-colors: none`. Boolean forms such as `(hover)` test that the
+/// value is not `none` or `0`. Unknown features never match.
 fn media_feature_applies(token: &str, context: StyleContext) -> bool {
     let feature = token.trim_matches(|c| c == '(' || c == ')').trim();
-    let Some((name, value)) = feature.split_once(':') else {
-        return false;
+    let (name, value) = match feature.split_once(':') {
+        Some((name, value)) => (name.trim(), Some(value.trim())),
+        None => (feature, None),
     };
-    let name = name.trim();
-    let value = value.trim();
-    let actual = match name {
-        "width" | "min-width" | "max-width" => context.viewport_width,
-        "height" | "min-height" | "max-height" => context.viewport_height,
-        _ => return false,
-    };
-    let wanted = if let Some(length) = values::parse_length(value) {
-        length.to_px(&values::LengthContext {
-            font_size: values::MEDIUM_FONT_SIZE,
-            root_font_size: values::MEDIUM_FONT_SIZE,
-            viewport_width: context.viewport_width,
-            viewport_height: context.viewport_height,
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+    let length = |value: &str| {
+        values::parse_length(value).map(|length| {
+            length.to_px(&values::LengthContext {
+                font_size: values::MEDIUM_FONT_SIZE,
+                root_font_size: values::MEDIUM_FONT_SIZE,
+                viewport_width: context.viewport_width,
+                viewport_height: context.viewport_height,
+            })
         })
+    };
+    // Range features: (prefix, actual value, parser for the wanted value).
+    let (bare, prefix) = if let Some(rest) = name.strip_prefix("min-") {
+        (rest, Some(true))
+    } else if let Some(rest) = name.strip_prefix("max-") {
+        (rest, Some(false))
     } else {
-        return false;
+        (name, None)
+    };
+    let bare = bare.strip_prefix("device-").unwrap_or(bare);
+    let range: Option<(f32, Option<f32>)> = match bare {
+        "width" => Some((context.viewport_width, value.and_then(length))),
+        "height" => Some((context.viewport_height, value.and_then(length))),
+        "aspect-ratio" => Some((
+            context.viewport_width / context.viewport_height.max(1.0),
+            value.and_then(|value| {
+                let (w, h) = value.split_once('/').unwrap_or((value, "1"));
+                let (w, h) = (w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?);
+                (h > 0.0).then_some(w / h)
+            }),
+        )),
+        "resolution" => Some((
+            context.device_pixel_ratio,
+            value.and_then(|value| {
+                let value = value.to_ascii_lowercase();
+                let number = |suffix: &str| {
+                    value
+                        .strip_suffix(suffix)
+                        .and_then(|number| number.trim().parse::<f32>().ok())
+                };
+                number("dppx")
+                    .or_else(|| number("x"))
+                    .or_else(|| number("dpi").map(|dpi| dpi / 96.0))
+                    .or_else(|| number("dpcm").map(|dpcm| dpcm * 2.54 / 96.0))
+            }),
+        )),
+        "-webkit-pixel-ratio" | "pixel-ratio" => Some((
+            context.device_pixel_ratio,
+            value.and_then(|value| value.parse::<f32>().ok()),
+        )),
+        _ => None,
+    };
+    // `-webkit-min-device-pixel-ratio` has its prefix in the middle.
+    let range = range.or_else(|| match name {
+        "-webkit-min-device-pixel-ratio" | "-webkit-max-device-pixel-ratio" => Some((
+            context.device_pixel_ratio,
+            value.and_then(|value| value.parse::<f32>().ok()),
+        )),
+        _ => None,
+    });
+    let prefix = prefix.or(match name {
+        "-webkit-min-device-pixel-ratio" => Some(true),
+        "-webkit-max-device-pixel-ratio" => Some(false),
+        _ => None,
+    });
+    if let Some((actual, wanted)) = range {
+        return match (wanted, prefix, value) {
+            (Some(wanted), Some(true), _) => actual >= wanted - 0.001,
+            (Some(wanted), Some(false), _) => actual <= wanted + 0.001,
+            (Some(wanted), None, _) => (actual - wanted).abs() < 0.001,
+            // `(width)` alone: true when the value is not zero.
+            (None, None, None) => actual != 0.0,
+            _ => false,
+        };
+    }
+    let value = value.map(str::to_ascii_lowercase);
+    let discrete = |actual: &str| match value.as_deref() {
+        Some(wanted) => wanted == actual,
+        None => actual != "none" && actual != "no-preference" && actual != "0",
     };
     match name {
-        "min-width" | "min-height" => actual >= wanted,
-        "max-width" | "max-height" => actual <= wanted,
-        "width" | "height" => (actual - wanted).abs() < 0.001,
+        "orientation" => discrete(if context.viewport_height >= context.viewport_width {
+            "portrait"
+        } else {
+            "landscape"
+        }),
+        "prefers-color-scheme" => discrete(if context.prefers_dark {
+            "dark"
+        } else {
+            "light"
+        }),
+        "hover" | "any-hover" => discrete("hover"),
+        "pointer" | "any-pointer" => discrete("fine"),
+        "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-contrast" => {
+            discrete("no-preference")
+        }
+        "forced-colors" | "inverted-colors" => discrete("none"),
+        "grid" => discrete("0"),
+        "color" => match value.as_deref() {
+            Some(bits) => bits.parse::<u32>().is_ok_and(|bits| bits == 8),
+            None => true,
+        },
+        "min-color" => value
+            .as_deref()
+            .and_then(|bits| bits.parse::<u32>().ok())
+            .is_some_and(|bits| bits <= 8),
+        "monochrome" => discrete("0"),
         _ => false,
     }
 }
@@ -1008,6 +1122,21 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "border-collapse"
             | "caption-side"
             | "empty-cells"
+            // SVG presentation properties that inherit (SVG 2 §13, §11).
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-opacity"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "paint-order"
+            | "clip-rule"
+            | "text-anchor"
     )
 }
 

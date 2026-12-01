@@ -196,7 +196,7 @@ fn viewport_context_applies_media_queries_and_viewport_font_sizes() {
         StyleContext {
             viewport_width: 800.0,
             viewport_height: 600.0,
-            screen: true,
+            ..StyleContext::default()
         },
     );
 
@@ -369,4 +369,53 @@ fn author_border_and_background_are_recorded_for_native_appearance() {
     assert_eq!(styled("painted").as_deref(), Some("background"));
     // Rounding alone keeps the native look.
     assert_eq!(styled("rounded"), None);
+}
+
+#[test]
+fn media_queries_see_the_color_scheme_pixel_ratio_and_input_devices() {
+    let document = parse_raw_html("<p id=t>x</p>".into());
+    let sheet = parse_stylesheet(
+        "p { color: black }\
+         @media (prefers-color-scheme: dark) { p { color: white } }\
+         @media (-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 144dpi) { p { font-size: 20px } }\
+         @media (hover: hover) and (pointer: fine) { p { margin-top: 3px } }\
+         @media (prefers-reduced-motion: reduce) { p { margin-top: 9px } }\
+         @media (orientation: portrait) { p { margin-left: 4px } }",
+    );
+    let light = style_document_with_context(
+        &document,
+        std::slice::from_ref(&sheet),
+        StyleContext::default(),
+    );
+    let dark = style_document_with_context(
+        &document,
+        std::slice::from_ref(&sheet),
+        StyleContext {
+            prefers_dark: true,
+            device_pixel_ratio: 2.0,
+            viewport_width: 400.0,
+            viewport_height: 800.0,
+            ..StyleContext::default()
+        },
+    );
+    let get = |styles: &ComputedStyles, property: &str| value(styles, &document, "t", property);
+    assert_eq!(get(&light, "color").as_deref(), Some("black"));
+    assert_eq!(get(&dark, "color").as_deref(), Some("white"));
+    assert_eq!(get(&light, "font-size").as_deref(), Some("16px"));
+    assert_eq!(get(&dark, "font-size").as_deref(), Some("20px"));
+    assert_eq!(get(&light, "margin-top").as_deref(), Some("3px"));
+    assert_eq!(get(&light, "margin-left"), None);
+    assert_eq!(get(&dark, "margin-left").as_deref(), Some("4px"));
+}
+
+#[test]
+fn svg_paint_properties_inherit_into_inline_svg() {
+    let document =
+        parse_raw_html("<span id=icon><svg id=svg><path id=path></path></svg></span>".into());
+    let sheet = parse_stylesheet("#icon { color: #9aa0a6; fill: currentColor; stroke-width: 2 }");
+    let styles = style_document(&document, &[sheet]);
+    let get = |id: &str, property: &str| value(&styles, &document, id, property);
+    assert_eq!(get("svg", "fill").as_deref(), Some("currentColor"));
+    assert_eq!(get("path", "stroke-width").as_deref(), Some("2"));
+    assert_eq!(get("path", "color").as_deref(), Some("#9aa0a6"));
 }
