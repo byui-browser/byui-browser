@@ -318,6 +318,7 @@ impl Context<'_> {
             select_arrow: false,
             image: None,
             control: None,
+            embed: None,
         }
     }
 
@@ -590,6 +591,10 @@ impl Context<'_> {
                 },
                 control: match &block.contents {
                     BlockContents::Replaced(replaced) => replaced.control,
+                    _ => None,
+                },
+                embed: match &block.contents {
+                    BlockContents::Replaced(replaced) => replaced.embed,
                     _ => None,
                 },
             },
@@ -1172,5 +1177,6 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         clip_x: style.clip_x,
         clip_y: style.clip_y,
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,
+        object_fit: style.object_fit,
     }
 }

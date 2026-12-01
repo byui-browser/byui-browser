@@ -69,6 +69,9 @@ pub struct BoxStyle {
     /// Whether the legacy `-webkit-overflow-scrolling: touch` value creates
     /// a stacking context. Touch momentum scrolling is not modeled.
     pub webkit_overflow_scrolling_touch: bool,
+    /// The computed `object-fit`, which positions the picture of a replaced
+    /// box inside its content box.
+    pub object_fit: crate::ObjectFit,
 }
 
 impl Default for BoxStyle {
@@ -95,6 +98,7 @@ impl Default for BoxStyle {
             clip_x: false,
             clip_y: false,
             webkit_overflow_scrolling_touch: false,
+            object_fit: crate::ObjectFit::Fill,
         }
     }
 }
@@ -192,6 +196,9 @@ pub struct LayoutBox {
     /// For [`BoxKind::Replaced`] boxes of checkbox and radio inputs, the
     /// control to draw in the content box; `None` for every other box.
     pub control: Option<ToggleControl>,
+    /// For [`BoxKind::Replaced`] boxes of `<video>`, `<iframe>`, and `<embed>`
+    /// elements, what the box embeds; `None` for every other box.
+    pub embed: Option<crate::Embed>,
 }
 
 impl LayoutBox {
@@ -855,7 +862,8 @@ impl Painter {
         out: &mut Vec<Step<'a>>,
         entries: &mut Vec<Entry<'a>>,
     ) {
-        if layout_box.image.is_some() || layout_box.control.is_some() {
+        if layout_box.image.is_some() || layout_box.control.is_some() || layout_box.embed.is_some()
+        {
             out.push((PaintItem::Image(layout_box), own));
         }
         for line in &layout_box.lines {
@@ -932,6 +940,7 @@ mod tests {
             select_arrow: false,
             image: None,
             control: None,
+            embed: None,
         }
     }
 
