@@ -670,18 +670,64 @@ where
 /// Both the address and the error text are HTML-escaped, so a hostile URL
 /// cannot inject markup into the error page.
 pub fn error_page(address: &str, error: &LoadError) -> Page {
+    let explanation = match error {
+        LoadError::InvalidUrl { .. } => "Check the website address and try again.",
+        LoadError::Status { .. } => {
+            "The website returned an error. It may be temporarily unavailable."
+        }
+        LoadError::Request(_) => {
+            "We couldn't load this website. Check the address or your internet connection and try again."
+        }
+    };
     Page {
         url: String::new(),
         html: format!(
-            "<html><body><main><h1>This page could not be loaded</h1>\
-             <p>{}</p><p>{}</p></main></body></html>",
+            r##"<html><head><title>This page can't be reached</title></head><body>
+             <main><svg class="error-icon" xmlns="http://www.w3.org/2000/svg"
+             width="48" height="48" viewBox="0 0 48 48" role="img" aria-label="Warning">
+             <path d="M24 5 L45 42 H3 Z" fill="none" stroke="#3988ce" stroke-width="3"
+             stroke-linejoin="round"/>
+             <path d="M24 18 V29" fill="none" stroke="#3988ce" stroke-width="3"
+             stroke-linecap="round"/>
+             <circle cx="24" cy="35" r="1.8" fill="#3988ce"/></svg>
+             <h1>This page can't be reached</h1><p>{explanation}</p>
+             <button id="browser-error-retry" type="button">Retry</button>
+             <h2>Website address</h2><p class="failed-url">{}</p>
+             <h2>Details</h2><p class="details">{}</p></main></body></html>"##,
             escape_html(address),
             escape_html(&error.to_string()),
         ),
-        stylesheets: vec!["main { padding: 16px; } h1 { color: #8a2d2d; }".into()],
+        stylesheets: vec![error_page_stylesheet(false)],
         scripts: Vec::new(),
         resources: PageResources::default(),
     }
+}
+
+/// Styles for the browser-owned error document in the selected appearance.
+///
+/// Callers may replace an error document's stylesheet when appearance changes.
+/// This uses ordinary page CSS and does not override website styles.
+pub fn error_page_stylesheet(dark: bool) -> String {
+    let (background, text, muted, surface, button, button_text) = if dark {
+        (
+            "#24252a", "#eceef2", "#b0b8c7", "#30333c", "#4da3ff", "#121b29",
+        )
+    } else {
+        (
+            "#f4f5f8", "#1d2330", "#596375", "#e7ebf1", "#006eb6", "#ffffff",
+        )
+    };
+    format!(
+        "body {{ margin: 0; background-color: {background}; color: {text}; font-family: 'Browser Error UI', sans-serif; }}
+         main {{ max-width: 560px; margin: 0 auto; padding: 48px 24px; }}
+         h1 {{ font-size: 28px; line-height: 1.3; margin: 20px 0 16px; }}
+         h2 {{ font-size: 14px; margin: 24px 0 8px; color: {muted}; }}
+         p {{ font-size: 16px; line-height: 1.6; margin: 0 0 16px; }}
+         .error-icon {{ display: block; width: 48px; height: 48px; }}
+         .failed-url {{ background-color: {surface}; padding: 12px; border-radius: 8px; word-break: normal; }}
+         button {{ font-family: 'Browser Error UI', sans-serif; background-color: {button}; color: {button_text}; border: 0; border-radius: 8px; padding: 10px 24px; font-size: 16px; cursor: pointer; }}
+         .details {{ font-size: 13px; line-height: 1.5; color: {muted}; word-break: normal; }}"
+    )
 }
 
 fn escape_html(text: &str) -> String {
@@ -1265,6 +1311,48 @@ mod tests {
         assert!(page.html.contains("https://example.com/&lt;b&gt;"));
         assert!(page.html.contains("404"));
         assert!(!page.html.contains("<b>"));
+    }
+
+    #[test]
+    fn error_design_escapes_diagnostics_and_keeps_an_isolated_document() {
+        let error = LoadError::InvalidUrl {
+            address: "<script>&bad".into(),
+            reason: "<img src=x> \"invalid\"".into(),
+        };
+        let page = error_page("https://example.test/<b>?a=1&b=2", &error);
+        assert!(page.html.contains("<h1>This page can't be reached</h1>"));
+        assert!(page.html.contains("Check the website address"));
+        assert!(page.html.contains("&lt;b&gt;?a=1&amp;b=2"));
+        assert!(page.html.contains("&lt;img src=x&gt; &quot;invalid&quot;"));
+        assert!(!page.html.contains("<script>"));
+        assert!(page.url.is_empty());
+        assert!(page.scripts.is_empty());
+        assert_eq!(page.stylesheets, [error_page_stylesheet(false)]);
+        assert_ne!(error_page_stylesheet(false), error_page_stylesheet(true));
+        assert!(error_page_stylesheet(true).contains("#24252a"));
+        assert!(error_page_stylesheet(false).contains("max-width: 560px"));
+    }
+
+    #[test]
+    fn error_messages_describe_status_and_request_failures() {
+        let status = error_page(
+            "https://example.test/",
+            &LoadError::Status {
+                status: 503,
+                status_text: "Unavailable".into(),
+            },
+        );
+        assert!(status.html.contains("The website returned an error"));
+        assert!(status.html.contains("503"));
+        let request = error_page(
+            "https://example.test/",
+            &LoadError::Request(net::RequestError::NetworkError),
+        );
+        assert!(
+            request
+                .html
+                .contains("Check the address or your internet connection")
+        );
     }
 
     #[test]
