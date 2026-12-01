@@ -262,6 +262,29 @@ impl RequestController {
         );
     }
 
+    /// Emits a [`NetworkPhase::Redirect`] event for `url` being redirected to `target`.
+    pub(crate) fn observe_redirect(
+        &self,
+        request: &crate::Request,
+        url: &reqwest::Url,
+        status: u16,
+        target: &reqwest::Url,
+    ) {
+        if let Some(observer) = &self.inner.observer {
+            observer.observe(
+                NetworkEvent::now(
+                    request.id(),
+                    NetworkPhase::Redirect,
+                    url.as_str(),
+                    Some(status),
+                    false,
+                    request.redirect_count(),
+                )
+                .with_redirect_target(target.as_str()),
+            );
+        }
+    }
+
     /// Emits an event after ownership of the request has moved into a scheme handler.
     pub(crate) fn observe_parts(
         &self,
