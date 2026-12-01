@@ -223,6 +223,15 @@ pub(crate) enum UserEvent {
         /// History behavior selected by the initiating navigation.
         behavior: NavigationBehavior,
     },
+    /// The main document of a background load was redirected; the address
+    /// bar shows `url` while the load continues.
+    Redirected {
+        tab: TabId,
+        /// The navigation this redirect belongs to; stale ones are dropped.
+        id: u64,
+        /// Where the navigation is being redirected to.
+        url: String,
+    },
     /// A page script requested navigation through its `Location` object.
     LocationNavigate {
         tab: TabId,
@@ -574,6 +583,9 @@ impl App {
                 navigation,
                 behavior,
             } => self.with_tab(tab, |app| app.navigation_finished(id, navigation, behavior)),
+            UserEvent::Redirected { tab, id, url } => {
+                self.with_tab(tab, |app| app.navigation_redirected(id, &url))
+            }
             UserEvent::LocationNavigate {
                 tab,
                 document,
@@ -1295,15 +1307,42 @@ impl App {
         self.tab.navigation_loading = Some((id, loading));
         log::debug!("navigating to {address}");
         let tab = self.tab.id;
-        loader.load(address, move |navigation| {
-            // A closed event loop means the app is exiting; nothing to do.
-            let _ = proxy.send_event(UserEvent::Navigated {
-                tab,
-                id,
-                navigation,
-                behavior,
-            });
-        });
+        let redirect_proxy = proxy.clone();
+        loader.load_with_redirects(
+            address,
+            move |url| {
+                let _ = redirect_proxy.send_event(UserEvent::Redirected { tab, id, url });
+            },
+            move |navigation| {
+                // A closed event loop means the app is exiting; nothing to do.
+                let _ = proxy.send_event(UserEvent::Navigated {
+                    tab,
+                    id,
+                    navigation,
+                    behavior,
+                });
+            },
+        );
+    }
+
+    /// Shows the target of a redirect in the address bar while the load that
+    /// followed it is still in flight, so a chain of redirects is visible hop
+    /// by hop. Ignored for superseded navigations and while the user is
+    /// editing the address.
+    fn navigation_redirected(&mut self, id: u64, url: &str) {
+        if id != self.tab.navigation_id
+            || !matches!(self.tab.navigation_loading, Some((loading, _)) if loading == id)
+            || self.tab.chrome.address_focused
+        {
+            return;
+        }
+        log::debug!("navigation redirected to {url}");
+        self.tab.address = url.to_owned();
+        self.tab.address_before_edit = self.tab.address.clone();
+        self.tab.chrome.address_caret = self.tab.address.len();
+        self.tab.chrome.address_anchor = None;
+        self.frame_key = None;
+        self.redraw();
     }
 
     /// Applies a finished load. A failure shows the built-in error page and
@@ -3979,6 +4018,7 @@ mod tests {
             status: (millis >= 9).then_some(200),
             from_cache: false,
             redirect_count: 0,
+            redirect_target: None,
         };
         let timeline = network_phase_timeline(&[
             event(NetworkPhase::Started, 0),
@@ -5644,6 +5684,37 @@ mod tab_tests {
     }
 
     #[test]
+    fn redirects_update_the_address_bar_for_the_current_navigation_only() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        app.tab.navigation_id = 4;
+        app.tab.navigation_loading = Some((4, app.begin_loading()));
+        app.tab.address = "http://start.test/".into();
+        let tab = app.tab.id;
+        for hop in ["https://middle.test/", "https://final.test/landing"] {
+            app.handle_user_event(UserEvent::Redirected {
+                tab,
+                id: 4,
+                url: hop.into(),
+            });
+            assert_eq!(app.tab.address, hop);
+        }
+        app.handle_user_event(UserEvent::Redirected {
+            tab,
+            id: 3,
+            url: "https://stale.test/".into(),
+        });
+        assert_eq!(app.tab.address, "https://final.test/landing");
+        app.tab.chrome.address_focused = true;
+        app.handle_user_event(UserEvent::Redirected {
+            tab,
+            id: 4,
+            url: "https://typing.test/".into(),
+        });
+        assert_eq!(app.tab.address, "https://final.test/landing");
+    }
+
+    #[test]
     fn strip_paging_and_cross_region_releases_do_not_leave_armed_page_controls() {
         let mut app = app();
         app.ensure_welcome_loaded();
@@ -6341,6 +6412,7 @@ mod tab_tests {
                 status: None,
                 from_cache: false,
                 redirect_count: 0,
+                redirect_target: None,
             },
             NetworkEvent {
                 request_id: 1,
@@ -6350,6 +6422,7 @@ mod tab_tests {
                 status: Some(200),
                 from_cache: false,
                 redirect_count: 0,
+                redirect_target: None,
             },
         ];
         app.handle_user_event(UserEvent::Navigated {

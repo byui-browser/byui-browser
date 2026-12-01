@@ -498,7 +498,7 @@ impl RequestController {
             crate::log_url::loggable(next_url.as_str()),
             request.redirect_count() + 1
         );
-        self.observe(request, NetworkPhase::Redirect, url, Some(status), false);
+        self.observe_redirect(request, url, status, &next_url);
         request.transition_to_redirect(next_url.clone(), &response.headers, rewrite_to_get)?;
         self.inner
             .policy
