@@ -1481,7 +1481,7 @@ mod tests {
     #[test]
     fn storage_failures_become_ipc_error_responses() {
         let errors = [
-            StorageError::Io(io::Error::new(io::ErrorKind::Other, "private I/O detail")),
+            StorageError::Io(io::Error::other("private I/O detail")),
             StorageError::CorruptRecord("private record detail".into()),
             StorageError::QuotaExceeded {
                 limit_bytes: 8,
