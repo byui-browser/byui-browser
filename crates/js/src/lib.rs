@@ -743,37 +743,15 @@ fn evaluate_realm_program(
     globals: &runtime::GlobalState,
     vm: &Arc<std::sync::Mutex<Vm>>,
     program: &Program,
-    source: &str,
+    _source: &str,
     limits: runtime::ExecutionLimits,
     this_value: Value,
     this_enabled: bool,
 ) -> JsResult<Value> {
-    // The compiler's slot map is per chunk; top-level lexical declarations
-    // need the realm's global-instantiation pass to preserve TDZ and
-    // redeclaration semantics across scripts. Keep those programs on the
-    // shared interpreter until that compiler metadata is represented in the
-    // chunk.
-    if source.contains("typeof")
-        || program
-            .body
-            .iter()
-            .flat_map(Statement::declaration_entries)
-            .any(|statement| {
-                matches!(
-                    statement,
-                    Statement::VariableDeclaration {
-                        kind: ast::VarKind::Let | ast::VarKind::Const,
-                        ..
-                    }
-                )
-            })
-    {
-        return if this_enabled {
-            globals.evaluate_with_this(program, limits, this_value)
-        } else {
-            globals.evaluate(program, limits)
-        };
-    }
+    // Prefer the persistent bytecode VM. `TypeofUnresolved` and atomic
+    // `instantiate_bytecode_bindings` keep typeof / top-level let/const on
+    // this path; the tree-walk remains only for constructs the compiler has
+    // not lowered yet.
     match bytecode::compile(program) {
         Ok(chunk) => vm
             .lock()

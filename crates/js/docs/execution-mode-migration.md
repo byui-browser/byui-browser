@@ -29,10 +29,11 @@ design. The tree-walk interpreter implements the same semantics so
 catchable and skip `finally` blocks in both engines.
 
 `Interpreter` remains available for differential comparisons. `Bytecode`
-requires the VM path. Current VM chunks own fresh bindings, so `Realm` keeps
-using the interpreter until persistent global slots and host-value resolution
-are implemented in VM frames. Realm scripts therefore preserve their existing
-global state and host side effects during this migration.
+requires the VM path. Realm scripts run on the persistent bytecode VM by
+default: free-name `typeof` uses `TypeofUnresolved`, and top-level
+`DeclareGlobal` bindings are instantiated atomically against `GlobalState`
+before the chunk runs. The tree-walk remains only for constructs the compiler
+has not lowered yet.
 
 The Sprint 6 JIT contract builds on this boundary and is documented in
 [`jit-architecture.md`](jit-architecture.md). In particular, JIT compilation

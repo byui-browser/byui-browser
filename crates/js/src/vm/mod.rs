@@ -5,6 +5,7 @@
 //! of the caller is saved while a callee runs. Top-level bindings live in the
 //! outermost frame's first scope and are reachable from every frame.
 
+use crate::ast::UnaryOperator;
 use crate::bytecode::{CallableKind, Chunk, FunctionTemplate, Instruction, IterationKind};
 use crate::runtime::{
     BytecodeCapture, ExecutionLimits, array_len, binary, builtins, copy_data_properties,
@@ -272,7 +273,32 @@ impl Vm {
         self.call_depth_limit = usize::try_from(limits.call_depth_limit).unwrap_or(usize::MAX);
         self.globals = globals;
         self.persistent_globals = self.globals.is_some();
+        if let Err(error) = self.prepare_persistent_globals(chunk) {
+            self.globals = None;
+            self.persistent_globals = false;
+            return Err(error);
+        }
         self.run_and_reset(0)
+    }
+
+    /// Atomically declares every `DeclareGlobal` in `chunk` against the
+    /// persistent global state before any instruction runs, matching the
+    /// tree-walk "probe then apply" instantiation pass.
+    fn prepare_persistent_globals(&self, chunk: &Chunk) -> JsResult<()> {
+        let Some(globals) = &self.globals else {
+            return Ok(());
+        };
+        let mut bindings = Vec::new();
+        for instruction in &chunk.code {
+            if let Instruction::DeclareGlobal { kind, name, .. } = instruction {
+                let name = chunk
+                    .names
+                    .get(usize::from(*name))
+                    .ok_or_else(|| JsError::runtime("bytecode binding name is missing"))?;
+                bindings.push((name.clone(), *kind));
+            }
+        }
+        globals.instantiate_bytecode_bindings(&bindings)
     }
 
     /// Runs from `start` in the running frame, logs the outcome, and clears
@@ -1018,9 +1044,9 @@ impl Vm {
                         .ok_or_else(|| JsError::runtime("bytecode scope underflow"))?;
                 }
                 Instruction::DeclareGlobal { slot, kind, name } => {
-                    if let Some(globals) = &self.globals {
-                        let name = self.binding_name(name, &chunk)?;
-                        globals.bytecode_declare(name, kind)?;
+                    if self.globals.is_some() {
+                        // Persistent globals were declared atomically in
+                        // `prepare_persistent_globals` before the run started.
                     } else {
                         self.declare(Target::Global, slot, kind, name, &chunk)?;
                     }
@@ -1080,6 +1106,21 @@ impl Vm {
                         continue;
                     }
                     return Err(JsError::new(format!("`{name}` is not defined")));
+                }
+                Instruction::TypeofUnresolved { name } => {
+                    let name = self.binding_name(name, &chunk)?;
+                    if let Some(globals) = &self.globals
+                        && globals.bytecode_has(name)
+                    {
+                        let value = globals.bytecode_load(name)?;
+                        self.push(unary(UnaryOperator::Typeof, &value));
+                        continue;
+                    }
+                    if let Some(value) = builtins::value(name) {
+                        self.push(unary(UnaryOperator::Typeof, &value));
+                        continue;
+                    }
+                    self.push(Value::String("undefined".to_owned()));
                 }
                 Instruction::StoreUnresolved { name } => {
                     let name = self.binding_name(name, &chunk)?;
