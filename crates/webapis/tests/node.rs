@@ -122,6 +122,33 @@ fn previous_sibling_is_live_for_all_supported_node_kinds() {
 }
 
 #[test]
+fn previous_sibling_tracks_nodes_moved_between_parents() {
+    let mut realm = realm(
+        "<main id='left'>text<b id='left-last'></b></main><aside id='right'><i id='right-first'></i></aside>",
+    );
+    assert_script(
+        &mut realm,
+        "
+        var left = document.getElementById('left');
+        var right = document.getElementById('right');
+        var text = left.firstChild;
+        var leftLast = document.getElementById('left-last');
+        var rightFirst = document.getElementById('right-first');
+        var initial = document.previousSibling === null &&
+            left.previousSibling === null && right.previousSibling === left &&
+            text.previousSibling === null && leftLast.previousSibling === text &&
+            rightFirst.previousSibling === null;
+        right.appendChild(text);
+        var afterMove = text.parentNode === right &&
+            text.previousSibling === rightFirst && leftLast.previousSibling === null;
+        right.removeChild(rightFirst);
+        var afterRemoval = text.previousSibling === null && right.firstChild === text;
+        initial && afterMove && afterRemoval
+    ",
+    );
+}
+
+#[test]
 fn child_nodes_supports_node_list_iteration_and_custom_properties() {
     let mut realm = realm("<main id='p'>one<b id='b'></b></main>");
     assert_script(
