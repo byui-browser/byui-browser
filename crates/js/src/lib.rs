@@ -709,7 +709,10 @@ pub fn parse(source: &str) -> Result<Program, parser::ParseError> {
 
 /// Parses and evaluates source text, returning the completion value.
 ///
-/// Parses and evaluates source through the automatic bytecode execution path.
+/// Parses and evaluates source through the automatic bytecode execution path
+/// for every source length. Compilation itself runs on the engine stack with a
+/// measured budget, so long scripts stay on the VM instead of falling back to
+/// the tree-walk interpreter because of size alone.
 ///
 /// The compiler is invoked once and compiled programs run in [`Vm`]. The
 /// automatic mode retains a compatibility fallback for syntax that has not
@@ -776,6 +779,11 @@ fn evaluate_realm_program(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute_with_globals_and_this(&chunk, limits, globals.clone(), this_value),
+        Err(error) if error.is_limit() => Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            error.to_string(),
+            "bytecode compilation",
+        )),
         Err(error) if error.is_unsupported() || error.message.starts_with("redeclaration of") => {
             if this_enabled {
                 globals.evaluate_with_this(program, limits, this_value)
@@ -805,6 +813,11 @@ pub fn eval_with_mode_and_limits(
     }
     match bytecode::compile(&program) {
         Ok(chunk) => Vm::new().execute_with_limits(&chunk, limits),
+        Err(error) if error.is_limit() => Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            error.to_string(),
+            "bytecode compilation",
+        )),
         Err(error) if mode == ExecutionMode::Automatic && error.is_unsupported() => {
             runtime::evaluate_program_with_limits(&program, limits)
         }

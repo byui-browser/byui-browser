@@ -6,6 +6,12 @@ tree-walk interpreter only when the compiler returns its explicit unsupported
 syntax result. Compilation diagnostics and VM runtime or limit errors are
 returned; they never trigger a second evaluation.
 
+`eval` and `eval_with_limits` use that same Automatic path for every source
+length. The bytecode compiler runs on the shared engine stack and checks a
+measured stack budget while lowering the AST, so long page scripts stay on the
+VM instead of being forced onto the tree-walk interpreter by a size heuristic.
+Compile-time stack exhaustion is reported as a limit error.
+
 Compiled chunks support top-level function declarations, ordered argument
 evaluation, parameters, returns, recursion, and class methods. Functions that
 capture enclosing local bindings and nested or block function declarations are
