@@ -333,6 +333,47 @@ fn remove_child_rejects_a_node_from_another_document_as_not_found() {
 }
 
 #[test]
+fn replace_child_expands_fragments_and_returns_the_removed_node() {
+    let mut realm = realm("<main id='p'><old id='old'></old><tail></tail></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var old = document.getElementById('old');
+        var fragment = document.createDocumentFragment();
+        var first = document.createElement('first');
+        var text = document.createTextNode('text');
+        fragment.appendChild(first);
+        fragment.appendChild(text);
+        var returned = p.replaceChild(fragment, old);
+        returned === old && old.parentNode === null &&
+            fragment.childNodes.length === 0 &&
+            p.childNodes.length === 3 && p.firstChild === first &&
+            first.nextSibling === text && text.nextSibling === p.lastChild &&
+            first.parentNode === p && text.parentNode === p
+    ",
+    );
+}
+
+#[test]
+fn replace_child_rejects_invalid_document_content_without_mutation() {
+    let mut realm = realm("<main id='p'><old id='old'></old></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var old = document.getElementById('old');
+        var text = document.createTextNode('invalid');
+        var rejected = false;
+        try { document.replaceChild(text, p); } catch (error) {
+            rejected = error.name === 'HierarchyRequestError';
+        }
+        rejected && document.lastChild === p && old.parentNode === p
+    ",
+    );
+}
+
+#[test]
 fn document_mutation_enforces_doctype_order_and_disallows_text() {
     let mut realm = realm("<!doctype html><main id='p'></main>");
     assert_script(&mut realm, "
