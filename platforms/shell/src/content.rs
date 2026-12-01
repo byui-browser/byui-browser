@@ -382,6 +382,38 @@ pub(crate) fn css_viewport(width: u32, height: u32, scale_factor: f64) -> (u32, 
     )
 }
 
+/// What a page's media queries can observe besides its viewport size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PageMedia {
+    /// Whether the browser's appearance is dark, which pages see as
+    /// `prefers-color-scheme: dark`.
+    pub(crate) prefers_dark: bool,
+    /// Device pixels per CSS pixel.
+    pub(crate) device_pixel_ratio: f32,
+}
+
+impl Default for PageMedia {
+    fn default() -> Self {
+        Self {
+            prefers_dark: false,
+            device_pixel_ratio: 1.0,
+        }
+    }
+}
+
+impl PageMedia {
+    /// The style context for a `width` × `height` CSS-pixel viewport.
+    fn style_context(self, (width, height): (u32, u32)) -> css::StyleContext {
+        css::StyleContext {
+            viewport_width: width as f32,
+            viewport_height: height as f32,
+            screen: true,
+            prefers_dark: self.prefers_dark,
+            device_pixel_ratio: self.device_pixel_ratio,
+        }
+    }
+}
+
 /// Anchor and focus points in document CSS pixels.
 pub(crate) type Selection = ((f32, f32), (f32, f32));
 
@@ -396,6 +428,8 @@ pub(crate) type Selection = ((f32, f32), (f32, f32));
 pub(crate) struct PageLayout {
     /// The viewport width and height in CSS pixels.
     css_size: (u32, u32),
+    /// The color scheme and pixel ratio the page was styled for.
+    media: PageMedia,
     tree: LayoutTree,
     selection: std::cell::Cell<Option<Selection>>,
     /// Elements that can take focus from a click, in document order.
@@ -465,11 +499,33 @@ impl PageLayout {
     /// page's stylesheets, downloaded images and fonts still come from `page`:
     /// a script that adds a stylesheet or changes an `<img src>` is not
     /// reflected, while inline `<svg>` changes are.
+    #[cfg(test)]
     pub(crate) fn new_with_document_state_at(
         page: &Page,
         live: Option<&html::HTMLDocument>,
         width: u32,
         height: u32,
+        state: css::SelectorState,
+        elapsed: Duration,
+    ) -> Self {
+        Self::new_with_media(
+            page,
+            live,
+            (width, height),
+            PageMedia::default(),
+            state,
+            elapsed,
+        )
+    }
+
+    /// Lays out `page` like [`Self::new_with_document_state_at`] for a
+    /// `width` × `height` CSS-pixel viewport, with media queries seeing
+    /// `media`'s color scheme and pixel ratio.
+    pub(crate) fn new_with_media(
+        page: &Page,
+        live: Option<&html::HTMLDocument>,
+        (width, height): (u32, u32),
+        media: PageMedia,
         state: css::SelectorState,
         elapsed: Duration,
     ) -> Self {
@@ -537,7 +593,7 @@ impl PageLayout {
             &document,
             &stylesheets,
             (&fonts, &mut images),
-            (width, height),
+            media.style_context((width, height)),
             state,
             elapsed,
             "Recalculate style",
@@ -545,6 +601,7 @@ impl PageLayout {
         timeline.extend(events);
         Self {
             css_size: (width, height),
+            media,
             tree,
             focusable,
             images,
@@ -571,7 +628,7 @@ impl PageLayout {
             &self.document,
             &self.stylesheets,
             (&self.fonts, &mut self.images),
-            self.css_size,
+            self.media.style_context(self.css_size),
             self.state,
             elapsed,
             "Animation frame: recalculate style",
@@ -593,6 +650,11 @@ impl PageLayout {
     pub(crate) fn for_device(page: &Page, width: u32, height: u32, scale_factor: f64) -> Self {
         let (css_width, css_height) = css_viewport(width, height, scale_factor);
         Self::new(page, css_width, css_height)
+    }
+
+    /// The color scheme and pixel ratio this layout was styled for.
+    pub(crate) fn media(&self) -> PageMedia {
+        self.media
     }
 
     /// The viewport width and height, in CSS pixels, this layout is for.
@@ -868,8 +930,9 @@ impl PageLayout {
     }
 }
 
-/// Styles `document` with the pointer and focus `state` and CSS animations
-/// sampled at `elapsed`, and lays it out for a `width` × `height` CSS-pixel viewport, measuring text with
+/// Styles `document` with the pointer and focus `state`, CSS animations
+/// sampled at `elapsed`, and media queries evaluated against `context`, and
+/// lays it out for `context`'s CSS-pixel viewport, measuring text with
 /// `fonts` and sizing replaced elements with `images`.
 ///
 /// Returns the layout, the number of running animations, and Performance
@@ -878,13 +941,20 @@ fn style_and_layout(
     document: &html::HTMLDocument,
     stylesheets: &[css::Stylesheet],
     (fonts, images): (&FontCollection, &mut ImageStore),
-    (width, height): (u32, u32),
+    context: css::StyleContext,
     state: css::SelectorState,
     elapsed: Duration,
     style_label: &str,
 ) -> (LayoutTree, usize, [TimelineEvent; 2]) {
+    let (width, height) = (context.viewport_width, context.viewport_height);
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
-        let styles = css::style_document_with_state_at(document, stylesheets, state, elapsed);
+        let styles = css::style_document_with_state_context_at(
+            document,
+            stylesheets,
+            state,
+            elapsed,
+            context,
+        );
         // Inline SVG is drawn with the colors this styling gave it.
         add_inline_svgs(document, &styles, images);
         styles
@@ -892,18 +962,7 @@ fn style_and_layout(
     let (tree, layout_event) = TimelineEvent::measure(
         EventCategory::Layout,
         format!("Layout {width}×{height}"),
-        || {
-            layout_document_with_images(
-                document,
-                &styles,
-                Size {
-                    width: width as f32,
-                    height: height as f32,
-                },
-                fonts,
-                &*images,
-            )
-        },
+        || layout_document_with_images(document, &styles, Size { width, height }, fonts, &*images),
     );
     (tree, styles.running_animations, [style_event, layout_event])
 }
