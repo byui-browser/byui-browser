@@ -597,6 +597,39 @@ impl Function {
         }
     }
 
+    pub(crate) fn define_script_accessor(
+        &self,
+        key: String,
+        getter: Option<Function>,
+        setter: Option<Function>,
+    ) -> bool {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.define_script_accessor(key, getter, setter);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn script_getter(&self, key: &str) -> Option<Function> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.script_getter(key)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn script_setter(&self, key: &str) -> Option<Function> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.script_setter(key)
+            }
+            _ => None,
+        }
+    }
+
     /// Calls a host function with `receiver` as `this`. Returns `None` for any
     /// other kind.
     pub(crate) fn call_host(
@@ -1180,6 +1213,7 @@ impl Interpreter {
 
     fn evaluate_unguarded(&mut self, expression: &Expr, scope: &ScopeRef) -> JsResult<Value> {
         match expression {
+            Expr::Class(_) => Err(unsupported_here("class expressions")),
             // Methods never receive `this` in this evaluator, so it reads like
             // any other undeclared name.
             Expr::This if self.this_enabled => Ok(self.this_value.clone()),

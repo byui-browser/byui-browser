@@ -1,6 +1,6 @@
 //! Statement dispatch and termination for the supported grammar.
 mod block;
-mod class;
+pub(in crate::parser) mod class;
 mod control_flow;
 mod declaration;
 mod exceptions;
