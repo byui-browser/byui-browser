@@ -54,6 +54,44 @@ fn values_survive_reopen() {
 }
 
 #[test]
+fn browser_restart_preserves_and_updates_origin_storage() {
+    let path = test_directory("browser-restart");
+    let key = storage_key_for(primary_origin());
+    let context = context_for(&key);
+    let key = context.trusted_storage_key();
+
+    // The first backend represents the browser before shutdown.
+    {
+        let mut browser_storage = persistent_storage(&path);
+        browser_storage.write_item(&key, "theme", "dark").unwrap();
+        browser_storage
+            .write_item(&key, "temporary", "remove-me")
+            .unwrap();
+        assert_eq!(
+            browser_storage.remove_item(&key, "temporary").unwrap(),
+            Some("remove-me".into())
+        );
+    }
+
+    // Reopening the browser-owned root represents a browser restart.
+    let mut restarted_storage = persistent_storage(&path);
+    assert_eq!(
+        restarted_storage.read_item(&key, "theme").unwrap(),
+        Some("dark".into())
+    );
+    assert_eq!(
+        restarted_storage.read_item(&key, "temporary").unwrap(),
+        None
+    );
+
+    restarted_storage.clear(&key).unwrap();
+    drop(restarted_storage);
+
+    let mut reopened_after_clear = persistent_storage(&path);
+    assert_eq!(reopened_after_clear.read_item(&key, "theme").unwrap(), None);
+}
+
+#[test]
 fn persistent_storage_is_origin_scoped() {
     let path = test_directory("isolation");
     let first = storage_key_for(primary_origin());
