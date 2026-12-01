@@ -11,7 +11,8 @@ pub struct Config {
     pub pool_idle_timeout: Option<Duration>,
     /// Maximum number of idle connections retained for each host.
     pub pool_max_idle_per_host: usize,
-    /// Optional `User-Agent` header applied to outgoing requests.
+    /// Optional `User-Agent` header applied to outgoing requests; defaults
+    /// to [`common::USER_AGENT`].
     pub user_agent: Option<HeaderValue>,
     /// Maximum number of requests allowed to execute concurrently.
     pub max_in_flight: usize,
@@ -39,7 +40,7 @@ impl Default for Config {
         Self {
             pool_idle_timeout: Some(Duration::from_secs(90)),
             pool_max_idle_per_host: 8,
-            user_agent: Some(HeaderValue::from_static("byui-browser/0.1")),
+            user_agent: Some(HeaderValue::from_static(common::USER_AGENT)),
             max_in_flight: 32,
             max_keepalive_body_size: 65_536,
             max_cache_body_size: 8 * 1024 * 1024,

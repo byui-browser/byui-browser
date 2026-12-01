@@ -14,7 +14,7 @@ use std::{
 use devtools::performance::{EventCategory, TimelineEvent};
 
 use futures_util::future::join_all;
-use net::{NetworkEvent, NetworkObserver, Request, RequestController, Url};
+use net::{NetworkEvent, NetworkObserver, Request, RequestController, RequestDestination, Url};
 use security::{
     Origin, RendererSecurityContext, StoragePermission,
     permissions::{PermissionKind, PermissionPolicy, PermissionState},
@@ -103,10 +103,17 @@ struct Fetched<B = String> {
     body: B,
 }
 
-/// Fetches `url` as text, failing on a non-2xx status.
-async fn fetch_document(controller: &RequestController, url: Url) -> Result<Fetched, LoadError> {
+/// Fetches `url` as text with the request `destination`, failing on a
+/// non-2xx status.
+async fn fetch_document(
+    controller: &RequestController,
+    url: Url,
+    destination: RequestDestination,
+) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
-    let response = controller.fetch(Request::get(url.as_str())).await?;
+    let mut request = Request::get(url.as_str());
+    request.set_destination(destination);
+    let response = controller.fetch(request).await?;
     log::debug!("GET {url} -> {}", response.status);
     if !(200..300).contains(&response.status) {
         return Err(LoadError::Status {
@@ -186,7 +193,7 @@ pub async fn load_page_timed(
     let timeline = Mutex::new(Vec::new());
     let result = load_page_with(
         address,
-        |url| fetch_document(controller, url),
+        |url, destination| fetch_document(controller, url, destination),
         |url| fetch_bytes(controller, url),
         &timeline,
     )
@@ -213,7 +220,8 @@ fn download_label(url: &Url) -> String {
 }
 
 /// [`load_page`] with the fetch steps injected so tests need no network:
-/// `fetch` downloads text (the document, stylesheets, scripts) and
+/// `fetch` downloads text (the document, stylesheets, scripts) for a request
+/// destination (`document` for the page itself) and
 /// `fetch_bytes` binary files (images). Each stage's timing is appended to
 /// `timeline`.
 async fn load_page_with<F, Fut, G, GFut>(
@@ -223,7 +231,7 @@ async fn load_page_with<F, Fut, G, GFut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Result<Page, LoadError>
 where
-    F: Fn(Url) -> Fut + Sync,
+    F: Fn(Url, RequestDestination) -> Fut + Sync,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send,
     G: Fn(Url) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
@@ -234,7 +242,9 @@ where
     })?;
     log::info!("navigation started: {url}");
     let download_started = Instant::now();
-    let main = fetch(url.clone()).await;
+    // The page itself is a navigation, whose destination is `document`
+    // (Fetch §2.2.5); servers' `Accept-CH` opt-ins apply to it.
+    let main = fetch(url.clone(), RequestDestination::Document).await;
     push_event(
         timeline,
         TimelineEvent::since(
@@ -349,7 +359,7 @@ fn expand_imports<'a, F, Fut>(
     timeline: &'a Mutex<Vec<TimelineEvent>>,
 ) -> LoaderFuture<'a, Vec<(Url, String)>>
 where
-    F: Fn(Url) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -371,7 +381,7 @@ fn expand_one<'a, F, Fut>(
     output: &'a mut Vec<(Url, String)>,
 ) -> LoaderFuture<'a, ()>
 where
-    F: Fn(Url) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -397,7 +407,7 @@ where
                     }
                 };
                 let started = Instant::now();
-                let result = fetch(url.clone()).await;
+                let result = fetch(url.clone(), RequestDestination::Empty).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -595,7 +605,7 @@ async fn resolve_slots<F, Fut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<(Url, String)>
 where
-    F: Fn(Url) -> Fut,
+    F: Fn(Url, RequestDestination) -> Fut,
     Fut: Future<Output = Result<Fetched, LoadError>>,
 {
     let fetched = join_all(slots.into_iter().map(|slot| async move {
@@ -607,7 +617,7 @@ where
             }
             Slot::Remote(Ok(url)) => {
                 let started = Instant::now();
-                let fetched = fetch(url.clone()).await;
+                let fetched = fetch(url.clone(), RequestDestination::Empty).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -760,10 +770,25 @@ impl PageLoader {
     ///
     /// Fails only if the operating system refuses to start the runtime.
     pub fn new() -> io::Result<Self> {
+        Self::with_client_hints(Arc::new(net::ClientHints::new()))
+    }
+
+    /// Like [`Self::new`], sending the client hints that origins opt in to
+    /// from `client_hints`, which the browser UI shares to update the user's
+    /// preferences (such as the color scheme) and which records the
+    /// opt-ins.
+    pub fn with_client_hints(client_hints: Arc<net::ClientHints>) -> io::Result<Self> {
         let network_events = Arc::new(NetworkEventCollector::default());
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            controller: crate::request_controller_with_observer(None, Some(network_events.clone())),
+            controller: crate::build_request_controller(
+                None,
+                Some(network_events.clone()),
+                Arc::new(std::sync::RwLock::new(
+                    security::permissions::PermissionPolicy::new(),
+                )),
+                Some(client_hints),
+            ),
             network_events,
         })
     }
@@ -849,7 +874,7 @@ mod tests {
             .unwrap()
             .block_on(load_page_with(
                 address,
-                |url| serve(&pages, &requested, url),
+                |url, _| serve(&pages, &requested, url),
                 |url| async {
                     let fetched = serve(&pages, &requested, url).await?;
                     Ok(Fetched {

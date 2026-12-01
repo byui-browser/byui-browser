@@ -249,6 +249,18 @@ pub fn request_controller_with_observer_and_policy(
     observer: Option<Arc<dyn net::NetworkObserver>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
 ) -> Arc<RequestController> {
+    build_request_controller(file_access, observer, permission_policy, None)
+}
+
+/// Builds a request controller like
+/// [`request_controller_with_observer_and_policy`], sending the client hints
+/// origins opted in to from `client_hints` when given.
+fn build_request_controller(
+    file_access: Option<FileAccessConfiguration>,
+    observer: Option<Arc<dyn net::NetworkObserver>>,
+    permission_policy: Arc<RwLock<PermissionPolicy>>,
+    client_hints: Option<Arc<net::ClientHints>>,
+) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
     log::debug!(
         "building request controller (file provider: {})",
@@ -278,6 +290,10 @@ pub fn request_controller_with_observer_and_policy(
         .with_scheme_providers(providers);
     let builder = match observer {
         Some(observer) => builder.with_network_observer(observer),
+        None => builder,
+    };
+    let builder = match client_hints {
+        Some(client_hints) => builder.with_client_hints(client_hints),
         None => builder,
     };
     Arc::new(
