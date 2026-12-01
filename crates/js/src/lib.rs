@@ -716,27 +716,11 @@ pub fn parse(source: &str) -> Result<Program, parser::ParseError> {
 /// been lowered to bytecode yet; VM runtime and limit errors are never retried
 /// in the fallback interpreter.
 pub fn eval(source: &str) -> JsResult<Value> {
-    // Keep deeply nested legacy inputs on the guarded interpreter path until
-    // the compiler's recursive AST lowering is made stack independent.
-    if source.len() > 256 {
-        return parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
-            .and_then(|program| runtime::evaluate_program(&program));
-    }
     eval_with_mode(source, ExecutionMode::Automatic)
 }
 
 /// Parses and evaluates source text using caller-provided execution limits.
 pub fn eval_with_limits(source: &str, limits: runtime::ExecutionLimits) -> JsResult<Value> {
-    if source.len() > 256 {
-        return parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
-            .and_then(|program| runtime::evaluate_program_with_limits(&program, limits));
-    }
     eval_with_mode_and_limits(source, ExecutionMode::Automatic, limits)
 }
 

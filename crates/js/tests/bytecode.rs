@@ -27,6 +27,38 @@ fn execution_modes_select_vm_for_programs_with_compiled_functions() {
 }
 
 #[test]
+fn eval_keeps_long_compilable_scripts_on_the_bytecode_path() {
+    // Previously `eval` forced the tree-walk interpreter for any source longer
+    // than 256 bytes. A realistic page script is far larger than that.
+    let mut source = String::from("let total = 0;\n");
+    for index in 0..80 {
+        source.push_str(&format!("total = total + {};\n", index + 1));
+    }
+    source.push_str("total");
+    assert!(
+        source.len() > 256,
+        "fixture must exceed the retired size gate (got {} bytes)",
+        source.len()
+    );
+
+    let expected = Value::Number((1..=80).sum::<i32>() as f64);
+    assert_eq!(
+        js::eval_with_mode(&source, js::ExecutionMode::Bytecode).unwrap(),
+        expected,
+        "long script must compile and run on the VM"
+    );
+    assert_eq!(
+        js::eval(&source).unwrap(),
+        expected,
+        "eval must use Automatic/bytecode for long compilable scripts"
+    );
+    assert_eq!(
+        js::eval_with_limits(&source, js::runtime::ExecutionLimits::default()).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn vm_runtime_errors_are_not_retried_in_the_interpreter() {
     let error = js::eval_with_mode("const n = 1; n = 2", js::ExecutionMode::Automatic)
         .expect_err("VM const assignment must fail");

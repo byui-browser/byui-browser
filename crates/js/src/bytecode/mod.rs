@@ -71,6 +71,11 @@ pub use compiler::{CompileError, Compiler};
 pub use instruction::{Instruction, IterationKind};
 
 /// Compiles a parsed program into an executable bytecode chunk.
+///
+/// Compilation walks the AST recursively, so it runs on the same large engine
+/// stack as parsing and interpretation. That keeps deep but ordinary scripts
+/// on the bytecode path instead of needing a source-length heuristic in
+/// [`crate::eval`].
 pub fn compile(program: &crate::Program) -> Result<Chunk, CompileError> {
-    Compiler::new().compile(program)
+    crate::stack::with_engine_stack(|| Compiler::new().compile(program))
 }
