@@ -3,7 +3,8 @@
 use super::{CallableKind, CaptureSource, Chunk, FunctionTemplate, Instruction};
 use crate::Value;
 use crate::ast::{
-    ArrowBody, ClassDefinition, Expr, MemberProperty, Program, PropertyKey, Statement, VarKind,
+    ArrowBody, ClassDefinition, ClassMember, Expr, MemberProperty, Program, PropertyKey, Statement,
+    VarKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -867,6 +868,7 @@ impl Compiler {
                 self.chunk.emit(Instruction::MakeFunction(index));
                 Ok(())
             }
+            Expr::Class(class) => self.compile_class_value(class),
             Expr::Number(value) => self.constant(Value::Number(*value)),
             Expr::String(value) => self.constant(Value::String(value.clone())),
             Expr::RegExp { pattern, flags } => {
@@ -1055,6 +1057,11 @@ impl Compiler {
     /// Lowers a class declaration: the optional superclass value, the
     /// constructor, each method, then the binding the class is stored in.
     fn compile_class(&mut self, class: &ClassDefinition) -> Result<(), CompileError> {
+        self.compile_class_value(class)?;
+        self.emit_initialize(&class.name)
+    }
+
+    fn compile_class_value(&mut self, class: &ClassDefinition) -> Result<(), CompileError> {
         let has_superclass = class.superclass.is_some();
         if let Some(superclass) = &class.superclass {
             self.compile_expression(superclass)?;
@@ -1073,25 +1080,115 @@ impl Compiler {
             (None, true) => (CallableKind::DefaultDerivedConstructor, &[][..], &[][..]),
             (None, false) => (CallableKind::BaseConstructor, &[][..], &[][..]),
         };
-        let template = self.compile_function(&class.name, kind, params, body)?;
+        let mut constructor_body = body.to_vec();
+        let field_initializers = class
+            .instance_fields
+            .iter()
+            .map(|field| {
+                Ok(Statement::Expression(Expr::MemberAssign {
+                    object: Box::new(Expr::This),
+                    property: match &field.key {
+                        PropertyKey::Named(name) => MemberProperty::Named(name.clone()),
+                        PropertyKey::Computed(key) => MemberProperty::Computed(key.clone()),
+                        PropertyKey::Spread => {
+                            return Err(CompileError::unsupported("spread class member names"));
+                        }
+                    },
+                    value: Box::new(field.initializer.clone().unwrap_or(Expr::Undefined)),
+                }))
+            })
+            .collect::<Result<Vec<_>, CompileError>>()?;
+        if has_superclass {
+            let position = constructor_body
+                .iter()
+                .position(|statement| {
+                    matches!(statement, Statement::Expression(Expr::SuperCall { .. }))
+                })
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            constructor_body.splice(position..position, field_initializers);
+        } else {
+            constructor_body.splice(0..0, field_initializers);
+        }
+        let template = self.compile_function(&class.name, kind, params, &constructor_body)?;
         let function = self.add_function(template)?;
         self.chunk.emit(Instruction::DefineClass {
             function,
             has_superclass,
         });
-        for method in &class.methods {
+        for member in &class.member_order {
+            let ClassMember::Method(method) = member else {
+                if let ClassMember::Field(field) = member
+                    && class
+                        .static_fields
+                        .iter()
+                        .any(|candidate| candidate == field)
+                {
+                    if let PropertyKey::Computed(key) = &field.key {
+                        self.compile_expression(key)?;
+                    }
+                    self.compile_expression(
+                        field.initializer.as_ref().unwrap_or(&Expr::Undefined),
+                    )?;
+                    match &field.key {
+                        PropertyKey::Named(name) => {
+                            let name = self.name_constant(name)?;
+                            self.chunk.emit(Instruction::DefineStaticField(name));
+                        }
+                        PropertyKey::Computed(_) => {
+                            self.chunk.emit(Instruction::DefineComputedStaticField);
+                        }
+                        PropertyKey::Spread => {
+                            return Err(CompileError::unsupported("spread class member names"));
+                        }
+                    }
+                }
+                continue;
+            };
             let template = self.compile_function(
-                &method.name,
+                &Self::method_name(&method.key),
                 CallableKind::Method,
                 &method.params,
                 &method.body,
             )?;
             let function = self.add_function(template)?;
-            let name = self.name_constant(&method.name)?;
-            self.chunk
-                .emit(Instruction::DefineMethod { function, name });
+            let name = match &method.key {
+                PropertyKey::Named(name) => Some(self.name_constant(name)?),
+                PropertyKey::Computed(key) => {
+                    self.compile_expression(key)?;
+                    None
+                }
+                PropertyKey::Spread => {
+                    return Err(CompileError::unsupported("spread class member names"));
+                }
+            };
+            self.chunk.emit(match (method.kind, name) {
+                (crate::ast::MethodKind::Method, Some(name)) if method.is_static => {
+                    Instruction::DefineStaticMethod { function, name }
+                }
+                (crate::ast::MethodKind::Method, Some(name)) => {
+                    Instruction::DefineMethod { function, name }
+                }
+                (crate::ast::MethodKind::Method, None) => Instruction::DefineComputedMethod {
+                    function,
+                    is_static: method.is_static,
+                },
+                (kind, name) => Instruction::DefineAccessor {
+                    function,
+                    name: name.unwrap_or(u16::MAX),
+                    is_setter: kind == crate::ast::MethodKind::Setter,
+                    is_static: method.is_static,
+                },
+            });
         }
-        self.emit_initialize(&class.name)
+        Ok(())
+    }
+
+    fn method_name(key: &PropertyKey) -> String {
+        match key {
+            PropertyKey::Named(name) => name.clone(),
+            _ => "<computed method>".into(),
+        }
     }
 
     /// Adds a property name to the constant pool and returns its index.

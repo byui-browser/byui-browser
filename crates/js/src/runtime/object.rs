@@ -24,6 +24,8 @@ pub type HostPropertyKeys = Arc<dyn Fn() -> JsResult<Vec<String>> + Send + Sync>
 /// own-property rules.
 pub type HostPropertyDeleter = Arc<dyn Fn(&str) -> JsResult<Option<bool>> + Send + Sync>;
 
+type ScriptAccessor = (String, Option<Function>, Option<Function>);
+
 /// A JavaScript object value: a table of owned string keys to owned values.
 ///
 /// `Object` is a handle. Cloning it is cheap and yields another reference to
@@ -66,6 +68,7 @@ struct ObjectData {
     regexp: Mutex<Option<Arc<super::regexp::RegExpData>>>,
     properties: Mutex<Vec<(String, Value)>>,
     accessors: Mutex<Vec<(String, HostGetter, Option<HostSetter>)>>,
+    script_accessors: Mutex<Vec<ScriptAccessor>>,
     read_only_properties: Mutex<HashSet<String>>,
     replaceable_properties: Mutex<HashSet<String>>,
     prototype: Mutex<Option<Object>>,
@@ -241,6 +244,64 @@ impl Object {
         self.set_own_accessor(name, getter, setter);
     }
 
+    /// Installs a bytecode getter or setter. The VM invokes these with the
+    /// object as `this`; the object layer only stores the callable pair.
+    pub(crate) fn define_script_accessor(
+        &self,
+        name: impl Into<String>,
+        getter: Option<Function>,
+        setter: Option<Function>,
+    ) {
+        let name = name.into();
+        let mut accessors = self.0.script_accessors.lock().unwrap();
+        if let Some((_, old_getter, old_setter)) =
+            accessors.iter_mut().find(|(key, _, _)| key == &name)
+        {
+            if getter.is_some() {
+                *old_getter = getter;
+            }
+            if setter.is_some() {
+                *old_setter = setter;
+            }
+        } else {
+            accessors.push((name, getter, setter));
+        }
+    }
+
+    pub(crate) fn script_getter(&self, key: &str) -> Option<Function> {
+        let mut current = self.clone();
+        loop {
+            if let Some((_, getter, _)) = current
+                .0
+                .script_accessors
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(name, _, _)| name == key)
+            {
+                return getter.clone();
+            }
+            current = current.prototype()?;
+        }
+    }
+
+    pub(crate) fn script_setter(&self, key: &str) -> Option<Function> {
+        let mut current = self.clone();
+        loop {
+            if let Some((_, _, setter)) = current
+                .0
+                .script_accessors
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(name, _, _)| name == key)
+            {
+                return setter.clone();
+            }
+            current = current.prototype()?;
+        }
+    }
+
     fn set_own_accessor(&self, name: String, getter: HostGetter, setter: Option<HostSetter>) {
         let mut accessors = self
             .0
@@ -254,6 +315,24 @@ impl Object {
             *old_setter = setter;
         } else {
             accessors.push((name, getter, setter));
+        }
+    }
+
+    /// Reads an own property, running an own host getter when one is
+    /// defined. Unlike [`Object::get_property`], the prototype chain is not
+    /// consulted. A getter error reads as missing.
+    pub(crate) fn get_own_or_accessor(&self, key: &str) -> Option<Value> {
+        let getter = self
+            .0
+            .accessors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(name, _, _)| name == key)
+            .map(|(_, getter, _)| Arc::clone(getter));
+        match getter {
+            Some(getter) => getter().ok(),
+            None => self.get_own(key),
         }
     }
 

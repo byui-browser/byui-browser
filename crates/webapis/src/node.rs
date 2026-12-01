@@ -419,6 +419,17 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
             None,
         );
     }
+    if matches!(
+        &kind,
+        Some(NodeKind::Element(_) | NodeKind::Text(_) | NodeKind::Comment(_))
+    ) {
+        let getter_document = document.clone();
+        object.define_accessor(
+            "nextElementSibling",
+            Arc::new(move || property(&getter_document, id, "nextElementSibling")),
+            None,
+        );
+    }
     let list = child_list(document, id);
     object.set_read_only("childNodes", Value::Object(list));
     if matches!(kind, Some(NodeKind::Text(_) | NodeKind::Comment(_))) {
@@ -491,6 +502,9 @@ fn property(document: &SharedDocument, id: NodeID, name: &str) -> JsResult<Value
             "firstElementChild" => first_element_child(source, id),
             "lastChild" => last_child(source, id),
             "lastElementChild" => last_element_child(source, id),
+            "nextElementSibling" => {
+                next_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
             "previousSibling" => previous_sibling(siblings.map(Vec::as_slice), position),
             "nextSibling" => next_sibling(siblings.map(Vec::as_slice), position),
             _ => None,
@@ -610,6 +624,28 @@ fn next_sibling(siblings: Option<&[NodeID]>, position: Option<usize>) -> Option<
             .checked_add(1)
             .and_then(|next| siblings?.get(next).copied())
     })
+}
+
+/// Returns the first following Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.nextElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no following Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn next_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(position?.checked_add(1)?..)?
+        .iter()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
 }
 
 /// Returns the first Element child in a node's current children collection.
@@ -1220,6 +1256,9 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
     } else {
         None
     };
+    if method == "replaceChild" {
+        return replace_child(parent, &inserted, &reference.unwrap());
+    }
     let (removed, moved, changed, result) = {
         let mut locked = parent.document.lock().unwrap();
         let source = locked.source_document.as_mut().unwrap();
@@ -1348,6 +1387,139 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
         for object in connected {
             invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
         }
+    }
+    Ok(Value::Object(result))
+}
+
+/// Implements `Node.replaceChild(newChild, oldChild)`, including the special
+/// insertion rules for `DocumentFragment` children.
+fn replace_child(parent: &Handle, inserted: &Handle, reference: &Handle) -> JsResult<Value> {
+    let (removed, moved, connected, result) = {
+        let mut locked = parent.document.lock().unwrap();
+        let source = locked.source_document.as_ref().unwrap();
+        let Some(parent_node) = source.get_node(parent.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown parent node"));
+        };
+        let Some(inserted_node) = source.get_node(inserted.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown new child node"));
+        };
+        if !matches!(
+            parent_node.get_kind(),
+            NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment
+        ) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if inserted.id == reference.id {
+            return Ok(Value::Object(reference.object.clone()));
+        }
+        if contains(source, inserted.id, parent.id) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        let Some(reference_node) = source.get_node(reference.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown old child node"));
+        };
+        if reference_node.get_parent() != Some(parent.id) {
+            return Err(exception("NotFoundError", "Not a child of this node"));
+        }
+
+        let replacement = if matches!(inserted_node.get_kind(), NodeKind::DocumentFragment) {
+            inserted_node.get_children().clone()
+        } else {
+            vec![inserted.id]
+        };
+        for id in &replacement {
+            let Some(node) = source.get_node(*id) else {
+                return Err(exception(
+                    "HierarchyRequestError",
+                    "Invalid replacement node",
+                ));
+            };
+            if contains(source, *id, parent.id) {
+                return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+            }
+            let allowed = match parent_node.get_kind() {
+                NodeKind::Document => {
+                    matches!(
+                        node.get_kind(),
+                        NodeKind::Element(_) | NodeKind::Doctype(_) | NodeKind::Comment(_)
+                    )
+                }
+                NodeKind::Element(_) | NodeKind::DocumentFragment => {
+                    matches!(
+                        node.get_kind(),
+                        NodeKind::Element(_) | NodeKind::Text(_) | NodeKind::Comment(_)
+                    )
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(exception(
+                    "HierarchyRequestError",
+                    "Invalid replacement node",
+                ));
+            }
+        }
+
+        let mut children = parent_node.get_children().clone();
+        children.retain(|id| !replacement.contains(id));
+        let Some(position) = children.iter().position(|id| *id == reference.id) else {
+            return Err(exception("NotFoundError", "Not a child of this node"));
+        };
+        children.remove(position);
+        children.splice(position..position, replacement.iter().copied());
+
+        if matches!(parent_node.get_kind(), NodeKind::Document) {
+            let mut element_seen = false;
+            let mut doctype_seen = false;
+            for id in &children {
+                match source.get_node(*id).unwrap().get_kind() {
+                    NodeKind::Element(_) if !element_seen => element_seen = true,
+                    NodeKind::Doctype(_) if !doctype_seen && !element_seen => doctype_seen = true,
+                    NodeKind::Comment(_) => {}
+                    _ => {
+                        return Err(exception(
+                            "HierarchyRequestError",
+                            "Invalid document children",
+                        ));
+                    }
+                }
+            }
+        }
+
+        let removed = connected_wrappers(&locked, &[reference.id]);
+        let moved = connected_wrappers(&locked, &replacement);
+        let source = locked.source_document.as_mut().unwrap();
+        for id in &replacement {
+            source.remove(*id);
+        }
+        source.remove(reference.id);
+        source.get_mut_node(reference.id).unwrap().set_parent(None);
+        for id in &replacement {
+            source
+                .get_mut_node(*id)
+                .unwrap()
+                .set_parent(Some(parent.id));
+        }
+        source
+            .get_mut_node(parent.id)
+            .unwrap()
+            .set_children(children);
+        if matches!(inserted_node.get_kind(), NodeKind::DocumentFragment) {
+            source
+                .get_mut_node(inserted.id)
+                .unwrap()
+                .set_children(Vec::new());
+        }
+        locked.elements = collect_elements(source);
+        let connected = connected_wrappers(&locked, &replacement);
+        (removed, moved, connected, reference.object.clone())
+    };
+    let evaluator = parent.document.lock().unwrap().event_evaluator.clone();
+    for object in removed.into_iter().chain(moved) {
+        invoke_lifecycle_callback(&object, "disconnectedCallback", evaluator.as_ref());
+    }
+    for object in connected {
+        invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
     }
     Ok(Value::Object(result))
 }

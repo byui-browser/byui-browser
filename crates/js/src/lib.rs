@@ -280,6 +280,7 @@ pub struct Realm {
     globals: runtime::GlobalState,
     vm: Arc<std::sync::Mutex<Vm>>,
     execution_lock: Arc<std::sync::Mutex<()>>,
+    jit: Option<jit::JitEngine>,
 }
 
 /// A cloneable handle that evaluates scripts in the same persistent globals
@@ -315,7 +316,41 @@ impl Realm {
             globals: runtime::GlobalState::new(),
             vm: Arc::new(std::sync::Mutex::new(Vm::new())),
             execution_lock: Arc::new(std::sync::Mutex::new(())),
+            jit: None,
         }
+    }
+
+    /// Attaches (or detaches) the engine that selects execution tiers and
+    /// caches compiled code for this realm's scripts.
+    ///
+    /// The engine is shared with every [`ScriptEvaluator`] of this realm.
+    /// [`Realm::reset_script_state`] retires all of its compiled code, since
+    /// a new document starts from fresh globals.
+    pub fn set_jit_engine(&mut self, engine: Option<jit::JitEngine>) {
+        self.vm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_jit_engine(engine.clone());
+        self.jit = engine;
+    }
+
+    /// Sets the profiling and tier-up thresholds for this realm's scripts.
+    ///
+    /// If an engine is attached, it is replaced by one with `policy`, the
+    /// same backend, and an empty cache (counters restart). Otherwise a
+    /// profiling-only engine with no backend is attached. See
+    /// [`jit::TierPolicy`] for the fields and their defaults.
+    pub fn set_jit_policy(&mut self, policy: jit::TierPolicy) {
+        let engine = match &self.jit {
+            Some(engine) => engine.with_policy(policy),
+            None => jit::JitEngine::new(policy),
+        };
+        self.set_jit_engine(Some(engine));
+    }
+
+    /// The attached engine, if any.
+    pub fn jit_engine(&self) -> Option<&jit::JitEngine> {
+        self.jit.as_ref()
     }
 
     /// Discards every binding scripts have declared or reassigned, so the next
@@ -333,7 +368,12 @@ impl Realm {
             self.values.len()
         );
         self.globals = runtime::GlobalState::new();
-        self.vm = Arc::new(std::sync::Mutex::new(Vm::new()));
+        let mut vm = Vm::new();
+        if let Some(engine) = &self.jit {
+            engine.invalidate_all();
+            vm.set_jit_engine(Some(engine.clone()));
+        }
+        self.vm = Arc::new(std::sync::Mutex::new(vm));
         for (name, function) in &self.functions {
             self.globals.install_host(name, host_value(name, function));
         }

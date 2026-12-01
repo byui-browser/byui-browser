@@ -105,8 +105,9 @@ pub(crate) fn delete_property(target: &Value, key: &str) -> JsResult<bool> {
 /// The values `...value` contributes in an array literal or argument list.
 ///
 /// Arrays contribute their elements in order, with holes as `undefined`, and
-/// strings their characters. There is no iterator protocol, so every other
-/// value is a runtime error.
+/// strings their characters. An object with a `Symbol.iterator` method (such
+/// as the result of `matchAll`) contributes each value its iterator yields,
+/// up to [`super::MAX_ARRAY_LENGTH`]. Every other value is a runtime error.
 pub(crate) fn spread_values(value: &Value) -> JsResult<Vec<Value>> {
     match value {
         Value::Array(array) => Ok((0..array_len(array))
@@ -120,6 +121,9 @@ pub(crate) fn spread_values(value: &Value) -> JsResult<Vec<Value>> {
             .chars()
             .map(|character| Value::String(character.to_string()))
             .collect()),
+        Value::Object(object) if object.get_property("@@iterator")?.is_some() => {
+            iterate(value, object)
+        }
         other => Err(JsError::with_context(
             JsErrorCategory::Runtime,
             format!("`{other}` is not iterable"),
@@ -165,4 +169,39 @@ pub(crate) fn copy_data_properties(target: &Object, source: &Value) -> JsResult<
         | Value::Function(_) => {}
     }
     Ok(())
+}
+
+/// Collects every value from `value[Symbol.iterator]()`.
+fn iterate(value: &Value, object: &Object) -> JsResult<Vec<Value>> {
+    let not_iterable = |message: &str| {
+        JsError::with_context(JsErrorCategory::Runtime, message.to_owned(), "spread")
+    };
+    let Some(Value::Function(method)) = object.get_property("@@iterator")? else {
+        return Err(not_iterable("Symbol.iterator is not a function"));
+    };
+    let Value::Object(iterator) = method.call_with_this(value.clone(), &[])? else {
+        return Err(not_iterable("iterator method did not return an object"));
+    };
+    let Some(Value::Function(next)) = iterator.get_property("next")? else {
+        return Err(not_iterable("iterator has no next method"));
+    };
+    let mut values = Vec::new();
+    loop {
+        let Value::Object(result) = next.call_with_this(Value::Object(iterator.clone()), &[])?
+        else {
+            return Err(not_iterable("iterator result is not an object"));
+        };
+        let done = result.get_property("done")?.unwrap_or(Value::Undefined);
+        if super::conversions::is_truthy(&done) {
+            return Ok(values);
+        }
+        if values.len() >= super::MAX_ARRAY_LENGTH {
+            return Err(JsError::with_context(
+                JsErrorCategory::Limit,
+                "Spread produced too many values",
+                "spread",
+            ));
+        }
+        values.push(result.get_property("value")?.unwrap_or(Value::Undefined));
+    }
 }

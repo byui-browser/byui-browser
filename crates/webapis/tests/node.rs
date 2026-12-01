@@ -149,6 +149,50 @@ fn previous_sibling_tracks_nodes_moved_between_parents() {
 }
 
 #[test]
+fn next_element_sibling_skips_non_elements_and_is_live() {
+    let mut realm = realm(
+        "<main id='p'>text<span id='first'></span><!--comment--><b id='second'></b><i id='third'></i></main>",
+    );
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var text = p.firstChild;
+        var first = document.getElementById('first');
+        var comment = first.nextSibling;
+        var second = document.getElementById('second');
+        var third = document.getElementById('third');
+        var initial = text.nextElementSibling === first &&
+            first.nextElementSibling === second &&
+            comment.nextElementSibling === second &&
+            second.nextElementSibling === third &&
+            third.nextElementSibling === null;
+        p.removeChild(second);
+        var afterRemoval = first.nextElementSibling === third &&
+            comment.nextElementSibling === third && second.nextElementSibling === null;
+        p.insertBefore(second, third);
+        var afterReinsert = first.nextElementSibling === second &&
+            second.nextElementSibling === third;
+        first.nextElementSibling = third;
+        var readonly = first.nextElementSibling === second;
+        initial && afterRemoval && afterReinsert && readonly
+    ",
+    );
+}
+
+#[test]
+fn next_element_sibling_is_not_exposed_on_non_document_type_parent_nodes() {
+    let mut realm = realm("<!doctype html><main id='p'>text</main>");
+    assert_script(
+        &mut realm,
+        "typeof document.nextElementSibling === 'undefined' &&
+         typeof document.firstChild.nextElementSibling === 'undefined' &&
+         document.getElementById('p').childNodes[0].nextElementSibling === null &&
+         document.createElement('aside').nextElementSibling === null",
+    );
+}
+
+#[test]
 fn child_nodes_supports_node_list_iteration_and_custom_properties() {
     let mut realm = realm("<main id='p'>one<b id='b'></b></main>");
     assert_script(
@@ -355,6 +399,47 @@ fn remove_child_rejects_a_node_from_another_document_as_not_found() {
             notFound = error.name === 'NotFoundError';
         }
         notFound
+    ",
+    );
+}
+
+#[test]
+fn replace_child_expands_fragments_and_returns_the_removed_node() {
+    let mut realm = realm("<main id='p'><old id='old'></old><tail></tail></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var old = document.getElementById('old');
+        var fragment = document.createDocumentFragment();
+        var first = document.createElement('first');
+        var text = document.createTextNode('text');
+        fragment.appendChild(first);
+        fragment.appendChild(text);
+        var returned = p.replaceChild(fragment, old);
+        returned === old && old.parentNode === null &&
+            fragment.childNodes.length === 0 &&
+            p.childNodes.length === 3 && p.firstChild === first &&
+            first.nextSibling === text && text.nextSibling === p.lastChild &&
+            first.parentNode === p && text.parentNode === p
+    ",
+    );
+}
+
+#[test]
+fn replace_child_rejects_invalid_document_content_without_mutation() {
+    let mut realm = realm("<main id='p'><old id='old'></old></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var old = document.getElementById('old');
+        var text = document.createTextNode('invalid');
+        var rejected = false;
+        try { document.replaceChild(text, p); } catch (error) {
+            rejected = error.name === 'HierarchyRequestError';
+        }
+        rejected && document.lastChild === p && old.parentNode === p
     ",
     );
 }
