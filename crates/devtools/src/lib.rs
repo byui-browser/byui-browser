@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compat;
+pub mod elements;
 pub mod network;
 pub mod performance;
 

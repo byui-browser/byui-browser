@@ -928,6 +928,9 @@ fn register_window_object(
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
+    if let Some(console) = realm.registered_global_value("console") {
+        window.set("console", console);
+    }
     let self_window = window.clone();
     let navigator = Object::new();
     navigator.set_read_only("userAgent", Value::String("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) byui-browser/0.1".into()));

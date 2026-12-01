@@ -239,6 +239,12 @@ pub(crate) enum UserEvent {
         url: Url,
         behavior: NavigationBehavior,
     },
+    /// A page script completed a Fetch API request.
+    FetchRequestCompleted {
+        tab: TabId,
+        document: u64,
+        record: webapis::FetchRecord,
+    },
     /// A page script changed its document's DOM; the tab lays out `dom`.
     DomChanged {
         tab: TabId,
@@ -601,6 +607,50 @@ impl App {
                     self.with_tab(tab, |app| {
                         app.start_navigation_with_behavior(url.as_str(), behavior)
                     });
+                }
+            }
+            UserEvent::FetchRequestCompleted {
+                tab,
+                document,
+                record,
+            } => {
+                if self
+                    .tab_state(tab)
+                    .is_some_and(|state| state.document_id == document)
+                {
+                    self.with_tab(tab, |app| {
+                        app.tab.network_log.record(
+                            devtools::network::RequestEntry::new(
+                                record.url,
+                                record.status,
+                                devtools::network::ResourceType::Other,
+                                record.duration_ms,
+                            )
+                            .with_details(
+                                devtools::network::RequestDetails {
+                                    method: record.method,
+                                    request_headers: record.request_headers,
+                                    request_payload: record.request_payload,
+                                    status_text: record.status_text,
+                                    response_headers: record.response_headers,
+                                    response_payload: record.response_payload,
+                                    response_size: record.response_size,
+                                    failure: record.failure,
+                                },
+                            ),
+                        );
+                        if let Some(panel) = &mut app.tab.elements {
+                            sync_devtools_panel(
+                                panel,
+                                &app.tab.network_log,
+                                &app.tab.console,
+                                &app.tab.performance,
+                            );
+                        }
+                    });
+                    if self.tab.id == tab {
+                        self.redraw();
+                    }
                 }
             }
             UserEvent::DomChanged { tab, document, dom } => {
@@ -2761,7 +2811,12 @@ impl App {
                     && let Some((x, y)) = self.cursor
                     && self.pointer_is_on_page(x, y)
                 {
-                    if self.is_error_retry(page_target) {
+                    if let Some(panel) = &mut self.tab.elements
+                        && panel.inspect_enabled()
+                    {
+                        panel.select_element(page_target);
+                        self.redraw();
+                    } else if self.is_error_retry(page_target) {
                         if retry_pressed {
                             self.retry_error();
                         }
@@ -3062,6 +3117,32 @@ impl App {
                 &self.tab.console,
                 &self.tab.performance,
             );
+            if let Some(layout) = &self.tab.page_layout {
+                let selected = panel.selected_element();
+                panel.set_element_details(selected.and_then(|node| layout.element_details(node)));
+                panel.set_box_model(selected.and_then(|node| layout.element_box_model(node)));
+                if let (Some(node), Some(card)) = (panel.highlighted_element(), card)
+                    && let Some(rect) = layout.node_rect(node)
+                {
+                    let page_scale = (scale * self.tab.page_zoom) as f32;
+                    if let Some(path) = tiny_skia::Rect::from_xywh(
+                        card.x as f32 + rect.x * page_scale,
+                        card.y as f32 + (rect.y - self.tab.scroll_y) * page_scale,
+                        rect.width.max(1.0) * page_scale,
+                        rect.height.max(1.0) * page_scale,
+                    )
+                    .map(tiny_skia::PathBuilder::from_rect)
+                    {
+                        toolbar::stroke(
+                            &mut composed,
+                            &path,
+                            toolbar::rgba(0x1a, 0x73, 0xe8, 220),
+                            (2.0 * scale) as f32,
+                            tiny_skia::Transform::identity(),
+                        );
+                    }
+                }
+            }
             panel.draw(
                 &mut composed,
                 scale,
@@ -3160,6 +3241,23 @@ impl App {
         let strip = self.strip();
         let tab_hover_changed = strip.action_at(self.cursor) != strip.action_at(Some((x, y)));
         self.cursor = Some((x, y));
+        let inspect_page = self
+            .tab
+            .elements
+            .as_ref()
+            .is_some_and(|panel| panel.page_inspection_active_at(self.cursor));
+        let page_node = if inspect_page {
+            self.page_node_at(x, y)
+        } else {
+            None
+        };
+        let mut inspector_changed = false;
+        if let Some(panel) = &mut self.tab.elements {
+            let old_highlight = panel.highlighted_element();
+            panel.hover_tree_at(self.cursor);
+            panel.set_page_hovered(page_node);
+            inspector_changed = old_highlight != panel.highlighted_element();
+        }
         if self.hover_update_after.is_none() {
             self.update_page_hover();
         }
@@ -3169,7 +3267,7 @@ impl App {
         {
             self.drag_address_to(offset);
         }
-        if left_elements || tab_hover_changed {
+        if left_elements || tab_hover_changed || inspector_changed {
             self.redraw();
         }
         if self.context_menu.is_some()
@@ -3858,7 +3956,17 @@ impl ApplicationHandler<UserEvent> for App {
                 });
             }
         }));
-        self.tab.page_events.load_with_viewport(
+        let fetch_proxy = self.proxy.clone();
+        let fetch_observer: Option<webapis::FetchObserver> = fetch_proxy.map(|proxy| {
+            Arc::new(move |record| {
+                let _ = proxy.send_event(UserEvent::FetchRequestCompleted {
+                    tab,
+                    document,
+                    record,
+                });
+            }) as webapis::FetchObserver
+        });
+        self.tab.page_events.load_with_viewport_and_fetch_observer(
             &page,
             Arc::new(crate::content::DevtoolsConsole(Arc::clone(
                 &self.tab.console,
@@ -3869,6 +3977,7 @@ impl ApplicationHandler<UserEvent> for App {
             viewport,
             navigate,
             Some(Arc::clone(&self.tab.performance)),
+            fetch_observer,
         );
         // A dock left on Compatibility across navigation audits the new
         // page now that its scripts are queued ahead of the audit.

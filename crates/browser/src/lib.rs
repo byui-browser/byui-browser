@@ -24,9 +24,8 @@ use webapis::local_storage::register_local_storage_with_url;
 use webapis::session_storage::register_session_storage;
 use webapis::{
     AlertSink, ConsoleSink, Document, LocationNavigate, ViewportSize, dispatch_window_keydown,
-    dispatch_window_keyup, register_alert, register_console, register_fetch_with_url,
-    register_location_with_navigation, register_print, register_shared_document_with_location,
-    register_window_with_security_context,
+    dispatch_window_keyup, register_alert, register_console, register_location_with_navigation,
+    register_print, register_shared_document_with_location, register_window_with_security_context,
     register_window_with_url_device_pixel_ratio_and_viewport, report_window_error,
 };
 
@@ -608,6 +607,7 @@ impl BrowserRuntime {
             security_context,
             1.0,
             None,
+            None,
         )
         .and_then(
             |booted| match booted.session.initial_script_errors.into_iter().next() {
@@ -645,6 +645,7 @@ impl BrowserRuntime {
             controller,
             security_context,
             1.0,
+            None,
             None,
         )
         .map(|booted| booted.session)
@@ -735,6 +736,40 @@ impl BrowserRuntime {
             security_context,
             device_pixel_ratio,
             viewport,
+            None,
+        )
+        .map(|booted| booted.session)
+    }
+
+    /// Opens a loaded page and reports JavaScript `fetch()` details to an
+    /// optional observer for DevTools inspection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_page_with_fetch_observer(
+        &self,
+        page: &Page,
+        console: Arc<dyn ConsoleSink>,
+        alert_sink: Arc<dyn AlertSink>,
+        controller: Arc<RequestController>,
+        security_context: RendererSecurityContext,
+        device_pixel_ratio: f64,
+        viewport: Option<ViewportSize>,
+        navigate: LocationNavigate,
+        fetch_observer: Option<webapis::FetchObserver>,
+    ) -> JsResult<PageSession> {
+        self.boot_page(
+            PageInput {
+                html_source: &page.html,
+                scripts: Some(&page.scripts),
+                url: Some(&page.url),
+            },
+            navigate,
+            console,
+            alert_sink,
+            controller,
+            security_context,
+            device_pixel_ratio,
+            viewport,
+            fetch_observer,
         )
         .map(|booted| booted.session)
     }
@@ -811,6 +846,7 @@ impl BrowserRuntime {
         security_context: RendererSecurityContext,
         device_pixel_ratio: f64,
         viewport: Option<ViewportSize>,
+        fetch_observer: Option<webapis::FetchObserver>,
     ) -> JsResult<BootedPage> {
         let security_context = security_context.with_permission_policy(self.permission_policy());
         log::trace!("booting page: {} bytes of html", input.html_source.len());
@@ -833,7 +869,12 @@ impl BrowserRuntime {
             device_pixel_ratio,
             viewport,
         )?;
-        register_fetch_with_url(&mut realm, controller, Some(initial_url))?;
+        webapis::register_fetch_with_url_and_observer(
+            &mut realm,
+            controller,
+            Some(initial_url),
+            fetch_observer,
+        )?;
         let document_url = net::Url::parse(initial_url)
             .unwrap_or_else(|_| net::Url::parse("about:blank").expect("valid about:blank URL"));
         // Installs the live `Location` accessor on the window registered above.
