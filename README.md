@@ -157,3 +157,9 @@ browser warns once and keeps logging to the terminal. The JavaScript shell
 
 Scaffolding only. Crates compile and declare ownership boundaries; engine
 behavior is intentionally unimplemented so teams can fill in their crates.
+
+## Contributors
+
+<a href="https://github.com/byui-browser/byui-browser/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=byui-browser/byui-browser" alt="Top contributors" />
+</a>

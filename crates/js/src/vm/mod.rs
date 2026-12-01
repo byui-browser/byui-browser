@@ -643,7 +643,21 @@ impl Vm {
                 Instruction::LoadProperty(index) => {
                     let key = property_name(&chunk, index)?;
                     let target = self.pop()?;
-                    self.push(load_property(&target, &key)?);
+                    let getter = match &target {
+                        Value::Object(object) => object.script_getter(&key),
+                        Value::Function(function) => function.script_getter(&key),
+                        _ => None,
+                    };
+                    if let Some(getter) = getter {
+                        switched = self.call(
+                            Value::Function(getter),
+                            target,
+                            Vec::new(),
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        self.push(load_property(&target, &key)?);
+                    }
                 }
                 Instruction::LoadComputedProperty => {
                     let key = to_property_key(&self.pop()?);
@@ -654,8 +668,22 @@ impl Vm {
                     let key = property_name(&chunk, index)?;
                     let value = self.pop()?;
                     let target = self.pop()?;
-                    store_property(&target, key, &value)?;
-                    self.push(value);
+                    let setter = match &target {
+                        Value::Object(object) => object.script_setter(&key),
+                        Value::Function(function) => function.script_setter(&key),
+                        _ => None,
+                    };
+                    if let Some(setter) = setter {
+                        switched = self.call(
+                            Value::Function(setter),
+                            target,
+                            vec![value],
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        store_property(&target, key, &value)?;
+                        self.push(value);
+                    }
                 }
                 Instruction::StoreComputedProperty => {
                     let value = self.pop()?;
@@ -867,11 +895,91 @@ impl Vm {
                     let Some(Value::Function(class)) = self.stack.last() else {
                         return Err(JsError::runtime("method defined without a class"));
                     };
-                    let prototype = prototype_of(class)
+                    let target = prototype_of(class)
                         .ok_or_else(|| JsError::runtime("class has no prototype"))?;
                     let method =
-                        Function::from_template(template, Some(prototype.clone()), None, None);
-                    prototype.set(key, Value::Function(method));
+                        Function::from_template(template, Some(target.clone()), None, None);
+                    target.set(key, Value::Function(method));
+                }
+                Instruction::DefineStaticMethod { function, name } => {
+                    let key = property_name(&chunk, name)?;
+                    let template = function_template(&chunk, function)?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("static method defined without a class"));
+                    };
+                    let method = Function::from_template(template, None, None, None);
+                    class.set_own(&key, Value::Function(method));
+                }
+                Instruction::DefineStaticField(name) => {
+                    let key = property_name(&chunk, name)?;
+                    let value = self.pop()?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("static field defined without a class"));
+                    };
+                    class.set_own(&key, value);
+                }
+                Instruction::DefineComputedStaticField => {
+                    let value = self.pop()?;
+                    let key = to_property_key(&self.pop()?);
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("static field defined without a class"));
+                    };
+                    class.set_own(&key, value);
+                }
+                Instruction::DefineComputedMethod {
+                    function,
+                    is_static,
+                } => {
+                    let key = to_property_key(&self.pop()?);
+                    let template = function_template(&chunk, function)?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("method defined without a class"));
+                    };
+                    if is_static {
+                        let method = Function::from_template(template, None, None, None);
+                        class.set_own(&key, Value::Function(method));
+                    } else {
+                        let prototype = prototype_of(class)
+                            .ok_or_else(|| JsError::runtime("class has no prototype"))?;
+                        let method =
+                            Function::from_template(template, Some(prototype.clone()), None, None);
+                        prototype.set(key, Value::Function(method));
+                    }
+                }
+                Instruction::DefineAccessor {
+                    function,
+                    name,
+                    is_setter,
+                    is_static,
+                } => {
+                    let key = if name == u16::MAX {
+                        to_property_key(&self.pop()?)
+                    } else {
+                        property_name(&chunk, name)?
+                    };
+                    let template = function_template(&chunk, function)?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("accessor defined without a class"));
+                    };
+                    let target = if is_static { None } else { prototype_of(class) };
+                    let accessor = Function::from_template(template, target.clone(), None, None);
+                    if is_setter {
+                        if is_static {
+                            class.define_script_accessor(key, None, Some(accessor));
+                        } else {
+                            target
+                                .unwrap()
+                                .define_script_accessor(key, None, Some(accessor));
+                        }
+                    } else {
+                        if is_static {
+                            class.define_script_accessor(key, Some(accessor), None);
+                        } else {
+                            target
+                                .unwrap()
+                                .define_script_accessor(key, Some(accessor), None);
+                        }
+                    }
                 }
                 Instruction::NewObject => self.push(Value::Object(Object::new())),
                 Instruction::NewArray(count) => {
