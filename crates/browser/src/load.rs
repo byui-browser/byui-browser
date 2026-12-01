@@ -8,7 +8,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -836,10 +836,23 @@ impl PageLoader {
     ///
     /// Fails only if the operating system refuses to start the runtime.
     pub fn new() -> io::Result<Self> {
+        Self::with_permission_policy(Arc::new(RwLock::new(PermissionPolicy::new())))
+    }
+
+    /// Starts a loader whose cookie checks use the browser's current policy.
+    ///
+    /// Share the runtime's policy so grants and denials affect future requests
+    /// from both page loading and script execution. Already-authorized work
+    /// may finish. Fails if the background runtime cannot start.
+    pub fn with_permission_policy(policy: Arc<RwLock<PermissionPolicy>>) -> io::Result<Self> {
         let network_events = Arc::new(NetworkEventCollector::default());
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            controller: crate::request_controller_with_observer(None, Some(network_events.clone())),
+            controller: crate::request_controller_with_observer_and_policy(
+                None,
+                Some(network_events.clone()),
+                policy,
+            ),
             network_events,
         })
     }

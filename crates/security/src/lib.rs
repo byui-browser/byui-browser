@@ -10,11 +10,15 @@
 pub mod file_access;
 pub mod permissions;
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use common::ipc::{StorageError as IpcStorageError, StorageRequest};
 
-use permissions::{PermissionKind, PermissionState};
+use permissions::{PermissionKind, PermissionPolicy, PermissionState};
 
 /// Formats an origin as `scheme://host:port` for log messages.
 fn origin_label(origin: &Origin) -> String {
@@ -262,8 +266,9 @@ pub enum StoragePermission {
 
 /// Security identity and storage policy for a renderer.
 ///
-/// The origin, associated storage key, and permission are fixed when the
-/// context is created. Callers can inspect them but cannot change them.
+/// The origin and associated storage key are fixed when the context is created.
+/// Browser-owned contexts may consult a shared policy on each permission check;
+/// standalone contexts retain their explicitly supplied decisions.
 ///
 /// Directly changing the origin or permission is not part of the public API:
 ///
@@ -281,9 +286,21 @@ pub enum StoragePermission {
 pub struct RendererSecurityContext {
     origin: Origin,
     storage_key: StorageKey,
-    storage_permission: StoragePermission,
     permissions: HashMap<PermissionKind, PermissionState>,
+    live_policy: Option<LivePermissionPolicy>,
 }
+
+// Equality describes the policy source, not its changing decisions.
+#[derive(Debug, Clone)]
+struct LivePermissionPolicy(Arc<RwLock<PermissionPolicy>>);
+
+impl PartialEq for LivePermissionPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LivePermissionPolicy {}
 
 impl RendererSecurityContext {
     /// Creates a renderer context for `origin` with the specified storage
@@ -332,9 +349,22 @@ impl RendererSecurityContext {
         Self {
             storage_key: StorageKey::new(origin.clone()),
             origin,
-            storage_permission,
             permissions,
+            live_policy: None,
         }
+    }
+
+    /// Binds permission checks to a browser-owned policy shared across documents.
+    ///
+    /// Explicit policy decisions override this context's initial decisions;
+    /// removing a decision restores those initial defaults. Identity and storage
+    /// keys stay fixed. A poisoned policy denies access. Clones share the policy.
+    /// Checks authorize new operations; they do not cancel operations already
+    /// authorized before a policy change.
+    #[must_use]
+    pub fn with_permission_policy(mut self, policy: Arc<RwLock<PermissionPolicy>>) -> Self {
+        self.live_policy = Some(LivePermissionPolicy(policy));
+        self
     }
 
     /// Returns the renderer's origin.
@@ -424,20 +454,32 @@ impl RendererSecurityContext {
 
     /// Whether the renderer is allowed to read storage.
     pub fn can_read_storage(&self) -> bool {
-        !self.origin.is_opaque() && self.storage_permission == StoragePermission::Allowed
+        !self.origin.is_opaque() && self.has_permission(PermissionKind::Storage)
     }
 
     /// Whether the renderer is allowed to write storage.
     pub fn can_write_storage(&self) -> bool {
-        !self.origin.is_opaque() && self.storage_permission == StoragePermission::Allowed
+        !self.origin.is_opaque() && self.has_permission(PermissionKind::Storage)
     }
 
     /// Returns the decision for a browser capability in this renderer.
     ///
-    /// Capabilities that were not granted when the context was created are
-    /// denied.
+    /// A bound browser policy is consulted on every call. Missing decisions
+    /// fall back to the context's initial decisions; omitted capabilities are
+    /// denied. Opaque origins cannot use protected capabilities.
     #[must_use]
     pub fn permission_state(&self, permission: PermissionKind) -> PermissionState {
+        if self.origin.is_opaque() {
+            return PermissionState::Denied;
+        }
+        if let Some(policy) = &self.live_policy {
+            let Ok(policy) = policy.0.read() else {
+                return PermissionState::Denied;
+            };
+            if let Some(decision) = policy.decision(&self.origin, permission) {
+                return decision;
+            }
+        }
         self.permissions
             .get(&permission)
             .copied()
@@ -964,5 +1006,80 @@ mod tests {
 
         assert_eq!(cookies.len(), 1);
         assert_eq!(cookies[0].value, "new-value");
+    }
+}
+
+#[cfg(test)]
+mod live_permission_tests {
+    use super::*;
+
+    #[test]
+    fn shared_policy_changes_permissions_without_changing_identity() {
+        let site = Origin::new("https", "example.test", None);
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let context = RendererSecurityContext::new(site.clone(), StoragePermission::Allowed)
+            .with_permission_policy(Arc::clone(&policy));
+        let clone = context.clone();
+        let other = RendererSecurityContext::new(
+            Origin::new("https", "other.test", None),
+            StoragePermission::Allowed,
+        )
+        .with_permission_policy(Arc::clone(&policy));
+        policy
+            .write()
+            .unwrap()
+            .deny(site.clone(), PermissionKind::Storage);
+        assert!(!context.can_read_storage());
+        assert!(!clone.can_write_storage());
+        assert!(other.can_write_storage());
+        assert_eq!(context.origin(), &site);
+        assert_eq!(context.storage_key().get(), &site);
+        assert_eq!(
+            context.authorize_storage_request(&StorageRequest::Length, context.storage_key()),
+            Err(StorageAuthorizationError::PermissionDenied)
+        );
+        policy
+            .write()
+            .unwrap()
+            .grant(site.clone(), PermissionKind::Storage);
+        assert!(clone.can_write_storage());
+        policy
+            .write()
+            .unwrap()
+            .revoke(&site, PermissionKind::Storage);
+        assert!(clone.can_read_storage());
+    }
+
+    #[test]
+    fn opaque_context_cannot_gain_permissions_from_shared_policy() {
+        let origin = Origin::new("opaque", "", None);
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        policy
+            .write()
+            .unwrap()
+            .grant(origin.clone(), PermissionKind::Storage);
+        policy
+            .write()
+            .unwrap()
+            .grant(origin.clone(), PermissionKind::Cookies);
+        let context = RendererSecurityContext::new(origin, StoragePermission::Allowed)
+            .with_permission_policy(policy);
+        assert!(!context.can_read_storage());
+        assert!(!context.has_permission(PermissionKind::Cookies));
+    }
+
+    #[test]
+    fn poisoned_policy_denies_previously_allowed_storage() {
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let context =
+            RendererSecurityContext::new(Origin::placeholder(), StoragePermission::Allowed)
+                .with_permission_policy(Arc::clone(&policy));
+        let _ = std::thread::spawn(move || {
+            let _guard = policy.write().unwrap();
+            panic!("poison policy for test");
+        })
+        .join();
+        assert!(!context.can_read_storage());
+        assert!(!context.can_write_storage());
     }
 }
