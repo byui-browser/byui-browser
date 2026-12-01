@@ -367,6 +367,8 @@ pub struct TextFragment {
     pub text: String,
     /// The computed font size in CSS pixels.
     pub font_size: f32,
+    /// Computed letter spacing in CSS pixels, applied after each character.
+    pub letter_spacing: f32,
     /// The face the run was measured with; paint it with the same face.
     pub font: crate::FontId,
     /// The text color.
@@ -981,6 +983,7 @@ mod tests {
                 baseline: 8.0,
                 text: "a".into(),
                 font_size: 10.0,
+                letter_spacing: 0.0,
                 font: crate::FontId::DEFAULT,
                 color: BoxStyle::default().text_color,
                 synthetic_bold: false,

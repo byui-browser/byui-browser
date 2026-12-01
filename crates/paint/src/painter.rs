@@ -207,6 +207,7 @@ fn paint(
                         },
                         baseline: text.baseline - scroll_y,
                         font_size: text.font_size,
+                        letter_spacing: text.letter_spacing,
                         font: text.font,
                         text: text.text.clone(),
                         color: text.color.into(),
