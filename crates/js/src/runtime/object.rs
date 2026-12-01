@@ -574,6 +574,26 @@ impl Object {
         keys
     }
 
+    /// Whether this object has host accessors or property hooks, whose
+    /// results can only be known by running host code. Never runs any.
+    pub(crate) fn has_host_hooks(&self) -> bool {
+        fn set<T>(slot: &Mutex<Option<T>>) -> bool {
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        }
+        !self
+            .0
+            .accessors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+            || set(&self.0.property_getter)
+            || set(&self.0.property_setter)
+            || set(&self.0.property_keys)
+            || set(&self.0.property_deleter)
+    }
+
     /// Returns the number of own properties.
     pub fn len(&self) -> usize {
         self.keys().len()

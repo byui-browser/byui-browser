@@ -1,5 +1,6 @@
 //! IR data types, builder, verifier, and text form.
 
+use super::deopt::DeoptSite;
 use crate::ast::{BinaryOperator, UnaryOperator, VarKind};
 use std::fmt;
 
@@ -223,6 +224,8 @@ pub struct IrLocal {
 /// 6. Every [`LocalId`] names an entry of `locals`, and no `StoreLocal`
 ///    targets a `const` local.
 /// 7. `IrInst::result` is present exactly when the operation defines one.
+/// 8. `deopt_sites` is sorted by strictly increasing `bytecode_offset`, and
+///    every site names only existing values and locals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrFunction {
     /// Diagnostic name of the function, empty for a script.
@@ -237,6 +240,9 @@ pub struct IrFunction {
     pub locals: Vec<IrLocal>,
     /// Number of SSA values; ids run `0..value_count`.
     pub value_count: u32,
+    /// A safe point for every reachable bytecode instruction, sorted by
+    /// offset. See [`DeoptSite`].
+    pub deopt_sites: Vec<DeoptSite>,
 }
 
 /// A violated [`IrFunction`] invariant, found by [`IrFunction::verify`].
@@ -275,6 +281,12 @@ pub enum VerifyError {
     UnknownLocal(LocalId),
     /// A `StoreLocal` assigns a `const` local.
     StoreToConst(LocalId),
+    /// A deoptimization site is out of order, duplicated, or names a value or
+    /// local that does not exist.
+    BadDeoptSite {
+        /// The site's bytecode offset.
+        offset: usize,
+    },
     /// An instruction's `result` disagrees with its operation.
     ResultMismatch {
         /// Block containing the instruction.
@@ -307,6 +319,7 @@ impl fmt::Display for VerifyError {
             Self::UnreachableBlock(b) => write!(f, "block b{} is unreachable", b.0),
             Self::UnknownLocal(l) => write!(f, "local l{} does not exist", l.0),
             Self::StoreToConst(l) => write!(f, "store to const local l{}", l.0),
+            Self::BadDeoptSite { offset } => write!(f, "bad deoptimization site at {offset}"),
             Self::ResultMismatch { block, index } => write!(
                 f,
                 "instruction {index} of b{} has the wrong result slot",
@@ -389,6 +402,24 @@ impl IrFunction {
         }
         if let Some(missing) = def_block.iter().position(Option::is_none) {
             return Err(VerifyError::UndefinedValue(ValueId(missing as u32)));
+        }
+
+        let mut previous_site: Option<usize> = None;
+        for site in &self.deopt_sites {
+            let ordered = previous_site.is_none_or(|previous| previous < site.bytecode_offset);
+            let values_ok = site.stack.iter().all(|id| id.0 < self.value_count);
+            let locals_ok = site
+                .scopes
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|local| (local.0 as usize) < self.locals.len());
+            if !(ordered && values_ok && locals_ok) {
+                return Err(VerifyError::BadDeoptSite {
+                    offset: site.bytecode_offset,
+                });
+            }
+            previous_site = Some(site.bytecode_offset);
         }
 
         // Pass 2: reachability and dominators (iterative set intersection;
@@ -565,6 +596,7 @@ pub struct IrBuilder {
     blocks: Vec<IrBlock>,
     terminated: Vec<bool>,
     locals: Vec<IrLocal>,
+    deopt_sites: Vec<DeoptSite>,
     next_value: u32,
 }
 
@@ -577,6 +609,7 @@ impl IrBuilder {
             blocks: Vec::new(),
             terminated: Vec::new(),
             locals: Vec::new(),
+            deopt_sites: Vec::new(),
             next_value: 0,
         }
     }
@@ -615,6 +648,12 @@ impl IrBuilder {
         LocalId((self.locals.len() - 1) as u32)
     }
 
+    /// Records a safe point. Sites may be added in any order;
+    /// [`Self::finish`] sorts them by offset.
+    pub fn add_deopt_site(&mut self, site: DeoptSite) {
+        self.deopt_sites.push(site);
+    }
+
     /// Returns a declared binding's metadata.
     ///
     /// # Panics
@@ -650,6 +689,8 @@ impl IrBuilder {
         if let Some(open) = self.terminated.iter().position(|done| !done) {
             return Err(VerifyError::UnknownBlock(BlockId(open as u32)));
         }
+        let mut deopt_sites = self.deopt_sites;
+        deopt_sites.sort_by_key(|site| site.bytecode_offset);
         let function = IrFunction {
             name: self.name,
             param_count: self.param_count,
@@ -657,6 +698,7 @@ impl IrBuilder {
             entry: BlockId(0),
             locals: self.locals,
             value_count: self.next_value,
+            deopt_sites,
         };
         function.verify()?;
         Ok(function)

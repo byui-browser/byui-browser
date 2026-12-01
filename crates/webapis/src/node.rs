@@ -1180,6 +1180,9 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
             .first()
             .ok_or_else(|| exception("TypeError", "Missing Node"))?,
     )?;
+    if !same_document(parent, &inserted) && method == "removeChild" {
+        return Err(exception("NotFoundError", "Not a child of this node"));
+    }
     if !same_document(parent, &inserted) {
         return Err(exception(
             "NotSupportedError",
