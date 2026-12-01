@@ -105,6 +105,14 @@ impl Request {
     pub fn set_destination(&mut self, destination: RequestDestination) {
         self.destination = destination;
     }
+    /// Records whether a user activation initiated this request.
+    ///
+    /// Browser-owned generated-header policy uses this value for navigation
+    /// metadata. Callers should set it only from a trusted input or navigation
+    /// event rather than script-controlled request data.
+    pub fn set_user_activation(&mut self, user_activation: bool) {
+        self.user_activation = user_activation;
+    }
     /// Sets whether service workers may intercept this request.
     pub fn set_service_workers_mode(&mut self, mode: ServiceWorkersMode) {
         self.service_workers = mode;

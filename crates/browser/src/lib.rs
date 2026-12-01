@@ -268,10 +268,8 @@ pub fn request_controller_with_observer_and_policy(
         ));
     }
     let capabilities = Arc::new(
-        fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
-            "browser-default",
-            permission_policy,
-        ),
+        fetch_capabilities::BrowserFetchCapabilities::new("browser-default")
+            .with_permission_policy(permission_policy),
     );
     let builder = RequestController::builder(net::Config::default())
         .with_browser_capabilities(capabilities)
