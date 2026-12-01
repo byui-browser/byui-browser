@@ -63,13 +63,14 @@ mod engine;
 mod guard;
 mod ir;
 mod lower;
+mod profile;
 
 pub use deopt::{
     DeoptError, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState, HandlerState,
     MaterializedFrame, RemainingBudget, ReturnKind, SlotState,
 };
 pub use engine::{
-    ArtifactState, BackendOutcome, CallRequest, CodeKey, CompiledArtifact, ExecutionTier,
+    ArtifactState, BackendOutcome, CallPlan, CallRequest, CodeKey, CompiledArtifact, ExecutionTier,
     JitEngine, JitStats, OptimizedBackend, TierDecision, TierInput, TierPolicy,
 };
 pub use guard::{
@@ -81,3 +82,4 @@ pub use ir::{
     Terminator, ValueId, VerifyError,
 };
 pub use lower::{LowerError, MalformedReason, lower_chunk, lower_function};
+pub use profile::{FunctionCounters, ProfileSnapshot, TierUpReason, TierUpRequest};
