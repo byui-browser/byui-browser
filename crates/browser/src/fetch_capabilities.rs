@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, RwLock};
 /// Browser-owned Fetch policy defaults for the current composition slice.
 ///
 /// The service permits requests and responses after the engine's own Fetch
-/// validation. Cookies and service workers are not implemented by browser
-/// composition yet, so it selects no cookies, accepts no-op cookie storage,
-/// and always continues on the network path. HTTP cache partitions combine a
-/// process-local namespace with the request's network partition key; they are
+/// validation. Cookies use the shared permission policy and a basic in-memory
+/// jar; service workers always continue on the network path. HTTP cache
+/// partitions combine a process-local namespace with the request's network
+/// partition key; they are
 /// not durable cache identities.
 #[derive(Clone, Debug)]
 pub struct BrowserFetchCapabilities {
@@ -58,11 +58,11 @@ impl BrowserFetchCapabilities {
 
     fn cookies_allowed(&self, request: &Request) -> bool {
         self.request_origin(request).is_some_and(|origin| {
-            self.permission_policy
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .check(&origin, PermissionKind::Cookies)
-                == security::permissions::PermissionState::Granted
+            self.permission_policy.read().is_ok_and(|policy| {
+                !origin.is_opaque()
+                    && policy.check(&origin, PermissionKind::Cookies)
+                        == security::permissions::PermissionState::Granted
+            })
         })
     }
 }
@@ -219,6 +219,36 @@ mod tests {
                 .unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn cookie_denial_blocks_existing_reads_and_future_writes_until_granted() {
+        let runtime = crate::BrowserRuntime::in_memory();
+        let capabilities =
+            BrowserFetchCapabilities::with_permission_policy("test", runtime.permission_policy());
+        let site = Origin::new("https", "site.test", None);
+        let mut request = Request::get("https://site.test/data");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
+        );
+        runtime.grant_permission(site.clone(), PermissionKind::Cookies);
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=original")])
+            .unwrap();
+        runtime.deny_permission(site.clone(), PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=blocked")])
+            .unwrap();
+        runtime.grant_permission(site.clone(), PermissionKind::Cookies);
+        assert_eq!(
+            capabilities.cookie_header(&request).unwrap().as_deref(),
+            Some("sid=original")
+        );
+        runtime.revoke_permission(&site, PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        runtime.reset_permission(&site, PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
     }
 
     #[test]

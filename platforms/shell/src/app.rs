@@ -332,6 +332,9 @@ impl App {
         alerts.set_document(id, 0);
         let mut tab = TabState::new(id);
         tab.chrome.dark = appearance.is_dark(None);
+        let loader = browser::PageLoader::with_permission_policy(runtime.permission_policy())
+            .map_err(|error| log::error!("page loader initialization failed: {error}"))
+            .ok();
         Self {
             refresh,
             platform,
@@ -369,9 +372,7 @@ impl App {
             source_close_pressed: false,
             elements_close_pressed: false,
             auditor: None,
-            loader: browser::PageLoader::new()
-                .map_err(|error| log::error!("page loader initialization failed: {error}"))
-                .ok(),
+            loader,
             proxy: None,
             exit_requested: false,
         }

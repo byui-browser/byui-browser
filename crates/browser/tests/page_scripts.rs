@@ -178,6 +178,14 @@ fn runtime_policy_is_shared_by_cloned_handles_and_can_be_revoked() {
     assert!(!denied.can_write_storage());
 
     runtime.revoke_permission(&example, PermissionKind::Storage);
+    assert!(
+        !runtime
+            .security_context_for_url("https://example.com/")
+            .can_read_storage()
+    );
+
+    runtime.reset_permission(&example, PermissionKind::Storage);
+    assert!(denied.can_read_storage());
 
     let restored = runtime.security_context_for_url("https://example.com/other");
     assert!(restored.can_read_storage());
@@ -648,5 +656,94 @@ fn page_scripts_use_regular_expressions_to_build_and_update_the_dom() {
             .evaluate_script("document.getElementById('status').textContent")
             .unwrap(),
         js::Value::String("SIGN IN: two".into()),
+    );
+}
+
+#[test]
+fn open_page_storage_observes_denial_revocation_and_reset() {
+    let runtime = BrowserRuntime::in_memory();
+    let origin = Origin::new("https", "example.com", None);
+    let page = browser::Page {
+        url: "https://example.com/".into(),
+        html: "<main></main>".into(),
+        scripts: Vec::new(),
+        stylesheets: Vec::new(),
+        resources: Default::default(),
+    };
+    // Even callers supplying a standalone context receive the runtime policy.
+    let session = runtime
+        .open_page(
+            &page,
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            browser::request_controller_with_observer_and_policy(
+                None,
+                None,
+                runtime.permission_policy(),
+            ),
+            security_context(),
+        )
+        .expect("page session");
+    session.evaluate_script("var savedLocal = localStorage; var savedSession = sessionStorage; savedLocal.setItem('key', 'local'); savedSession.setItem('key', 'session')").unwrap();
+
+    runtime
+        .clone()
+        .deny_permission(origin.clone(), PermissionKind::Storage);
+    for source in [
+        "savedLocal.getItem('key')",
+        "savedLocal.setItem('key', 'changed')",
+        "savedLocal.removeItem('key')",
+        "savedLocal.clear()",
+        "savedLocal.key(0)",
+        "savedLocal.length",
+        "savedSession.getItem('key')",
+        "savedSession.setItem('key', 'changed')",
+        "savedSession.removeItem('key')",
+        "savedSession.clear()",
+        "savedSession.key(0)",
+        "savedSession.length",
+    ] {
+        assert!(
+            session.evaluate_script(source).is_err(),
+            "denied operation: {source}"
+        );
+    }
+    runtime.grant_permission(origin.clone(), PermissionKind::Storage);
+    assert_eq!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .unwrap(),
+        js::Value::String("local".into())
+    );
+    assert_eq!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .unwrap(),
+        js::Value::String("session".into())
+    );
+
+    runtime.revoke_permission(&origin, PermissionKind::Storage);
+    assert!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .is_err()
+    );
+    assert!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .is_err()
+    );
+    runtime.reset_permission(&origin, PermissionKind::Storage);
+    assert_eq!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .unwrap(),
+        js::Value::String("local".into())
+    );
+    assert_eq!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .unwrap(),
+        js::Value::String("session".into())
     );
 }
