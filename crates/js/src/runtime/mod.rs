@@ -523,11 +523,12 @@ impl Function {
         }
     }
 
-    /// Reads an own property of a host or bytecode function.
+    /// Reads an own property of a host or bytecode function, running an own
+    /// host getter when one is defined. A getter error reads as missing.
     pub(crate) fn get_own(&self, key: &str) -> Option<Value> {
         match &*self.0 {
             FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.get_own(key)
+                properties.get_own_or_accessor(key)
             }
             _ => None,
         }
