@@ -26,6 +26,56 @@ pub enum ImageKey {
     InlineSvg(NodeID),
 }
 
+/// What an embedded-content replaced box (`<video>`, `<iframe>`, `<embed>`)
+/// shows. The browser does not decode video or load nested documents, so the
+/// painter draws a placeholder (or the video's poster image) instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Embed {
+    /// A `<video>` element. Its poster image, when it has one, is the box's
+    /// [`crate::LayoutBox::image`].
+    Video {
+        /// Whether the `controls` attribute is present; the painter then
+        /// draws a control bar along the bottom edge.
+        controls: bool,
+        /// Whether the `autoplay` attribute is present, as for a looping
+        /// background video. Such a video never shows a play button.
+        autoplay: bool,
+    },
+    /// An `<iframe>` or `<embed>` element, such as a YouTube or Vimeo player.
+    Frame {
+        /// Whether the `src` points at a known video host, so the placeholder
+        /// is drawn as a video player rather than a blank frame.
+        video_host: bool,
+    },
+}
+
+/// Whether `src` (as written in the document) is a page of a well-known
+/// video host: YouTube (including `youtube-nocookie.com` and `youtu.be`),
+/// Vimeo, or Dailymotion.
+pub(crate) fn is_video_host(src: &str) -> bool {
+    let rest = src
+        .trim()
+        .trim_start_matches("https:")
+        .trim_start_matches("http:");
+    let Some(rest) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+        "vimeo.com",
+        "dailymotion.com",
+    ]
+    .iter()
+    .any(|known| host == *known || host.ends_with(&format!(".{known}")))
+}
+
 /// Reports the natural (intrinsic) size of images for layout.
 ///
 /// Implemented by the embedder's decoded-image store (for example
@@ -84,6 +134,8 @@ const DEFAULT_HEIGHT: f32 = 150.0;
 pub(crate) struct ReplacedBox {
     /// The picture the box paints; `None` for form controls.
     pub key: Option<ImageKey>,
+    /// What a `<video>`, `<iframe>` or `<embed>` box embeds.
+    pub embed: Option<Embed>,
     /// The form control the box paints instead of a picture.
     pub control: Option<ToggleControl>,
     pub natural: NaturalSize,
@@ -239,6 +291,7 @@ mod tests {
     fn replaced(natural: NaturalSize) -> ReplacedBox {
         ReplacedBox {
             key: Some(ImageKey::Src("a.png".into())),
+            embed: None,
             control: None,
             natural,
             width_hint: Dimension::Auto,

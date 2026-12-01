@@ -7,14 +7,17 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
 use devtools::performance::{EventCategory, TimelineEvent};
 
 use futures_util::future::join_all;
-use net::{NetworkEvent, NetworkObserver, Request, RequestController, Url};
+use net::{NetworkEvent, NetworkObserver, NetworkPhase, Request, RequestController, Url};
 use security::{
     Origin, RendererSecurityContext, StoragePermission,
     permissions::{PermissionKind, PermissionPolicy, PermissionState},
@@ -104,9 +107,20 @@ struct Fetched<B = String> {
 }
 
 /// Fetches `url` as text, failing on a non-2xx status.
-async fn fetch_document(controller: &RequestController, url: Url) -> Result<Fetched, LoadError> {
+///
+/// `on_request`, when given, receives the request's ID before it is sent so a
+/// caller can match the request's network events (such as redirects).
+async fn fetch_document(
+    controller: &RequestController,
+    url: Url,
+    on_request: Option<&(dyn Fn(u64) + Sync)>,
+) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
-    let response = controller.fetch(Request::get(url.as_str())).await?;
+    let request = Request::get(url.as_str());
+    if let Some(on_request) = on_request {
+        on_request(request.id());
+    }
+    let response = controller.fetch(request).await?;
     log::debug!("GET {url} -> {}", response.status);
     if !(200..300).contains(&response.status) {
         return Err(LoadError::Status {
@@ -183,10 +197,29 @@ pub async fn load_page_timed(
     controller: &RequestController,
     address: &str,
 ) -> (Result<Page, LoadError>, Vec<TimelineEvent>) {
+    load_page_observed(controller, address, None).await
+}
+
+/// [`load_page_timed`] that also reports the ID of the main document's
+/// request through `on_main_request` before it is sent.
+///
+/// Callers use the ID to match the document's network events, such as the
+/// redirects that should update the address bar. Subresource requests are
+/// never reported.
+pub async fn load_page_observed(
+    controller: &RequestController,
+    address: &str,
+    on_main_request: Option<&(dyn Fn(u64) + Sync)>,
+) -> (Result<Page, LoadError>, Vec<TimelineEvent>) {
     let timeline = Mutex::new(Vec::new());
+    // The main document is always the first text fetch; subresources follow.
+    let main_pending = std::sync::atomic::AtomicBool::new(true);
     let result = load_page_with(
         address,
-        |url| fetch_document(controller, url),
+        |url| {
+            let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+            fetch_document(controller, url, on_main_request.filter(|_| is_main))
+        },
         |url| fetch_bytes(controller, url),
         &timeline,
     )
@@ -275,6 +308,14 @@ where
                 }
             }
             "style" => sheet_slots.push(Slot::Inline(inline())),
+            "video" if *element.get_namespace() == html::Namespace::Html => {
+                // A video's `poster` is the only picture it shows; layout
+                // looks it up by the trimmed attribute text, like `<img src>`.
+                let poster = attribute(attributes, "poster").map_or("", str::trim);
+                if !poster.is_empty() && !image_sources.iter().any(|known| known == poster) {
+                    image_sources.push(poster.to_owned());
+                }
+            }
             "img" if *element.get_namespace() == html::Namespace::Html => {
                 // Layout looks images up by the trimmed attribute text.
                 let src = attribute(attributes, "src").unwrap_or_default().trim();
@@ -637,18 +678,64 @@ where
 /// Both the address and the error text are HTML-escaped, so a hostile URL
 /// cannot inject markup into the error page.
 pub fn error_page(address: &str, error: &LoadError) -> Page {
+    let explanation = match error {
+        LoadError::InvalidUrl { .. } => "Check the website address and try again.",
+        LoadError::Status { .. } => {
+            "The website returned an error. It may be temporarily unavailable."
+        }
+        LoadError::Request(_) => {
+            "We couldn't load this website. Check the address or your internet connection and try again."
+        }
+    };
     Page {
         url: String::new(),
         html: format!(
-            "<html><body><main><h1>This page could not be loaded</h1>\
-             <p>{}</p><p>{}</p></main></body></html>",
+            r##"<html><head><title>This page can't be reached</title></head><body>
+             <main><svg class="error-icon" xmlns="http://www.w3.org/2000/svg"
+             width="48" height="48" viewBox="0 0 48 48" role="img" aria-label="Warning">
+             <path d="M24 5 L45 42 H3 Z" fill="none" stroke="#3988ce" stroke-width="3"
+             stroke-linejoin="round"/>
+             <path d="M24 18 V29" fill="none" stroke="#3988ce" stroke-width="3"
+             stroke-linecap="round"/>
+             <circle cx="24" cy="35" r="1.8" fill="#3988ce"/></svg>
+             <h1>This page can't be reached</h1><p>{explanation}</p>
+             <button id="browser-error-retry" type="button">Retry</button>
+             <h2>Website address</h2><p class="failed-url">{}</p>
+             <h2>Details</h2><p class="details">{}</p></main></body></html>"##,
             escape_html(address),
             escape_html(&error.to_string()),
         ),
-        stylesheets: vec!["main { padding: 16px; } h1 { color: #8a2d2d; }".into()],
+        stylesheets: vec![error_page_stylesheet(false)],
         scripts: Vec::new(),
         resources: PageResources::default(),
     }
+}
+
+/// Styles for the browser-owned error document in the selected appearance.
+///
+/// Callers may replace an error document's stylesheet when appearance changes.
+/// This uses ordinary page CSS and does not override website styles.
+pub fn error_page_stylesheet(dark: bool) -> String {
+    let (background, text, muted, surface, button, button_text) = if dark {
+        (
+            "#24252a", "#eceef2", "#b0b8c7", "#30333c", "#4da3ff", "#121b29",
+        )
+    } else {
+        (
+            "#f4f5f8", "#1d2330", "#596375", "#e7ebf1", "#006eb6", "#ffffff",
+        )
+    };
+    format!(
+        "body {{ margin: 0; background-color: {background}; color: {text}; font-family: 'Browser Error UI', sans-serif; }}
+         main {{ max-width: 560px; margin: 0 auto; padding: 48px 24px; }}
+         h1 {{ font-size: 28px; line-height: 1.3; margin: 20px 0 16px; }}
+         h2 {{ font-size: 14px; margin: 24px 0 8px; color: {muted}; }}
+         p {{ font-size: 16px; line-height: 1.6; margin: 0 0 16px; }}
+         .error-icon {{ display: block; width: 48px; height: 48px; }}
+         .failed-url {{ background-color: {surface}; padding: 12px; border-radius: 8px; word-break: normal; }}
+         button {{ font-family: 'Browser Error UI', sans-serif; background-color: {button}; color: {button_text}; border: 0; border-radius: 8px; padding: 10px 24px; font-size: 16px; cursor: pointer; }}
+         .details {{ font-size: 13px; line-height: 1.5; color: {muted}; word-break: normal; }}"
+    )
 }
 
 fn escape_html(text: &str) -> String {
@@ -728,19 +815,62 @@ pub struct Navigation {
     pub network_events: Vec<NetworkEvent>,
 }
 
+/// Reports the redirects of one navigation's main document request.
+struct RedirectWatch {
+    /// ID of the main document request; 0 until it is known.
+    request_id: AtomicU64,
+    /// The most recent redirect target, if any hop was followed.
+    last_target: Mutex<Option<String>>,
+    /// Called with each redirect target, in order, on a runtime thread.
+    on_redirect: Box<dyn Fn(String) + Send + Sync>,
+}
+
 /// Thread-safe, best-effort collection of one loader's diagnostic events.
 #[derive(Default)]
-struct NetworkEventCollector(Mutex<Vec<NetworkEvent>>);
+struct NetworkEventCollector {
+    events: Mutex<Vec<NetworkEvent>>,
+    watches: Mutex<Vec<Arc<RedirectWatch>>>,
+}
 
 impl NetworkEventCollector {
     fn take(&self) -> Vec<NetworkEvent> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|poison| poison.into_inner()))
+        std::mem::take(
+            &mut *self
+                .events
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+
+    fn watch(&self, watch: &Arc<RedirectWatch>) {
+        if let Ok(mut watches) = self.watches.lock() {
+            watches.push(Arc::clone(watch));
+        }
+    }
+
+    fn unwatch(&self, watch: &Arc<RedirectWatch>) {
+        if let Ok(mut watches) = self.watches.lock() {
+            watches.retain(|known| !Arc::ptr_eq(known, watch));
+        }
     }
 }
 
 impl NetworkObserver for NetworkEventCollector {
     fn observe(&self, event: NetworkEvent) {
-        if let Ok(mut events) = self.0.lock() {
+        if event.phase == NetworkPhase::Redirect
+            && let Some(target) = &event.redirect_target
+            && let Ok(watches) = self.watches.lock()
+        {
+            for watch in watches.iter() {
+                if watch.request_id.load(Ordering::SeqCst) == event.request_id {
+                    if let Ok(mut last) = watch.last_target.lock() {
+                        *last = Some(target.clone());
+                    }
+                    (watch.on_redirect)(target.clone());
+                }
+            }
+        }
+        if let Ok(mut events) = self.events.lock() {
             events.push(event);
         }
     }
@@ -760,10 +890,23 @@ impl PageLoader {
     ///
     /// Fails only if the operating system refuses to start the runtime.
     pub fn new() -> io::Result<Self> {
+        Self::with_permission_policy(Arc::new(RwLock::new(PermissionPolicy::new())))
+    }
+
+    /// Starts a loader whose cookie checks use the browser's current policy.
+    ///
+    /// Share the runtime's policy so grants and denials affect future requests
+    /// from both page loading and script execution. Already-authorized work
+    /// may finish. Fails if the background runtime cannot start.
+    pub fn with_permission_policy(policy: Arc<RwLock<PermissionPolicy>>) -> io::Result<Self> {
         let network_events = Arc::new(NetworkEventCollector::default());
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            controller: crate::request_controller_with_observer(None, Some(network_events.clone())),
+            controller: crate::request_controller_with_observer_and_policy(
+                None,
+                Some(network_events.clone()),
+                policy,
+            ),
             network_events,
         })
     }
@@ -782,6 +925,23 @@ impl PageLoader {
     /// `on_done` runs once, on a runtime thread, with the [`Navigation`]. It
     /// must not block; typically it forwards the result to the UI thread.
     pub fn load(&self, address: &str, on_done: impl FnOnce(Navigation) + Send + 'static) {
+        self.load_with_redirects(address, |_| {}, on_done);
+    }
+
+    /// [`PageLoader::load`] that also reports every redirect the main
+    /// document follows.
+    ///
+    /// `on_redirect` runs once per hop, in order, on a runtime thread, with
+    /// the (credential-free) URL being redirected to, so a UI can show where
+    /// the navigation is heading before it finishes. It must not block.
+    /// Subresource redirects are not reported. A redirect chain that fails
+    /// midway has still reported the hops it followed.
+    pub fn load_with_redirects(
+        &self,
+        address: &str,
+        on_redirect: impl Fn(String) + Send + Sync + 'static,
+        on_done: impl FnOnce(Navigation) + Send + 'static,
+    ) {
         let controller = Arc::clone(&self.controller);
         let network_events = Arc::clone(&self.network_events);
         let typed = address.trim().to_owned();
@@ -789,10 +949,25 @@ impl PageLoader {
         log::debug!("page load scheduled: {typed}");
         self.runtime.spawn(async move {
             let shown = normalize_address(&address).map_or(typed, |url| url.to_string());
-            let (result, timeline) = load_page_timed(&controller, &address).await;
+            let watch = Arc::new(RedirectWatch {
+                request_id: AtomicU64::new(0),
+                last_target: Mutex::new(None),
+                on_redirect: Box::new(on_redirect),
+            });
+            network_events.watch(&watch);
+            let record_id = |id: u64| watch.request_id.store(id, Ordering::SeqCst);
+            let (result, timeline) =
+                load_page_observed(&controller, &address, Some(&record_id)).await;
+            network_events.unwatch(&watch);
             let shown = match &result {
                 Ok(page) => page.url.clone(),
-                Err(_) => shown,
+                // A failure after redirects names the last hop reached.
+                Err(_) => watch
+                    .last_target
+                    .lock()
+                    .ok()
+                    .and_then(|last| last.clone())
+                    .unwrap_or(shown),
             };
             on_done(Navigation {
                 address: shown,
@@ -932,6 +1107,28 @@ mod tests {
         );
         assert!(requested.contains(&"https://example.test/pages/css/base.css".to_owned()));
         assert!(requested.contains(&"https://example.test/pages/nested.css".to_owned()));
+    }
+
+    #[test]
+    fn video_posters_are_fetched_as_images() {
+        let (result, _) = load(
+            &[
+                (
+                    "https://example.test/dir/page.html",
+                    r#"<video poster="p.png" src="movie.mp4"></video><video poster=" p.png ">"#,
+                ),
+                ("https://example.test/dir/p.png", "PNG"),
+            ],
+            "https://example.test/dir/page.html",
+        );
+        let page = result.expect("page loads");
+        let images: Vec<_> = page
+            .resources
+            .images
+            .iter()
+            .map(|i| i.src.as_str())
+            .collect();
+        assert_eq!(images, ["p.png"]);
     }
 
     #[test]
@@ -1157,6 +1354,48 @@ mod tests {
         assert!(page.html.contains("https://example.com/&lt;b&gt;"));
         assert!(page.html.contains("404"));
         assert!(!page.html.contains("<b>"));
+    }
+
+    #[test]
+    fn error_design_escapes_diagnostics_and_keeps_an_isolated_document() {
+        let error = LoadError::InvalidUrl {
+            address: "<script>&bad".into(),
+            reason: "<img src=x> \"invalid\"".into(),
+        };
+        let page = error_page("https://example.test/<b>?a=1&b=2", &error);
+        assert!(page.html.contains("<h1>This page can't be reached</h1>"));
+        assert!(page.html.contains("Check the website address"));
+        assert!(page.html.contains("&lt;b&gt;?a=1&amp;b=2"));
+        assert!(page.html.contains("&lt;img src=x&gt; &quot;invalid&quot;"));
+        assert!(!page.html.contains("<script>"));
+        assert!(page.url.is_empty());
+        assert!(page.scripts.is_empty());
+        assert_eq!(page.stylesheets, [error_page_stylesheet(false)]);
+        assert_ne!(error_page_stylesheet(false), error_page_stylesheet(true));
+        assert!(error_page_stylesheet(true).contains("#24252a"));
+        assert!(error_page_stylesheet(false).contains("max-width: 560px"));
+    }
+
+    #[test]
+    fn error_messages_describe_status_and_request_failures() {
+        let status = error_page(
+            "https://example.test/",
+            &LoadError::Status {
+                status: 503,
+                status_text: "Unavailable".into(),
+            },
+        );
+        assert!(status.html.contains("The website returned an error"));
+        assert!(status.html.contains("503"));
+        let request = error_page(
+            "https://example.test/",
+            &LoadError::Request(net::RequestError::NetworkError),
+        );
+        assert!(
+            request
+                .html
+                .contains("Check the address or your internet connection")
+        );
     }
 
     #[test]

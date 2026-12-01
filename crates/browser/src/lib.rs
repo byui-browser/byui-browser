@@ -36,8 +36,9 @@ mod load;
 pub mod refresh;
 
 pub use load::{
-    LoadError, Navigation, PageLoader, error_page, load_page, load_page_timed, normalize_address,
-    security_context_for_url, security_context_for_url_with_policy,
+    LoadError, Navigation, PageLoader, error_page, error_page_stylesheet, load_page,
+    load_page_observed, load_page_timed, normalize_address, security_context_for_url,
+    security_context_for_url_with_policy,
 };
 
 /// Browser-owned resource limits for one local-file session.
@@ -529,8 +530,23 @@ impl BrowserRuntime {
             .deny(origin, permission);
     }
 
-    /// Removes the recorded decision for `origin` and `permission`.
+    /// Revokes access for existing and future documents by recording a denial.
+    ///
+    /// Use [`Self::reset_permission`] to forget a preference and restore the
+    /// browser default instead. Operations already authorized may finish.
     pub fn revoke_permission(&self, origin: &Origin, permission: PermissionKind) {
+        self.permission_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .deny(origin.clone(), permission);
+    }
+
+    /// Forgets a recorded permission preference, restoring document defaults.
+    ///
+    /// Ordinary HTTP(S) and internal pages default to allowing storage; cookies
+    /// and geolocation default to denied. This can restore storage access, so
+    /// use [`Self::deny_permission`] or [`Self::revoke_permission`] to block it.
+    pub fn reset_permission(&self, origin: &Origin, permission: PermissionKind) {
         self.permission_policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -547,17 +563,14 @@ impl BrowserRuntime {
     }
 
     /// Creates a renderer security context using this runtime's shared
-    /// permission policy.
+    /// permission policy. Existing contexts observe subsequent policy changes
+    /// on each operation without changing their document identity.
     ///
     /// Same-document URL changes do not call this method; a new document
     /// navigation should call it with the final document URL.
     #[must_use]
     pub fn security_context_for_url(&self, url: &str) -> RendererSecurityContext {
-        let policy = self
-            .permission_policy
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        security_context_for_url_with_policy(url, &policy)
+        security_context_for_url(url).with_permission_policy(self.permission_policy())
     }
 
     /// Parses a page, installs its Web APIs, and evaluates its scripts.
@@ -835,6 +848,7 @@ impl BrowserRuntime {
         viewport: Option<ViewportSize>,
         fetch_observer: Option<webapis::FetchObserver>,
     ) -> JsResult<BootedPage> {
+        let security_context = security_context.with_permission_policy(self.permission_policy());
         log::trace!("booting page: {} bytes of html", input.html_source.len());
         let html_document = html::parse_raw_html(input.html_source.to_owned());
         // Scripts and this session share one document, so the shell can lay

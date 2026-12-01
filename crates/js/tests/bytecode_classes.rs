@@ -541,14 +541,6 @@ fn class_syntax_errors_are_reported() {
             "class A { constructor() { } constructor() { } }",
             "A class may only have one constructor",
         ),
-        (
-            "class A { static m() { } }",
-            "static members, accessors, and fields are unsupported",
-        ),
-        (
-            "class A { x = 1; }",
-            "static members, accessors, and fields are unsupported",
-        ),
         ("super.x", "`super` is only valid inside a class method"),
         (
             "function f() { super(); }",
@@ -567,6 +559,35 @@ fn class_syntax_errors_are_reported() {
             error.message
         );
     }
+}
+
+#[test]
+fn static_methods_and_fields_are_initialized_on_the_constructor() {
+    assert_eq!(
+        value("class A { static n = 2; static m() { return this.n + 1; } } A.m()"),
+        Value::Number(3.0)
+    );
+}
+
+#[test]
+fn instance_fields_initialize_in_source_order_before_constructor_body() {
+    let source =
+        "class A { a = 1; b = this.a + 1; constructor() { this.c = this.b + 1; } } new A().c";
+    assert_eq!(value(source), Value::Number(3.0));
+}
+
+#[test]
+fn computed_members_accessors_and_class_expressions_run_in_the_vm() {
+    let source = "const key = 'value'; class A { [key] = 4; get x() { return this[key]; } set x(v) { this[key] = v; } } const a = new A(); a.x = 7; a.x";
+    assert_eq!(value(source), Value::Number(7.0));
+    assert_eq!(
+        value("const A = class { static n = 3; m() { return this.constructor.n; } }; new A().m()"),
+        Value::Number(3.0)
+    );
+    assert_eq!(
+        value("const k = 'm'; class A { static [k]() { return 8; } } A[k]()"),
+        Value::Number(8.0)
+    );
 }
 
 #[test]

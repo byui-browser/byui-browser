@@ -223,6 +223,15 @@ pub(crate) enum UserEvent {
         /// History behavior selected by the initiating navigation.
         behavior: NavigationBehavior,
     },
+    /// The main document of a background load was redirected; the address
+    /// bar shows `url` while the load continues.
+    Redirected {
+        tab: TabId,
+        /// The navigation this redirect belongs to; stale ones are dropped.
+        id: u64,
+        /// Where the navigation is being redirected to.
+        url: String,
+    },
     /// A page script requested navigation through its `Location` object.
     LocationNavigate {
         tab: TabId,
@@ -329,6 +338,9 @@ impl App {
         alerts.set_document(id, 0);
         let mut tab = TabState::new(id);
         tab.chrome.dark = appearance.is_dark(None);
+        let loader = browser::PageLoader::with_permission_policy(runtime.permission_policy())
+            .map_err(|error| log::error!("page loader initialization failed: {error}"))
+            .ok();
         Self {
             refresh,
             platform,
@@ -366,9 +378,7 @@ impl App {
             source_close_pressed: false,
             elements_close_pressed: false,
             auditor: None,
-            loader: browser::PageLoader::new()
-                .map_err(|error| log::error!("page loader initialization failed: {error}"))
-                .ok(),
+            loader,
             proxy: None,
             exit_requested: false,
         }
@@ -456,6 +466,7 @@ impl App {
         self.tab_pressed = None;
         self.middle_tab_pressed = None;
         self.tab.chrome.dark = self.appearance_dark();
+        self.update_error_appearance();
         self.tab.chrome.hovered = None;
         self.tab.chrome.pressed = None;
         self.last_toolbar_click = None;
@@ -580,6 +591,9 @@ impl App {
                 navigation,
                 behavior,
             } => self.with_tab(tab, |app| app.navigation_finished(id, navigation, behavior)),
+            UserEvent::Redirected { tab, id, url } => {
+                self.with_tab(tab, |app| app.navigation_redirected(id, &url))
+            }
             UserEvent::LocationNavigate {
                 tab,
                 document,
@@ -851,7 +865,45 @@ impl App {
         self.apply_appearance();
     }
 
+    /// Supplies an existing platform UI font only to browser-owned errors.
+    /// Generic CSS font names alone do not register a system font face.
+    fn attach_error_font(&self, page: &mut browser::Page) {
+        for path in (self.platform.ui_font_files)() {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if render::OutlineFont::from_web_font_bytes(&bytes).is_none() {
+                continue;
+            }
+            page.resources.fonts = vec![browser::FontResource {
+                family: "Browser Error UI".into(),
+                weight: (100, 900),
+                italic: false,
+                url: String::new(),
+                bytes: bytes.into(),
+            }]
+            .into();
+            break;
+        }
+    }
+
+    fn update_error_appearance(&mut self) {
+        if !self.tab.error_document {
+            return;
+        }
+        let stylesheet = browser::error_page_stylesheet(self.appearance_dark());
+        if let Some(page) = &mut self.tab.loaded_page
+            && page.stylesheets.first() != Some(&stylesheet)
+        {
+            page.stylesheets = vec![stylesheet];
+            self.tab.page = None;
+            self.tab.page_layout = None;
+            self.frame_key = None;
+        }
+    }
+
     fn apply_appearance(&mut self) {
+        self.update_error_appearance();
         let dark = self.appearance_dark();
         if self.tab.chrome.dark != dark {
             self.tab.chrome.dark = dark;
@@ -882,7 +934,8 @@ impl App {
     }
 
     fn sync_navigation_controls(&mut self) {
-        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back();
+        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back()
+            || (self.tab.error_document && self.tab.browser_state.current_url().is_some());
         self.tab.chrome.can_go_forward = self.tab.browser_state.can_go_forward();
     }
 
@@ -1131,6 +1184,8 @@ impl App {
         self.alerts.set_document(self.tab.id, self.tab.document_id);
         self.tab.page_events.unload();
         self.tab.title = crate::tabs::page_title(&page, url);
+        self.tab.error_document = false;
+        self.tab.failed_address = None;
         self.tab.loaded_page = Some(page);
         self.tab.animation_clock = None;
         self.tab.next_animation_frame = None;
@@ -1345,15 +1400,42 @@ impl App {
         self.tab.navigation_loading = Some((id, loading));
         log::debug!("navigating to {address}");
         let tab = self.tab.id;
-        loader.load(address, move |navigation| {
-            // A closed event loop means the app is exiting; nothing to do.
-            let _ = proxy.send_event(UserEvent::Navigated {
-                tab,
-                id,
-                navigation,
-                behavior,
-            });
-        });
+        let redirect_proxy = proxy.clone();
+        loader.load_with_redirects(
+            address,
+            move |url| {
+                let _ = redirect_proxy.send_event(UserEvent::Redirected { tab, id, url });
+            },
+            move |navigation| {
+                // A closed event loop means the app is exiting; nothing to do.
+                let _ = proxy.send_event(UserEvent::Navigated {
+                    tab,
+                    id,
+                    navigation,
+                    behavior,
+                });
+            },
+        );
+    }
+
+    /// Shows the target of a redirect in the address bar while the load that
+    /// followed it is still in flight, so a chain of redirects is visible hop
+    /// by hop. Ignored for superseded navigations and while the user is
+    /// editing the address.
+    fn navigation_redirected(&mut self, id: u64, url: &str) {
+        if id != self.tab.navigation_id
+            || !matches!(self.tab.navigation_loading, Some((loading, _)) if loading == id)
+            || self.tab.chrome.address_focused
+        {
+            return;
+        }
+        log::debug!("navigation redirected to {url}");
+        self.tab.address = url.to_owned();
+        self.tab.address_before_edit = self.tab.address.clone();
+        self.tab.chrome.address_caret = self.tab.address.len();
+        self.tab.chrome.address_anchor = None;
+        self.frame_key = None;
+        self.redraw();
     }
 
     /// Applies a finished load. A failure shows the built-in error page and
@@ -1398,7 +1480,11 @@ impl App {
                 self.tab.document_id += 1;
                 self.alerts.set_document(self.tab.id, self.tab.document_id);
                 self.tab.page_events.unload();
-                let page = browser::error_page(&navigation.address, &error);
+                let mut page = browser::error_page(&navigation.address, &error);
+                self.attach_error_font(&mut page);
+                page.stylesheets = vec![browser::error_page_stylesheet(self.appearance_dark())];
+                self.tab.error_document = true;
+                self.tab.failed_address = Some(navigation.address.clone());
                 self.tab.title = crate::tabs::page_title(&page, &navigation.address);
                 self.tab.loaded_page = Some(page);
                 self.tab.animation_clock = None;
@@ -1432,6 +1518,7 @@ impl App {
                 {
                     self.tab.browser_state = previous;
                 }
+                self.sync_navigation_controls();
                 self.redraw();
             }
         }
@@ -2702,6 +2789,7 @@ impl App {
                 let page_press = self.page_press;
                 self.page_press = false;
                 let page_target = self.cursor.and_then(|(x, y)| self.page_node_at(x, y));
+                let retry_pressed = self.is_error_retry(self.tab.selector_state.active);
                 if self.tab.selector_state.active.take().is_some() {
                     self.invalidate_page_style();
                 }
@@ -2728,6 +2816,10 @@ impl App {
                     {
                         panel.select_element(page_target);
                         self.redraw();
+                    } else if self.is_error_retry(page_target) {
+                        if retry_pressed {
+                            self.retry_error();
+                        }
                     } else {
                         self.tab.page_events.click(page_target);
                     }
@@ -2736,29 +2828,65 @@ impl App {
         }
     }
 
+    /// Recognizes only a button in the browser-owned error document.
+    fn is_error_retry(&self, target: Option<html::NodeID>) -> bool {
+        if !self.tab.error_document {
+            return false;
+        }
+        let Some(page) = &self.tab.loaded_page else {
+            return false;
+        };
+        let document = html::parse_raw_html(page.html.clone());
+        let Some(button) = document.get_element_by_id("browser-error-retry") else {
+            return false;
+        };
+        let mut node = target;
+        while let Some(id) = node {
+            if id == button {
+                return true;
+            }
+            node = document.get_node(id).and_then(|node| node.get_parent());
+        }
+        false
+    }
+
+    fn retry_error(&mut self) {
+        if !self.tab.error_document || self.tab.navigation_loading.is_some() {
+            return;
+        }
+        if let Some(address) = self.tab.failed_address.clone() {
+            self.start_navigation(&address);
+        }
+    }
+
+    /// Prepares history movement separately from dispatching its async load.
+    fn history_target(&mut self, control: Control) -> Option<String> {
+        let previous = self
+            .tab
+            .history_rollback
+            .clone()
+            .unwrap_or_else(|| self.tab.browser_state.clone());
+        let address = if control == Control::Back && self.tab.error_document {
+            // Failed targets never entered history. The first Back restores
+            // the current successful entry without moving the cursor.
+            self.tab.browser_state.current_url().map(str::to_owned)
+        } else {
+            match control {
+                Control::Back => self.tab.browser_state.go_back(),
+                Control::Forward => self.tab.browser_state.go_forward(),
+                _ => None,
+            }
+        };
+        if address.is_some() {
+            self.tab.history_rollback = Some(previous);
+        }
+        address
+    }
+
     fn activate(&mut self, control: Control) {
         match control {
             Control::Back | Control::Forward => {
-                let can_move = match control {
-                    Control::Back => self.tab.browser_state.can_go_back(),
-                    Control::Forward => self.tab.browser_state.can_go_forward(),
-                    _ => false,
-                };
-                if !can_move {
-                    return;
-                }
-                let previous = self
-                    .tab
-                    .history_rollback
-                    .clone()
-                    .unwrap_or_else(|| self.tab.browser_state.clone());
-                let address = match control {
-                    Control::Back => self.tab.browser_state.go_back(),
-                    Control::Forward => self.tab.browser_state.go_forward(),
-                    _ => None,
-                };
-                if let Some(address) = address {
-                    self.tab.history_rollback = Some(previous);
+                if let Some(address) = self.history_target(control) {
                     self.start_navigation_with_behavior(&address, NavigationBehavior::History);
                 }
             }
@@ -2810,7 +2938,8 @@ impl App {
             return;
         }
         self.ensure_welcome_loaded();
-        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back();
+        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back()
+            || (self.tab.error_document && self.tab.browser_state.current_url().is_some());
         self.tab.chrome.can_go_forward = self.tab.browser_state.can_go_forward();
         let strip_entries = self.tab_entries();
         let strip = self.strip();
@@ -4090,6 +4219,7 @@ mod tests {
             status: (millis >= 9).then_some(200),
             from_cache: false,
             redirect_count: 0,
+            redirect_target: None,
         };
         let timeline = network_phase_timeline(&[
             event(NetworkPhase::Started, 0),
@@ -5376,6 +5506,262 @@ mod tests {
         );
     }
 
+    fn show_test_error(app: &mut App, address: &str) {
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation(
+                address,
+                Err(browser::LoadError::Status {
+                    status: 503,
+                    status_text: "Unavailable".into(),
+                }),
+            ),
+            NavigationBehavior::Auto,
+        );
+    }
+
+    #[test]
+    fn retry_uses_saved_target_and_ignores_overlap_then_accepts_success() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let target = "https://failed.test/original";
+        show_test_error(&mut app, target);
+        app.tab.address = "https://editing.test/".into();
+        let document = html::parse_raw_html(app.tab.loaded_page.as_ref().unwrap().html.clone());
+        let button = document.get_element_by_id("browser-error-retry").unwrap();
+        assert!(app.is_error_retry(Some(button)));
+        assert!(!app.is_error_retry(None));
+        let before = app.tab.navigation_id;
+        app.retry_error();
+        assert_eq!(app.tab.navigation_id, before + 1);
+        assert_eq!(app.tab.failed_address.as_deref(), Some(target));
+        // Model an outstanding loader task; a second click cannot start another.
+        app.tab.navigation_loading = Some((app.tab.navigation_id, app.tab.loading_id));
+        app.retry_error();
+        assert_eq!(app.tab.navigation_id, before + 1);
+        show_test_error(&mut app, target);
+        assert!(app.tab.navigation_loading.is_none());
+        assert!(app.tab.error_document);
+        assert_eq!(app.tab.browser_state.visited_urls(), &["byui://welcome"]);
+        app.retry_error();
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation(
+                target,
+                Ok(browser::Page {
+                    url: target.into(),
+                    html: "<body>Recovered</body>".into(),
+                    stylesheets: vec![],
+                    scripts: vec![],
+                    resources: Default::default(),
+                }),
+            ),
+            NavigationBehavior::Auto,
+        );
+        assert!(!app.tab.error_document);
+        assert!(app.tab.failed_address.is_none());
+        assert_eq!(app.tab.browser_state.current_url(), Some(target));
+        assert!(!app.is_error_retry(Some(button)));
+    }
+
+    #[test]
+    fn back_from_error_restores_current_successful_entry_then_forward_still_works() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        app.page_loaded("https://working.test/", browser::welcome_page());
+        let history = app.tab.browser_state.clone();
+        show_test_error(&mut app, "https://failed.test/");
+        app.sync_navigation_controls();
+        assert!(app.tab.chrome.can_go_back);
+        assert!(app.history_target(Control::Back).is_some());
+        assert_eq!(app.tab.browser_state, history);
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation("https://working.test/", Ok(browser::welcome_page())),
+            NavigationBehavior::History,
+        );
+        assert!(!app.tab.error_document);
+        assert_eq!(app.tab.browser_state, history);
+        assert!(app.history_target(Control::Back).is_some());
+        assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation("byui://welcome", Ok(browser::welcome_page())),
+            NavigationBehavior::History,
+        );
+        assert!(app.history_target(Control::Forward).is_some());
+        assert_eq!(
+            app.tab.browser_state.current_url(),
+            Some("https://working.test/")
+        );
+    }
+
+    #[test]
+    fn retry_state_and_late_results_remain_scoped_to_the_owning_tab() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let first = app.tab.id;
+        show_test_error(&mut app, "https://first-failed.test/");
+        let old_request = app.tab.navigation_id;
+        app.retry_error();
+        let current_request = app.tab.navigation_id;
+        app.navigation_finished(
+            old_request,
+            navigation("https://stale.test/", Ok(browser::welcome_page())),
+            NavigationBehavior::Auto,
+        );
+        assert!(app.tab.error_document);
+        assert_eq!(
+            app.tab.failed_address.as_deref(),
+            Some("https://first-failed.test/")
+        );
+        app.new_tab();
+        let second = app.tab.id;
+        let page = app.tab.loaded_page.clone();
+        app.with_tab(first, |app| {
+            app.navigation_finished(
+                current_request,
+                navigation("https://first-failed.test/", Ok(browser::welcome_page())),
+                NavigationBehavior::Auto,
+            );
+        });
+        assert_eq!(app.tab.id, second);
+        assert_eq!(app.tab.loaded_page, page);
+        assert!(app.tab.failed_address.is_none());
+        app.switch_tab(first);
+        assert!(!app.tab.error_document);
+        assert_eq!(
+            app.tab.browser_state.current_url(),
+            Some("https://first-failed.test/")
+        );
+    }
+
+    #[test]
+    fn retry_hit_test_tracks_error_button_geometry_in_both_themes_and_sizes() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        show_test_error(&mut app, "https://failed.test/");
+        for dark in [false, true] {
+            for width in [320, 800] {
+                let mut page = app.tab.loaded_page.clone().unwrap();
+                page.stylesheets = vec![browser::error_page_stylesheet(dark)];
+                let layout = crate::content::PageLayout::new(&page, width, 600);
+                let hits: Vec<_> = (0..500)
+                    .step_by(4)
+                    .flat_map(|y| (0..width).step_by(4).map(move |x| (x, y)))
+                    .filter_map(|(x, y)| layout.hit_test(x as f32, y as f32, 0.0))
+                    .filter(|node| app.is_error_retry(Some(*node)))
+                    .collect();
+                assert!(!hits.is_empty());
+                assert!(!app.is_error_retry(layout.hit_test(0.0, 0.0, 0.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn error_warning_vector_paints_blue_in_both_appearances() {
+        let mut page = browser::error_page(
+            "https://example.test/",
+            &browser::LoadError::Status {
+                status: 503,
+                status_text: "Unavailable".into(),
+            },
+        );
+        assert!(page.html.contains("aria-label=\"Warning\""));
+        assert!(!page.html.contains("<div class=\"error-icon\">"));
+        for dark in [false, true] {
+            page.stylesheets = vec![browser::error_page_stylesheet(dark)];
+            let layout = crate::content::PageLayout::new(&page, 800, 600);
+            let image =
+                crate::content::render_page_with_find(&layout, 800, 600, 1.0, 0.0, None, dark);
+            let image = image.unwrap();
+            // The warning sits above the heading. Count actual blue pixels
+            // there so a missing SVG or a text-only substitute fails.
+            let blue = (48..96)
+                .flat_map(|y| (24..300).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let pixel = image.pixel(x, y).unwrap();
+                    pixel.blue() > 150 && i16::from(pixel.blue()) > i16::from(pixel.red()) + 40
+                })
+                .count();
+            assert!(blue > 100);
+        }
+    }
+
+    #[test]
+    fn error_text_keeps_url_characters_together_in_layout() {
+        let url = "https://example.test/missing";
+        let error = browser::LoadError::Status {
+            status: 503,
+            status_text: "Unavailable".into(),
+        };
+        let page = browser::error_page(url, &error);
+        let layout = crate::content::PageLayout::new(&page, 800, 600);
+        let text = layout
+            .find_text()
+            .into_iter()
+            .map(|run| run.text)
+            .collect::<String>();
+        assert!(text.contains(url));
+        assert!(text.contains("503 Unavailable"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn error_document_can_use_the_platform_ui_font_without_a_network_request() {
+        let mut app = app();
+        app.platform.ui_font_files = || {
+            vec![
+                PathBuf::from("/System/Library/Fonts/SFNS.ttf"),
+                PathBuf::from("/System/Library/Fonts/Helvetica.ttc"),
+            ]
+        };
+        let mut page = browser::error_page(
+            "https://example.test",
+            &browser::LoadError::Status {
+                status: 404,
+                status_text: "Not Found".into(),
+            },
+        );
+        app.attach_error_font(&mut page);
+        assert_eq!(page.resources.fonts.len(), 1);
+        assert_eq!(page.resources.fonts[0].family, "Browser Error UI");
+        assert!(page.resources.fonts[0].url.is_empty());
+        assert!(page.url.is_empty());
+    }
+
+    #[test]
+    fn error_document_follows_appearance_without_changing_history_or_address() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let history = app.tab.browser_state.clone();
+        let address = app.tab.address.clone();
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation(
+                "https://example.test/",
+                Err(browser::LoadError::Status {
+                    status: 503,
+                    status_text: "Unavailable".into(),
+                }),
+            ),
+            NavigationBehavior::Auto,
+        );
+        let html = app.tab.loaded_page.as_ref().unwrap().html.clone();
+        app.set_appearance(Appearance::Dark);
+        let page = app.tab.loaded_page.as_ref().unwrap();
+        assert_eq!(page.stylesheets, [browser::error_page_stylesheet(true)]);
+        assert_eq!(page.html, html);
+        assert!(page.url.is_empty());
+        assert_eq!(app.tab.browser_state, history);
+        assert_eq!(app.tab.address, address);
+        app.set_appearance(Appearance::Light);
+        assert_eq!(
+            app.tab.loaded_page.as_ref().unwrap().stylesheets,
+            [browser::error_page_stylesheet(false)]
+        );
+    }
+
     #[test]
     fn failed_navigation_shows_an_error_page_and_keeps_the_typed_address() {
         let mut app = app();
@@ -5752,6 +6138,37 @@ mod tab_tests {
         );
         assert_ne!(app.tab.title, old_title);
         assert_eq!(app.tab.address, "https://missing.test/full/path");
+    }
+
+    #[test]
+    fn redirects_update_the_address_bar_for_the_current_navigation_only() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        app.tab.navigation_id = 4;
+        app.tab.navigation_loading = Some((4, app.begin_loading()));
+        app.tab.address = "http://start.test/".into();
+        let tab = app.tab.id;
+        for hop in ["https://middle.test/", "https://final.test/landing"] {
+            app.handle_user_event(UserEvent::Redirected {
+                tab,
+                id: 4,
+                url: hop.into(),
+            });
+            assert_eq!(app.tab.address, hop);
+        }
+        app.handle_user_event(UserEvent::Redirected {
+            tab,
+            id: 3,
+            url: "https://stale.test/".into(),
+        });
+        assert_eq!(app.tab.address, "https://final.test/landing");
+        app.tab.chrome.address_focused = true;
+        app.handle_user_event(UserEvent::Redirected {
+            tab,
+            id: 4,
+            url: "https://typing.test/".into(),
+        });
+        assert_eq!(app.tab.address, "https://final.test/landing");
     }
 
     #[test]
@@ -6452,6 +6869,7 @@ mod tab_tests {
                 status: None,
                 from_cache: false,
                 redirect_count: 0,
+                redirect_target: None,
             },
             NetworkEvent {
                 request_id: 1,
@@ -6461,6 +6879,7 @@ mod tab_tests {
                 status: Some(200),
                 from_cache: false,
                 redirect_count: 0,
+                redirect_target: None,
             },
         ];
         app.handle_user_event(UserEvent::Navigated {

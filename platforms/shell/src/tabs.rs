@@ -29,6 +29,10 @@ pub(crate) struct TabState {
     pub address: String,
     pub address_before_edit: String,
     pub loaded_page: Option<browser::Page>,
+    /// Whether the displayed document is the browser-generated load failure page.
+    pub error_document: bool,
+    /// Saved failing target, independent of edits in the address field.
+    pub failed_address: Option<String>,
     /// The DOM page scripts last changed, tagged with the `document_id` of
     /// the script run that changed it. Layout uses it in place of
     /// `loaded_page.html` while that run is current.
@@ -88,6 +92,8 @@ impl TabState {
             address: "byui://welcome".into(),
             address_before_edit: "byui://welcome".into(),
             loaded_page: None,
+            error_document: false,
+            failed_address: None,
             live_document: None,
             page: None,
             page_layout: None,

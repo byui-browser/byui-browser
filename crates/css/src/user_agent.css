@@ -454,9 +454,8 @@ img {
 }
 
 /* The HTML rendering spec gives iframes `border: 2px inset`, except with
- * `frameborder="0"` or `"no"`. Iframes do not lay out as 300x150 replaced
- * boxes yet, so a border would paint a stray inset sliver around an empty
- * inline box; keep it off until they do. */
+ * `frameborder="0"` or `"no"`. Embedded players are almost always
+ * borderless, and the placeholder paints its own frame, so keep it off. */
 iframe {
   display: inline;
   border: none;
