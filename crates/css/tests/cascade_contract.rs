@@ -298,3 +298,75 @@ fn invalid_variable_cycles_remove_the_invalid_declaration() {
 
     assert_eq!(value(&styles, &document, "target", "width"), None);
 }
+
+#[test]
+fn presentational_hints_beat_the_user_agent_sheet_but_lose_to_author_rules() {
+    let document = parse_raw_html(
+        "<table cellspacing=0 cellpadding=3><tr valign=top>\
+         <td id=plain width=25% bgcolor=#eee>a</td>\
+         <td id=styled class=c width=10 nowrap>b</td></tr></table>"
+            .into(),
+    );
+    let sheet = parse_stylesheet("* { white-space: normal } .c { width: 40px }");
+    let styles = style_document(&document, &[sheet]);
+    let get = |id: &str, property: &str| value(&styles, &document, id, property);
+
+    assert_eq!(get("plain", "width").as_deref(), Some("25%"));
+    assert_eq!(get("plain", "background-color").as_deref(), Some("#eee"));
+    // `cellpadding` overrides the user-agent `td { padding: 1px }`.
+    assert_eq!(get("plain", "padding-left").as_deref(), Some("3px"));
+    // `valign` on the row reaches the cells through `vertical-align: inherit`.
+    assert_eq!(get("plain", "vertical-align").as_deref(), Some("top"));
+    // Any author rule, even the universal selector, wins over a hint.
+    assert_eq!(get("styled", "width").as_deref(), Some("40px"));
+    assert_eq!(get("styled", "white-space").as_deref(), Some("normal"));
+    // `border-spacing` is inherited, so the cells see the table's spacing.
+    assert_eq!(get("plain", "border-spacing").as_deref(), Some("0px"));
+}
+
+#[test]
+fn shorthands_using_var_expand_once_variables_are_known() {
+    let document =
+        parse_raw_html("<div id=outer><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>".into());
+    let sheet = parse_stylesheet(
+        "#outer { --primary: #0b57d0; --box: 3px 4px }\
+         #a { background: red; background: var(--missing, #0b57d0) }\
+         #b { margin: var(--box); padding: 1px var(--box) }\
+         #c { margin-top: 9px; margin: var(--missing); background: var(--primary) }",
+    );
+    let styles = style_document(&document, &[sheet]);
+    let get = |id: &str, property: &str| value(&styles, &document, id, property);
+
+    // The fallback applies, and the later `var()` declaration still wins
+    // the cascade over the earlier literal one.
+    assert_eq!(get("a", "background-color").as_deref(), Some("#0b57d0"));
+    assert_eq!(get("b", "margin-top").as_deref(), Some("3px"));
+    assert_eq!(get("b", "margin-left").as_deref(), Some("4px"));
+    // `1px 3px 4px` after substitution: top, left-right, bottom.
+    assert_eq!(get("b", "padding-top").as_deref(), Some("1px"));
+    assert_eq!(get("b", "padding-right").as_deref(), Some("3px"));
+    assert_eq!(get("b", "padding-bottom").as_deref(), Some("4px"));
+    // An unresolvable reference makes every longhand invalid at
+    // computed-value time, so they fall back to their initial values
+    // instead of the overridden `margin-top: 9px`.
+    assert_ne!(get("c", "margin-top").as_deref(), Some("9px"));
+    assert_eq!(get("c", "background-color").as_deref(), Some("#0b57d0"));
+}
+
+#[test]
+fn author_border_and_background_are_recorded_for_native_appearance() {
+    let document = parse_raw_html(
+        "<input id=plain><input id=bordered><input id=painted style='background: #eee'>\
+         <input id=rounded>"
+            .into(),
+    );
+    let sheet = parse_stylesheet("#bordered { border-color: red } #rounded { border-radius: 4px }");
+    let styles = style_document(&document, &[sheet]);
+    let styled = |id: &str| value(&styles, &document, id, css::AUTHOR_STYLED_PROPERTY);
+    // User-agent borders and backgrounds do not count.
+    assert_eq!(styled("plain"), None);
+    assert_eq!(styled("bordered").as_deref(), Some("border"));
+    assert_eq!(styled("painted").as_deref(), Some("background"));
+    // Rounding alone keeps the native look.
+    assert_eq!(styled("rounded"), None);
+}

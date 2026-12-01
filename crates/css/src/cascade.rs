@@ -40,6 +40,33 @@ const AUTHOR_IMPORTANT: u8 = 4;
 const INLINE_IMPORTANT: u8 = 5;
 const USER_AGENT_IMPORTANT: u8 = 6;
 
+/// The internal computed property naming which of `border` and `background`
+/// author-origin declarations set on an element, as space-separated words;
+/// absent when neither is. Layout reads it to decide whether a form control
+/// keeps its native appearance (HTML §15.5.1: a control the author has given
+/// a border or background is drawn with plain CSS). Not inherited.
+pub const AUTHOR_STYLED_PROPERTY: &str = "-internal-author-styled";
+
+/// The parts (`border`, `background`) that author-origin declarations in
+/// `cascaded` set, as the value of [`AUTHOR_STYLED_PROPERTY`].
+fn author_styled_parts(cascaded: &HashMap<&str, (CascadePriority, &str)>) -> String {
+    let author = |prefix: &str| {
+        cascaded.iter().any(|(property, (priority, _))| {
+            property.starts_with(prefix)
+                && !property.ends_with("-radius")
+                && (AUTHOR_NORMAL..=INLINE_IMPORTANT).contains(&priority.level)
+        })
+    };
+    let mut parts = Vec::new();
+    if author("border-") {
+        parts.push("border");
+    }
+    if author("background") {
+        parts.push("background");
+    }
+    parts.join(" ")
+}
+
 /// Counters from one cascade run, used for logging and regression tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CascadeStats {
@@ -57,6 +84,10 @@ pub(crate) struct CascadeStats {
 
 /// Applies the bundled user-agent stylesheet, author stylesheets, inline
 /// styles, and inheritance to an HTML document.
+///
+/// Legacy presentational attributes (`<td width valign bgcolor>`, `<table
+/// cellpadding>`, `<font color>`, ...) take part as author declarations with
+/// zero specificity that precede every author style sheet (HTML §15.1).
 ///
 /// Declarations compete by origin and importance (`!important` is honored and
 /// stripped from the value), then specificity, then source order. Shorthands
@@ -221,7 +252,31 @@ fn style_document_with_stats_context(
             None => Vec::new(),
         };
 
+        // Presentational hints (HTML §15.1) are author-level declarations
+        // with zero specificity that precede every author style sheet.
+        let hint_text = crate::presentational::presentational_hints(dom, NodeID::new(node_index));
+        let hints: Vec<CompiledDeclaration> = if hint_text.is_empty() {
+            Vec::new()
+        } else {
+            let mut hint_errors = Stylesheet::default();
+            compile_declarations(&parse_declarations(&hint_text, &mut hint_errors, 0))
+        };
+
         let mut cascaded = HashMap::<&str, (CascadePriority, &str)>::new();
+        for (position, declaration) in hints.iter().enumerate() {
+            stats.declarations_applied += 1;
+            apply(
+                &mut cascaded,
+                declaration,
+                CascadePriority {
+                    level: AUTHOR_NORMAL,
+                    specificity: Specificity(0, 0, 0),
+                    sheet: 0,
+                    rule: 0,
+                    declaration: position,
+                },
+            );
+        }
         let mut before = HashMap::<&str, (CascadePriority, &str)>::new();
         let mut after = HashMap::<&str, (CascadePriority, &str)>::new();
         index.candidates(element, &mut candidates);
@@ -283,6 +338,11 @@ fn style_document_with_stats_context(
             );
         }
 
+        // Whether author-origin declarations (style sheets, presentational
+        // hints, inline styles) set the border or background, which turns
+        // off a form control's native appearance.
+        let author_styled = author_styled_parts(&cascaded);
+
         // Animations do not override `!important` declarations.
         let important: Vec<&str> = cascaded
             .iter()
@@ -291,7 +351,7 @@ fn style_document_with_stats_context(
             .collect();
         let parent_declarations = parent.map(Vec::as_slice);
         let root_size = root_font_size.unwrap_or(values::MEDIUM_FONT_SIZE);
-        let (declarations, font_size) = compute(
+        let (mut declarations, font_size) = compute(
             parent_declarations,
             cascaded,
             &initial_color,
@@ -313,6 +373,12 @@ fn style_document_with_stats_context(
                 );
             },
         );
+        if !author_styled.is_empty() {
+            declarations.push(Declaration {
+                property: AUTHOR_STYLED_PROPERTY.to_owned(),
+                value: author_styled,
+            });
+        }
         if root_font_size.is_none() {
             root_font_size = Some(font_size);
         }
@@ -774,7 +840,14 @@ fn resolve_computed_values(properties: &mut BTreeMap<String, String>) {
         let Some(value) = properties.get(&property).cloned() else {
             continue;
         };
-        let Some(mut value) = substitute_variables(&value, &variables, &mut Vec::new()) else {
+        // A longhand of a shorthand that used `var()` is expanded now that
+        // the variables are known (CSS Variables 1 §3.2).
+        let resolved = match crate::shorthands::pending_shorthand(&value) {
+            Some((shorthand, raw)) => substitute_variables(raw, &variables, &mut Vec::new())
+                .and_then(|raw| crate::shorthands::resolve_pending(shorthand, &raw, &property)),
+            None => substitute_variables(&value, &variables, &mut Vec::new()),
+        };
+        let Some(mut value) = resolved else {
             properties.remove(&property);
             continue;
         };
@@ -931,6 +1004,10 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "cursor"
             | "text-rendering"
             | "user-select"
+            | "border-spacing"
+            | "border-collapse"
+            | "caption-side"
+            | "empty-cells"
     )
 }
 

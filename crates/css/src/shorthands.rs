@@ -50,7 +50,72 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "
 /// Other declarations are returned unchanged. An invalid shorthand value
 /// expands to nothing, matching CSS's rule that invalid declarations are
 /// dropped. CSS-wide keywords such as `inherit` are copied to every longhand.
+///
+/// A shorthand whose value uses `var()` cannot be expanded until the
+/// variables are known, so each of its longhands gets a pending-substitution
+/// value instead (CSS Variables 1 §3.2). The cascade resolves it at
+/// computed-value time with [`resolve_pending`]: the variables are
+/// substituted into the shorthand's value, which is then expanded, and the
+/// longhand takes its part. Pending values are opaque; read them only
+/// through [`pending_shorthand`].
 pub fn expand(declaration: &Declaration) -> Vec<Declaration> {
+    if !declaration.property.starts_with("--") && contains_var(&declaration.value) {
+        // A shorthand's longhands are what its CSS-wide keyword sets.
+        let longhands = expand_now(&Declaration {
+            property: declaration.property.clone(),
+            value: "initial".to_owned(),
+        });
+        let is_shorthand = !(longhands.len() == 1 && longhands[0].property == declaration.property);
+        if is_shorthand {
+            let pending = format!(
+                "{PENDING}{}{PENDING}{}",
+                declaration.property, declaration.value
+            );
+            return longhands
+                .into_iter()
+                .map(|longhand| Declaration {
+                    property: longhand.property,
+                    value: pending.clone(),
+                })
+                .collect();
+        }
+    }
+    expand_now(declaration)
+}
+
+/// Delimits the parts of a pending-substitution value. Control characters
+/// cannot appear in a parsed declaration value, so it never collides with a
+/// real one.
+const PENDING: &str = "\u{1}pending-substitution\u{1}";
+
+/// Whether `value` holds a `var()` reference, ignoring ASCII case.
+fn contains_var(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("var(")
+}
+
+/// The shorthand property and its unsubstituted value when `value` is a
+/// pending-substitution value made by [`expand`]; `None` otherwise.
+pub fn pending_shorthand(value: &str) -> Option<(&str, &str)> {
+    value.strip_prefix(PENDING)?.split_once(PENDING)
+}
+
+/// The value of `longhand` once its pending shorthand has been substituted:
+/// `substituted` is the shorthand's value with every `var()` replaced. The
+/// shorthand is expanded and `longhand`'s part returned; `None` means the
+/// substituted value is invalid, which makes the longhand invalid at
+/// computed-value time (it then behaves as `unset`).
+pub fn resolve_pending(shorthand: &str, substituted: &str, longhand: &str) -> Option<String> {
+    expand_now(&Declaration {
+        property: shorthand.to_owned(),
+        value: substituted.to_owned(),
+    })
+    .into_iter()
+    .find(|declaration| declaration.property == longhand)
+    .map(|declaration| declaration.value)
+}
+
+/// [`expand`] for a value without pending `var()` references.
+fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     // `-ms-`, `-moz-`, and `-o-` only ever prefixed the transform properties
     // this engine supports; other prefixed properties pass through unchanged.
     for prefix in ["-ms-", "-moz-", "-o-"] {
