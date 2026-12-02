@@ -382,15 +382,29 @@ where
         let inline = || document.text_content(id).unwrap_or_default();
         match element.get_name().as_str() {
             "link" => {
-                let is_stylesheet = attribute(attributes, "rel").is_some_and(|rel| {
+                let rel = attribute(attributes, "rel").unwrap_or_default();
+                let has_rel = |wanted: &str| {
                     rel.split_ascii_whitespace()
-                        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-                });
-                if let (true, Some(href)) = (is_stylesheet, attribute(attributes, "href")) {
-                    sheet_slots.push(Slot::Remote(subresource_url(&main.url, href)));
+                        .any(|token| token.eq_ignore_ascii_case(wanted))
+                };
+                // Alternate style sheets are not applied unless the user
+                // selects them (HTML 4.6.7.1); the browser has no selector.
+                let is_stylesheet = has_rel("stylesheet") && !has_rel("alternate");
+                if let (true, Some(href), false) = (
+                    is_stylesheet,
+                    attribute(attributes, "href"),
+                    attribute(attributes, "disabled").is_some(),
+                ) {
+                    sheet_slots.push((
+                        Slot::Remote(subresource_url(&main.url, href)),
+                        media_condition(attribute(attributes, "media")),
+                    ));
                 }
             }
-            "style" => sheet_slots.push(Slot::Inline(inline())),
+            "style" if attribute(attributes, "disabled").is_none() => sheet_slots.push((
+                Slot::Inline(inline()),
+                media_condition(attribute(attributes, "media")),
+            )),
             "video" if *element.get_namespace() == html::Namespace::Html => {
                 // A video's `poster` is the only picture it shows; layout
                 // looks it up by the trimmed attribute text, like `<img src>`.
@@ -406,10 +420,13 @@ where
                     image_sources.push(src.to_owned());
                 }
             }
-            "script" => script_slots.push(match attribute(attributes, "src") {
-                Some(src) => Slot::Remote(subresource_url(&main.url, src)),
-                None => Slot::Inline(inline()),
-            }),
+            "script" => script_slots.push((
+                match attribute(attributes, "src") {
+                    Some(src) => Slot::Remote(subresource_url(&main.url, src)),
+                    None => Slot::Inline(inline()),
+                },
+                None,
+            )),
             _ => {}
         }
     }
@@ -443,8 +460,14 @@ where
         images.len(),
         fonts.len()
     );
-    let stylesheets = stylesheets.into_iter().map(|(_, source)| source).collect();
-    let scripts = scripts.into_iter().map(|(_, source)| source).collect();
+    let stylesheets = stylesheets
+        .into_iter()
+        .map(|(_, source, media)| match media {
+            Some(media) => format!("@media {media} {{\n{source}\n}}"),
+            None => source,
+        })
+        .collect();
+    let scripts = scripts.into_iter().map(|(_, source, _)| source).collect();
     log::info!(
         "page loaded: {} ({} ms)",
         main.url,
@@ -469,9 +492,9 @@ type LoaderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 fn expand_imports<'a, F, Fut>(
     fetch: &'a F,
-    sheets: Vec<(Url, String)>,
+    sheets: Vec<LoadedSheet>,
     timeline: &'a Mutex<Vec<TimelineEvent>>,
-) -> LoaderFuture<'a, Vec<(Url, String)>>
+) -> LoaderFuture<'a, Vec<LoadedSheet>>
 where
     F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
@@ -488,18 +511,18 @@ where
 
 fn expand_one<'a, F, Fut>(
     fetch: &'a F,
-    sheet: (Url, String),
+    sheet: LoadedSheet,
     timeline: &'a Mutex<Vec<TimelineEvent>>,
     active: &'a mut HashSet<String>,
     depth: usize,
-    output: &'a mut Vec<(Url, String)>,
+    output: &'a mut Vec<LoadedSheet>,
 ) -> LoaderFuture<'a, ()>
 where
     F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
-        let (base, source) = sheet;
+        let (base, source, media) = sheet;
         let sheet_key = base.as_str().to_owned();
         if !active.insert(sheet_key.clone()) {
             log::warn!("skipping cyclic CSS @import {base}");
@@ -530,7 +553,7 @@ where
                     Ok(fetched) => {
                         expand_one(
                             fetch,
-                            (fetched.url, fetched.body),
+                            (fetched.url, fetched.body, media.clone()),
                             timeline,
                             active,
                             depth + 1,
@@ -542,7 +565,7 @@ where
                 }
             }
         }
-        output.push((base, source));
+        output.push((base, source, media));
         active.remove(&sheet_key);
     })
 }
@@ -620,7 +643,7 @@ where
 /// download is appended to `timeline`.
 async fn fetch_fonts<G, GFut>(
     fetch_bytes: &G,
-    stylesheets: &[(Url, String)],
+    stylesheets: &[LoadedSheet],
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<FontResource>
 where
@@ -630,8 +653,8 @@ where
     let rules = stylesheets
         .iter()
         // Skip parsing sheets that cannot contain a rule.
-        .filter(|(_, source)| source.to_ascii_lowercase().contains("@font-face"))
-        .flat_map(|(base, source)| {
+        .filter(|(_, source, _)| source.to_ascii_lowercase().contains("@font-face"))
+        .flat_map(|(base, source, _)| {
             css::font_face_rules(&css::parse_stylesheet(source))
                 .into_iter()
                 .map(move |rule| (base, rule))
@@ -683,6 +706,27 @@ where
     fetched.into_iter().flatten().collect()
 }
 
+/// A fetched stylesheet or script: its final URL, source text, and the media
+/// query list that gates it (see [`media_condition`]).
+type LoadedSheet = (Url, String, Option<String>);
+
+/// The media query list of a `media` attribute that restricts a stylesheet,
+/// or `None` when the sheet always applies.
+///
+/// An absent, blank, or `all` value applies everywhere. A value that could not
+/// be wrapped in an `@media` block (it holds `{`, `}` or `;`) is invalid and
+/// becomes `not all`, which matches nothing (Media Queries 4 3.1).
+fn media_condition(media: Option<&str>) -> Option<String> {
+    let media = media?.trim();
+    if media.is_empty() || media.eq_ignore_ascii_case("all") {
+        None
+    } else if media.contains(['{', '}', ';']) {
+        Some("not all".to_owned())
+    } else {
+        Some(media.to_owned())
+    }
+}
+
 /// A stylesheet or script as found in the document, before fetching.
 enum Slot {
     Inline(String),
@@ -712,19 +756,19 @@ fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
 /// `timeline`.
 async fn resolve_slots<F, Fut>(
     fetch: &F,
-    slots: Vec<Slot>,
+    slots: Vec<(Slot, Option<String>)>,
     kind: &str,
     keep_gap: bool,
     document: &Url,
     timeline: &Mutex<Vec<TimelineEvent>>,
-) -> Vec<(Url, String)>
+) -> Vec<LoadedSheet>
 where
     F: Fn(Url, RequestDestination) -> Fut,
     Fut: Future<Output = Result<Fetched, LoadError>>,
 {
-    let fetched = join_all(slots.into_iter().map(|slot| async move {
+    let fetched = join_all(slots.into_iter().map(|(slot, media)| async move {
         match slot {
-            Slot::Inline(text) => Some((document.clone(), text)),
+            Slot::Inline(text) => Some((document.clone(), text, media)),
             Slot::Remote(Err(reason)) => {
                 log::warn!("skipping {kind}: {reason}");
                 None
@@ -739,7 +783,7 @@ where
                 match fetched {
                     Ok(fetched) => {
                         log::debug!("fetched {kind} {url}: {} bytes", fetched.body.len());
-                        Some((fetched.url, fetched.body))
+                        Some((fetched.url, fetched.body, media))
                     }
                     Err(error) => {
                         log::warn!("skipping {kind} {url}: {error}");
@@ -752,7 +796,9 @@ where
     .await;
     fetched
         .into_iter()
-        .filter_map(|source| source.or_else(|| keep_gap.then(|| (document.clone(), String::new()))))
+        .filter_map(|source| {
+            source.or_else(|| keep_gap.then(|| (document.clone(), String::new(), None)))
+        })
         .collect()
 }
 
@@ -1483,6 +1529,83 @@ mod tests {
 
         assert_eq!(page.stylesheets, ["one{}", "two{}", "three{}"]);
         assert_eq!(page.scripts, ["inline()", "external()"]);
+    }
+
+    #[test]
+    fn media_attributes_wrap_stylesheets_and_alternates_and_disabled_are_skipped() {
+        let (page, requested) = load(
+            &[
+                (
+                    "https://example.com/",
+                    "<link rel=stylesheet href=print.css media=print>\
+                     <link rel=stylesheet href=all.css media=ALL>\
+                     <link rel=stylesheet href=blank.css media=\"  \">\
+                     <link rel=\"alternate stylesheet\" href=alt.css>\
+                     <link rel=stylesheet href=off.css disabled>\
+                     <style media=\"(min-width: 600px)\">wide{}</style>\
+                     <style disabled>off{}</style>\
+                     <style media=\"screen; } x{\">bad{}</style>\
+                     <style>plain{}</style>",
+                ),
+                ("https://example.com/print.css", "p{}"),
+                ("https://example.com/all.css", "a{}"),
+                ("https://example.com/blank.css", "b{}"),
+                ("https://example.com/alt.css", "alt{}"),
+                ("https://example.com/off.css", "off{}"),
+            ],
+            "https://example.com/",
+        );
+        let page = page.unwrap();
+
+        assert_eq!(
+            page.stylesheets,
+            [
+                "@media print {\np{}\n}",
+                "a{}",
+                "b{}",
+                "@media (min-width: 600px) {\nwide{}\n}",
+                "@media not all {\nbad{}\n}",
+                "plain{}",
+            ]
+        );
+        assert!(
+            !requested
+                .iter()
+                .any(|url| url.ends_with("alt.css") || url.ends_with("off.css"))
+        );
+    }
+
+    #[test]
+    fn imports_inherit_the_importing_sheets_media_and_keep_fonts_loading() {
+        let (page, _) = load(
+            &[
+                (
+                    "https://example.com/",
+                    "<link rel=stylesheet href=main.css media=print>",
+                ),
+                (
+                    "https://example.com/main.css",
+                    "@import \"base.css\"; @font-face { font-family: F; src: url(f.woff2) } m{}",
+                ),
+                ("https://example.com/base.css", "base{}"),
+                ("https://example.com/f.woff2", "font"),
+            ],
+            "https://example.com/",
+        );
+        let page = page.unwrap();
+
+        assert_eq!(page.stylesheets.len(), 2);
+        assert!(
+            page.stylesheets
+                .iter()
+                .all(|sheet| sheet.starts_with("@media print {"))
+        );
+        assert!(page.stylesheets[0].contains("base{}"));
+        assert_eq!(page.resources.fonts.len(), 1);
+        let sheet = css::parse_stylesheet(&page.stylesheets[1]);
+        assert_eq!(sheet.at_rules.len(), 1);
+        assert_eq!(sheet.at_rules[0].name, "media");
+        assert_eq!(sheet.at_rules[0].prelude.trim(), "print");
     }
 
     #[test]
