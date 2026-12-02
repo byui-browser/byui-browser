@@ -101,8 +101,10 @@ impl PermissionPolicy {
 
     /// Removes the recorded decision for `origin` and `permission`.
     ///
-    /// After revocation, [`Self::check`] returns [`PermissionState::Denied`]
-    /// because denial is the default state.
+    /// After removal, [`Self::check`] returns [`PermissionState::Denied`].
+    /// A renderer bound to this policy instead falls back to its initial
+    /// decisions, which may allow storage. Use [`Self::deny`] to block access
+    /// regardless of those defaults.
     pub fn revoke(&mut self, origin: &Origin, permission: PermissionKind) {
         log::debug!(
             "revoking {permission:?} for {}",

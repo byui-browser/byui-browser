@@ -523,11 +523,12 @@ impl Function {
         }
     }
 
-    /// Reads an own property of a host or bytecode function.
+    /// Reads an own property of a host or bytecode function, running an own
+    /// host getter when one is defined. A getter error reads as missing.
     pub(crate) fn get_own(&self, key: &str) -> Option<Value> {
         match &*self.0 {
             FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.get_own(key)
+                properties.get_own_or_accessor(key)
             }
             _ => None,
         }
@@ -617,6 +618,39 @@ impl Function {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn define_script_accessor(
+        &self,
+        key: String,
+        getter: Option<Function>,
+        setter: Option<Function>,
+    ) -> bool {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.define_script_accessor(key, getter, setter);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn script_getter(&self, key: &str) -> Option<Function> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.script_getter(key)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn script_setter(&self, key: &str) -> Option<Function> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.script_setter(key)
+            }
+            _ => None,
         }
     }
 
@@ -1338,6 +1372,7 @@ impl Interpreter {
 
     fn evaluate_unguarded(&mut self, expression: &Expr, scope: &ScopeRef) -> JsResult<Value> {
         match expression {
+            Expr::Class(_) => Err(unsupported_here("class expressions")),
             // Methods never receive `this` in this evaluator, so it reads like
             // any other undeclared name.
             Expr::This if self.this_enabled => Ok(self.this_value.clone()),

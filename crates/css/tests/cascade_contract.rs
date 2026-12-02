@@ -109,6 +109,38 @@ fn inherited_properties_reach_descendants() {
 }
 
 #[test]
+fn letter_spacing_resolves_lengths_and_inherits_its_computed_value() {
+    let document = parse_raw_html(
+        "<div id='parent' style='font-size: 20px; letter-spacing: .1em'><p id='child' style='font-size: 10px'>Hello</p><p id='override' style='font-size: 10px; letter-spacing: .3em'>World</p></div>".into(),
+    );
+    let styles = style_document(&document, &[]);
+
+    assert_eq!(
+        value(&styles, &document, "parent", "letter-spacing").as_deref(),
+        Some("2px")
+    );
+    assert_eq!(
+        value(&styles, &document, "child", "letter-spacing").as_deref(),
+        Some("2px")
+    );
+    assert_eq!(
+        value(&styles, &document, "override", "letter-spacing").as_deref(),
+        Some("3px")
+    );
+}
+
+#[test]
+fn normal_letter_spacing_computes_to_zero() {
+    let document = parse_raw_html("<p id='target' style='letter-spacing: normal'>Hello</p>".into());
+    let styles = style_document(&document, &[]);
+
+    assert_eq!(
+        value(&styles, &document, "target", "letter-spacing").as_deref(),
+        Some("0px")
+    );
+}
+
+#[test]
 fn unicode_values_do_not_interrupt_style_computation() {
     let document = parse_raw_html(
         "<div style='font-size: 20px'><p id='target'>Hello</p></div><p id='other'>World</p>".into(),

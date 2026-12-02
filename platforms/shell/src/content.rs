@@ -431,6 +431,7 @@ pub(crate) struct PageLayout {
     /// The color scheme and pixel ratio the page was styled for.
     media: PageMedia,
     tree: LayoutTree,
+    computed_styles: css::ComputedStyles,
     selection: std::cell::Cell<Option<Selection>>,
     /// Elements that can take focus from a click, in document order.
     focusable: Vec<NodeID>,
@@ -452,6 +453,23 @@ pub(crate) struct PageLayout {
     /// How long each stage of building this layout took, until the app moves
     /// them to the Performance panel with [`Self::take_timeline`].
     timeline: Vec<TimelineEvent>,
+    /// Pixels rasterized for a band taller than the viewport, so scrolling
+    /// within it only copies rows; see [`render_cached`].
+    band: std::cell::RefCell<Option<RasterBand>>,
+}
+
+/// A rasterized stretch of the document, opaque over white, in device pixels.
+struct RasterBand {
+    /// Device-pixel width the band was drawn at.
+    width: u32,
+    /// `f32` bits of the device scale it was drawn at.
+    scale: u32,
+    /// Document y, in device pixels, of the band's first row.
+    top: u32,
+    /// Band height in device pixels.
+    height: u32,
+    /// `width * height * 4` bytes of opaque RGBA.
+    pixels: Vec<u8>,
 }
 
 impl PageLayout {
@@ -589,7 +607,7 @@ impl PageLayout {
             timeline.push(event);
         }
         let fonts = page_fonts(page);
-        let (tree, running_animations, events) = style_and_layout(
+        let (tree, running_animations, computed_styles, events) = style_and_layout(
             &document,
             &stylesheets,
             (&fonts, &mut images),
@@ -603,6 +621,7 @@ impl PageLayout {
             css_size: (width, height),
             media,
             tree,
+            computed_styles,
             focusable,
             images,
             fonts,
@@ -612,6 +631,7 @@ impl PageLayout {
             selection: std::cell::Cell::new(None),
             running_animations,
             timeline,
+            band: std::cell::RefCell::new(None),
         }
     }
 
@@ -624,7 +644,7 @@ impl PageLayout {
     /// Restyles and lays out the page with CSS animations sampled `elapsed`
     /// after the page was first shown. The viewport size is unchanged.
     pub(crate) fn animate(&mut self, elapsed: Duration) {
-        let (tree, running_animations, events) = style_and_layout(
+        let (tree, running_animations, computed_styles, events) = style_and_layout(
             &self.document,
             &self.stylesheets,
             (&self.fonts, &mut self.images),
@@ -634,6 +654,8 @@ impl PageLayout {
             "Animation frame: recalculate style",
         );
         self.tree = tree;
+        self.computed_styles = computed_styles;
+        *self.band.get_mut() = None;
         self.running_animations = running_animations;
         self.timeline.extend(events);
     }
@@ -767,6 +789,85 @@ impl PageLayout {
     /// same page, because both parse `page.html` the same way.
     pub(crate) fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeID> {
         self.tree.hit_test(x, y + scroll_y)
+    }
+
+    pub(crate) fn element_details(
+        &self,
+        node: NodeID,
+    ) -> Option<devtools::elements::details::ElementDetails> {
+        devtools::elements::details::ElementDetails::from_document(
+            &self.document,
+            node,
+            Some(&self.computed_styles),
+        )
+    }
+
+    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
+            if box_.node == Some(node) {
+                return Some((
+                    [box_.rect.width, box_.rect.height],
+                    [
+                        box_.margin.top,
+                        box_.margin.right,
+                        box_.margin.bottom,
+                        box_.margin.left,
+                    ],
+                    [
+                        box_.padding.top,
+                        box_.padding.right,
+                        box_.padding.bottom,
+                        box_.padding.left,
+                    ],
+                ));
+            }
+            for line in &box_.lines {
+                for fragment in &line.fragments {
+                    match fragment {
+                        layout::LineFragment::InlineBox(inline) if inline.node == node => {
+                            return Some((
+                                [inline.rect.width, inline.rect.height],
+                                [0.0; 4],
+                                [0.0; 4],
+                            ));
+                        }
+                        layout::LineFragment::Atomic(child) => {
+                            if let Some(result) = find(child, node) {
+                                return Some(result);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            box_.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.tree.root, node)
+    }
+
+    pub(crate) fn node_rect(&self, node: NodeID) -> Option<layout::Rect> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<layout::Rect> {
+            if box_.node == Some(node) {
+                return Some(box_.rect);
+            }
+            for line in &box_.lines {
+                for fragment in &line.fragments {
+                    match fragment {
+                        layout::LineFragment::InlineBox(inline) if inline.node == node => {
+                            return Some(inline.rect);
+                        }
+                        layout::LineFragment::Atomic(child) => {
+                            if let Some(rect) = find(child, node) {
+                                return Some(rect);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            box_.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.tree.root, node)
     }
 
     /// Returns the CSS cursor at a document point.
@@ -945,7 +1046,7 @@ fn style_and_layout(
     state: css::SelectorState,
     elapsed: Duration,
     style_label: &str,
-) -> (LayoutTree, usize, [TimelineEvent; 2]) {
+) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
     let (width, height) = (context.viewport_width, context.viewport_height);
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
         let styles = css::style_document_with_state_context_at(
@@ -964,7 +1065,12 @@ fn style_and_layout(
         format!("Layout {width}×{height}"),
         || layout_document_with_images(document, &styles, Size { width, height }, fonts, &*images),
     );
-    (tree, styles.running_animations, [style_event, layout_event])
+    (
+        tree,
+        styles.running_animations,
+        styles,
+        [style_event, layout_event],
+    )
 }
 
 /// Advance-cell bounds measured with the exact font used by layout and rendering.
@@ -993,7 +1099,7 @@ fn text_range_rect(
 #[cfg(test)]
 fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: BrowserRuntime) {
     log::debug!("evaluating page script for {}", page.url);
-    let controller = browser::request_controller(None);
+    let controller = runtime.request_controller(None);
     runtime
         .open_page(
             page,
@@ -1023,6 +1129,7 @@ enum PageCommand {
         viewport: Option<ViewportSize>,
         navigate: LocationNavigate,
         performance: Option<Arc<Mutex<PerformanceLog>>>,
+        fetch_observer: Option<webapis::FetchObserver>,
     },
     Resize(ViewportSize),
     ScrollY(f64),
@@ -1149,6 +1256,33 @@ impl PageEvents {
         navigate: LocationNavigate,
         performance: Option<Arc<Mutex<PerformanceLog>>>,
     ) {
+        self.load_with_viewport_and_fetch_observer(
+            page,
+            console,
+            alert_sink,
+            runtime,
+            device_pixel_ratio,
+            viewport,
+            navigate,
+            performance,
+            None,
+        );
+    }
+
+    /// Loads a page and forwards completed Fetch API requests to DevTools.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_viewport_and_fetch_observer(
+        &self,
+        page: &Page,
+        console: Arc<dyn ConsoleSink>,
+        alert_sink: Arc<dyn AlertSink>,
+        runtime: BrowserRuntime,
+        device_pixel_ratio: f64,
+        viewport: Option<ViewportSize>,
+        navigate: LocationNavigate,
+        performance: Option<Arc<Mutex<PerformanceLog>>>,
+        fetch_observer: Option<webapis::FetchObserver>,
+    ) {
         if self
             .commands
             .send(PageCommand::Load {
@@ -1160,6 +1294,7 @@ impl PageEvents {
                 viewport,
                 navigate,
                 performance,
+                fetch_observer,
             })
             .is_err()
         {
@@ -1354,15 +1489,16 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 viewport,
                 navigate,
                 performance: log,
+                fetch_observer,
             } => {
                 log::debug!("page session loading {}", page.url);
                 performance = log;
                 // A previous page's failure must not be blamed on this one.
                 set_script_error(script_error, None);
-                let controller = browser::request_controller(None);
+                let controller = runtime.request_controller(None);
                 let (result, event) =
                     TimelineEvent::measure(EventCategory::Script, "Evaluate scripts", || {
-                        runtime.open_page_with_viewport_and_navigation(
+                        runtime.open_page_with_fetch_observer(
                             &page,
                             console,
                             alert_sink,
@@ -1371,6 +1507,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             device_pixel_ratio,
                             viewport,
                             navigate,
+                            fetch_observer,
                         )
                     });
                 record(&performance, event);
@@ -1541,6 +1678,11 @@ pub(crate) fn render_page_with_find(
     dark: bool,
 ) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(width, height)?;
+    if find.is_none() && layout.selection.get().is_none() && layout.fonts.default_font().is_some() {
+        render_cached(&mut pixmap, layout, scale_factor, scroll_y);
+        draw_scrollbar(&mut pixmap, layout, scale_factor, scroll_y);
+        return Some(pixmap);
+    }
     log::trace!("rendering page {width}x{height} at scale {scale_factor}, scroll {scroll_y}");
     let frame = compose_frame_with_find(layout, width, height, scale_factor, scroll_y, find, dark);
     // Device pixels per frame pixel: 1 when the frame is already at device
@@ -1569,6 +1711,64 @@ pub(crate) fn render_page_with_find(
     }
     draw_scrollbar(&mut pixmap, layout, scale_factor, scroll_y);
     Some(pixmap)
+}
+
+/// Fills `pixmap` with the viewport at `scroll_y` from the layout's cached
+/// raster band, rasterizing a new band (the viewport plus half a viewport
+/// of margin above and below) only when the viewport leaves the old one.
+///
+/// The result matches a direct render: the band is painted at a whole
+/// device-pixel offset, as [`compose_frame_with_find`] snaps the scroll.
+/// Only used without find highlights or a selection, which paint extra
+/// content on top of the page.
+fn render_cached(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, scroll_y: f32) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let scale = scale_factor as f32;
+    let offset = (scroll_y.max(0.0) * scale).round() as u32;
+    let mut slot = layout.band.borrow_mut();
+    let fits = |band: &RasterBand| {
+        band.width == width
+            && band.scale == scale.to_bits()
+            && band.top <= offset
+            && offset + height <= band.top + band.height
+    };
+    if !slot.as_ref().is_some_and(fits) {
+        let top = offset.saturating_sub(height / 2);
+        let band_height = height * 2;
+        log::trace!("rasterizing band at {top}, {band_height} tall");
+        let list = paint::paint_document_band(
+            &layout.tree,
+            top as f32 / scale,
+            band_height as f32 / scale,
+            |_| Vec::new(),
+        );
+        let mut frame = Compositor::new(width, band_height).compose_page(
+            &list,
+            &layout.fonts,
+            &layout.images,
+            scale,
+        );
+        // Composite onto the white page once so every scroll step is a copy.
+        for rgba in frame.pixels.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(rgba[3]);
+            for value in &mut rgba[..3] {
+                *value = ((u32::from(*value) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+            rgba[3] = 255;
+        }
+        *slot = Some(RasterBand {
+            width,
+            scale: scale.to_bits(),
+            top,
+            height: band_height,
+            pixels: frame.pixels,
+        });
+    }
+    let band = slot.as_ref().expect("the band was just rasterized");
+    let row_bytes = width as usize * 4;
+    let first = (offset - band.top) as usize * row_bytes;
+    let rows = &band.pixels[first..first + height as usize * row_bytes];
+    pixmap.data_mut().copy_from_slice(rows);
 }
 
 /// Draws an overlay scrollbar thumb along the right edge of the page when
@@ -2477,6 +2677,45 @@ mod tests {
         let top_node = document.get_element_by_id("top").unwrap();
         assert_eq!(layout.hit_test(10.0, 60.0, 0.0), Some(top_node));
         assert_eq!(layout.hit_test(10.0, 60.0, 400.0), Some(bottom));
+    }
+
+    #[test]
+    fn cached_band_scrolling_matches_direct_rendering() {
+        let Some(font) = OutlineFont::load_first([
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ]) else {
+            return;
+        };
+        let mut layout = PageLayout::new(&long_page(), 160, 120);
+        layout.fonts = FontCollection::new(Some(font));
+        // Steps stay inside the first band, then leave it and re-rasterize.
+        for scroll in [0.0, 1.0, 30.0, 59.0, 400.0, 401.0, 380.0, 480.0, 0.0] {
+            let cached = render_page(&layout, 160, 120, 1.0, scroll).unwrap();
+            assert!(
+                layout.band.borrow().is_some(),
+                "the cached path was not used"
+            );
+            let mut direct = Pixmap::new(160, 120).unwrap();
+            let frame = compose_frame(&layout, 160, 120, 1.0, scroll);
+            for (target, source) in direct
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(frame.pixels.as_chunks::<4>().0)
+            {
+                let alpha = u32::from(source[3]);
+                for c in 0..3 {
+                    target[c] = ((u32::from(source[c]) * alpha + 255 * (255 - alpha)) / 255) as u8;
+                }
+                target[3] = 255;
+            }
+            draw_scrollbar(&mut direct, &layout, 1.0, scroll);
+            assert_eq!(cached.data(), direct.data(), "scroll {scroll}");
+        }
     }
 
     #[test]

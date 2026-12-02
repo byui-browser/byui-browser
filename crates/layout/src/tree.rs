@@ -75,6 +75,9 @@ pub struct BoxStyle {
     /// the border area, filling the rest with the background, as Chromium's
     /// light theme does. Geometry still uses [`Self::border_width`].
     pub native_control_frame: bool,
+    /// The computed `object-fit`, which positions the picture of a replaced
+    /// box inside its content box.
+    pub object_fit: crate::ObjectFit,
 }
 
 impl Default for BoxStyle {
@@ -102,6 +105,7 @@ impl Default for BoxStyle {
             clip_y: false,
             webkit_overflow_scrolling_touch: false,
             native_control_frame: false,
+            object_fit: crate::ObjectFit::Fill,
         }
     }
 }
@@ -199,6 +203,9 @@ pub struct LayoutBox {
     /// For [`BoxKind::Replaced`] boxes of checkbox and radio inputs, the
     /// control to draw in the content box; `None` for every other box.
     pub control: Option<ToggleControl>,
+    /// For [`BoxKind::Replaced`] boxes of `<video>`, `<iframe>`, and `<embed>`
+    /// elements, what the box embeds; `None` for every other box.
+    pub embed: Option<crate::Embed>,
 }
 
 impl LayoutBox {
@@ -374,6 +381,8 @@ pub struct TextFragment {
     pub text: String,
     /// The computed font size in CSS pixels.
     pub font_size: f32,
+    /// Computed letter spacing in CSS pixels, applied after each character.
+    pub letter_spacing: f32,
     /// The face the run was measured with; paint it with the same face.
     pub font: crate::FontId,
     /// The text color.
@@ -862,7 +871,8 @@ impl Painter {
         out: &mut Vec<Step<'a>>,
         entries: &mut Vec<Entry<'a>>,
     ) {
-        if layout_box.image.is_some() || layout_box.control.is_some() {
+        if layout_box.image.is_some() || layout_box.control.is_some() || layout_box.embed.is_some()
+        {
             out.push((PaintItem::Image(layout_box), own));
         }
         for line in &layout_box.lines {
@@ -939,6 +949,7 @@ mod tests {
             select_arrow: false,
             image: None,
             control: None,
+            embed: None,
         }
     }
 
@@ -988,6 +999,7 @@ mod tests {
                 baseline: 8.0,
                 text: "a".into(),
                 font_size: 10.0,
+                letter_spacing: 0.0,
                 font: crate::FontId::DEFAULT,
                 color: BoxStyle::default().text_color,
                 synthetic_bold: false,

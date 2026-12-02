@@ -345,6 +345,7 @@ impl Context<'_> {
             select_arrow: false,
             image: None,
             control: None,
+            embed: None,
         }
     }
 
@@ -545,12 +546,14 @@ impl Context<'_> {
                         && style.ellipsis
                         && text.rect.right() > clip.right()
                     {
-                        let marker = self.fonts.font_text_width(text.font, "…", text.font_size);
+                        let marker = self.fonts.font_text_width(text.font, "…", text.font_size)
+                            + text.letter_spacing;
                         let available = (clip.right() - text.rect.x - marker).max(0.0);
                         while !text.text.is_empty()
                             && self
                                 .fonts
                                 .font_text_width(text.font, &text.text, text.font_size)
+                                + text.text.chars().count() as f32 * text.letter_spacing
                                 > available
                         {
                             text.text.pop();
@@ -558,7 +561,8 @@ impl Context<'_> {
                         text.text.push('…');
                         text.rect.width =
                             self.fonts
-                                .font_text_width(text.font, &text.text, text.font_size);
+                                .font_text_width(text.font, &text.text, text.font_size)
+                                + text.text.chars().count() as f32 * text.letter_spacing;
                     }
                 }
             }
@@ -628,6 +632,10 @@ impl Context<'_> {
                 },
                 control: match &block.contents {
                     BlockContents::Replaced(replaced) => replaced.control,
+                    _ => None,
+                },
+                embed: match &block.contents {
+                    BlockContents::Replaced(replaced) => replaced.embed,
                     _ => None,
                 },
             },
@@ -1435,5 +1443,6 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         clip_y: style.clip_y,
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,
         native_control_frame: false,
+        object_fit: style.object_fit,
     }
 }

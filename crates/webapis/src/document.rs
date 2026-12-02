@@ -14,8 +14,8 @@ use crate::element::{
     wrap_element,
 };
 use crate::event::{
-    EventTarget, EventTargetRef, abort_controller_constructor, dispatch_event_at,
-    event_constructor, hashchange_event_constructor,
+    EventTarget, EventTargetRef, abort_controller_constructor, custom_event_constructor,
+    dispatch_event_at, event_constructor, hashchange_event_constructor,
 };
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
@@ -80,7 +80,7 @@ fn install_get_elements_by_tag_name(object: &Object, document: &Arc<Mutex<Docume
 /// methods and stable identities. Node traversal, live childNodes, text editing,
 /// normalization, cloning, comparison, namespace lookup, and tree mutation use
 /// the existing HTML arena. Cross-document adoption throws NotSupportedError.
-/// Fragment/shadow/attribute/processing-instruction nodes, MutationObserver
+/// Shadow/attribute/processing-instruction nodes, MutationObserver
 /// notifications, and live Range adjustments are not yet implemented. Node
 /// getters are own host accessors until the engine supports receiver-aware
 /// prototype accessors. CharacterData wrappers currently expose data and Node
@@ -369,6 +369,7 @@ pub(crate) fn register_shared_document(
     );
     crate::node::register(realm, &shared_document)?;
     realm.register_global_function("Event", Arc::new(event_constructor))?;
+    realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
     realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
     let document_value = Value::Object(document_object);
@@ -376,7 +377,7 @@ pub(crate) fn register_shared_document(
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
-    for name in ["Node", "Document", "Element", "EventTarget"] {
+    for name in ["Node", "Document", "Element", "EventTarget", "CustomEvent"] {
         if let Some(constructor) = realm.registered_global_value(name) {
             window_object.set(name, constructor);
         }
@@ -1134,7 +1135,10 @@ impl Document {
 
         match child_node.get_kind() {
             NodeKind::Comment(_) | NodeKind::Element(_) | NodeKind::Doctype(_) => {}
-            NodeKind::Text(_) | NodeKind::Document | NodeKind::None => {
+            NodeKind::Text(_)
+            | NodeKind::Document
+            | NodeKind::DocumentFragment
+            | NodeKind::None => {
                 log::debug!("appendChild failed: node kind cannot be a document child");
                 return Err(DomException::HierarchyRequestError);
             }

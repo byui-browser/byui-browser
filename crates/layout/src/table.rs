@@ -764,5 +764,6 @@ fn internal_box(block: &BlockBox, rect: Rect, children: Vec<LayoutBox>) -> Layou
         select_arrow: false,
         image: None,
         control: None,
+        embed: None,
     }
 }

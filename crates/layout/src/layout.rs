@@ -106,8 +106,9 @@ pub fn layout_document(
 /// Lays out `document` like [`layout_document`], sizing replaced elements
 /// with `images`.
 ///
-/// Replaced elements are `<img>` and every `<svg>` element that is not inside
-/// another SVG element. Each generates an atomic box of kind
+/// Replaced elements are `<img>`, `<video>`, `<iframe>`, `<embed>`, and every
+/// `<svg>` element that is not inside another SVG element. Video and frames
+/// are placeholders: nothing is decoded or loaded, see [`crate::Embed`]. Each generates an atomic box of kind
 /// [`crate::BoxKind::Replaced`] whose [`LayoutBox::image`] names the picture
 /// to paint in its content box. Sizes follow CSS 2.2 §10.3.2, §10.4 and
 /// §10.6.2: `width`/`height` (or the element's `width`/`height` attributes
@@ -116,8 +117,8 @@ pub fn layout_document(
 /// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
 /// size is laid out as that text.
 ///
-/// Limitations: `object-fit` and `object-position` are not supported (the
-/// picture always stretches to the content box), `srcset`/`<picture>` are
+/// Limitations: `object-position` is not supported (pictures are centered
+/// by `object-fit`), `srcset`/`<picture>` are
 /// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
 pub fn layout_document_with_images(
     document: &HTMLDocument,

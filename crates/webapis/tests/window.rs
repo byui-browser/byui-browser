@@ -161,6 +161,47 @@ fn keyboard_event_constructor_exposes_ui_events_defaults_and_modifier_state() {
 }
 
 #[test]
+fn custom_event_preserves_detail_and_dispatches_like_an_event() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+    register_document(
+        &mut realm,
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+    )
+    .unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var target = document.getElementById('target'); var seen = null;
+             target.addEventListener('ready', function(event) {
+             seen = [event.detail, event.bubbles, event.cancelable, event.target === target];
+             });
+             var payload = {answer: 42};
+             var event = CustomEvent('ready', {bubbles: true, cancelable: true, detail: payload});
+             target.dispatchEvent(event);
+             seen !== null && seen[0] === payload && seen[0].answer === 42 &&
+             seen[1] && seen[2] && seen[3]"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn custom_event_uses_spec_defaults_and_legacy_initializer() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+    assert_eq!(
+        realm.evaluate_script(
+            "var event = CustomEvent('ready');
+             event.detail === null && !event.bubbles && !event.cancelable &&
+             (event.initCustomEvent('updated', true, true, 7),
+              event.type === 'updated' && event.bubbles && event.cancelable && event.detail === 7)"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
 fn window_onerror_receives_legacy_error_arguments_and_can_cancel_reporting() {
     let mut realm = Realm::new();
     let window = register_window_with_url(&mut realm, "https://example.test/page").unwrap();

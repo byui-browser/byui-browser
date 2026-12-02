@@ -2628,7 +2628,10 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "common",
+ "httpdate",
  "log",
+ "psl",
+ "url",
 ]
 
 [[package]]

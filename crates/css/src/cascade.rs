@@ -924,6 +924,23 @@ fn compute(
             parent_font_size
         });
     properties.insert("font-size".to_owned(), values::format_px(font_size));
+    if let Some(value) = properties.get("letter-spacing").cloned() {
+        let spacing = if value.eq_ignore_ascii_case("normal") {
+            Some(0.0)
+        } else {
+            values::parse_length(&value).map(|length| {
+                length.to_px(&values::LengthContext {
+                    font_size,
+                    root_font_size,
+                    viewport_width: context.viewport_width,
+                    viewport_height: context.viewport_height,
+                })
+            })
+        };
+        if let Some(spacing) = spacing.filter(|spacing| spacing.is_finite()) {
+            properties.insert("letter-spacing".to_owned(), values::format_px(spacing));
+        }
+    }
     if let Some(percent) = properties
         .get("line-height")
         .and_then(|value| values::parse_percentage(value))
@@ -1108,6 +1125,7 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "font-style"
             | "font-weight"
             | "line-height"
+            | "letter-spacing"
             | "text-align"
             | "text-transform"
             | "visibility"
