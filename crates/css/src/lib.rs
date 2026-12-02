@@ -30,6 +30,7 @@ mod specificity;
 mod stylesheet;
 pub mod tokenizer;
 mod user_agent;
+mod validate;
 pub mod values;
 
 pub use cascade::{

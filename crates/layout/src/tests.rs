@@ -2655,3 +2655,29 @@ fn inset_inline_end_places_an_absolute_box_from_the_right_edge() {
     // The padding box is 220x120 at (0, 20), as with `right: 10px; top: 5px`.
     assert_eq!((a.rect.x, a.rect.y), (160.0, 25.0));
 }
+
+#[test]
+fn webkit_box_display_lays_out_as_a_flex_row() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; width: 300px; height: 100px } \
+         #first, #second { width: 50px; height: 20px }",
+        800.0,
+    );
+    let first = box_for(&tree, &document, "first");
+    let second = box_for(&tree, &document, "second");
+    assert_eq!((first.rect.x, first.rect.y), (0.0, 0.0));
+    assert_eq!((second.rect.x, second.rect.y), (50.0, 0.0));
+}
+
+#[test]
+fn webkit_box_orient_vertical_lays_out_as_a_flex_column() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; -webkit-box-orient: vertical; \
+         width: 300px } #first, #second { width: 50px; height: 20px }",
+        800.0,
+    );
+    let second = box_for(&tree, &document, "second");
+    assert_eq!((second.rect.x, second.rect.y), (0.0, 20.0));
+}
