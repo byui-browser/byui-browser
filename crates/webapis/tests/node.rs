@@ -193,6 +193,50 @@ fn next_element_sibling_is_not_exposed_on_non_document_type_parent_nodes() {
 }
 
 #[test]
+fn previous_element_sibling_skips_non_elements_and_is_live() {
+    let mut realm = realm(
+        "<main id='p'><i id='first'></i><!--comment--><b id='second'></b>text<i id='third'></i></main>",
+    );
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var first = document.getElementById('first');
+        var comment = first.nextSibling;
+        var second = document.getElementById('second');
+        var text = second.nextSibling;
+        var third = document.getElementById('third');
+        var initial = first.previousElementSibling === null &&
+            comment.previousElementSibling === first &&
+            second.previousElementSibling === first &&
+            text.previousElementSibling === second &&
+            third.previousElementSibling === second;
+        p.removeChild(second);
+        var afterRemoval = text.previousElementSibling === first &&
+            third.previousElementSibling === first &&
+            second.previousElementSibling === null;
+        p.insertBefore(second, third);
+        var afterReinsert = third.previousElementSibling === second;
+        third.previousElementSibling = first;
+        var readonly = third.previousElementSibling === second;
+        initial && afterRemoval && afterReinsert && readonly
+    ",
+    );
+}
+
+#[test]
+fn previous_element_sibling_is_not_exposed_on_non_document_type_parent_nodes() {
+    let mut realm = realm("<!doctype html><main id='p'>text</main>");
+    assert_script(
+        &mut realm,
+        "typeof document.previousElementSibling === 'undefined' &&
+         typeof document.firstChild.previousElementSibling === 'undefined' &&
+         document.getElementById('p').childNodes[0].previousElementSibling === null &&
+         document.createElement('aside').previousElementSibling === null",
+    );
+}
+
+#[test]
 fn child_nodes_supports_node_list_iteration_and_custom_properties() {
     let mut realm = realm("<main id='p'>one<b id='b'></b></main>");
     assert_script(
