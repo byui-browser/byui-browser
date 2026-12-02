@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::color::{CssColor, parse_color};
 use crate::rule_index::compile_declarations;
 use crate::shorthands::split_components;
-use crate::stylesheet::{Declaration, Stylesheet};
+use crate::stylesheet::{AtRule, Declaration, Stylesheet};
 use crate::values::{self, LengthContext, parse_length, parse_number, parse_percentage};
 
 /// The `animation-*` longhands the `animation` shorthand sets, in the order
@@ -671,7 +671,22 @@ impl KeyframesRegistry {
     /// last in document order wins (CSS Animations 1 §3).
     pub(crate) fn new(stylesheets: &[Stylesheet]) -> Self {
         let mut sets = HashMap::new();
-        for rule in stylesheets.iter().flat_map(|sheet| &sheet.at_rules) {
+        // A `media` attribute on a stylesheet element wraps the whole sheet
+        // in `@media`, so keyframes one `@media` level down count too. Their
+        // condition is not checked: a name only matters when an element
+        // that matched a rule refers to it.
+        let mut pending: Vec<&AtRule> = stylesheets
+            .iter()
+            .flat_map(|sheet| &sheet.at_rules)
+            .collect();
+        let mut index = 0;
+        while index < pending.len() {
+            let rule = pending[index];
+            index += 1;
+            if rule.name == "media" {
+                pending.extend(&rule.at_rules);
+                continue;
+            }
             if !matches!(
                 rule.name.as_str(),
                 "keyframes" | "-webkit-keyframes" | "-moz-keyframes"

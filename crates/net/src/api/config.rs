@@ -14,6 +14,10 @@ pub struct Config {
     /// Optional `User-Agent` header applied to outgoing requests; defaults
     /// to [`common::USER_AGENT`].
     pub user_agent: Option<HeaderValue>,
+    /// Optional `Accept-Language` header added to HTTP requests that do not
+    /// set their own; defaults to the user's locale from the environment
+    /// (see [`common::locale::user_accept_language`]). `None` sends none.
+    pub accept_language: Option<HeaderValue>,
     /// Maximum number of requests allowed to execute concurrently.
     pub max_in_flight: usize,
     /// Maximum known request-body size, in bytes, for requests marked `keepalive`.
@@ -41,6 +45,7 @@ impl Default for Config {
             pool_idle_timeout: Some(Duration::from_secs(90)),
             pool_max_idle_per_host: 8,
             user_agent: Some(HeaderValue::from_static(common::USER_AGENT)),
+            accept_language: HeaderValue::try_from(common::locale::user_accept_language()).ok(),
             max_in_flight: 32,
             max_keepalive_body_size: 65_536,
             max_cache_body_size: 8 * 1024 * 1024,

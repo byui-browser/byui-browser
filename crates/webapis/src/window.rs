@@ -935,6 +935,17 @@ fn register_window_object(
     let self_window = window.clone();
     let navigator = Object::new();
     navigator.set_read_only("userAgent", Value::String(common::USER_AGENT.into()));
+    navigator.set_read_only(
+        "language",
+        Value::String(common::locale::user_language().into()),
+    );
+    let languages = Object::new();
+    let user_languages = common::locale::user_languages();
+    for (index, language) in user_languages.iter().enumerate() {
+        languages.set(index.to_string(), Value::String(language.clone()));
+    }
+    languages.set("length", Value::Number(user_languages.len() as f64));
+    navigator.set_read_only("languages", Value::Array(languages));
     let navigator_for_window = navigator.clone();
     let history = Object::new();
     let location = Object::new();
