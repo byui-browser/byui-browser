@@ -104,6 +104,18 @@ fn children(document: &Document, id: NodeID) -> Vec<NodeID> {
         .unwrap_or_default()
 }
 
+/// Returns whether a node currently has at least one child.
+///
+/// The DOM `Node.hasChildNodes()` method is evaluated against the node's
+/// current children, so the result reflects mutations made since the wrapper
+/// was created. Missing arena entries are treated as having no children.
+fn has_child_nodes(document: &Document, id: NodeID) -> bool {
+    document
+        .html_document()
+        .and_then(|source| source.get_node(id))
+        .is_some_and(|node| !node.get_children().is_empty())
+}
+
 fn root(source: &HTMLDocument, mut node: NodeID) -> NodeID {
     while let Some(parent) = source.get_node(node).and_then(|node| node.get_parent()) {
         node = parent;
@@ -1017,9 +1029,10 @@ fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
         return Err(exception("TypeError", "Missing required argument"));
     }
     match name {
-        "hasChildNodes" => Ok(Value::Boolean(
-            !children(&node.document.lock().unwrap(), node.id).is_empty(),
-        )),
+        "hasChildNodes" => Ok(Value::Boolean(has_child_nodes(
+            &node.document.lock().unwrap(),
+            node.id,
+        ))),
         "getRootNode" => {
             let id = {
                 let locked = node.document.lock().unwrap();
