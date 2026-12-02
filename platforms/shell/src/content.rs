@@ -1810,6 +1810,10 @@ fn draw_scrollbar(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, s
 }
 
 #[cfg(test)]
+#[path = "content_coverage_tests.rs"]
+mod coverage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
