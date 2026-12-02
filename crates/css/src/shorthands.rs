@@ -38,7 +38,8 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "
 /// omitted components to `normal` (CSS Fonts 4 §2.8). System font keywords
 /// such as `caption` are not supported and drop the declaration. `overflow`
 /// expands to `overflow-x` and `overflow-y`. The logical box shorthands
-/// `margin-block`, `margin-inline`, `padding-block`, and `padding-inline` take
+/// `margin-block`, `margin-inline`, `padding-block`, `padding-inline`,
+/// `inset-block`, and `inset-inline` take
 /// one or two values and set their `-start` and `-end` longhands (CSS Logical
 /// Properties 1 §4.4); the cascade maps those to physical sides. The `-webkit-`, `-ms-`,
 /// `-moz-`, and `-o-` prefixed `transform` and `transform-origin` map to the
@@ -214,7 +215,12 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     }
     if matches!(
         declaration.property.as_str(),
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline"
+        "margin-block"
+            | "margin-inline"
+            | "padding-block"
+            | "padding-inline"
+            | "inset-block"
+            | "inset-inline"
     ) {
         return expand_logical_pair(declaration);
     }
