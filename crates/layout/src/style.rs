@@ -767,7 +767,9 @@ pub(crate) struct ComputedStyle {
     pub object_fit: ObjectFit,
     /// Lines painted over this element's text by `text-decoration`.
     pub text_decoration: Vec<String>,
-    /// Approximate baseline shift for inline boxes using `vertical-align`.
+    /// The baseline shift of `vertical-align` in CSS pixels, positive
+    /// downward: `sub`, `super`, lengths, and percentages of the line-height.
+    /// Keyword alignment (`middle`, `top`, ...) is in `vertical_align`.
     pub vertical_align_offset: f32,
     pub text_align: TextAlign,
     /// How block-level children narrower than this box are placed, from the
@@ -1414,18 +1416,25 @@ impl ComputedStyle {
                 _ => log::debug!("ignoring invalid border-spacing value {value:?}"),
             }
         }
+        // Percentages refer to the element's own line-height; `normal` is
+        // approximated as 1.2em because font metrics are unavailable here.
+        let line_height_px = match style.line_height {
+            LineHeight::Normal => style.font_size * 1.2,
+            LineHeight::Number(number) => style.font_size * number,
+            LineHeight::Length(length) => length,
+        };
         style.vertical_align_offset =
             get("vertical-align").map_or(0.0, |value| match value.to_ascii_lowercase().as_str() {
-                "baseline" | "initial" | "inherit" | "unset" => 0.0,
-                "middle" => -style.font_size * 0.25,
+                // Keyword alignment is in `vertical_align`, resolved during
+                // line layout.
+                "baseline" | "initial" | "inherit" | "unset" | "middle" | "text-top" | "top"
+                | "text-bottom" | "bottom" => 0.0,
                 "sub" => style.font_size * 0.2,
                 "super" => -style.font_size * 0.4,
-                "text-top" | "top" => -style.font_size * 0.8,
-                "text-bottom" | "bottom" => style.font_size * 0.2,
                 _ => parse_length(value)
-                    .map(|length| length.to_px(&context))
+                    .map(|length| -length.to_px(&context))
                     .or_else(|| {
-                        parse_percentage(value).map(|percent| style.font_size * percent / 100.0)
+                        parse_percentage(value).map(|percent| -line_height_px * percent / 100.0)
                     })
                     .filter(|offset| offset.is_finite())
                     .unwrap_or(0.0),

@@ -2555,3 +2555,103 @@ fn column_wrap_with_a_definite_height_starts_a_new_column() {
     assert_eq!(at("b"), (0.0, 40.0));
     assert_eq!(at("d"), (50.0, 0.0));
 }
+
+/// The baseline of the first text fragment of the first line that contains
+/// `needle`.
+fn text_baseline(layout_box: &LayoutBox, needle: &str) -> f32 {
+    layout_box.lines[0]
+        .fragments
+        .iter()
+        .find_map(|fragment| match fragment {
+            LineFragment::Text(text) if text.text.contains(needle) => Some(text.baseline),
+            _ => None,
+        })
+        .expect("text fragment")
+}
+
+const INLINE_ALIGN_CSS: &str = "body { margin: 0 } p { margin: 0 }";
+
+#[test]
+fn top_aligned_span_in_a_one_line_block_keeps_the_text_baseline() {
+    let (document, tree) = lay_out(
+        "<body><p id=p>a<span style='vertical-align:top;white-space:nowrap'>b</span>c</p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let p = box_for(&tree, &document, "p");
+    let line = &p.lines[0];
+    assert_close(line.rect.height, LINE);
+    for needle in ["a", "b", "c"] {
+        assert_close(text_baseline(p, needle), line.baseline);
+    }
+}
+
+#[test]
+fn sub_and_super_shift_the_baseline_and_grow_the_line() {
+    let (document, tree) = lay_out(
+        "<body><p id=sub>a<span style='vertical-align:sub'>b</span></p>\
+         <p id=sup>a<span style='vertical-align:super'>b</span></p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let sub = box_for(&tree, &document, "sub");
+    assert_close(sub.lines[0].rect.height, LINE + 3.2);
+    assert_close(sub.lines[0].baseline, 14.4);
+    assert_close(text_baseline(sub, "b"), 14.4 + 3.2);
+    let sup = box_for(&tree, &document, "sup");
+    assert_close(sup.lines[0].rect.height, LINE + 6.4);
+    assert_close(sup.lines[0].baseline - sup.lines[0].rect.y, 14.4 + 6.4);
+    assert_close(text_baseline(sup, "b"), sup.lines[0].baseline - 6.4);
+}
+
+#[test]
+fn middle_centers_a_larger_span_on_the_parent_baseline_plus_half_the_x_height() {
+    let (document, tree) = lay_out(
+        "<body><p id=p>a<span style='font-size:32px;vertical-align:middle'>b</span></p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let p = box_for(&tree, &document, "p");
+    let line = &p.lines[0];
+    // The 32px box (height 38.4, ascent 28.8) is centered 4px above the
+    // 16px baseline, which grows the line above and below.
+    assert_close(line.rect.height, 38.4);
+    assert_close(line.baseline, 23.2);
+    assert_close(text_baseline(p, "a"), 23.2);
+    assert_close(text_baseline(p, "b"), 28.8);
+}
+
+#[test]
+fn bottom_aligned_span_sits_at_the_bottom_of_a_line_set_by_a_taller_box() {
+    let (document, tree) = lay_out(
+        "<body><p id=p>a<span style='vertical-align:bottom'>b</span>\
+         <span style='font-size:32px'>c</span></p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let p = box_for(&tree, &document, "p");
+    let line = &p.lines[0];
+    assert_close(line.rect.height, 38.4);
+    assert_close(line.baseline, 28.8);
+    // The 19.2px box ends at the line bottom (38.4), so its baseline is 4.8
+    // above that.
+    assert_close(text_baseline(p, "b"), 33.6);
+}
+
+#[test]
+fn inset_inline_end_places_an_absolute_box_from_the_right_edge() {
+    let html = "<body><div id='p'><div id='a'>abs</div></div></body>";
+    let base = "body { margin: 0 } \
+                #p { position: relative; margin-top: 20px; padding: 10px; width: 200px; height: 100px }";
+    let (document, tree) = lay_out(
+        html,
+        &format!(
+            "{base} #a {{ position: absolute; inset-inline-end: 10px; inset-block-start: 5px; \
+             width: 50px; height: 20px }}"
+        ),
+        800.0,
+    );
+    let a = box_for(&tree, &document, "a");
+    // The padding box is 220x120 at (0, 20), as with `right: 10px; top: 5px`.
+    assert_eq!((a.rect.x, a.rect.y), (160.0, 25.0));
+}

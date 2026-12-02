@@ -720,6 +720,10 @@ const PHYSICAL_PROPERTIES: &[&str] = &[
     "min-height",
     "max-width",
     "max-height",
+    "top",
+    "right",
+    "bottom",
+    "left",
     "user-select",
 ];
 
@@ -728,6 +732,8 @@ const PHYSICAL_PROPERTIES: &[&str] = &[
 /// `property` is not a supported logical property.
 ///
 /// Supported: `{margin,padding}-{block,inline}-{start,end}`,
+/// `inset-{block,inline}-{start,end}` (which map to `top`, `right`,
+/// `bottom`, or `left`),
 /// `border-{block,inline}-{start,end}-{color,style,width}`, and
 /// `{,min-,max-}{inline,block}-size`. The cascade maps axes this way, but
 /// layout itself only lays text out horizontally.
@@ -748,7 +754,7 @@ fn logical_to_physical(property: &str, writing_mode: &str, rtl: bool) -> Option<
         };
         return Some(format!("{prefix}{dimension}"));
     }
-    let (head, rest) = ["margin-", "padding-", "border-"]
+    let (head, rest) = ["margin-", "padding-", "border-", "inset-"]
         .into_iter()
         .find_map(|head| property.strip_prefix(head).map(|rest| (head, rest)))?;
     let (axis, rest) = rest.split_once('-')?;
@@ -762,7 +768,8 @@ fn logical_to_physical(property: &str, writing_mode: &str, rtl: bool) -> Option<
         _ => return None,
     };
     match (head, tail) {
-        ("border-", Some("color" | "style" | "width")) | ("margin-" | "padding-", None) => {}
+        ("border-", Some("color" | "style" | "width"))
+        | ("margin-" | "padding-" | "inset-", None) => {}
         _ => return None,
     }
     let side = match (axis, vertical) {
@@ -792,6 +799,7 @@ fn logical_to_physical(property: &str, writing_mode: &str, rtl: bool) -> Option<
     };
     Some(match tail {
         Some(tail) => format!("{head}{side}-{tail}"),
+        None if head == "inset-" => side.to_owned(),
         None => format!("{head}{side}"),
     })
 }
