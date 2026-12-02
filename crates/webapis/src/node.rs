@@ -429,6 +429,12 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
             Arc::new(move || property(&getter_document, id, "nextElementSibling")),
             None,
         );
+        let getter_document = document.clone();
+        object.define_accessor(
+            "previousElementSibling",
+            Arc::new(move || property(&getter_document, id, "previousElementSibling")),
+            None,
+        );
     }
     let list = child_list(document, id);
     object.set_read_only("childNodes", Value::Object(list));
@@ -504,6 +510,9 @@ fn property(document: &SharedDocument, id: NodeID, name: &str) -> JsResult<Value
             "lastElementChild" => last_element_child(source, id),
             "nextElementSibling" => {
                 next_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
+            "previousElementSibling" => {
+                previous_element_sibling(source, siblings.map(Vec::as_slice), position)
             }
             "previousSibling" => previous_sibling(siblings.map(Vec::as_slice), position),
             "nextSibling" => next_sibling(siblings.map(Vec::as_slice), position),
@@ -640,6 +649,29 @@ fn next_element_sibling(
     siblings?
         .get(position?.checked_add(1)?..)?
         .iter()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
+}
+
+/// Returns the first preceding Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.previousElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no preceding Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn previous_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(..position?)?
+        .iter()
+        .rev()
         .copied()
         .find(|child| {
             source
