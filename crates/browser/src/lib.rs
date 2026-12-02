@@ -30,8 +30,6 @@ use webapis::{
 };
 
 pub mod byui_provider;
-mod cookies;
-pub use cookies::{CookieRecord, CookieStore, SameSite};
 pub mod fetch_capabilities;
 pub mod file_provider;
 mod load;

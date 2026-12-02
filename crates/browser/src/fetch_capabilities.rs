@@ -109,6 +109,7 @@ impl BrowserFetchCapabilities {
     ) -> Self {
         Self {
             cache_partition_namespace: cache_partition_namespace.into(),
+            profile: BrowserFetchProfile::default(),
             permission_policy,
             cookies,
         }
@@ -353,7 +354,8 @@ mod tests {
     #[test]
     fn cross_site_credentials_respect_samesite_top_level_context_and_both_permissions() {
         let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
-        let capabilities = BrowserFetchCapabilities::with_permission_policy("test", policy.clone());
+        let capabilities =
+            BrowserFetchCapabilities::new("test").with_permission_policy(policy.clone());
         let site = Origin::new("https", "site.test", None);
         let external = Origin::new("https", "external.test", None);
         policy
@@ -432,7 +434,7 @@ mod tests {
             Origin::new("https", "site.test", None),
             PermissionKind::Cookies,
         );
-        let capabilities = BrowserFetchCapabilities::with_permission_policy("test", policy);
+        let capabilities = BrowserFetchCapabilities::new("test").with_permission_policy(policy);
         let mut request = Request::get("https://site.test/");
         capabilities
             .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=blocked")])
@@ -459,8 +461,8 @@ mod tests {
     #[test]
     fn cookie_denial_blocks_existing_reads_and_future_writes_until_granted() {
         let runtime = crate::BrowserRuntime::in_memory();
-        let capabilities =
-            BrowserFetchCapabilities::with_permission_policy("test", runtime.permission_policy());
+        let capabilities = BrowserFetchCapabilities::new("test")
+            .with_permission_policy(runtime.permission_policy());
         let site = Origin::new("https", "site.test", None);
         let mut request = Request::get("https://site.test/data");
         request.set_environment(
