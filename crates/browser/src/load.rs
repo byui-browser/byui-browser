@@ -1177,6 +1177,10 @@ impl PageLoader {
 }
 
 #[cfg(test)]
+#[path = "load_destination_coverage_tests.rs"]
+mod destination_coverage_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{collections::HashMap, sync::Mutex};
 

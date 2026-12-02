@@ -84,6 +84,10 @@ pub(crate) fn add_system_faces(fonts: &mut FontCollection) {
 }
 
 #[cfg(test)]
+#[path = "page_fonts_coverage_tests.rs"]
+mod coverage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
