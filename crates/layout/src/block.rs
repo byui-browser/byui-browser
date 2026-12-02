@@ -22,6 +22,16 @@ pub(crate) struct CollapsibleMargin {
     negative: f32,
 }
 
+/// One flex line during `layout_flex`: a range of items (in sorted order)
+/// plus its main-axis distribution and cross size.
+struct FlexLine {
+    range: std::ops::Range<usize>,
+    auto_share: f32,
+    leading: f32,
+    extra_gap: f32,
+    cross: f32,
+}
+
 impl CollapsibleMargin {
     pub(crate) fn new(margin: f32) -> Self {
         Self {
@@ -779,8 +789,12 @@ impl Context<'_> {
         }
     }
 
-    /// Lays out a single flex line in row or column direction. Wrapping,
-    /// shrink factors, alignment, and baseline alignment are not implemented.
+    /// Lays out a flex container's items in row or column direction, in
+    /// `order`-modified document order. `flex-wrap` breaks items into lines
+    /// (a column wraps only with a definite height) and `align-content`
+    /// distributes the lines. Baseline alignment and `row-reverse` /
+    /// `column-reverse` are not implemented; `wrap-reverse` is limited to
+    /// stacking lines from the cross end and mirroring start/end alignment.
     ///
     /// Absolutely positioned children are not flex items; their static
     /// position is the container's content-box origin. `float` does not apply
@@ -804,7 +818,10 @@ impl Context<'_> {
                 y: 0.0,
             })
             .collect::<Vec<_>>();
-        let list = items;
+        // Items are laid out in order-modified document order; the sort is
+        // stable, so equal `order` values keep document order (§5.4).
+        let mut list = items;
+        list.sort_by_key(|item| item.style.order);
         if list.is_empty() {
             return FlowResult {
                 height: 0.0,
@@ -816,7 +833,12 @@ impl Context<'_> {
         }
         let column = style.flex_column;
         let available = if column { height.unwrap_or(0.0) } else { width };
-        let gaps = style.gap * list.len().saturating_sub(1) as f32;
+        // The gap between items on a line, and the gap between lines.
+        let (main_gap, cross_gap) = if column {
+            (style.row_gap, style.column_gap)
+        } else {
+            (style.column_gap, style.row_gap)
+        };
         // Each item's main-axis padding: free space is what is left after
         // the items' outer sizes, not just their content sizes.
         let main_padding = |item: &BlockBox| {
@@ -917,40 +939,6 @@ impl Context<'_> {
             };
             start.resolve_or_zero(Some(width)) + end.resolve_or_zero(Some(width))
         };
-        let outer: f32 = list
-            .iter()
-            .zip(&basis)
-            .map(|(item, base)| base + main_padding(item) + main_margins(item))
-            .sum();
-        let grow: f32 = list.iter().map(|item| item.style.flex_grow).sum();
-        let free = available - gaps - outer;
-        let shrink: f32 = list
-            .iter()
-            .zip(&basis)
-            .map(|(item, base)| item.style.flex_shrink * base.max(0.0))
-            .sum();
-        let targets = list
-            .iter()
-            .zip(basis)
-            .zip(minimums)
-            .zip(&maximums)
-            .map(|(((item, base), minimum), maximum)| {
-                if free >= 0.0 && grow > 0.0 {
-                    (base + free * item.style.flex_grow / grow).min(*maximum)
-                } else if free < 0.0 && shrink > 0.0 {
-                    (base + free * item.style.flex_shrink * base.max(0.0) / shrink).max(minimum)
-                } else {
-                    base
-                }
-            })
-            .collect::<Vec<_>>();
-        let remaining = available
-            - gaps
-            - list
-                .iter()
-                .zip(&targets)
-                .map(|(item, target)| target + main_padding(item) + main_margins(item))
-                .sum::<f32>();
         // `auto` margins on the main axis share positive free space, which
         // then leaves nothing for `justify-content` (§8.1).
         let main_auto = |item: &BlockBox| {
@@ -962,32 +950,91 @@ impl Context<'_> {
             };
             (start == Dimension::Auto, end == Dimension::Auto)
         };
-        let auto_margins: usize = list
-            .iter()
-            .map(|item| {
-                let (start, end) = main_auto(item);
-                usize::from(start) + usize::from(end)
-            })
-            .sum();
-        let auto_share = if auto_margins > 0 && remaining > 0.0 {
-            remaining / auto_margins as f32
-        } else {
-            0.0
-        };
-        let count = list.len() as f32;
-        // `center` and `end` overflow both ways when the items do not fit
-        // (unsafe alignment, the default); the `space-*` values fall back
-        // to safe alignment at the start (CSS Box Alignment 3 §5.3, §6.1).
-        let (leading_space, extra_gap) = match style.flex_justify_content.as_str() {
-            _ if auto_share > 0.0 => (0.0, 0.0),
-            "center" => (remaining / 2.0, 0.0),
-            "flex-end" | "end" => (remaining, 0.0),
-            _ if remaining <= 0.0 => (0.0, 0.0),
-            "space-between" if count > 1.0 => (0.0, remaining / (count - 1.0)),
-            "space-around" => (remaining / (2.0 * count), remaining / count),
-            "space-evenly" => (remaining / (count + 1.0), remaining / (count + 1.0)),
-            _ => (0.0, 0.0),
-        };
+        let hypothetical_outer =
+            |index: usize| basis[index] + main_padding(list[index]) + main_margins(list[index]);
+        // A column only wraps when its height is definite; otherwise it has
+        // no limit to break at and stays a single line.
+        let wraps = style.flex_wrap && (!column || height.is_some());
+        // Collect items into lines by their hypothetical outer main sizes
+        // (§9.3). An item that does not fit starts a new line, but a line
+        // always holds at least one item.
+        let mut line_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut line_start = 0;
+        let mut used = 0.0_f32;
+        for index in 0..list.len() {
+            let outer = hypothetical_outer(index);
+            if wraps && index > line_start && used + main_gap + outer > available + 0.001 {
+                line_ranges.push(line_start..index);
+                line_start = index;
+                used = outer;
+            } else {
+                used += if index > line_start { main_gap } else { 0.0 } + outer;
+            }
+        }
+        line_ranges.push(line_start..list.len());
+        // Resolve flexible lengths and main-axis distribution per line.
+        let mut targets = vec![0.0_f32; list.len()];
+        let mut flex_lines: Vec<FlexLine> = Vec::new();
+        for range in line_ranges {
+            let gaps = main_gap * (range.len() - 1) as f32;
+            let outer: f32 = range.clone().map(hypothetical_outer).sum();
+            let grow: f32 = range.clone().map(|i| list[i].style.flex_grow).sum();
+            let free = available - gaps - outer;
+            let shrink: f32 = range
+                .clone()
+                .map(|i| list[i].style.flex_shrink * basis[i].max(0.0))
+                .sum();
+            for i in range.clone() {
+                let (item, base) = (list[i], basis[i]);
+                targets[i] = if free >= 0.0 && grow > 0.0 {
+                    (base + free * item.style.flex_grow / grow).min(maximums[i])
+                } else if free < 0.0 && shrink > 0.0 {
+                    (base + free * item.style.flex_shrink * base.max(0.0) / shrink).max(minimums[i])
+                } else {
+                    base
+                };
+            }
+            let remaining = available
+                - gaps
+                - range
+                    .clone()
+                    .map(|i| targets[i] + main_padding(list[i]) + main_margins(list[i]))
+                    .sum::<f32>();
+            let auto_margins: usize = range
+                .clone()
+                .map(|i| {
+                    let (start, end) = main_auto(list[i]);
+                    usize::from(start) + usize::from(end)
+                })
+                .sum();
+            let auto_share = if auto_margins > 0 && remaining > 0.0 {
+                remaining / auto_margins as f32
+            } else {
+                0.0
+            };
+            let count = range.len() as f32;
+            // `center` and `end` overflow both ways when the items do not
+            // fit (unsafe alignment, the default); the `space-*` values fall
+            // back to safe alignment at the start (CSS Box Alignment 3 §5.3,
+            // §6.1).
+            let (leading, extra_gap) = match style.flex_justify_content.as_str() {
+                _ if auto_share > 0.0 => (0.0, 0.0),
+                "center" => (remaining / 2.0, 0.0),
+                "flex-end" | "end" => (remaining, 0.0),
+                _ if remaining <= 0.0 => (0.0, 0.0),
+                "space-between" if count > 1.0 => (0.0, remaining / (count - 1.0)),
+                "space-around" => (remaining / (2.0 * count), remaining / count),
+                "space-evenly" => (remaining / (count + 1.0), remaining / (count + 1.0)),
+                _ => (0.0, 0.0),
+            };
+            flex_lines.push(FlexLine {
+                range,
+                auto_share,
+                leading,
+                extra_gap,
+                cross: 0.0,
+            });
+        }
         let definite_cross = if column {
             Some(width)
         } else {
@@ -1073,14 +1120,18 @@ impl Context<'_> {
 
         // Lay each item out at its main size. In a column, an item that is
         // not stretched and has an `auto` width shrinks to fit its content
-        // instead of filling the line (§9.4, CSS Box Alignment 3 §6.2).
+        // instead of filling the line (§9.4, CSS Box Alignment 3 §6.2). In a
+        // wrapping column it is measured that way too and stretched to its
+        // line afterwards, since lines are as wide as their widest item.
         let mut results: Vec<BlockResult> = list
             .iter()
             .zip(&targets)
             .map(|(item, target)| {
                 let shrink_cross = column
                     && item.style.width == Dimension::Auto
-                    && (alignment(item) != "stretch" || cross_auto(item) != (false, false))
+                    && (wraps
+                        || alignment(item) != "stretch"
+                        || cross_auto(item) != (false, false))
                     && !matches!(item.contents, BlockContents::Replaced(_));
                 let cross_size = shrink_cross.then(|| {
                     let margins = item.style.margin.left.resolve_or_zero(Some(width))
@@ -1094,93 +1145,189 @@ impl Context<'_> {
                 lay_out_item(item, *target, cross_size)
             })
             .collect();
-        // The line's cross size: the container's definite cross size, or
-        // else its largest item (§9.4 steps 8 and 15).
-        let line_cross = definite_cross.unwrap_or_else(|| {
-            list.iter()
-                .zip(&results)
-                .map(|(item, result)| {
-                    let (margin, size) = (used_margins(item), result.fragment.rect);
-                    if column {
-                        size.width + margin.horizontal()
-                    } else {
-                        size.height + margin.vertical()
-                    }
-                })
-                .fold(0.0_f32, f32::max)
-        });
-        // In a row, `stretch` items with an `auto` height and no `auto`
-        // cross margins become as tall as the line (§9.4 step 11).
-        if !column {
-            for ((item, target), result) in list.iter().zip(&targets).zip(results.iter_mut()) {
-                if alignment(item) != "stretch"
-                    || item.style.height != Dimension::Auto
-                    || cross_auto(item) != (false, false)
-                {
-                    continue;
+        let outer_cross = |item: &BlockBox, result: &BlockResult| {
+            let (margin, size) = (used_margins(item), result.fragment.rect);
+            if column {
+                size.width + margin.horizontal()
+            } else {
+                size.height + margin.vertical()
+            }
+        };
+        // Each line's cross size: a single-line container's definite cross
+        // size, or else its largest item (§9.4 steps 8 and 15).
+        for line in &mut flex_lines {
+            let content = line
+                .range
+                .clone()
+                .map(|i| outer_cross(list[i], &results[i]))
+                .fold(0.0_f32, f32::max);
+            line.cross = match definite_cross {
+                Some(cross) if !wraps => cross,
+                _ => content,
+            };
+        }
+        // `align-content` distributes a multi-line container's free cross
+        // space between its lines (§9.4 step 15, CSS Box Alignment 3 §5).
+        // `wrap-reverse` swaps the cross start and end, so lines are placed
+        // in reverse order and `flex-start`/`flex-end` trade places.
+        let reverse = style.flex_wrap_reverse && wraps;
+        let line_count = flex_lines.len() as f32;
+        let (mut cross_lead, mut cross_between, mut cross_grow) = (0.0_f32, 0.0_f32, 0.0_f32);
+        if wraps && let Some(container) = definite_cross {
+            let total = flex_lines.iter().map(|line| line.cross).sum::<f32>()
+                + cross_gap * (line_count - 1.0);
+            let free = container - total;
+            let align_content = match (style.flex_align_content.as_str(), reverse) {
+                ("flex-start", true) => "flex-end",
+                ("flex-end", true) => "flex-start",
+                (value, _) => value,
+            };
+            match align_content {
+                "normal" | "stretch" if free > 0.0 => cross_grow = free / line_count,
+                "center" => cross_lead = free / 2.0,
+                "flex-end" | "end" => cross_lead = free,
+                _ if free <= 0.0 => {}
+                "space-between" if line_count > 1.0 => cross_between = free / (line_count - 1.0),
+                "space-around" => {
+                    cross_lead = free / (2.0 * line_count);
+                    cross_between = free / line_count;
                 }
-                let margin = used_margins(item);
-                let edges = item.style.outer_edges(Some(width)).vertical();
-                let stretched = (line_cross - margin.vertical() - edges).max(0.0);
-                if (result.fragment.rect.height - edges - stretched).abs() > 0.01 {
-                    *result = lay_out_item(item, *target, Some(stretched));
+                "space-evenly" => {
+                    cross_lead = free / (line_count + 1.0);
+                    cross_between = free / (line_count + 1.0);
+                }
+                _ => {}
+            }
+        }
+        for line in &mut flex_lines {
+            line.cross += cross_grow;
+        }
+        // In a row (or a wrapping column), `stretch` items with an `auto`
+        // cross size and no `auto` cross margins become as large as their
+        // line (§9.4 step 11).
+        if !column || wraps {
+            for line in &flex_lines {
+                for i in line.range.clone() {
+                    let item = list[i];
+                    let cross_property = if column {
+                        item.style.width
+                    } else {
+                        item.style.height
+                    };
+                    if alignment(item) != "stretch"
+                        || cross_property != Dimension::Auto
+                        || cross_auto(item) != (false, false)
+                    {
+                        continue;
+                    }
+                    let margin = used_margins(item);
+                    let edges = item.style.outer_edges(Some(width));
+                    let rect = results[i].fragment.rect;
+                    let (margins, edges, current) = if column {
+                        (margin.horizontal(), edges.horizontal(), rect.width)
+                    } else {
+                        (margin.vertical(), edges.vertical(), rect.height)
+                    };
+                    let stretched = (line.cross - margins - edges).max(0.0);
+                    if (current - edges - stretched).abs() > 0.01 {
+                        results[i] = lay_out_item(item, targets[i], Some(stretched));
+                    }
                 }
             }
         }
 
-        let mut cursor = leading_space;
-        let mut cross = 0.0_f32;
-        let last = list.len().saturating_sub(1);
-        for (index, (item, mut result)) in list.iter().zip(results).enumerate() {
-            let distributed_gap = if index < last { extra_gap } else { 0.0 };
-            let margin = used_margins(item);
-            result.fragment.margin = margin;
-            let size = result.fragment.rect;
-            let (outer_cross, cross_margin_start) = if column {
-                (size.width + margin.horizontal(), margin.left)
-            } else {
-                (size.height + margin.vertical(), margin.top)
-            };
-            // Negative when the item is larger than the line: `center` and
-            // `end` then overflow both ways or upward (unsafe alignment).
-            let cross_free = line_cross - outer_cross;
-            let cross_offset = match cross_auto(item) {
-                (true, true) => cross_free.max(0.0) / 2.0,
-                (true, false) => cross_free.max(0.0),
-                (false, true) => 0.0,
-                (false, false) => match alignment(item) {
-                    "center" => cross_free / 2.0,
-                    "flex-end" => cross_free,
+        let mut results: Vec<Option<BlockResult>> = results.into_iter().map(Some).collect();
+        let mut placed_items: Vec<(usize, LayoutBox)> = Vec::with_capacity(list.len());
+        let mut main_extent = 0.0_f32;
+        let mut cross_cursor = cross_lead;
+        let mut cross_end = 0.0_f32;
+        let line_order: Vec<usize> = if reverse {
+            (0..flex_lines.len()).rev().collect()
+        } else {
+            (0..flex_lines.len()).collect()
+        };
+        for line_index in line_order {
+            let line = &flex_lines[line_index];
+            let line_cross = line.cross;
+            let mut cursor = line.leading;
+            let last = line.range.end - 1;
+            for i in line.range.clone() {
+                let item = list[i];
+                let mut result = results[i].take().expect("each flex item is placed once");
+                let distributed_gap = if i < last { line.extra_gap } else { 0.0 };
+                let margin = used_margins(item);
+                result.fragment.margin = margin;
+                let size = result.fragment.rect;
+                let (outer_cross, cross_margin_start) = if column {
+                    (size.width + margin.horizontal(), margin.left)
+                } else {
+                    (size.height + margin.vertical(), margin.top)
+                };
+                // Negative when the item is larger than the line: `center`
+                // and `end` then overflow both ways or upward (unsafe
+                // alignment). In a `wrap-reverse` container the cross start
+                // is the far side, so start and end alignment trade places.
+                let cross_free = line_cross - outer_cross;
+                let aligned = match (alignment(item), reverse) {
+                    ("center", _) => cross_free / 2.0,
+                    ("flex-end", false) | (_, true) if alignment(item) != "flex-end" => {
+                        if reverse {
+                            cross_free
+                        } else {
+                            0.0
+                        }
+                    }
+                    ("flex-end", false) => cross_free,
                     _ => 0.0,
-                },
-            } + cross_margin_start;
-            let (start_auto, end_auto) = main_auto(item);
-            let before = if start_auto { auto_share } else { 0.0 };
-            let after = if end_auto { auto_share } else { 0.0 };
-            let (mut fragment, nested) = if column {
-                let placed = result.place(cross_offset, cursor + before + margin.top);
-                cursor +=
-                    before + size.height + margin.vertical() + after + style.gap + distributed_gap;
-                cross = cross.max(outer_cross);
-                placed
-            } else {
-                let placed = result.place(cursor + before + margin.left, cross_offset);
-                cursor +=
-                    before + size.width + margin.horizontal() + after + style.gap + distributed_gap;
-                cross = cross.max(outer_cross);
-                placed
-            };
-            if fragment.placement == Placement::Float {
-                fragment.placement = Placement::InFlow;
+                };
+                let cross_offset = match cross_auto(item) {
+                    (true, true) => cross_free.max(0.0) / 2.0,
+                    (true, false) => cross_free.max(0.0),
+                    (false, true) => 0.0,
+                    (false, false) => aligned,
+                } + cross_margin_start
+                    + cross_cursor;
+                let (start_auto, end_auto) = main_auto(item);
+                let before = if start_auto { line.auto_share } else { 0.0 };
+                let after = if end_auto { line.auto_share } else { 0.0 };
+                let (mut fragment, nested) = if column {
+                    let placed = result.place(cross_offset, cursor + before + margin.top);
+                    cursor += before
+                        + size.height
+                        + margin.vertical()
+                        + after
+                        + main_gap
+                        + distributed_gap;
+                    placed
+                } else {
+                    let placed = result.place(cursor + before + margin.left, cross_offset);
+                    cursor += before
+                        + size.width
+                        + margin.horizontal()
+                        + after
+                        + main_gap
+                        + distributed_gap;
+                    placed
+                };
+                if fragment.placement == Placement::Float {
+                    fragment.placement = Placement::InFlow;
+                }
+                placed_items.push((i, fragment));
+                absolutes.extend(nested);
             }
-            children.push(fragment);
-            absolutes.extend(nested);
+            main_extent = main_extent.max(cursor - main_gap);
+            cross_end = cross_cursor + line_cross;
+            cross_cursor += line_cross + cross_gap + cross_between;
         }
+        // Fragments follow order-modified document order whichever way the
+        // lines were stacked.
+        placed_items.sort_by_key(|(index, _)| *index);
+        children.extend(placed_items.into_iter().map(|(_, fragment)| fragment));
         FlowResult {
             height: if column {
-                cursor - style.gap
+                main_extent
             } else {
-                cross.max(definite_cross.unwrap_or(0.0))
+                cross_end.max(definite_cross.unwrap_or(0.0))
             },
             margin_top: CollapsibleMargin::default(),
             margin_bottom: CollapsibleMargin::default(),
@@ -1216,12 +1363,16 @@ impl Context<'_> {
                     .filter(|child| !child.style.is_absolutely_positioned())
                     .map(|child| self.intrinsic_outer_sizes(child))
                     .collect();
-                let gaps = block.style.gap * items.len().saturating_sub(1) as f32;
-                items
-                    .into_iter()
-                    .fold((gaps, gaps), |(min, max), (child_min, child_max)| {
-                        (min + child_min, max + child_max)
-                    })
+                let gaps = block.style.column_gap * items.len().saturating_sub(1) as f32;
+                let max_content = gaps + items.iter().map(|(_, max)| max).sum::<f32>();
+                // A wrapping container can break between any two items, so
+                // its min-content is its largest item's (§9.9.1).
+                let min_content = if block.style.flex_wrap {
+                    items.iter().map(|(min, _)| *min).fold(0.0_f32, f32::max)
+                } else {
+                    gaps + items.iter().map(|(min, _)| min).sum::<f32>()
+                };
+                (min_content, max_content)
             }
             BlockContents::Blocks(list) => list
                 .iter()

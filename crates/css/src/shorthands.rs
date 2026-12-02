@@ -132,13 +132,14 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
         let (property, value) = match property {
             "box-align" => ("align-items", legacy_box_align(&declaration.value)),
             "box-pack" => ("justify-content", legacy_box_pack(&declaration.value)),
-            "align-items" | "justify-content" | "animation" | "transform" | "transform-origin" => {
-                (property, declaration.value.clone())
-            }
+            "align-items" | "align-self" | "align-content" | "justify-content" | "animation"
+            | "transform" | "transform-origin" => (property, declaration.value.clone()),
             "box-shadow" => ("box-shadow", declaration.value.clone()),
             "box-sizing" => ("box-sizing", declaration.value.clone()),
             "box-flex" => ("flex-grow", declaration.value.clone()),
             "flex" => return expand_flex(&declaration.value),
+            "flex-flow" => return expand_flex_flow(&declaration.value),
+            "flex-wrap" | "flex-direction" | "order" => (property, declaration.value.clone()),
             _ => return vec![declaration.clone()],
         };
         return expand(&Declaration {
@@ -160,6 +161,9 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     }
     if declaration.property == "flex" {
         return expand_flex(&declaration.value);
+    }
+    if declaration.property == "flex-flow" {
+        return expand_flex_flow(&declaration.value);
     }
     if declaration.property == "font" {
         return expand_font(&declaration.value).unwrap_or_else(|| {
@@ -527,6 +531,55 @@ fn valid_border_width(value: &str) -> bool {
         || crate::values::parse_length(value).is_some_and(|length| length.value >= 0.0)
 }
 
+/// Expands `flex-flow` into `flex-direction` and `flex-wrap`. Either keyword
+/// may come first; an omitted longhand resets to its initial value, and an
+/// invalid value drops the whole declaration.
+fn expand_flex_flow(value: &str) -> Vec<Declaration> {
+    let trimmed = value.trim();
+    if CSS_WIDE_KEYWORDS
+        .iter()
+        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+    {
+        return ["flex-direction", "flex-wrap"]
+            .into_iter()
+            .map(|property| Declaration {
+                property: property.to_owned(),
+                value: trimmed.to_owned(),
+            })
+            .collect();
+    }
+    let (mut direction, mut wrap) = ("row".to_owned(), "nowrap".to_owned());
+    let (mut seen_direction, mut seen_wrap) = (false, false);
+    let parts = split_components(trimmed);
+    if parts.is_empty() || parts.len() > 2 {
+        return Vec::new();
+    }
+    for part in parts {
+        let part = part.to_ascii_lowercase();
+        match part.as_str() {
+            "row" | "row-reverse" | "column" | "column-reverse" if !seen_direction => {
+                seen_direction = true;
+                direction = part;
+            }
+            "nowrap" | "wrap" | "wrap-reverse" if !seen_wrap => {
+                seen_wrap = true;
+                wrap = part;
+            }
+            _ => return Vec::new(),
+        }
+    }
+    vec![
+        Declaration {
+            property: "flex-direction".to_owned(),
+            value: direction,
+        },
+        Declaration {
+            property: "flex-wrap".to_owned(),
+            value: wrap,
+        },
+    ]
+}
+
 /// Expands the numeric and keyword forms of the `flex` shorthand.
 fn expand_flex(value: &str) -> Vec<Declaration> {
     if CSS_WIDE_KEYWORDS
@@ -805,6 +858,28 @@ mod tests {
         );
         assert_eq!(expanded("border-radius", "1px / "), []);
         assert_eq!(expanded("border-radius", "1px 2px 3px 4px 5px"), []);
+    }
+
+    #[test]
+    fn flex_flow_expands_in_either_order_and_accepts_webkit_aliases() {
+        let expected = vec![
+            ("flex-direction".to_owned(), "column".to_owned()),
+            ("flex-wrap".to_owned(), "wrap".to_owned()),
+        ];
+        assert_eq!(expanded("flex-flow", "column wrap"), expected);
+        assert_eq!(expanded("-webkit-flex-flow", "wrap column"), expected);
+        assert_eq!(
+            expanded("flex-flow", "wrap-reverse"),
+            [
+                ("flex-direction".to_owned(), "row".to_owned()),
+                ("flex-wrap".to_owned(), "wrap-reverse".to_owned())
+            ]
+        );
+        assert!(expanded("flex-flow", "wrap wrap").is_empty());
+        assert_eq!(
+            expanded("-webkit-flex-wrap", "wrap"),
+            [("flex-wrap".to_owned(), "wrap".to_owned())]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! colors, `text-align`, `line-height`, `border-*-radius`, `box-shadow`,
 //! `position`, `float`, the inset properties (`top`, `right`, `bottom`,
 //! `left`), and the flex subset (`flex-direction`, `flex-grow`, `flex-shrink`,
-//! `flex-basis`, and `gap`). Other properties use their initial values. A
+//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). Other properties use their initial values. A
 //! missing or unparsable value falls back to the initial value. Lengths are
 //! resolved to CSS pixels here; percentages are kept because they resolve
 //! against the containing block during layout.
@@ -820,7 +820,23 @@ pub(crate) struct ComputedStyle {
     pub flex_basis: Dimension,
     /// The factor used to distribute negative free space among flex items.
     pub flex_shrink: f32,
-    pub gap: f32,
+    /// The gap between flex lines in a row container or between items in a
+    /// column container, in CSS pixels (`row-gap`, or the first `gap` value).
+    pub row_gap: f32,
+    /// The gap between flex items in a row container or between lines in a
+    /// column container, in CSS pixels (`column-gap`, or the last `gap` value).
+    pub column_gap: f32,
+    /// Whether a flex container breaks items onto multiple lines
+    /// (`flex-wrap: wrap` or `wrap-reverse`).
+    pub flex_wrap: bool,
+    /// Whether `flex-wrap: wrap-reverse` stacks lines from the cross end.
+    pub flex_wrap_reverse: bool,
+    /// Distribution of flex lines on the cross axis (`align-content`); one of
+    /// `normal`, `stretch`, `flex-start`, `flex-end`, `center`,
+    /// `space-between`, `space-around`, or `space-evenly`.
+    pub flex_align_content: String,
+    /// The `order` of a flex item, which sorts items before layout.
+    pub order: i32,
     /// The text a `::before` / `::after` box holds, from the `content`
     /// property. `None` means no box is generated. Ignored on elements.
     pub content: Option<String>,
@@ -1043,7 +1059,12 @@ impl ComputedStyle {
             flex_grow: 0.0,
             flex_basis: Dimension::Auto,
             flex_shrink: 1.0,
-            gap: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            flex_wrap: false,
+            flex_wrap_reverse: false,
+            flex_align_content: "normal".to_owned(),
+            order: 0,
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -1342,6 +1363,30 @@ impl ComputedStyle {
             })
             .unwrap_or("flex-start")
             .to_ascii_lowercase();
+        let wrap = get("flex-wrap").map(str::to_ascii_lowercase);
+        style.flex_wrap = matches!(wrap.as_deref(), Some("wrap" | "wrap-reverse"));
+        style.flex_wrap_reverse = wrap.as_deref() == Some("wrap-reverse");
+        style.flex_align_content = get("align-content")
+            .filter(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "normal"
+                        | "stretch"
+                        | "flex-start"
+                        | "start"
+                        | "flex-end"
+                        | "end"
+                        | "center"
+                        | "space-between"
+                        | "space-around"
+                        | "space-evenly"
+                )
+            })
+            .unwrap_or("normal")
+            .to_ascii_lowercase();
+        style.order = get("order")
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .unwrap_or(0);
         style.flex_grow = get("flex-grow")
             .and_then(|value| value.parse::<f32>().ok())
             .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1586,9 +1631,34 @@ impl ComputedStyle {
             .map(|length| length.to_px(&context))
             .filter(|offset| offset.is_finite())
             .unwrap_or(0.0);
-        style.gap = get("gap")
-            .and_then(|value| parse_length(value).map(|length| length.to_px(&context)))
-            .filter(|value| value.is_finite() && *value >= 0.0)
+        let gap_length = |value: &str| {
+            parse_length(value)
+                .map(|length| length.to_px(&context))
+                .filter(|value| value.is_finite() && *value >= 0.0)
+        };
+        // `gap` is `<row-gap> <column-gap>?`; a single value sets both.
+        let (gap_row, gap_column) = get("gap")
+            .map(|value| {
+                let mut parts = value.split_whitespace();
+                let row = parts.next().and_then(gap_length);
+                let column = match parts.next() {
+                    Some(part) => gap_length(part),
+                    None => row,
+                };
+                if parts.next().is_some() {
+                    (None, None)
+                } else {
+                    (row, column)
+                }
+            })
+            .unwrap_or((None, None));
+        style.row_gap = get("row-gap")
+            .and_then(gap_length)
+            .or(gap_row)
+            .unwrap_or(0.0);
+        style.column_gap = get("column-gap")
+            .and_then(gap_length)
+            .or(gap_column)
             .unwrap_or(0.0);
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
