@@ -371,7 +371,6 @@ fn col_directly_in_table_implies_colgroup() {
 }
 
 #[test]
-#[ignore = "bug: an implied or unclosed <colgroup> stays open, so a following <tr> or row group nests inside it instead of closing it"]
 fn rows_after_an_implied_colgroup_are_not_nested_in_it() {
     assert_eq!(
         shape_of("<table><col><col><tr><td>a</table>", "table"),

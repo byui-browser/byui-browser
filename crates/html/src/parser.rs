@@ -352,13 +352,16 @@ fn apply_start_tag_rules(
         }
         "caption" | "colgroup" | "col" | "tbody" | "thead" | "tfoot" => {
             // A new row group (or caption/columns) ends the open cell, row,
-            // and row group of the current table.
-            close_in_scope(
-                document,
-                stack,
-                &["td", "th", "tr", "tbody", "thead", "tfoot", "caption"],
-                &[&["table", "html", "template"]],
-            );
+            // row group, and column group of the current table; a `col`
+            // stays inside an open column group.
+            let targets: &[&str] = if name == "col" {
+                &["td", "th", "tr", "tbody", "thead", "tfoot", "caption"]
+            } else {
+                &[
+                    "td", "th", "tr", "tbody", "thead", "tfoot", "caption", "colgroup",
+                ]
+            };
+            close_in_scope(document, stack, targets, &[&["table", "html", "template"]]);
             if name == "col" && current_name(document, stack) == Some("table") {
                 insert_implied(document, stack, root, "colgroup");
             }
@@ -367,7 +370,7 @@ fn apply_start_tag_rules(
             close_in_scope(
                 document,
                 stack,
-                &["td", "th", "tr", "caption"],
+                &["td", "th", "tr", "caption", "colgroup"],
                 &[&["table", "html", "template"]],
             );
             if current_name(document, stack) == Some("table") {
@@ -378,7 +381,7 @@ fn apply_start_tag_rules(
             close_in_scope(
                 document,
                 stack,
-                &["td", "th", "caption"],
+                &["td", "th", "caption", "colgroup"],
                 &[&["table", "tr", "html", "template"]],
             );
             if current_name(document, stack) == Some("table") {

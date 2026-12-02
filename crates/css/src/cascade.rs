@@ -626,7 +626,7 @@ fn media_feature_applies(token: &str, context: StyleContext) -> bool {
                     .or_else(|| number("dpcm").map(|dpcm| dpcm * 2.54 / 96.0))
             }),
         )),
-        "-webkit-pixel-ratio" | "pixel-ratio" => Some((
+        "-webkit-pixel-ratio" | "pixel-ratio" | "-webkit-device-pixel-ratio" => Some((
             context.device_pixel_ratio,
             value.and_then(|value| value.parse::<f32>().ok()),
         )),

@@ -986,7 +986,6 @@ fn resolution_units_and_webkit_pixel_ratio() {
 }
 
 #[test]
-#[ignore = "bug: plain `-webkit-device-pixel-ratio` never matches (the code matches `-webkit-pixel-ratio` instead), although the docs promise the alias"]
 fn plain_webkit_device_pixel_ratio_matches() {
     let c = with(800.0, 600.0, false, 2.0);
     assert!(media_matches("(-webkit-device-pixel-ratio: 2)", c));

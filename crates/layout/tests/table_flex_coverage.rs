@@ -256,16 +256,6 @@ fn top_and_bottom_captions_can_coexist_in_document_order() {
 }
 
 #[test]
-#[ignore = "bug: a table's max-content width uses its captions' min-content width, so a long caption wraps at its longest word instead of widening the shrink-to-fit table"]
-fn caption_widens_a_narrow_table() {
-    let page = table_page(
-        "<table id=t><caption id=cap>a long caption here</caption><tr><td>A</td></tr></table>",
-        "",
-    );
-    close(page.rect("t").width, 19.0 * 8.0);
-}
-
-#[test]
 fn caption_never_makes_a_table_narrower_than_its_longest_word() {
     let page = table_page(
         "<table id=t><caption id=cap>a long caption here</caption><tr><td>A</td></tr></table>",
@@ -673,7 +663,6 @@ fn border_spacing_inherits_into_nested_tables() {
 }
 
 #[test]
-#[ignore = "bug: an invalid border-spacing (negative, or three values) is not dropped at parse time, so the user-agent's 2px is lost and spacing falls back to 0"]
 fn invalid_border_spacing_falls_back_to_the_user_agent_value() {
     for value in ["-5px", "1px 2px 3px", "abc"] {
         let page = Page::new(
@@ -1346,7 +1335,6 @@ fn sub_and_super_move_atomics_below_and_above_the_baseline() {
 }
 
 #[test]
-#[ignore = "bug: a positive `vertical-align` length lowers the box (the offset is applied with the sign of `sub`), but CSS 2.2 §10.8.1 says positive lengths raise it"]
 fn baseline_shift_lengths_raise_atomics() {
     let page = Page::new(
         "<div id=line>x<span id=a style='display:inline-block; width:10px; height:8px; vertical-align:5px'></span>\

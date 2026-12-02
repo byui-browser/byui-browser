@@ -116,6 +116,14 @@ pub(crate) fn is_valid_value(property: &str, value: &str) -> bool {
         | "border-right-color"
         | "border-bottom-color"
         | "border-left-color" => valid_color(&lower),
+        // One or two non-negative lengths (CSS 2.2 §17.6.1).
+        "border-spacing" => {
+            let parts: Vec<&str> = lower.split_ascii_whitespace().collect();
+            (1..=2).contains(&parts.len())
+                && parts
+                    .iter()
+                    .all(|part| parse_length(part).is_some_and(|length| length.value >= 0.0))
+        }
         "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
             one_of(&["thin", "medium", "thick"])
                 || parse_length(&lower).is_some_and(|length| length.value >= 0.0)
