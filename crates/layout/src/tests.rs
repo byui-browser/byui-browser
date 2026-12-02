@@ -2345,3 +2345,55 @@ fn object_fit_places_the_picture_inside_the_content_box() {
     assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
     assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
 }
+
+#[test]
+fn min_with_percentage_resolves_against_the_container_width() {
+    let width_in = |container: f32| {
+        let (document, tree) = lay_out(
+            &format!(
+                "<body style='margin:0'><div style='width:{container}px'>\
+                 <div id=a style='width:min(50%, 300px);height:10px'></div></div></body>"
+            ),
+            "",
+            800.0,
+        );
+        box_for(&tree, &document, "a").content_rect().width
+    };
+    assert_eq!(width_in(800.0), 300.0);
+    assert_eq!(width_in(400.0), 200.0);
+}
+
+#[test]
+fn clamp_with_percentage_limits_the_width() {
+    let width_in = |container: f32| {
+        let (document, tree) = lay_out(
+            &format!(
+                "<body style='margin:0'><div style='width:{container}px'>\
+                 <div id=a style='width:clamp(100px, 50%, 200px);height:10px'></div></div></body>"
+            ),
+            "",
+            800.0,
+        );
+        box_for(&tree, &document, "a").content_rect().width
+    };
+    assert_eq!(width_in(800.0), 200.0);
+    assert_eq!(width_in(300.0), 150.0);
+    assert_eq!(width_in(100.0), 100.0);
+}
+
+#[test]
+fn max_margin_mixes_pixels_and_font_relative_lengths() {
+    let margin_top_for = |font_size: f32| {
+        let (document, tree) = lay_out(
+            &format!(
+                "<body style='margin:0'><div id=a style='font-size:{font_size}px;\
+                 margin-top:max(10px, 1em);height:10px'></div></body>"
+            ),
+            "",
+            800.0,
+        );
+        box_for(&tree, &document, "a").margin.top
+    };
+    assert_eq!(margin_top_for(20.0), 20.0);
+    assert_eq!(margin_top_for(5.0), 10.0);
+}

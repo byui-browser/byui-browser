@@ -387,9 +387,31 @@ pub(crate) enum Dimension {
         px: f32,
         percent: f32,
     },
+    /// A `min()`/`max()`/`clamp()` (or `calc()` containing one) that depends
+    /// on a percentage basis. The tree is interned (see `intern_calc`) so
+    /// `Dimension` stays `Copy`.
+    Expr(&'static css::values::CalcExpr),
     MinContent,
     MaxContent,
     FitContent,
+}
+
+/// Returns a process-lifetime copy of `expr`, reusing an earlier identical
+/// one. Interning keeps [`Dimension`] `Copy` while bounding the memory used to
+/// the number of distinct `min()`/`max()`/`clamp()` expressions seen, not the
+/// number of restyles.
+fn intern_calc(expr: css::values::CalcExpr) -> &'static css::values::CalcExpr {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashMap<String, &'static css::values::CalcExpr>>> =
+        OnceLock::new();
+    let mut map = INTERNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // `Debug` output of the f32 tree is exact, so equal keys mean equal trees.
+    map.entry(format!("{expr:?}"))
+        .or_insert_with(|| Box::leak(Box::new(expr)))
 }
 
 impl Dimension {
@@ -401,6 +423,7 @@ impl Dimension {
             Self::Px(px) => Some(px),
             Self::Percent(percent) => basis.map(|basis| basis * percent / 100.0),
             Self::Calc { px, percent } => basis.map(|basis| px + basis * percent / 100.0),
+            Self::Expr(expr) => basis.map(|basis| expr.resolve(basis)),
             Self::MinContent | Self::MaxContent | Self::FitContent => None,
         }
     }
@@ -1378,13 +1401,23 @@ impl ComputedStyle {
                 }
                 return allow_auto.then_some(Dimension::Auto);
             }
-            if value
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("))
-            {
-                return match css::values::parse_calc_length_percentage(value, &context) {
-                    Some((px, 0.0)) => (allow_negative || px >= 0.0).then_some(Dimension::Px(px)),
-                    Some((px, percent)) => Some(Dimension::Calc { px, percent }),
+            if ["calc(", "min(", "max(", "clamp("].iter().any(|name| {
+                value
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+            }) {
+                return match css::values::parse_calc_expression(value, &context) {
+                    Some(expr) => match expr.as_linear() {
+                        Some((px, 0.0)) => {
+                            (allow_negative || px >= 0.0).then_some(Dimension::Px(px))
+                        }
+                        Some((px, percent)) => Some(Dimension::Calc { px, percent }),
+                        None if expr.has_percent() => Some(Dimension::Expr(intern_calc(expr))),
+                        None => {
+                            let px = expr.resolve(0.0);
+                            (allow_negative || px >= 0.0).then_some(Dimension::Px(px))
+                        }
+                    },
                     None => {
                         log::debug!("ignoring unsupported {property} value {value:?}");
                         None
