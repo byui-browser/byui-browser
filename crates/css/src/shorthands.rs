@@ -138,6 +138,7 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             "box-shadow" => ("box-shadow", declaration.value.clone()),
             "box-sizing" => ("box-sizing", declaration.value.clone()),
             "box-flex" => ("flex-grow", declaration.value.clone()),
+            "box-orient" => ("flex-direction", legacy_box_orient(&declaration.value)),
             "flex" => return expand_flex(&declaration.value),
             _ => return vec![declaration.clone()],
         };
@@ -145,6 +146,12 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             property: property.to_owned(),
             value,
         });
+    }
+    if declaration.property == "display" {
+        return vec![Declaration {
+            property: "display".to_owned(),
+            value: legacy_display(&declaration.value),
+        }];
     }
     if declaration.property == "background" {
         return expand_background(&declaration.value);
@@ -280,6 +287,28 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             value: value.to_owned(),
         })
         .collect()
+}
+
+/// Maps the legacy WebKit `display` spellings to their standard flexbox
+/// equivalents: `-webkit-box` and `-webkit-flex` are `flex`, and
+/// `-webkit-inline-box` and `-webkit-inline-flex` are `inline-flex`. Other
+/// values are returned unchanged.
+fn legacy_display(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "-webkit-box" | "-webkit-flex" => "flex".to_owned(),
+        "-webkit-inline-box" | "-webkit-inline-flex" => "inline-flex".to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+/// Maps the legacy `-webkit-box-orient` to `flex-direction`: `vertical` and
+/// `block-axis` are `column`, `horizontal` and `inline-axis` are `row`.
+fn legacy_box_orient(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vertical" | "block-axis" => "column".to_owned(),
+        "horizontal" | "inline-axis" => "row".to_owned(),
+        _ => value.to_owned(),
+    }
 }
 
 fn legacy_box_align(value: &str) -> String {

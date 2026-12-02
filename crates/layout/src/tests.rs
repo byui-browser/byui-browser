@@ -2345,3 +2345,29 @@ fn object_fit_places_the_picture_inside_the_content_box() {
     assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
     assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
 }
+
+#[test]
+fn webkit_box_display_lays_out_as_a_flex_row() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; width: 300px; height: 100px } \
+         #first, #second { width: 50px; height: 20px }",
+        800.0,
+    );
+    let first = box_for(&tree, &document, "first");
+    let second = box_for(&tree, &document, "second");
+    assert_eq!((first.rect.x, first.rect.y), (0.0, 0.0));
+    assert_eq!((second.rect.x, second.rect.y), (50.0, 0.0));
+}
+
+#[test]
+fn webkit_box_orient_vertical_lays_out_as_a_flex_column() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; -webkit-box-orient: vertical; \
+         width: 300px } #first, #second { width: 50px; height: 20px }",
+        800.0,
+    );
+    let second = box_for(&tree, &document, "second");
+    assert_eq!((second.rect.x, second.rect.y), (0.0, 20.0));
+}
