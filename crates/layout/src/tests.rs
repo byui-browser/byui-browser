@@ -2345,3 +2345,161 @@ fn object_fit_places_the_picture_inside_the_content_box() {
     assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
     assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
 }
+
+#[test]
+fn flex_wrap_moves_overflowing_items_onto_a_second_line() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;width:250px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y)
+    };
+    assert_eq!(at("a"), (0.0, 0.0));
+    assert_eq!(at("b"), (100.0, 0.0));
+    assert_eq!(at("d"), (0.0, 30.0));
+    assert_eq!(box_for(&tree, &document, "c").rect.height, 60.0);
+}
+
+#[test]
+fn flex_flow_shorthand_and_row_gap_separate_the_lines() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-flow:row wrap;width:250px;gap:10px 20px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y)
+    };
+    assert_eq!(at("b"), (120.0, 0.0));
+    assert_eq!(at("d"), (0.0, 40.0));
+    assert_eq!(box_for(&tree, &document, "c").rect.height, 70.0);
+}
+
+#[test]
+fn align_content_center_centers_the_lines_in_a_definite_height() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;align-content:center;width:150px;height:200px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    assert_eq!(box_for(&tree, &document, "a").rect.y, 70.0);
+    assert_eq!(box_for(&tree, &document, "b").rect.y, 100.0);
+}
+
+#[test]
+fn align_content_stretch_grows_each_line_and_stretches_items() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;width:150px;height:200px} \
+         #c div{width:100px;flex:none}",
+        800.0,
+    );
+    let a = box_for(&tree, &document, "a").rect;
+    let b = box_for(&tree, &document, "b").rect;
+    assert_eq!((a.y, a.height), (0.0, 100.0));
+    assert_eq!((b.y, b.height), (100.0, 100.0));
+}
+
+#[test]
+fn wrap_reverse_stacks_lines_from_the_cross_end() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap-reverse;width:150px;height:100px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    let a = box_for(&tree, &document, "a").rect;
+    let b = box_for(&tree, &document, "b").rect;
+    assert_eq!((a.x, a.y), (0.0, 70.0));
+    // `align-content: normal` stretches both lines to 50px; items sit at the
+    // cross end of their line, and the first line is the bottom one.
+    assert_eq!((b.x, b.y), (0.0, 20.0));
+}
+
+#[test]
+fn order_sorts_flex_items_stably() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a style='order:2'></div><div id=b></div>\
+         <div id=d style='order:-1'></div><div id=e></div></div></body>",
+        "body{margin:0} #c{display:flex;width:400px} #c div{width:50px;height:10px;flex:none}",
+        800.0,
+    );
+    let x = |name: &str| box_for(&tree, &document, name).rect.x;
+    assert_eq!((x("d"), x("b"), x("e"), x("a")), (0.0, 50.0, 100.0, 150.0));
+}
+
+#[test]
+fn wrapping_flex_container_shrinks_to_fit_its_max_content_and_min_content() {
+    let (document, tree) = lay_out(
+        "<body><div id=o style='float:left'><div id=c><div></div><div></div><div></div></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;column-gap:10px} \
+         #c div{width:100px;height:10px}",
+        800.0,
+    );
+    // Max-content: three items plus two gaps.
+    assert_eq!(box_for(&tree, &document, "o").rect.width, 320.0);
+    let (document, tree) = lay_out(
+        "<body><div id=o style='float:left;width:min-content'><div id=c><div></div><div></div>\
+         <div></div></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;column-gap:10px} \
+         #c div{width:100px;height:10px}",
+        800.0,
+    );
+    // Min-content: the largest single item.
+    assert_eq!(box_for(&tree, &document, "o").rect.width, 100.0);
+}
+
+#[test]
+fn space_between_footer_wraps_children_wider_than_the_container() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;justify-content:space-between;width:300px} \
+         #c div{width:200px;height:20px}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y, r.width)
+    };
+    // Each item is too wide to share a line, so each gets its own line and
+    // `space-between` falls back to the start.
+    assert_eq!(at("a"), (0.0, 0.0, 200.0));
+    assert_eq!(at("b"), (0.0, 20.0, 200.0));
+    assert_eq!(at("d"), (0.0, 40.0, 200.0));
+}
+
+#[test]
+fn space_between_distributes_each_wrapped_line_separately() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;justify-content:space-between;width:300px} \
+         #c div{width:140px;height:20px;flex:none}",
+        800.0,
+    );
+    let x = |name: &str| box_for(&tree, &document, name).rect.x;
+    assert_eq!((x("a"), x("b"), x("d")), (0.0, 160.0, 0.0));
+}
+
+#[test]
+fn column_wrap_with_a_definite_height_starts_a_new_column() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-flow:column wrap;width:300px;height:100px;\
+         align-content:flex-start} #c div{width:50px;height:40px;flex:none}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y)
+    };
+    assert_eq!(at("a"), (0.0, 0.0));
+    assert_eq!(at("b"), (0.0, 40.0));
+    assert_eq!(at("d"), (50.0, 0.0));
+}
