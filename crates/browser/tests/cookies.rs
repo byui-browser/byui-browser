@@ -31,6 +31,10 @@ fn fixture(requests: usize) -> (Url, thread::JoinHandle<()>) {
                     Err(error) => panic!("accept failed: {error}"),
                 }
             };
+            // On Windows, accepted sockets inherit the listener's nonblocking
+            // mode. The listener polls for connections, but request reads must
+            // block until the complete HTTP header arrives.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
