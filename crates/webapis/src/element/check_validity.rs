@@ -1,5 +1,5 @@
-//! `HTMLFormElement.checkValidity()` and the constraint checks represented by
-//! the current DOM model.
+//! `HTMLFormElement.checkValidity()`, `reportValidity()`, and the constraint
+//! checks represented by the current DOM model.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,48 +10,53 @@ use crate::document::Document;
 use crate::element::{Element, element_object};
 use crate::event::{dispatch_event_at, event_object};
 
-/// Installs `HTMLFormElement.checkValidity()` on form elements.
+/// Installs `HTMLFormElement.checkValidity()` and `reportValidity()` on form
+/// elements.
 ///
-/// The method statically validates associated controls, dispatching a
-/// non-bubbling `invalid` event at every invalid control before returning the
-/// aggregate result. Other element types do not expose this form-only method.
+/// Both methods validate the associated controls, dispatching a non-bubbling
+/// `invalid` event at every invalid control before returning the aggregate
+/// result. `reportValidity()` has the same observable behavior as
+/// `checkValidity()` in this engine because it does not yet have a browser UI
+/// validity bubble to display. Other element types do not expose these
+/// form-only methods.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     if element.local_name != "form" {
         return;
     }
 
     let form = element.node;
-    let document = Arc::clone(document);
-    object.set_method(
-        "checkValidity",
-        Arc::new(move |_| {
-            let (snapshot, invalid) = {
-                let document = document.lock().unwrap();
-                let invalid = invalid_controls(&document, form);
-                (document.clone(), invalid)
-            };
+    for method in ["checkValidity", "reportValidity"] {
+        let document = Arc::clone(document);
+        object.set_method(method, Arc::new(move |_| validate_form(&document, form)));
+    }
+}
 
-            for node in &invalid {
-                let Some(control) = snapshot.element_snapshot(*node) else {
-                    continue;
-                };
-                let target = snapshot
-                    .cached_script_element(*node)
-                    .unwrap_or_else(|| element_object(control, Arc::clone(&document)));
-                let event = Value::Object(event_object("invalid".to_owned(), false, false));
-                if let Err(error) = dispatch_event_at(
-                    &snapshot,
-                    Some(*node),
-                    &target,
-                    std::slice::from_ref(&event),
-                ) {
-                    log::warn!("dispatching invalid event failed: {error}");
-                }
-            }
+fn validate_form(document: &Arc<Mutex<Document>>, form: NodeID) -> js::JsResult<Value> {
+    let (snapshot, invalid) = {
+        let document = document.lock().unwrap();
+        let invalid = invalid_controls(&document, form);
+        (document.clone(), invalid)
+    };
 
-            Ok(Value::Boolean(invalid.is_empty()))
-        }),
-    );
+    for node in &invalid {
+        let Some(control) = snapshot.element_snapshot(*node) else {
+            continue;
+        };
+        let target = snapshot
+            .cached_script_element(*node)
+            .unwrap_or_else(|| element_object(control, Arc::clone(document)));
+        let event = Value::Object(event_object("invalid".to_owned(), false, true));
+        if let Err(error) = dispatch_event_at(
+            &snapshot,
+            Some(*node),
+            &target,
+            std::slice::from_ref(&event),
+        ) {
+            log::warn!("dispatching invalid event failed: {error}");
+        }
+    }
+
+    Ok(Value::Boolean(invalid.is_empty()))
 }
 
 fn invalid_controls(document: &Document, form: NodeID) -> Vec<NodeID> {
@@ -353,14 +358,34 @@ mod tests {
     }
 
     #[test]
-    fn check_validity_dispatches_invalid_on_each_invalid_control() {
+    fn validity_methods_dispatch_invalid_on_each_invalid_control() {
         let realm =
             realm_with("<form id='form'><input id='a' required><input id='b' required></form>");
         assert_eq!(
             realm.evaluate_script(
-                "var count = 0; var same = true; var a = document.getElementById('a'); var b = document.getElementById('b'); a.addEventListener('invalid', function(event) { count++; same = same && event.target === a && event.bubbles === false && event.cancelable === false; }); b.addEventListener('invalid', function(event) { count++; same = same && event.target === b && event.bubbles === false && event.cancelable === false; }); document.getElementById('form').checkValidity(); count + ':' + same",
+                "var count = 0; var same = true; var a = document.getElementById('a'); var b = document.getElementById('b'); a.addEventListener('invalid', function(event) { count++; same = same && event.target === a && event.bubbles === false && event.cancelable === true; }); b.addEventListener('invalid', function(event) { count++; same = same && event.target === b && event.bubbles === false && event.cancelable === true; }); document.getElementById('form').reportValidity(); count + ':' + same",
             ),
             Ok(Value::String("2:true".to_owned()))
+        );
+    }
+
+    #[test]
+    fn report_validity_returns_true_without_invalid_controls() {
+        let realm = realm_with("<form id='form'><input value='ok'></form>");
+        assert_eq!(
+            realm.evaluate_script("document.getElementById('form').reportValidity()"),
+            Ok(Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn report_validity_stays_false_when_invalid_event_is_canceled() {
+        let realm = realm_with("<form id='form'><input id='input' required></form>");
+        assert_eq!(
+            realm.evaluate_script(
+                "var input = document.getElementById('input'); input.addEventListener('invalid', function(event) { event.preventDefault(); }); document.getElementById('form').reportValidity()",
+            ),
+            Ok(Value::Boolean(false))
         );
     }
 }
