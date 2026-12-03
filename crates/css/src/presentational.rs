@@ -342,7 +342,7 @@ mod tests {
     use super::*;
 
     fn hints(markup: &str, name: &str) -> String {
-        let document = html::parse_raw_html(markup.to_owned());
+        let document = html::parse_raw_html(markup);
         let index = document
             .get_nodes()
             .iter()

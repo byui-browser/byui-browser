@@ -745,7 +745,7 @@ mod tests {
     }
 
     fn paint(html: &str, css: &str) -> DisplayList {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
         let tree = layout_document(
             &document,
@@ -1168,9 +1168,8 @@ mod tests {
 
     #[test]
     fn scrolling_moves_content_up_and_keeps_the_canvas_on_screen() {
-        let document = html::parse_raw_html(
-            "<body><div id=\"a\">Top</div><div id=\"b\">Bottom</div></body>".to_owned(),
-        );
+        let document =
+            html::parse_raw_html("<body><div id=\"a\">Top</div><div id=\"b\">Bottom</div></body>");
         let styles = css::style_document(
             &document,
             &[css::parse_stylesheet(

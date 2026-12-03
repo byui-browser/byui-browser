@@ -22,7 +22,7 @@ fn write_png(path: &std::path::Path, frame: &render::Frame) {
 
 #[test]
 fn parses_lays_out_paints_and_writes_a_simple_element_image() {
-    let document = parse_raw_html("<div>Hello, browser!</div>".to_owned());
+    let document = parse_raw_html("<div>Hello, browser!</div>");
     let element_count = document
         .get_nodes()
         .iter()
@@ -67,7 +67,7 @@ fn parses_lays_out_paints_and_writes_a_simple_element_image() {
 
 #[test]
 fn nested_element_text_is_painted_once() {
-    let document = parse_raw_html("<div><p>Hi</p></div>".to_owned());
+    let document = parse_raw_html("<div><p>Hi</p></div>");
     let styles = css::style_document(&document, &[]);
     let layout = layout_document(
         &document,
@@ -93,7 +93,7 @@ fn nested_element_text_is_painted_once() {
 
 #[test]
 fn css_borders_size_boxes_and_reach_screen_pixels() {
-    let document = parse_raw_html("<html><body><div></div></body></html>".to_owned());
+    let document = parse_raw_html("<html><body><div></div></body></html>");
     let styles = css::style_document(
         &document,
         &[css::parse_stylesheet(

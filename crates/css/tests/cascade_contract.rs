@@ -111,7 +111,7 @@ fn inherited_properties_reach_descendants() {
 #[test]
 fn letter_spacing_resolves_lengths_and_inherits_its_computed_value() {
     let document = parse_raw_html(
-        "<div id='parent' style='font-size: 20px; letter-spacing: .1em'><p id='child' style='font-size: 10px'>Hello</p><p id='override' style='font-size: 10px; letter-spacing: .3em'>World</p></div>".into(),
+        "<div id='parent' style='font-size: 20px; letter-spacing: .1em'><p id='child' style='font-size: 10px'>Hello</p><p id='override' style='font-size: 10px; letter-spacing: .3em'>World</p></div>",
     );
     let styles = style_document(&document, &[]);
 
@@ -131,7 +131,7 @@ fn letter_spacing_resolves_lengths_and_inherits_its_computed_value() {
 
 #[test]
 fn normal_letter_spacing_computes_to_zero() {
-    let document = parse_raw_html("<p id='target' style='letter-spacing: normal'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target' style='letter-spacing: normal'>Hello</p>");
     let styles = style_document(&document, &[]);
 
     assert_eq!(
@@ -336,8 +336,7 @@ fn presentational_hints_beat_the_user_agent_sheet_but_lose_to_author_rules() {
     let document = parse_raw_html(
         "<table cellspacing=0 cellpadding=3><tr valign=top>\
          <td id=plain width=25% bgcolor=#eee>a</td>\
-         <td id=styled class=c width=10 nowrap>b</td></tr></table>"
-            .into(),
+         <td id=styled class=c width=10 nowrap>b</td></tr></table>",
     );
     let sheet = parse_stylesheet("* { white-space: normal } .c { width: 40px }");
     let styles = style_document(&document, &[sheet]);
@@ -358,8 +357,7 @@ fn presentational_hints_beat_the_user_agent_sheet_but_lose_to_author_rules() {
 
 #[test]
 fn shorthands_using_var_expand_once_variables_are_known() {
-    let document =
-        parse_raw_html("<div id=outer><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>".into());
+    let document = parse_raw_html("<div id=outer><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>");
     let sheet = parse_stylesheet(
         "#outer { --primary: #0b57d0; --box: 3px 4px }\
          #a { background: red; background: var(--missing, #0b57d0) }\
@@ -389,8 +387,7 @@ fn shorthands_using_var_expand_once_variables_are_known() {
 fn author_border_and_background_are_recorded_for_native_appearance() {
     let document = parse_raw_html(
         "<input id=plain><input id=bordered><input id=painted style='background: #eee'>\
-         <input id=rounded>"
-            .into(),
+         <input id=rounded>",
     );
     let sheet = parse_stylesheet("#bordered { border-color: red } #rounded { border-radius: 4px }");
     let styles = style_document(&document, &[sheet]);
@@ -405,7 +402,7 @@ fn author_border_and_background_are_recorded_for_native_appearance() {
 
 #[test]
 fn media_queries_see_the_color_scheme_pixel_ratio_and_input_devices() {
-    let document = parse_raw_html("<p id=t>x</p>".into());
+    let document = parse_raw_html("<p id=t>x</p>");
     let sheet = parse_stylesheet(
         "p { color: black }\
          @media (prefers-color-scheme: dark) { p { color: white } }\
@@ -442,8 +439,7 @@ fn media_queries_see_the_color_scheme_pixel_ratio_and_input_devices() {
 
 #[test]
 fn svg_paint_properties_inherit_into_inline_svg() {
-    let document =
-        parse_raw_html("<span id=icon><svg id=svg><path id=path></path></svg></span>".into());
+    let document = parse_raw_html("<span id=icon><svg id=svg><path id=path></path></svg></span>");
     let sheet = parse_stylesheet("#icon { color: #9aa0a6; fill: currentColor; stroke-width: 2 }");
     let styles = style_document(&document, &[sheet]);
     let get = |id: &str, property: &str| value(&styles, &document, id, property);

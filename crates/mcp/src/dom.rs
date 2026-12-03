@@ -654,7 +654,7 @@ mod tests {
     use super::*;
 
     fn parse(source: &str) -> HTMLDocument {
-        html::parse_raw_html(source.to_owned())
+        html::parse_raw_html(source)
     }
 
     #[test]

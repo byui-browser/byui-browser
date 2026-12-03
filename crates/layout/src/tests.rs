@@ -31,7 +31,7 @@ impl FontMetrics for TestFont {
 const LINE: f32 = 19.2;
 
 fn lay_out(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-    let document = html::parse_raw_html(html.to_owned());
+    let document = html::parse_raw_html(html);
     let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
     let tree = layout_document(
         &document,
@@ -766,7 +766,7 @@ mod images {
     }
 
     fn lay_out_images(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
         let tree = layout_document_with_images(
             &document,
@@ -948,9 +948,8 @@ mod fonts {
 
     #[test]
     fn text_is_measured_with_the_face_selected_from_font_properties() {
-        let document = html::parse_raw_html(
-            "<body><p id=p>ab<span>cd</span></p><p id=q>ab</p></body>".to_owned(),
-        );
+        let document =
+            html::parse_raw_html("<body><p id=p>ab<span>cd</span></p><p id=q>ab</p></body>");
         let styles = css::style_document(
             &document,
             &[css::parse_stylesheet(

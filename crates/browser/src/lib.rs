@@ -921,7 +921,7 @@ impl BrowserRuntime {
     ) -> JsResult<BootedPage> {
         let security_context = security_context.with_permission_policy(self.permission_policy());
         log::trace!("booting page: {} bytes of html", input.html_source.len());
-        let html_document = html::parse_raw_html(&input.html_source);
+        let html_document = html::parse_raw_html(input.html_source);
         // Scripts and this session share one document, so the shell can lay
         // out what scripts changed.
         let document = Arc::new(Mutex::new(Document::from_html_document(&html_document)));

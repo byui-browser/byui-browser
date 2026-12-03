@@ -5,7 +5,7 @@ use html::parse_raw_html;
 
 /// Styles `html` with `css` and returns the computed `property` of `#t`.
 fn computed(html: &str, css: &str, property: &str) -> Option<String> {
-    let document = parse_raw_html(html.into());
+    let document = parse_raw_html(html);
     let styles: ComputedStyles = style_document(&document, &[parse_stylesheet(css)]);
     let node = document.get_element_by_id("t")?;
     styles.value_for(node, property).map(str::to_owned)

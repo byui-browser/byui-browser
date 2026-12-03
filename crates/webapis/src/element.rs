@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_element_get_attribute_to_javascript() {
-        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -771,8 +771,7 @@ mod tests {
     #[test]
     fn element_style_exposes_inline_css2_declarations_as_camel_case_properties() {
         let html_document = parse_raw_html(
-            "<main id='app' style='color: red; background-color: blue; color: green; broken'></main>"
-                .to_owned(),
+            "<main id='app' style='color: red; background-color: blue; color: green; broken'></main>",
         );
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
@@ -799,7 +798,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_element_set_attribute_to_javascript() {
-        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -825,7 +824,7 @@ mod tests {
 
     #[test]
     fn javascript_can_create_and_append_an_element_to_the_document_tree() {
-        let html_document = parse_raw_html("<main id='root'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='root'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -840,7 +839,7 @@ mod tests {
     #[test]
     fn element_get_attribute_matches_html_names_case_insensitively() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<main id='app' data-state='ready' data-state='first'></main>".to_owned(),
+            "<main id='app' data-state='ready' data-state='first'></main>",
         ));
         let element = document.get_element_by_id("app").expect("app element");
 
@@ -871,7 +870,7 @@ mod tests {
         let mut realm = Realm::new();
         register_document(
             &mut realm,
-            Document::from_html_document(&parse_raw_html(markup.to_owned())),
+            Document::from_html_document(&parse_raw_html(markup)),
         )
         .unwrap();
         realm

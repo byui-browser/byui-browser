@@ -45,9 +45,7 @@ fn window_onkeydown_receives_bubbling_events_from_the_focused_element() {
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html(
-            "<button id='target'></button>".to_owned(),
-        )),
+        Document::from_html_document(&html::parse_raw_html("<button id='target'></button>")),
     )
     .unwrap();
     let Some(Value::Object(window)) = realm.registered_global_value("window") else {
@@ -113,9 +111,7 @@ fn window_onkeyup_receives_bubbling_events_from_the_focused_element() {
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html(
-            "<button id='target'></button>".to_owned(),
-        )),
+        Document::from_html_document(&html::parse_raw_html("<button id='target'></button>")),
     )
     .unwrap();
     let Some(Value::Object(window)) = realm.registered_global_value("window") else {
@@ -166,7 +162,7 @@ fn input_event_constructor_exposes_input_events_defaults_and_dispatches_on_nodes
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>")),
     )
     .unwrap();
     assert_eq!(
@@ -199,7 +195,7 @@ fn custom_event_preserves_detail_and_dispatches_like_an_event() {
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>")),
     )
     .unwrap();
 
