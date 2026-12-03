@@ -105,6 +105,7 @@ fn rebuild_frame(state: FrameState) -> Frame {
         callee: state.callee,
         new_target: state.new_target,
         method_without_receiver: state.method_without_receiver,
+        profile: None,
         mode: match state.mode {
             ReturnKind::Call => ReturnMode::Call,
             ReturnKind::Construct => ReturnMode::Construct,

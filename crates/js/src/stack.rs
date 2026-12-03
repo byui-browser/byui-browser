@@ -29,7 +29,12 @@ thread_local! {
 ///
 /// Panics inside `task` are propagated to the caller. If the thread cannot be
 /// spawned, `task` runs on the current thread with a small stack budget.
+///
+/// The regular-expression last-match record (read by `RegExp.$1` and
+/// friends) is thread-local, so it is carried onto the engine thread and
+/// back.
 pub(crate) fn with_engine_stack<T: Send>(task: impl FnOnce() -> T + Send) -> T {
+    use crate::runtime::regexp::{legacy_restore, legacy_snapshot};
     let task = Mutex::new(Some(task));
     let take_task = || {
         task.lock()
@@ -41,14 +46,23 @@ pub(crate) fn with_engine_stack<T: Send>(task: impl FnOnce() -> T + Send) -> T {
         let spawned = std::thread::Builder::new()
             .name("js-engine".into())
             .stack_size(ENGINE_STACK_BYTES)
-            .spawn_scoped(scope, || {
-                STACK_BUDGET.set(ENGINE_STACK_BYTES - ENGINE_STACK_HEADROOM);
-                take_task()()
+            .spawn_scoped(scope, {
+                let legacy = legacy_snapshot();
+                move || {
+                    STACK_BUDGET.set(ENGINE_STACK_BYTES - ENGINE_STACK_HEADROOM);
+                    legacy_restore(legacy);
+                    let result = take_task()();
+                    (result, legacy_snapshot())
+                }
             });
         match spawned {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Ok(handle) => {
+                let (result, legacy) = handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+                legacy_restore(legacy);
+                result
+            }
             Err(error) => {
                 log::warn!("could not spawn engine thread, running on the caller's stack: {error}");
                 take_task()()

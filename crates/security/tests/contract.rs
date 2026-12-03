@@ -2,11 +2,11 @@
 //!
 //! Run ignored tests with `cargo test -p security -- --ignored` to see the backlog.
 
-use security::{Cookie, CookieJar, Origin, same_origin};
+use security::{CookieAccess, CookieJar, CookieRequest, Origin, same_origin};
+use std::time::SystemTime;
+use url::Url;
 
 mod support;
-
-use support::primary_origin;
 
 #[test]
 #[ignore = "TODO(security): origin parsing not implemented"]
@@ -27,18 +27,20 @@ fn path_does_not_affect_origin() {
 
 #[test]
 fn secure_cookie_is_not_sent_over_http() {
-    let https = primary_origin();
-    let http = Origin::with_port("http", https.host(), 80);
+    let https = Url::parse("https://site.test/").unwrap();
+    let http = Url::parse("http://site.test/").unwrap();
+    let request = |url| CookieRequest {
+        url,
+        site_for_cookies: Some(&https),
+        redirect_chain: &[],
+        top_level_navigation: false,
+        safe_method: true,
+        access: CookieAccess::Http,
+    };
     let mut jar = CookieJar::new();
-    jar.store(
-        &https,
-        Cookie {
-            name: "session".into(),
-            value: "abc".into(),
-            domain: https.host().into(),
-            secure: true,
-        },
-    );
-    assert_eq!(jar.cookies_for(&https).len(), 1);
-    assert!(jar.cookies_for(&http).is_empty());
+    let now = SystemTime::now();
+    jar.store_set_cookie(&request(&https), "session=abc; Secure", now)
+        .unwrap();
+    assert_eq!(jar.cookies_for_request(&request(&https), now).len(), 1);
+    assert!(jar.cookies_for_request(&request(&http), now).is_empty());
 }

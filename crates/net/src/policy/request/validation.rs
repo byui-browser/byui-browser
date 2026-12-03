@@ -62,7 +62,10 @@ impl RequestPolicy {
         };
         self.validate_target(request, &url)?;
         let scheme = FetchScheme::from_url(&url)?;
-        if request.mode() == crate::RequestMode::Navigate && scheme != FetchScheme::File {
+        if request.mode() == crate::RequestMode::Navigate
+            && scheme != FetchScheme::File
+            && !(scheme.is_http() && request.is_document_navigation())
+        {
             return Err(RequestError::UnsupportedFeature("navigation fetch"));
         }
         log::trace!(

@@ -29,6 +29,7 @@ pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
 #[cfg(test)]
 mod last_element_child;
+mod matches;
 #[cfg(test)]
 mod node_type;
 #[cfg(test)]
@@ -195,6 +196,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
+    matches::install(&object, &element, &document);
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
     crate::node::install(&object, node, &document);

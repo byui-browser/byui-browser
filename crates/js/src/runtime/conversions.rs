@@ -214,9 +214,11 @@ pub(crate) fn to_property_key(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Object(object)
-            if object.get("description") == Some(Value::String("Symbol.iterator".into())) =>
+            if let Some(Value::String(description)) = object.get("description")
+                && let Some(name) = description.strip_prefix("Symbol.")
+                && super::builtins::KEYED_WELL_KNOWN_SYMBOLS.contains(&name) =>
         {
-            "@@iterator".into()
+            format!("@@{name}")
         }
         other => to_primitive(other).to_string(),
     }

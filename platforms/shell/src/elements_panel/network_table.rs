@@ -12,31 +12,37 @@ use devtools::network::{NetworkLog, RequestEntry, ResourceType};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NetworkColumn {
     Name,
+    Method,
     Status,
     Type,
     Queue,
     Headers,
     Time,
+    Size,
 }
 
 impl NetworkColumn {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Name,
+        Self::Method,
         Self::Status,
         Self::Type,
         Self::Queue,
         Self::Headers,
         Self::Time,
+        Self::Size,
     ];
 
     fn title(self) -> &'static str {
         match self {
             Self::Name => "Name",
+            Self::Method => "Method",
             Self::Status => "Status",
             Self::Type => "Type",
             Self::Queue => "Queue",
             Self::Headers => "Headers",
             Self::Time => "Time",
+            Self::Size => "Size",
         }
     }
 
@@ -44,11 +50,13 @@ impl NetworkColumn {
     fn width(self) -> f32 {
         match self {
             Self::Name => 0.0,
-            Self::Status => 76.0,
-            Self::Type => 104.0,
+            Self::Method => 76.0,
+            Self::Status => 68.0,
+            Self::Type => 88.0,
             Self::Queue => 76.0,
             Self::Headers => 88.0,
-            Self::Time => 84.0,
+            Self::Time => 74.0,
+            Self::Size => 78.0,
         }
     }
 
@@ -56,7 +64,7 @@ impl NetworkColumn {
     fn right_aligned(self) -> bool {
         matches!(
             self,
-            Self::Status | Self::Queue | Self::Headers | Self::Time
+            Self::Status | Self::Queue | Self::Headers | Self::Time | Self::Size
         )
     }
 
@@ -76,6 +84,7 @@ impl NetworkColumn {
     fn cell(self, entry: &RequestEntry) -> String {
         match self {
             Self::Name => entry.url.clone(),
+            Self::Method => entry.method.clone(),
             Self::Status => entry
                 .status
                 .map_or_else(|| "failed".to_owned(), |status| status.to_string()),
@@ -87,6 +96,9 @@ impl NetworkColumn {
                 .headers_ms
                 .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms")),
             Self::Time => format!("{} ms", entry.duration_ms),
+            Self::Size => entry
+                .response_size
+                .map_or_else(|| "—".to_owned(), format_bytes),
         }
     }
 
@@ -94,6 +106,7 @@ impl NetworkColumn {
     fn compare(self, a: &RequestEntry, b: &RequestEntry) -> std::cmp::Ordering {
         match self {
             Self::Name => a.url.to_ascii_lowercase().cmp(&b.url.to_ascii_lowercase()),
+            Self::Method => a.method.cmp(&b.method),
             // Failed requests (no status) sort after every real status.
             Self::Status => (a.status.is_none(), a.status).cmp(&(b.status.is_none(), b.status)),
             Self::Type => {
@@ -102,6 +115,7 @@ impl NetworkColumn {
             Self::Queue => a.queue_ms.cmp(&b.queue_ms),
             Self::Headers => a.headers_ms.cmp(&b.headers_ms),
             Self::Time => a.duration_ms.cmp(&b.duration_ms),
+            Self::Size => a.response_size.cmp(&b.response_size),
         }
     }
 }
@@ -114,6 +128,14 @@ fn resource_type_name(resource_type: ResourceType) -> &'static str {
         ResourceType::Script => "script",
         ResourceType::Image => "image",
         ResourceType::Other => "other",
+    }
+}
+
+fn format_bytes(size: usize) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else {
+        format!("{:.1} KB", size as f64 / 1024.0)
     }
 }
 
@@ -131,7 +153,7 @@ const MENU_WIDTH: f32 = 168.0;
 /// Inner padding around the column menu's items in logical pixels.
 const MENU_PAD: f32 = 5.0;
 /// Column menu item height in logical pixels.
-const MENU_ROW: f32 = 24.0;
+const MENU_ROW: f32 = 22.0;
 /// Horizontal padding inside each cell in logical pixels.
 const CELL_PAD: f32 = 10.0;
 
@@ -141,8 +163,10 @@ const CELL_PAD: f32 = 10.0;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct NetworkView {
     /// Indexed like [`NetworkColumn::ALL`].
-    visible: [bool; 6],
+    visible: [bool; 8],
     sort: Option<(NetworkColumn, SortDirection)>,
+    /// Index in `NetworkLog::entries()` selected for the details pane.
+    selected: Option<usize>,
     /// Top-left corner of the open column menu, in logical pixels.
     menu: Option<(f32, f32)>,
 }
@@ -150,8 +174,9 @@ pub(super) struct NetworkView {
 impl NetworkView {
     pub(super) fn new() -> Self {
         Self {
-            visible: [true; 6],
+            visible: [true; 8],
             sort: None,
+            selected: None,
             menu: None,
         }
     }
@@ -199,6 +224,32 @@ impl NetworkView {
             });
         }
         order
+    }
+
+    pub(super) fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub(super) fn select(&mut self, index: Option<usize>) {
+        self.selected = index;
+    }
+
+    /// Splits the Network area between its request list and selected details.
+    pub(super) fn list_rect(&self, area: Rect) -> Option<Rect> {
+        let height = if self.selected.is_some() && area.height() >= 180.0 {
+            (area.height() * 0.46).max(100.0)
+        } else {
+            area.height()
+        };
+        Rect::from_xywh(area.left(), area.top(), area.width(), height)
+    }
+
+    pub(super) fn details_rect(&self, area: Rect) -> Option<Rect> {
+        if self.selected.is_none() || area.height() < 180.0 {
+            return None;
+        }
+        let top = self.list_rect(area)?.bottom() + 1.0;
+        Rect::from_ltrb(area.left(), top, area.right(), area.bottom())
     }
 
     /// The visible columns' `(column, left, right)` edges inside `table`.
@@ -364,7 +415,7 @@ impl NetworkView {
             transform,
         );
 
-        // Rows: alternate stripes, pointer hover, then cell text.
+        // Rows: alternate stripes, selected and pointer hover, then cell text.
         let hovered_row = if self.menu.is_none() {
             self.row_at(table, cursor)
         } else {
@@ -373,8 +424,11 @@ impl NetworkView {
         let shown = rows.min(order.len().saturating_sub(offset));
         for index in 0..shown {
             let top = heading_bottom + index as f32 * ROW;
+            let entry_index = order[offset + index];
             let fill = if hovered_row == Some(index) {
                 Some(palette.hover)
+            } else if self.selected == Some(entry_index) {
+                Some(toolbar::rgba(0x0e, 0x80, 0xd0, 56))
             } else {
                 (index % 2 == 1).then_some(colors.row_hover)
             };
@@ -454,6 +508,128 @@ impl NetworkView {
                     color,
                     &text,
                 );
+            }
+        }
+    }
+
+    /// Draws the selected request's metadata, headers, and body previews.
+    // This drawing helper intentionally receives the separate UI render inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_details(
+        &self,
+        frame: &mut Pixmap,
+        s: f32,
+        palette: &toolbar::Palette,
+        colors: &Colors,
+        area: Rect,
+        entry: Option<&RequestEntry>,
+        font: Option<&FontVec>,
+    ) {
+        let transform = Transform::from_scale(s, s);
+        let Some(font) = font else { return };
+        let Some(rect) = self.details_rect(area) else {
+            return;
+        };
+        toolbar::fill(
+            frame,
+            &PathBuilder::from_rect(rect),
+            colors.background,
+            transform,
+        );
+        hairline(
+            frame,
+            rect.left(),
+            rect.right(),
+            rect.top(),
+            colors.separator,
+            transform,
+        );
+        let Some(entry) = entry else { return };
+
+        let mut lines = vec![
+            format!("{}  {}", entry.method, entry.url),
+            format!(
+                "Status: {}{}  ·  {} ms  ·  {}",
+                entry
+                    .status
+                    .map_or_else(|| "Failed".to_owned(), |status| status.to_string()),
+                entry
+                    .status_text
+                    .as_ref()
+                    .map_or(String::new(), |text| format!(" {text}")),
+                entry.duration_ms,
+                entry
+                    .response_size
+                    .map_or_else(|| "size unavailable".to_owned(), format_bytes),
+            ),
+        ];
+        if let Some(failure) = &entry.failure {
+            lines.push(format!("Error: {failure}"));
+        }
+        lines.push("Request Headers".to_owned());
+        if entry.request_headers.is_empty() {
+            lines.push("  Not captured for this resource".to_owned());
+        } else {
+            lines.extend(
+                entry
+                    .request_headers
+                    .iter()
+                    .map(|(name, value)| format!("  {name}: {value}")),
+            );
+        }
+        lines.push("Request Payload".to_owned());
+        lines.push(
+            entry
+                .request_payload
+                .clone()
+                .unwrap_or_else(|| "  No request payload".to_owned()),
+        );
+        lines.push("Response Headers".to_owned());
+        if entry.response_headers.is_empty() {
+            lines.push("  Not captured for this resource".to_owned());
+        } else {
+            lines.extend(
+                entry
+                    .response_headers
+                    .iter()
+                    .map(|(name, value)| format!("  {name}: {value}")),
+            );
+        }
+        lines.push("Response".to_owned());
+        lines.push(
+            entry
+                .response_payload
+                .clone()
+                .unwrap_or_else(|| "  No readable response body".to_owned()),
+        );
+
+        let line_height = 16.0;
+        let start_y = rect.top() + 18.0;
+        let max_lines = ((rect.bottom() - start_y - 4.0) / line_height).max(0.0) as usize;
+        let mut y = start_y;
+        for (index, line) in lines.into_iter().take(max_lines).enumerate() {
+            let section = matches!(
+                line.as_str(),
+                "Request Headers" | "Request Payload" | "Response Headers" | "Response"
+            );
+            let color = if section {
+                palette.text
+            } else {
+                palette.text_muted
+            };
+            toolbar::draw_text(
+                frame,
+                font,
+                12.0 * s,
+                (rect.left() + 10.0) * s,
+                (y + 4.0) * s,
+                (rect.right() - 18.0) * s,
+                color,
+                &line.chars().take(180).collect::<String>(),
+            );
+            y += line_height;
+            if index + 1 >= max_lines {
+                break;
             }
         }
     }
@@ -617,7 +793,7 @@ mod tests {
         let table = table();
         let at = |x: f32| Some((f64::from(x), f64::from(table.top() + 5.0)));
         let columns = view.columns(table);
-        assert_eq!(columns.len(), 6);
+        assert_eq!(columns.len(), 8);
         for (column, left, right) in &columns {
             assert!(left < right);
             assert_eq!(view.heading_at(table, at(left + 1.0)), Some(*column));
@@ -643,10 +819,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 NetworkColumn::Name,
+                NetworkColumn::Method,
                 NetworkColumn::Status,
                 NetworkColumn::Queue,
                 NetworkColumn::Headers,
-                NetworkColumn::Time
+                NetworkColumn::Time,
+                NetworkColumn::Size
             ]
         );
         assert!(narrowed[0].2 > columns[0].2, "Name widens into the space");
