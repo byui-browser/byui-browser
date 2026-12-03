@@ -297,6 +297,7 @@ dependencies = [
  "js",
  "layout",
  "log",
+ "mcp",
  "net",
  "paint",
  "render",
