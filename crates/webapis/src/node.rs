@@ -104,6 +104,18 @@ fn children(document: &Document, id: NodeID) -> Vec<NodeID> {
         .unwrap_or_default()
 }
 
+/// Returns whether a node currently has at least one child.
+///
+/// The DOM `Node.hasChildNodes()` method is evaluated against the node's
+/// current children, so the result reflects mutations made since the wrapper
+/// was created. Missing arena entries are treated as having no children.
+fn has_child_nodes(document: &Document, id: NodeID) -> bool {
+    document
+        .html_document()
+        .and_then(|source| source.get_node(id))
+        .is_some_and(|node| !node.get_children().is_empty())
+}
+
 fn root(source: &HTMLDocument, mut node: NodeID) -> NodeID {
     while let Some(parent) = source.get_node(node).and_then(|node| node.get_parent()) {
         node = parent;
@@ -429,6 +441,12 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
             Arc::new(move || property(&getter_document, id, "nextElementSibling")),
             None,
         );
+        let getter_document = document.clone();
+        object.define_accessor(
+            "previousElementSibling",
+            Arc::new(move || property(&getter_document, id, "previousElementSibling")),
+            None,
+        );
     }
     let list = child_list(document, id);
     object.set_read_only("childNodes", Value::Object(list));
@@ -504,6 +522,9 @@ fn property(document: &SharedDocument, id: NodeID, name: &str) -> JsResult<Value
             "lastElementChild" => last_element_child(source, id),
             "nextElementSibling" => {
                 next_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
+            "previousElementSibling" => {
+                previous_element_sibling(source, siblings.map(Vec::as_slice), position)
             }
             "previousSibling" => previous_sibling(siblings.map(Vec::as_slice), position),
             "nextSibling" => next_sibling(siblings.map(Vec::as_slice), position),
@@ -640,6 +661,29 @@ fn next_element_sibling(
     siblings?
         .get(position?.checked_add(1)?..)?
         .iter()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
+}
+
+/// Returns the first preceding Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.previousElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no preceding Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn previous_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(..position?)?
+        .iter()
+        .rev()
         .copied()
         .find(|child| {
             source
@@ -985,9 +1029,10 @@ fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
         return Err(exception("TypeError", "Missing required argument"));
     }
     match name {
-        "hasChildNodes" => Ok(Value::Boolean(
-            !children(&node.document.lock().unwrap(), node.id).is_empty(),
-        )),
+        "hasChildNodes" => Ok(Value::Boolean(has_child_nodes(
+            &node.document.lock().unwrap(),
+            node.id,
+        ))),
         "getRootNode" => {
             let id = {
                 let locked = node.document.lock().unwrap();

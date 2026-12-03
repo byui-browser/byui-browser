@@ -75,6 +75,51 @@ fn child_nodes_is_a_stable_live_list_and_preserves_wrapper_identity() {
 }
 
 #[test]
+fn has_child_nodes_reports_current_children_without_arguments() {
+    let mut realm = realm("<main id='parent'><span id='child'></span></main>");
+    assert_script(
+        &mut realm,
+        "
+        var parent = document.getElementById('parent');
+        var child = document.getElementById('child');
+        var text = document.createTextNode('text');
+        var empty = document.createElement('aside');
+        var initial = parent.hasChildNodes() === true &&
+            child.hasChildNodes() === false &&
+            text.hasChildNodes() === false &&
+            empty.hasChildNodes() === false &&
+            typeof parent.hasChildNodes === 'function';
+        parent.removeChild(child);
+        var afterRemoval = parent.hasChildNodes() === false &&
+            child.hasChildNodes() === false;
+        parent.appendChild(text);
+        var afterAppend = parent.hasChildNodes() === true &&
+            text.hasChildNodes() === false;
+        parent.hasChildNodes('ignored') === true && initial &&
+            afterRemoval && afterAppend
+    ",
+    );
+}
+
+#[test]
+fn has_child_nodes_applies_to_documents_fragments_and_comments() {
+    let mut realm = realm("<!doctype html><main></main>");
+    assert_script(
+        &mut realm,
+        "
+        var fragment = document.createDocumentFragment();
+        var comment = document.createComment('comment');
+        var empty = !fragment.hasChildNodes() && !comment.hasChildNodes() &&
+            document.hasChildNodes();
+        fragment.appendChild(comment);
+        var populated = fragment.hasChildNodes() &&
+            comment.hasChildNodes() === false;
+        empty && populated
+    ",
+    );
+}
+
+#[test]
 fn next_sibling_is_live_for_all_supported_node_kinds() {
     let mut realm = realm("<!doctype html><main id='p'>text<!--comment--><b id='b'></b></main>");
     assert_script(
@@ -189,6 +234,50 @@ fn next_element_sibling_is_not_exposed_on_non_document_type_parent_nodes() {
          typeof document.firstChild.nextElementSibling === 'undefined' &&
          document.getElementById('p').childNodes[0].nextElementSibling === null &&
          document.createElement('aside').nextElementSibling === null",
+    );
+}
+
+#[test]
+fn previous_element_sibling_skips_non_elements_and_is_live() {
+    let mut realm = realm(
+        "<main id='p'><i id='first'></i><!--comment--><b id='second'></b>text<i id='third'></i></main>",
+    );
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var first = document.getElementById('first');
+        var comment = first.nextSibling;
+        var second = document.getElementById('second');
+        var text = second.nextSibling;
+        var third = document.getElementById('third');
+        var initial = first.previousElementSibling === null &&
+            comment.previousElementSibling === first &&
+            second.previousElementSibling === first &&
+            text.previousElementSibling === second &&
+            third.previousElementSibling === second;
+        p.removeChild(second);
+        var afterRemoval = text.previousElementSibling === first &&
+            third.previousElementSibling === first &&
+            second.previousElementSibling === null;
+        p.insertBefore(second, third);
+        var afterReinsert = third.previousElementSibling === second;
+        third.previousElementSibling = first;
+        var readonly = third.previousElementSibling === second;
+        initial && afterRemoval && afterReinsert && readonly
+    ",
+    );
+}
+
+#[test]
+fn previous_element_sibling_is_not_exposed_on_non_document_type_parent_nodes() {
+    let mut realm = realm("<!doctype html><main id='p'>text</main>");
+    assert_script(
+        &mut realm,
+        "typeof document.previousElementSibling === 'undefined' &&
+         typeof document.firstChild.previousElementSibling === 'undefined' &&
+         document.getElementById('p').childNodes[0].previousElementSibling === null &&
+         document.createElement('aside').previousElementSibling === null",
     );
 }
 
