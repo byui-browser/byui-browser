@@ -22,6 +22,7 @@ mod computed;
 pub mod fonts;
 mod matching;
 mod parser;
+mod presentational;
 mod rule_index;
 pub mod selector;
 pub mod shorthands;
@@ -29,11 +30,12 @@ mod specificity;
 mod stylesheet;
 pub mod tokenizer;
 mod user_agent;
+mod validate;
 pub mod values;
 
 pub use cascade::{
-    style_document, style_document_at, style_document_with_context, style_document_with_state,
-    style_document_with_state_at,
+    AUTHOR_STYLED_PROPERTY, style_document, style_document_at, style_document_with_context,
+    style_document_with_state, style_document_with_state_at, style_document_with_state_context_at,
 };
 pub use color::{CssColor, parse_color};
 pub use computed::{ComputedStyles, PseudoElement};

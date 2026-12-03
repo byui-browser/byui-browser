@@ -256,14 +256,18 @@ pub fn request_controller_with_observer_and_policy(
         observer,
         permission_policy,
         Arc::new(Mutex::new(CookieJar::new())),
+        None,
     )
 }
 
+/// Builds a request controller whose cookies live in `cookies`, sending the
+/// client hints origins opted in to from `client_hints` when given.
 fn request_controller_with_cookie_jar(
     file_access: Option<FileAccessConfiguration>,
     observer: Option<Arc<dyn net::NetworkObserver>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
+    client_hints: Option<Arc<net::ClientHints>>,
 ) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
     log::debug!(
@@ -295,6 +299,10 @@ fn request_controller_with_cookie_jar(
         .with_scheme_providers(providers);
     let builder = match observer {
         Some(observer) => builder.with_network_observer(observer),
+        None => builder,
+    };
+    let builder = match client_hints {
+        Some(client_hints) => builder.with_client_hints(client_hints),
         None => builder,
     };
     Arc::new(
@@ -555,6 +563,23 @@ impl BrowserRuntime {
             observer,
             self.permission_policy(),
             Arc::clone(&self.cookies),
+            None,
+        )
+    }
+
+    /// Builds a session-sharing controller without local-file access that
+    /// also sends the client hints origins opted in to from `client_hints`.
+    pub(crate) fn request_controller_with_client_hints(
+        &self,
+        observer: Option<Arc<dyn net::NetworkObserver>>,
+        client_hints: Option<Arc<net::ClientHints>>,
+    ) -> Arc<RequestController> {
+        request_controller_with_cookie_jar(
+            None,
+            observer,
+            self.permission_policy(),
+            Arc::clone(&self.cookies),
+            client_hints,
         )
     }
 

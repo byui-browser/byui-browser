@@ -211,6 +211,41 @@ fn configured_user_agent_is_sent_to_the_server() {
 }
 
 #[test]
+fn configured_accept_language_is_sent_to_the_server() {
+    let server = TestServer::start(1, |request| {
+        assert!(request.contains("accept-language: fr-CA,fr;q=0.9"));
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let config = Config {
+        accept_language: Some(HeaderValue::from_static("fr-CA,fr;q=0.9")),
+        ..Config::default()
+    };
+    let controller = RequestController::builder(config).build().unwrap();
+    let response = runtime().block_on(controller.fetch(Request::get(server.url())));
+
+    server.join();
+    assert_eq!(
+        runtime().block_on(response.unwrap().body.bytes()).unwrap(),
+        b"ok"
+    );
+}
+
+#[test]
+fn default_config_sends_an_accept_language() {
+    let server = TestServer::start(1, |request| {
+        assert!(request.contains("accept-language: "));
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let controller = RequestController::builder(Config::default())
+        .build()
+        .unwrap();
+    runtime()
+        .block_on(controller.fetch(Request::get(server.url())))
+        .unwrap();
+    server.join();
+}
+
+#[test]
 fn cross_origin_fetch_exposes_only_cors_allowed_headers() {
     let server = TestServer::start(1, |_| {
         b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://client.test\r\nAccess-Control-Expose-Headers: x-visible\r\nX-Visible: yes\r\nX-Secret: hidden\r\nSet-Cookie: sid=secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()

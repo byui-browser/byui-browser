@@ -1524,6 +1524,21 @@ fn new_keywords_are_still_valid_property_names() {
 }
 
 #[test]
+fn every_statement_keyword_is_a_valid_property_name() {
+    // Minified scripts (Google's homepage among them) use names such as
+    // `promise.catch`, `iterator.throw`, `obj.for`, and `Array.of`.
+    assert_eq!(
+        show(
+            "let o = { do: 1, for: 2, throw: 3, try: 4, catch: 5, finally: 6, \
+             break: 7, continue: 8, switch: 9, case: 10, default: 11, of: 12 }; \
+             o.do + o.for + o.throw + o.try + o.catch + o.finally + o.break + \
+             o.continue + o.switch + o.case + o.default + o.of"
+        ),
+        number(78.0)
+    );
+}
+
+#[test]
 fn deeply_nested_new_forms_hit_the_parser_limits_instead_of_the_stack() {
     for source in [
         format!("{}1{}", "(1, ".repeat(2000), ")".repeat(2000)),
