@@ -63,6 +63,7 @@ mod engine;
 mod guard;
 mod ir;
 mod lower;
+pub mod native;
 mod profile;
 
 pub use deopt::{
@@ -82,4 +83,8 @@ pub use ir::{
     Terminator, ValueId, VerifyError,
 };
 pub use lower::{LowerError, MalformedReason, lower_chunk, lower_function};
+pub use native::{
+    BackendError, CodeMemory, Exit, ExitReason, MAX_CODE_BYTES, MemoryState, NativeBackend,
+    NativeCode, TargetArch,
+};
 pub use profile::{FunctionCounters, ProfileSnapshot, TierUpReason, TierUpRequest};
