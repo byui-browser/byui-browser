@@ -7,6 +7,14 @@ use crate::{
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayItem {
+    /// Blurs already-painted pixels inside a box, implementing the CSS
+    /// `backdrop-filter: blur(<px>)` subset.
+    BackdropBlur {
+        /// Region whose existing backdrop is blurred.
+        rect: Rect,
+        /// Blur radius in CSS pixels.
+        blur: f32,
+    },
     /// Fills a rectangle with an RGBA color.
     FillRect {
         /// Rectangle to fill.

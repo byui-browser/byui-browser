@@ -191,6 +191,12 @@ fn paint(
                     ));
                 }
                 _ => {
+                    if layout_box.style.backdrop_blur > 0.0 && visible(&layout_box.rect) {
+                        items.push(DisplayItem::BackdropBlur {
+                            rect: scrolled(layout_box.rect),
+                            blur: layout_box.style.backdrop_blur,
+                        });
+                    }
                     for shadow in shadows(layout_box.rect, &layout_box.style) {
                         if visible(&shadow.bounds()) {
                             items.push(shadow.item(scroll_y));
@@ -1147,6 +1153,7 @@ mod tests {
                 DisplayItem::LinearGradient { .. } => "gradient".to_owned(),
                 DisplayItem::StrokeLine { .. } => "line".to_owned(),
                 DisplayItem::Clip { .. } => "clip".to_owned(),
+                DisplayItem::BackdropBlur { .. } => "backdrop blur".to_owned(),
                 DisplayItem::BeginLayer { .. } => "layer".to_owned(),
                 DisplayItem::EndLayer => "end layer".to_owned(),
             })

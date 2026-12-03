@@ -436,7 +436,7 @@ impl Context<'_> {
                 ) {
                     self.layout_flex(list, content_width, specified_height, style, &mut children)
                 } else {
-                    self.layout_flow(
+                    let mut flow = self.layout_flow(
                         list,
                         content_width,
                         specified_height,
@@ -444,7 +444,25 @@ impl Context<'_> {
                         edges,
                         &mut children,
                         &mut floats,
-                    )
+                    );
+                    if matches!(
+                        style.display,
+                        crate::style::Display::Box {
+                            inside: crate::style::DisplayInside::Grid,
+                            ..
+                        }
+                    ) {
+                        self.apply_grid_rows(
+                            &mut flow,
+                            &mut children,
+                            &style.grid_template_rows,
+                            style.row_gap,
+                            specified_height,
+                            content_width,
+                            &style.grid_justify_items,
+                        );
+                    }
+                    flow
                 }
             }
             BlockContents::Inlines(items) if block.is_drop_down() => {
@@ -806,6 +824,52 @@ impl Context<'_> {
     /// Absolutely positioned children are not flex items; their static
     /// position is the container's content-box origin. `float` does not apply
     /// to flex items, so floated children are laid out as ordinary items.
+    /// Applies the supported one-column grid row sizing to boxes laid out by
+    /// ordinary flow. The implicit single column can place narrower items at
+    /// its start, center, or end; item stretching and column placement are not
+    /// modeled.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_grid_rows(
+        &self,
+        flow: &mut FlowResult,
+        children: &mut [LayoutBox],
+        tracks: &[Dimension],
+        row_gap: f32,
+        definite_height: Option<f32>,
+        column_width: f32,
+        justify_items: &str,
+    ) {
+        if tracks.is_empty() && matches!(justify_items, "normal" | "stretch") {
+            return;
+        }
+        let row_count = tracks.len().max(children.len());
+        let mut y = 0.0;
+        for row in 0..row_count {
+            if let Some(child) = children.get_mut(row) {
+                child.rect.y = y;
+                let free_space = column_width - child.rect.width;
+                let offset = match justify_items {
+                    "center" => free_space / 2.0,
+                    "end" | "right" => free_space,
+                    _ => 0.0,
+                };
+                // Keep oversized items at the column start.
+                child.rect.x += offset.max(0.0);
+            }
+            let natural_height = children.get(row).map_or(0.0, |child| child.rect.height);
+            let track = tracks.get(row).copied().unwrap_or(Dimension::Auto);
+            let track_height = track
+                .resolve(definite_height)
+                .filter(|height| height.is_finite() && *height >= 0.0)
+                .unwrap_or(natural_height);
+            y += track_height;
+            if row + 1 < row_count {
+                y += row_gap;
+            }
+        }
+        flow.height = y;
+    }
+
     fn layout_flex(
         &self,
         list: &[BlockBox],
@@ -1594,6 +1658,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         border_radius: style.border_radius,
         box_shadow: Arc::clone(&style.box_shadow),
         opacity: style.opacity,
+        backdrop_blur: style.backdrop_blur,
         transform: style.transform.clone(),
         z_index: style
             .z_index

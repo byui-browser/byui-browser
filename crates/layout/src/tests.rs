@@ -358,6 +358,33 @@ fn display_contents_boxes_children_in_the_parent() {
 }
 
 #[test]
+fn grid_template_rows_places_items_at_fixed_and_percentage_row_starts() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+        "#grid { display:grid; height:200px; grid-template-rows:40px 25%; row-gap:5px } #grid > div { height:10px }",
+        300.0,
+    );
+    let a = box_for(&tree, &document, "a");
+    let b = box_for(&tree, &document, "b");
+    let c = box_for(&tree, &document, "c");
+    assert_eq!(a.rect.y, 0.0);
+    assert_eq!(b.rect.y, 45.0);
+    assert_eq!(c.rect.y, 100.0);
+}
+
+#[test]
+fn grid_justify_items_positions_narrow_items_in_the_implicit_column() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id='start'><div id='a'></div></div><div id='center'><div id='b'></div></div><div id='end'><div id='c'></div></div></body>",
+        "#start,#center,#end { display:grid; width:200px } #start { justify-items:start } #center { justify-items:center } #end { justify-items:end } #start > div,#center > div,#end > div { width:40px; height:10px }",
+        300.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.x, 0.0);
+    assert_close(box_for(&tree, &document, "b").rect.x, 80.0);
+    assert_close(box_for(&tree, &document, "c").rect.x, 160.0);
+}
+
+#[test]
 fn text_wraps_at_spaces_and_trailing_spaces_are_removed() {
     let (document, tree) = lay_out(
         "<body><p id='p'>aaaa bbbb cccc</p></body>",
