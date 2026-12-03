@@ -231,6 +231,32 @@ fn configured_accept_language_is_sent_to_the_server() {
 }
 
 #[test]
+fn caller_accept_language_overrides_the_transport_default() {
+    let server = TestServer::start(1, |request| {
+        assert!(request.contains("accept-language: de-DE,de;q=0.9"));
+        assert!(!request.contains("accept-language: fr-CA,fr;q=0.9"));
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let config = Config {
+        accept_language: Some(HeaderValue::from_static("fr-CA,fr;q=0.9")),
+        ..Config::default()
+    };
+    let controller = RequestController::builder(config).build().unwrap();
+    let mut request = Request::get(server.url());
+    request
+        .set_header(
+            HeaderName::from_static("accept-language"),
+            HeaderValue::from_static("de-DE,de;q=0.9"),
+        )
+        .unwrap();
+
+    let response = runtime().block_on(controller.fetch(request)).unwrap();
+
+    server.join();
+    assert_eq!(runtime().block_on(response.body.bytes()).unwrap(), b"ok");
+}
+
+#[test]
 fn default_config_sends_an_accept_language() {
     let server = TestServer::start(1, |request| {
         assert!(request.contains("accept-language: "));
