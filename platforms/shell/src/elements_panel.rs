@@ -1,12 +1,14 @@
 //! The resizable DevTools dock: a small read-only Elements tree derived from
 //! loaded HTML (not the live JS DOM), the Compatibility audit from
-//! [`crate::compat_panel`], the Network and Console session logs, and the
-//! Performance timeline.
+//! [`crate::compat_panel`], the Network and Console session logs, the
+//! Performance timeline, and the Storage inspector from
+//! [`crate::storage_panel`].
 
 use ab_glyph::FontVec;
 use tiny_skia::{Color, Path, PathBuilder, Pixmap, Rect, Transform};
 
 use crate::compat_panel::CompatView;
+use crate::storage_panel::StoragePanel;
 use network_table::NetworkView;
 
 mod network_table;
@@ -23,15 +25,19 @@ pub(crate) enum DockTab {
     Compatibility,
     Network,
     Performance,
+    /// Cookies, Local/Session Storage, and (marked unavailable) Cache
+    /// Storage and IndexedDB of the live page; see [`StoragePanel`].
+    Storage,
     Console,
 }
 
 impl DockTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Elements,
         Self::Compatibility,
         Self::Network,
         Self::Performance,
+        Self::Storage,
         Self::Console,
     ];
 
@@ -43,6 +49,7 @@ impl DockTab {
             Self::Compatibility => 146.0,
             Self::Network => 92.0,
             Self::Performance => 128.0,
+            Self::Storage => 84.0,
             Self::Console => 92.0,
         }
     }
@@ -88,6 +95,9 @@ pub(crate) struct ElementsPanel {
     pub(crate) console: Console,
     console_prompt: String,
     pub(crate) performance: PerformanceLog,
+    /// The Storage tab's view state. The app fills it with snapshots of the
+    /// live page and performs the intents it returns.
+    pub(crate) storage: StoragePanel,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,6 +137,7 @@ impl ElementsPanel {
             console: Console::new(),
             console_prompt: String::new(),
             performance: PerformanceLog::new(),
+            storage: StoragePanel::default(),
         };
         panel.parse_rows(html);
         panel
@@ -473,6 +484,9 @@ impl ElementsPanel {
 
     /// Shows `tab`.
     pub(crate) fn set_tab(&mut self, tab: DockTab) {
+        if tab != DockTab::Storage {
+            self.storage.blur();
+        }
         self.tab = tab;
         self.tab_menu_open = false;
         self.network_view.close_menu();
@@ -673,7 +687,9 @@ impl ElementsPanel {
             }
             DockTab::Console => self.console.clear(),
             DockTab::Performance => self.performance.clear(),
-            DockTab::Elements | DockTab::Compatibility => {}
+            // Clearing storage changes the page, so the app performs the
+            // panel's clear intent instead.
+            DockTab::Elements | DockTab::Compatibility | DockTab::Storage => {}
         }
         self.offset = 0;
     }
@@ -738,6 +754,7 @@ impl ElementsPanel {
             (DockTab::Performance, _) => {
                 format!("Performance ({})", self.performance.entries().len())
             }
+            (DockTab::Storage, _) => "Storage".to_owned(),
             (DockTab::Console, _) => format!("Console ({})", self.console.entries().len()),
         }
     }
@@ -764,10 +781,26 @@ impl ElementsPanel {
     fn active_row_count(&self) -> usize {
         match self.tab {
             DockTab::Elements => self.rows.len(),
-            DockTab::Compatibility => 0,
+            DockTab::Compatibility | DockTab::Storage => 0,
             DockTab::Network => self.network.entries().len(),
             DockTab::Performance => self.performance.entries().len(),
             DockTab::Console => self.console.entries().len(),
+        }
+    }
+
+    /// Scrolls the active tab by `rows` for a wheel event at `cursor`. The
+    /// Storage tab scrolls whichever of its tree or table is under the
+    /// pointer; other tabs scroll as [`Self::scroll`] does.
+    pub(crate) fn wheel(&mut self, cursor: Option<(f64, f64)>, rows: f64) {
+        if self.tab != DockTab::Storage {
+            self.scroll(rows);
+            return;
+        }
+        self.wheel_remainder += rows;
+        let whole = self.wheel_remainder.trunc() as isize;
+        self.wheel_remainder -= whole as f64;
+        if whole != 0 {
+            self.storage.scroll(cursor, whole);
         }
     }
 
@@ -1102,6 +1135,24 @@ impl ElementsPanel {
         // Every tab draws its header strip, headings, and tables in the UI
         // font; only code-like content (tags, console output) is monospace.
         let header_font = ui_font.or(mono_font);
+        if self.tab == DockTab::Storage {
+            // Leave the rounded bottom corners to the dock body.
+            if let Some(body) = Rect::from_ltrb(
+                bounds.left(),
+                bounds.top() + HEADER,
+                bounds.right(),
+                bounds.bottom() - TREE_PAD,
+            ) && body.width() > 1.0
+                && body.height() > 1.0
+            {
+                self.storage
+                    .draw(frame, scale, dark, body, cursor, header_font);
+            }
+            if let Some(font) = header_font {
+                self.draw_header(frame, s, dark, cursor, font);
+            }
+            return;
+        }
         if self.tab == DockTab::Performance {
             let body_top = bounds.top() + HEADER + TREE_PAD;
             self.draw_performance(frame, s, palette, colors, bounds, body_top, header_font);
@@ -2187,6 +2238,7 @@ impl ElementsPanel {
             DockTab::Compatibility => self.compat.summary(),
             DockTab::Network => "Completed resource requests · session log".to_owned(),
             DockTab::Performance => self.performance_summary(),
+            DockTab::Storage => "Live page storage · Delete removes".to_owned(),
             DockTab::Console => "JavaScript messages · session log".to_owned(),
         };
         let subtitle_width = toolbar::text_advance(ui_font, device(SMALL_SIZE), &subtitle) / s;
@@ -2438,7 +2490,7 @@ mod tests {
         let center = Some(panel.tab_center(DockTab::Elements));
         assert!(panel.dock_mouse(center, true));
         assert!(panel.tab_menu_open);
-        assert_eq!(panel.tab_choices().len(), 5);
+        assert_eq!(panel.tab_choices().len(), DockTab::ALL.len());
         assert!(panel.dismiss_menu());
         panel.dock_mouse(center, true);
         assert!(panel.dock_mouse(Some((0.0, 0.0)), true));
@@ -2446,7 +2498,7 @@ mod tests {
         assert_eq!(panel.tab(), DockTab::Elements);
         panel.resize(1000.0, 600.0);
         assert!(!panel.compact_tabs());
-        assert_eq!(panel.tab_rects().count(), 5);
+        assert_eq!(panel.tab_rects().count(), DockTab::ALL.len());
     }
 
     #[test]
