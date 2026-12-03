@@ -37,7 +37,7 @@ fn rejects_invalid_and_opaque_urls_without_panicking() {
     for value in [
         "",
         "not a URL",
-        "https:///missing-host",
+        "https://",
         "file:///tmp/page",
         "data:text/html,hello",
         "ftp://example.test/",
