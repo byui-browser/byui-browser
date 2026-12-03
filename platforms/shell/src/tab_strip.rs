@@ -3,6 +3,7 @@
 use crate::toolbar;
 use ab_glyph::FontVec;
 use chrome::TabId;
+use std::time::{Duration, Instant};
 use tiny_skia::{Paint, PathBuilder, Pixmap, Rect, Transform};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -25,11 +26,165 @@ pub(crate) enum Action {
     Next,
 }
 
+/// Reads the macOS accessibility setting at startup. Other desktops may opt
+/// out through BYUI_BROWSER_REDUCED_MOTION=1 until native queries are exposed.
+pub(crate) fn reduced_motion() -> bool {
+    if std::env::var_os("BYUI_BROWSER_REDUCED_MOTION").is_some_and(|v| v == "1") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "1")
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// One left-button gesture, measured in logical window pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Drag {
+    pub id: TabId,
+    origin: (f64, f64),
+    cursor: (f64, f64),
+    initial_offset: f32,
+    pub moving: bool,
+    pub target: Option<(usize, f32)>,
+}
+
+impl Drag {
+    pub fn new(action: Option<Action>, cursor: Option<(f64, f64)>) -> Option<Self> {
+        let Action::Select(id) = action? else {
+            return None;
+        };
+        Some(Self {
+            id,
+            origin: cursor?,
+            cursor: cursor?,
+            initial_offset: 0.0,
+            moving: false,
+            target: None,
+        })
+    }
+
+    pub fn anchor(&mut self, base: &Strip, visual: &Strip) {
+        let x = |strip: &Strip| {
+            strip
+                .positions()
+                .into_iter()
+                .find(|(id, _)| *id == self.id)
+                .map(|(_, x)| x)
+        };
+        if let (Some(base), Some(visual)) = (x(base), x(visual)) {
+            self.initial_offset = visual - base;
+        }
+    }
+
+    pub fn update(&mut self, strip: &Strip, cursor: Option<(f64, f64)>) {
+        if let Some((x, y)) = cursor {
+            self.cursor = (x, y);
+            self.moving |= (x - self.origin.0).hypot(y - self.origin.1) >= 6.0;
+        }
+        self.target = if self.moving {
+            strip.drop_target(self.id, cursor)
+        } else {
+            None
+        };
+    }
+}
+
+/// Positions interpolate by stable ID; the underlying manager stays unchanged.
+pub(crate) struct Motion {
+    positions: Vec<(TabId, f32, f32)>,
+    started: Instant,
+    floating: Option<TabId>,
+    lift: f32,
+}
+
+const SLIDE_TIME: Duration = Duration::from_millis(150);
+
+impl Motion {
+    pub fn new(from: &Strip, to: &Strip, now: Instant) -> Self {
+        Self {
+            positions: to
+                .positions()
+                .into_iter()
+                .map(|(id, x)| {
+                    let old = from
+                        .positions()
+                        .into_iter()
+                        .find(|(old, _)| *old == id)
+                        .map_or(x, |(_, x)| x);
+                    (id, old, x)
+                })
+                .collect(),
+            started: now,
+            floating: from.floating,
+            lift: from
+                .floating
+                .and_then(|id| {
+                    let top = |strip: &Strip| {
+                        strip
+                            .regions
+                            .iter()
+                            .find(|(a, _)| *a == Action::Select(id))
+                            .map(|(_, r)| r.y())
+                    };
+                    Some(top(to)? - top(from)?)
+                })
+                .unwrap_or(0.0),
+        }
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) < SLIDE_TIME
+            && (self.lift.abs() > 0.01
+                || self
+                    .positions
+                    .iter()
+                    .any(|(_, from, to)| (from - to).abs() > 0.01))
+    }
+
+    pub fn matches(&self, target: &Strip, ignored: TabId) -> bool {
+        target
+            .positions()
+            .into_iter()
+            .filter(|(id, _)| *id != ignored)
+            .all(|(id, x)| {
+                self.positions
+                    .iter()
+                    .any(|(old, _, to)| *old == id && (*to - x).abs() < 0.01)
+            })
+    }
+
+    fn apply(&self, strip: &mut Strip, now: Instant) {
+        let t = (now.saturating_duration_since(self.started).as_secs_f32()
+            / SLIDE_TIME.as_secs_f32())
+        .clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        for &(id, from, to) in &self.positions {
+            let lift = if self.floating == Some(id) {
+                self.lift * (1.0 - eased)
+            } else {
+                0.0
+            };
+            strip.place(id, from + (to - from) * eased, lift);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Strip {
     pub regions: Vec<(Action, Rect)>,
     pub start: usize,
     pub visible: usize,
     pub hovered: Option<Action>,
+    pub pressed: Option<Action>,
+    floating: Option<TabId>,
 }
 
 impl Strip {
@@ -79,8 +234,108 @@ impl Strip {
             start,
             visible,
             hovered: None,
+            pressed: None,
+            floating: None,
         }
     }
+    fn positions(&self) -> Vec<(TabId, f32)> {
+        self.regions
+            .iter()
+            .filter_map(|(a, r)| match a {
+                Action::Select(id) => Some((*id, r.x())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn place(&mut self, id: TabId, x: f32, lift: f32) {
+        let Some((_, original)) = self.positions().into_iter().find(|(tab, _)| *tab == id) else {
+            return;
+        };
+        for (action, rect) in &mut self.regions {
+            if matches!(action, Action::Select(tab) | Action::Close(tab) if *tab == id) {
+                *rect = Rect::from_xywh(
+                    rect.x() + x - original,
+                    rect.y() - lift,
+                    rect.width(),
+                    rect.height(),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    /// Preview neighbors in the requested order, leaving manager metadata alone.
+    pub fn preview(&self, drag: Drag) -> Self {
+        let mut preview = self.clone();
+        let positions = self.positions();
+        let Some(from) = positions.iter().position(|(id, _)| *id == drag.id) else {
+            return preview;
+        };
+        let to = drag
+            .target
+            .map_or(from, |(index, _)| index.saturating_sub(self.start));
+        let mut ids: Vec<_> = positions.iter().map(|(id, _)| *id).collect();
+        let id = ids.remove(from);
+        ids.insert(to.min(ids.len()), id);
+        for (index, id) in ids.into_iter().enumerate() {
+            preview.place(id, positions[index].1, 0.0);
+        }
+        preview
+    }
+
+    pub fn visual(&self, motion: Option<&Motion>, drag: Option<Drag>, now: Instant) -> Self {
+        let mut visual = self.clone();
+        if let Some(motion) = motion {
+            motion.apply(&mut visual, now);
+        }
+        if let Some(drag) = drag.filter(|d| d.moving) {
+            let positions = self.positions();
+            if let (Some((_, source)), Some((_, first)), Some((_, last))) = (
+                positions.iter().find(|(id, _)| *id == drag.id),
+                positions.first(),
+                positions.last(),
+            ) {
+                let x = (*source + drag.initial_offset + (drag.cursor.0 - drag.origin.0) as f32)
+                    .clamp(*first, *last);
+                let top = |strip: &Strip| {
+                    strip
+                        .regions
+                        .iter()
+                        .find(|(action, _)| *action == Action::Select(drag.id))
+                        .map(|(_, rect)| rect.y())
+                        .unwrap_or(0.0)
+                };
+                // Pointer tracking owns the lift, even while an interrupted
+                // slide already carries a vertical offset for this tab.
+                let lift = top(&visual) - top(self) + 2.0;
+                visual.place(drag.id, x, lift);
+            }
+        }
+        visual.floating = drag
+            .filter(|drag| drag.moving)
+            .map(|drag| drag.id)
+            .or_else(|| {
+                motion
+                    .filter(|motion| motion.running(now))
+                    .and_then(|motion| motion.floating)
+            });
+        if let Some(id) = visual.floating {
+            // Keep the floating tab and its close control above neighbors.
+            let mut held = Vec::new();
+            visual.regions.retain(|entry| {
+                if matches!(entry.0, Action::Select(tab) | Action::Close(tab) if tab == id) {
+                    held.push(*entry);
+                    false
+                } else {
+                    true
+                }
+            });
+            visual.regions.extend(held);
+        }
+        visual
+    }
+
     pub fn action_at(&self, cursor: Option<(f64, f64)>) -> Option<Action> {
         let (x, y) = cursor?;
         // Close controls take precedence over their parent tab.
@@ -104,6 +359,84 @@ impl Strip {
             Action::New | Action::Previous | Action::Next => None,
         }
     }
+    /// Final global index after removal, and marker x, within visible tabs.
+    fn drop_target(&self, source: TabId, cursor: Option<(f64, f64)>) -> Option<(usize, f32)> {
+        let (x, y) = cursor?;
+        let tabs: Vec<_> = self
+            .regions
+            .iter()
+            .filter_map(|(action, rect)| {
+                if let Action::Select(id) = action {
+                    Some((*id, *rect))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let first = tabs.first()?.1;
+        let last = tabs.last()?.1;
+        if !tabs.iter().any(|(id, _)| *id == source)
+            || x < f64::from(first.left())
+            || x > f64::from(last.right())
+            || y < f64::from(first.top())
+            || y > f64::from(first.bottom())
+        {
+            return None;
+        }
+        let source_index = tabs.iter().position(|(id, _)| *id == source)?;
+        // Each visible slot is a final position, including the space occupied
+        // by the held tab. Requiring another midpoint crossing made drops in
+        // the near half of either neighbor silently return the original index.
+        let target_index = tabs
+            .iter()
+            .position(|(_, rect)| x <= f64::from(rect.right()))
+            .unwrap_or(tabs.len() - 1);
+        let target = tabs[target_index].1;
+        let marker = if target_index > source_index {
+            target.right()
+        } else {
+            target.left()
+        };
+        Some((self.start + target_index, marker))
+    }
+
+    pub fn draw_drag(&self, pixmap: &mut Pixmap, scale: f64, dark: bool, drag: Option<Drag>) {
+        let Some(drag) = drag.filter(|drag| drag.moving) else {
+            return;
+        };
+        let transform = Transform::from_scale(scale as f32, scale as f32);
+        let accent = toolbar::palette(dark).accent;
+        for (action, rect) in &self.regions {
+            if *action == Action::Select(drag.id)
+                && let Some(shape) = toolbar::rounded_rect(
+                    rect.x() + 2.0,
+                    rect.y() + 1.0,
+                    (rect.width() - 4.0).max(1.0),
+                    rect.height() - 2.0,
+                    7.0,
+                )
+            {
+                toolbar::fill(
+                    pixmap,
+                    &shape,
+                    toolbar::rgba(77, 163, 255, if dark { 65 } else { 45 }),
+                    transform,
+                );
+                toolbar::stroke(pixmap, &shape, accent, 1.5, transform);
+            }
+        }
+        if let Some((_, x)) = drag.target
+            && let Some(marker) = Rect::from_xywh(x - 1.5, ROW_CENTER - 16.0, 3.0, 30.0)
+        {
+            toolbar::fill(pixmap, &PathBuilder::from_rect(marker), accent, transform);
+            // A small top cap distinguishes the insertion point from the
+            // active tab's horizontal underline.
+            if let Some(cap) = toolbar::rounded_rect(x - 4.0, ROW_CENTER - 17.0, 8.0, 3.0, 1.5) {
+                toolbar::fill(pixmap, &cap, accent, transform);
+            }
+        }
+    }
+
     pub fn draw(
         &self,
         pixmap: &mut Pixmap,
@@ -128,7 +461,23 @@ impl Strip {
         );
         for (action, rect) in &self.regions {
             if let Action::Select(id) = action {
-                paint.set_color(if *id == active {
+                if self.floating == Some(*id)
+                    && let Some(shadow) = toolbar::rounded_rect(
+                        rect.x() + 1.0,
+                        rect.y() + 3.0,
+                        rect.width(),
+                        rect.height(),
+                        8.0,
+                    )
+                {
+                    toolbar::fill(
+                        pixmap,
+                        &shadow,
+                        toolbar::rgba(0, 0, 0, if dark { 65 } else { 30 }),
+                        transform,
+                    );
+                }
+                paint.set_color(if *id == active || self.floating == Some(*id) {
                     palette.active_tab
                 } else {
                     palette.hover
@@ -164,6 +513,23 @@ impl Strip {
                 }
             }
             if matches!(action, Action::Close(_) | Action::New) {
+                if matches!(action, Action::Close(_))
+                    && self.hovered == Some(*action)
+                    && let Some(background) = toolbar::rounded_rect(
+                        rect.x(),
+                        rect.y() + (rect.height() - rect.width()) / 2.0,
+                        rect.width(),
+                        rect.width(),
+                        rect.width() / 2.0,
+                    )
+                {
+                    let color = if self.pressed == Some(*action) {
+                        palette.pressed
+                    } else {
+                        palette.hover
+                    };
+                    toolbar::fill(pixmap, &background, color, transform);
+                }
                 if *action == Action::New && self.hovered == Some(*action) {
                     let mut circle = PathBuilder::new();
                     circle.push_circle(
@@ -197,6 +563,8 @@ impl Strip {
                 }
                 paint.set_color(if *action == Action::New {
                     palette.text
+                } else if self.hovered == Some(*action) {
+                    palette.icon
                 } else {
                     palette.text_muted
                 });
@@ -327,6 +695,242 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     #[test]
+    fn dragged_tab_follows_pointer_while_neighbors_interpolate_by_id() {
+        let base = Strip::new(800.0, &[TabId(0), TabId(1), TabId(2)], 0, 72.0);
+        let now = Instant::now();
+        let mut drag = Drag::new(Some(Action::Select(TabId(0))), Some((100.0, 20.0))).unwrap();
+        drag.update(&base, Some((340.0, 20.0)));
+        let preview = base.preview(drag);
+        let motion = Motion::new(&base, &preview, now);
+        let middle = base.visual(Some(&motion), Some(drag), now + Duration::from_millis(75));
+        let x = |strip: &Strip, id| {
+            strip
+                .positions()
+                .into_iter()
+                .find(|(tab, _)| *tab == id)
+                .unwrap()
+                .1
+        };
+        assert_eq!(x(&middle, TabId(0)), 320.0);
+        assert_eq!(
+            middle
+                .regions
+                .iter()
+                .find(|(a, _)| *a == Action::Select(TabId(0)))
+                .unwrap()
+                .1
+                .top(),
+            4.0
+        );
+        assert!(x(&middle, TabId(1)) > 80.0 && x(&middle, TabId(1)) < 280.0);
+        assert_eq!(middle.regions.last().unwrap().0, Action::Close(TabId(0)));
+        let end = base.visual(Some(&motion), Some(drag), now + SLIDE_TIME);
+        assert_eq!(x(&end, TabId(1)), 80.0);
+        assert!(!motion.running(now + SLIDE_TIME));
+        assert_eq!(base.positions()[0], (TabId(0), 80.0));
+
+        let mut left = Drag::new(Some(Action::Select(TabId(2))), Some((500.0, 20.0))).unwrap();
+        left.update(&base, Some((300.0, 20.0)));
+        let left_preview = base.preview(left);
+        assert_eq!(x(&left_preview, TabId(1)), 480.0);
+        let left_visual = base.visual(None, Some(left), now);
+        assert_eq!(x(&left_visual, TabId(2)), 280.0);
+        let source = left_visual
+            .regions
+            .iter()
+            .find(|(a, _)| *a == Action::Select(TabId(2)))
+            .unwrap()
+            .1;
+        let close = left_visual
+            .regions
+            .iter()
+            .find(|(a, _)| *a == Action::Close(TabId(2)))
+            .unwrap()
+            .1;
+        assert!(close.left() >= source.left() && close.right() <= source.right());
+    }
+
+    #[test]
+    fn retargeting_and_drop_settle_start_at_the_current_visual_position() {
+        let base = Strip::new(800.0, &[TabId(0), TabId(1), TabId(2)], 0, 72.0);
+        let now = Instant::now();
+        let mut drag = Drag::new(Some(Action::Select(TabId(0))), Some((100.0, 20.0))).unwrap();
+        drag.update(&base, Some((340.0, 20.0)));
+        let target = base.preview(drag);
+        let motion = Motion::new(&base, &target, now);
+        let floating = base.visual(Some(&motion), Some(drag), now + Duration::from_millis(75));
+        let drop = Motion::new(&floating, &target, now);
+        let sampled = target.visual(Some(&drop), None, now);
+        for (id, x) in floating.positions() {
+            assert_eq!(
+                sampled
+                    .positions()
+                    .into_iter()
+                    .find(|(tab, _)| *tab == id)
+                    .unwrap()
+                    .1,
+                x
+            );
+        }
+        assert_eq!(
+            target
+                .visual(Some(&drop), None, now + SLIDE_TIME)
+                .positions(),
+            target.positions()
+        );
+        let midway = target.visual(Some(&drop), None, now + Duration::from_millis(75));
+        let mut next_drag = Drag::new(Some(Action::Select(TabId(0))), Some((330.0, 20.0))).unwrap();
+        next_drag.anchor(&target, &midway);
+        next_drag.update(&target, Some((340.0, 20.0)));
+        let visual = target.visual(
+            Some(&drop),
+            Some(next_drag),
+            now + Duration::from_millis(75),
+        );
+        let left = |s: &Strip| {
+            s.positions()
+                .into_iter()
+                .find(|(id, _)| *id == TabId(0))
+                .unwrap()
+                .1
+        };
+        assert!((left(&visual) - left(&midway) - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn neighboring_tab_regions_change_target_before_their_midpoints() {
+        let strip = Strip::new(1120.0, &[TabId(0), TabId(1), TabId(2)], 0, 88.0);
+        // Replay the reported native logical coordinates: the old algorithm
+        // left both drops at their source indices.
+        assert_eq!(
+            strip.drop_target(TabId(1), Some((227.82, 19.64))),
+            Some((0, 96.0))
+        );
+        assert_eq!(
+            strip.drop_target(TabId(0), Some((359.88, 26.51))),
+            Some((1, 494.0))
+        );
+        assert_eq!(
+            strip.drop_target(TabId(0), Some((510.0, 20.0))),
+            Some((2, 694.0))
+        );
+        assert_eq!(
+            strip.drop_target(TabId(2), Some((490.0, 20.0))),
+            Some((1, 296.0))
+        );
+        // Cross just beyond each neighbor's leading/trailing boundary.
+        assert_eq!(
+            strip.drop_target(TabId(0), Some((297.0, 20.0))).unwrap().0,
+            1
+        );
+        assert_eq!(
+            strip.drop_target(TabId(1), Some((293.0, 20.0))).unwrap().0,
+            0
+        );
+    }
+
+    #[test]
+    fn drag_threshold_and_control_exclusion_preserve_clicks() {
+        let strip = Strip::new(800.0, &[TabId(0), TabId(1), TabId(2)], 0, 72.0);
+        for (action, rect) in &strip.regions {
+            let cursor = Some((f64::from(rect.x() + 2.0), f64::from(rect.y() + 2.0)));
+            assert_eq!(
+                Drag::new(Some(*action), cursor).is_some(),
+                matches!(action, Action::Select(_))
+            );
+        }
+        let mut drag = Drag::new(Some(Action::Select(TabId(0))), Some((100.0, 20.0))).unwrap();
+        drag.update(&strip, Some((105.9, 20.0)));
+        assert!(!drag.moving);
+        drag.update(&strip, Some((106.0, 20.0)));
+        assert!(drag.moving);
+        drag.update(&strip, Some((100.0, 100.0)));
+        assert!(drag.target.is_none());
+    }
+
+    #[test]
+    fn visible_drop_targets_use_global_order_and_ignore_overflow_controls() {
+        let ids: Vec<_> = (0..12).map(TabId).collect();
+        for (width, offset) in [(800.0, 0), (420.0, 4), (800.0, 4)] {
+            let strip = Strip::new(width, &ids, offset, 72.0);
+            let tabs: Vec<_> = strip
+                .regions
+                .iter()
+                .filter_map(|(action, rect)| {
+                    if let Action::Select(id) = action {
+                        Some((*id, *rect))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let (first, first_rect) = tabs[0];
+            let (last, last_rect) = tabs[tabs.len() - 1];
+            assert_eq!(
+                strip
+                    .drop_target(last, Some((f64::from(first_rect.left()), 20.0)))
+                    .unwrap()
+                    .0,
+                strip.start
+            );
+            assert_eq!(
+                strip
+                    .drop_target(first, Some((f64::from(last_rect.right()), 20.0)))
+                    .unwrap()
+                    .0,
+                strip.start + strip.visible - 1
+            );
+            for (action, rect) in &strip.regions {
+                if matches!(action, Action::Previous | Action::Next | Action::New) {
+                    assert!(
+                        strip
+                            .drop_target(first, Some((f64::from(rect.x() + 5.0), 20.0)))
+                            .is_none()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drag_feedback_renders_at_each_device_scale_in_both_palettes() {
+        let ids = [TabId(0), TabId(1)];
+        let strip = Strip::new(800.0, &ids, 0, 72.0);
+        let mut drag = Drag::new(Some(Action::Select(ids[0])), Some((100.0, 20.0))).unwrap();
+        drag.update(&strip, Some((450.0, 20.0)));
+        for scale in [1.0, 2.0] {
+            for dark in [false, true] {
+                let mut frame =
+                    Pixmap::new((800.0 * scale) as u32, (HEIGHT * scale) as u32).unwrap();
+                strip.draw_drag(&mut frame, scale, dark, Some(drag));
+                let source = 100.0;
+                let pixel = |frame: &Pixmap, x: f64, y: f64| {
+                    frame.pixel((x * scale) as u32, (y * scale) as u32).unwrap()
+                };
+                let border = pixel(&frame, 82.0, 20.0);
+                assert!(border.alpha() > 200);
+                assert!(border.blue() > border.red());
+                assert!(pixel(&frame, source, 20.0).alpha() > 35);
+                let marker = f64::from(drag.target.unwrap().1);
+                assert_eq!(pixel(&frame, marker, 20.0).alpha(), 255);
+
+                // Moving left relocates the marker. Canceling removes all feedback.
+                let mut left = drag;
+                left.update(&strip, Some((source, 20.0)));
+                assert_ne!(left.target.unwrap().1, drag.target.unwrap().1);
+                let mut next = frame.clone();
+                next.fill(tiny_skia::Color::TRANSPARENT);
+                strip.draw_drag(&mut next, scale, dark, Some(left));
+                assert_eq!(pixel(&next, marker, 20.0).alpha(), 0);
+                let mut canceled = next.clone();
+                canceled.fill(tiny_skia::Color::TRANSPARENT);
+                strip.draw_drag(&mut canceled, scale, dark, None);
+                assert!(canceled.pixels().iter().all(|pixel| pixel.alpha() == 0));
+            }
+        }
+    }
+
+    #[test]
     fn long_labels_fit_using_font_width_and_complete_graphemes() {
         let font = toolbar::load_ui_font([
             "/System/Library/Fonts/SFNS.ttf",
@@ -442,6 +1046,46 @@ mod tests {
                 at(tab.right() - 0.25, tab.y() + 0.25),
                 rgb(palette.frame_top)
             );
+        }
+    }
+
+    #[test]
+    fn close_hover_and_press_are_distinct_local_and_clear_on_pointer_exit() {
+        for dark in [false, true] {
+            for scale in [1.0, 2.0] {
+                let id = TabId(0);
+                let mut strip = Strip::new(640.0, &[id], 0, 72.0);
+                let rect = strip
+                    .regions
+                    .iter()
+                    .find(|(a, _)| *a == Action::Close(id))
+                    .unwrap()
+                    .1;
+                let draw = |strip: &Strip| {
+                    let mut frame =
+                        Pixmap::new((640.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+                    strip.draw(&mut frame, scale, dark, id, &[], None);
+                    frame
+                };
+                let idle = draw(&strip);
+                strip.hovered = Some(Action::Close(id));
+                let hover = draw(&strip);
+                strip.pressed = Some(Action::Close(id));
+                let pressed = draw(&strip);
+                assert_ne!(idle.data(), hover.data());
+                assert_ne!(hover.data(), pressed.data());
+                for y in 0..idle.height() {
+                    for x in 0..idle.width() {
+                        if idle.pixel(x, y) != pressed.pixel(x, y) {
+                            let (x, y) = ((x as f64 + 0.5) / scale, (y as f64 + 0.5) / scale);
+                            assert!(x >= f64::from(rect.left()) && x < f64::from(rect.right()));
+                            assert!(y >= f64::from(rect.top()) && y < f64::from(rect.bottom()));
+                        }
+                    }
+                }
+                strip.hovered = None;
+                assert_eq!(draw(&strip).data(), idle.data());
+            }
         }
     }
 
