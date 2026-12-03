@@ -69,6 +69,7 @@ pub(crate) struct ElementsPanel {
     inspect: InspectController,
     details: Option<ElementDetails>,
     layout_info: Option<LayoutInfo>,
+    inspected_node: Option<html::NodeID>,
     details_tab: ElementDetailsTab,
     message: Option<&'static str>,
     offset: usize,
@@ -138,6 +139,7 @@ impl ElementsPanel {
             inspect: InspectController::new(),
             details: None,
             layout_info: None,
+            inspected_node: None,
             details_tab: ElementDetailsTab::Styles,
             message: None,
             offset: 0,
@@ -176,6 +178,7 @@ impl ElementsPanel {
         self.inspect = InspectController::new();
         self.details = None;
         self.layout_info = None;
+        self.inspected_node = None;
         self.message = None;
         self.offset = 0;
         self.wheel_remainder = 0.0;
@@ -206,14 +209,18 @@ impl ElementsPanel {
     }
 
     pub(crate) fn hover_tree_at(&mut self, cursor: Option<(f64, f64)>) -> Option<html::NodeID> {
-        let node = self
-            .row_at(cursor)
-            .and_then(|row| self.row_nodes.get(self.offset + row).copied());
+        let node = self.tree_row_node_at(cursor);
         self.inspect.set_tree_hovered(node);
         node
     }
 
+    pub(crate) fn tree_row_node_at(&self, cursor: Option<(f64, f64)>) -> Option<html::NodeID> {
+        self.row_at(cursor)
+            .and_then(|row| self.row_nodes.get(self.offset + row).copied())
+    }
+
     pub(crate) fn select_element(&mut self, node: Option<html::NodeID>) {
+        self.inspected_node = None;
         if let Some(node) = node
             && let Some(tree) = &mut self.element_tree
         {
@@ -221,6 +228,35 @@ impl ElementsPanel {
             self.rebuild_element_rows();
         }
         self.inspect.set_selected(node);
+    }
+
+    pub(crate) fn select_inspected_element(&mut self, node: Option<html::NodeID>) {
+        self.select_element(node);
+        self.inspected_node = node;
+        if let Some(node) = node
+            && let Some(index) = self
+                .row_nodes
+                .iter()
+                .position(|candidate| *candidate == node)
+        {
+            let page = self.page_rows().max(1);
+            self.offset = index.saturating_sub(page / 2).min(self.max_offset());
+            self.wheel_remainder = 0.0;
+        }
+    }
+
+    pub(crate) fn double_click(&mut self, cursor: Option<(f64, f64)>) -> bool {
+        let Some(node_id) = self.tree_row_node_at(cursor) else {
+            return false;
+        };
+        if let Some(tree) = &mut self.element_tree
+            && tree.row(node_id).is_some_and(|row| row.has_children)
+        {
+            tree.toggle_collapsed(node_id);
+            self.rebuild_element_rows();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn set_element_details(&mut self, details: Option<ElementDetails>) {
@@ -588,12 +624,11 @@ impl ElementsPanel {
         };
         let Some((x, y)) = cursor else { return false };
         let top = bounds.top() + HEADER;
-        let inspect = Rect::from_xywh(bounds.left() + 8.0, top + 3.0, 88.0, 22.0);
-        if Self::in_rect(inspect, cursor) {
+        let (tree_pane, styles, layout) = Self::element_panes(bounds);
+        if Self::in_rect(Self::hover_inspect_rect(tree_pane), cursor) {
             self.toggle_inspect();
             return true;
         }
-        let (_, styles, layout) = Self::element_panes(bounds);
         let tabs_y0 = f64::from(top);
         let tabs_y1 = tabs_y0 + f64::from(SUBHEADER);
         if y >= tabs_y0 && y < tabs_y1 && x >= f64::from(styles.left()) {
@@ -615,15 +650,7 @@ impl ElementsPanel {
         let Some(node_id) = self.row_nodes.get(index).copied() else {
             return false;
         };
-        if let Some(tree) = &mut self.element_tree
-            && let Some(row) = tree.row(node_id)
-            && row.has_children
-        {
-            tree.toggle_collapsed(node_id);
-            self.rebuild_element_rows();
-            return true;
-        }
-        self.select_element(Some(node_id));
+        self.select_inspected_element(Some(node_id));
         true
     }
 
@@ -652,6 +679,10 @@ impl ElementsPanel {
             )
             .unwrap(),
         )
+    }
+
+    fn hover_inspect_rect(tree_pane: Rect) -> Option<Rect> {
+        Rect::from_xywh(tree_pane.left() + 8.0, tree_pane.top() + 3.0, 132.0, 24.0)
     }
 
     /// Handles a secondary (right) click. On the Network table it opens the
@@ -1415,39 +1446,78 @@ impl ElementsPanel {
             );
         }
 
-        let inspect = Rect::from_xywh(tree_pane.left() + 8.0, tree_pane.top() + 3.0, 88.0, 22.0);
-        if let Some(inspect) = inspect {
-            if self.inspect.is_inspect_enabled() {
+        if let Some(inspect) = Self::hover_inspect_rect(tree_pane) {
+            let hovered = Self::in_rect(Some(inspect), _cursor);
+            if let Some(path) = toolbar::rounded_rect(
+                inspect.x(),
+                inspect.y(),
+                inspect.width(),
+                inspect.height(),
+                5.0,
+            ) {
                 toolbar::fill(
                     frame,
-                    &PathBuilder::from_rect(inspect),
-                    palette.accent,
+                    &path,
+                    if self.inspect.is_inspect_enabled() {
+                        palette.accent
+                    } else if hovered {
+                        palette.hover
+                    } else {
+                        palette.field
+                    },
+                    transform,
+                );
+                toolbar::stroke(
+                    frame,
+                    &path,
+                    if self.inspect.is_inspect_enabled() {
+                        palette.accent
+                    } else {
+                        palette.field_border
+                    },
+                    1.0,
                     transform,
                 );
             }
             toolbar::draw_text(
                 frame,
                 ui_font,
-                device(SMALL_SIZE),
+                device(16.0),
                 device(inspect.left() + 8.0),
-                device(inspect.top() + 15.0),
-                device(inspect.right() - 6.0),
+                device(inspect.top() + 18.0),
+                device(inspect.left() + 26.0),
                 if self.inspect.is_inspect_enabled() {
-                    toolbar::rgba(255, 255, 255, 255)
+                    palette.on_accent
                 } else {
                     palette.text
                 },
-                "⌖ Inspect",
+                "⌖",
+            );
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(11.5),
+                device(inspect.left() + 28.0),
+                device(inspect.top() + 16.5),
+                device(inspect.right() - 8.0),
+                if self.inspect.is_inspect_enabled() {
+                    palette.on_accent
+                } else {
+                    palette.text
+                },
+                "Hover Inspect",
             );
         }
         if let Some(node) = self.inspect.current_node()
             && let Some(row) = self.element_tree.as_ref().and_then(|tree| tree.row(node))
         {
+            let label_left = Self::hover_inspect_rect(tree_pane)
+                .map_or(tree_pane.left() + 108.0, |rect| rect.right() + 8.0);
             toolbar::draw_text(
                 frame,
                 ui_font,
                 device(SMALL_SIZE),
-                device(tree_pane.left() + 108.0),
+                device(label_left),
                 device(tree_pane.top() + 17.0),
                 device(tree_pane.right() - 8.0),
                 palette.text_muted,
@@ -1498,19 +1568,31 @@ impl ElementsPanel {
             let top = row_top + shown as f32 * ROW;
             let active = selected == node;
             let hovered = self.inspect.tree_hovered() == node;
-            if (active || hovered)
+            let inspected = self.inspected_node == node;
+            if (active || hovered || inspected)
                 && let Some(rect) = Self::element_row_rect(tree_pane, shown)
             {
                 toolbar::fill(
                     frame,
                     &PathBuilder::from_rect(rect),
-                    if active {
+                    if inspected {
+                        palette.selection
+                    } else if active {
                         palette.hover
                     } else {
                         colors.row_hover
                     },
                     transform,
                 );
+                if inspected {
+                    toolbar::stroke(
+                        frame,
+                        &PathBuilder::from_rect(rect),
+                        palette.accent,
+                        1.0,
+                        transform,
+                    );
+                }
             }
             let indent =
                 tree_pane.left() + 8.0 + (*depth as f32 * INDENT).min(tree_pane.width() - 140.0);
@@ -2746,7 +2828,40 @@ mod tests {
     }
 
     #[test]
-    fn clicking_anywhere_on_a_collapsible_row_toggles_it() {
+    fn hover_inspect_button_uses_a_wide_click_target() {
+        let mut panel = ElementsPanel::new(Some("<p>row</p>"));
+        panel.resize(1000.0, 600.0);
+        let bounds = panel.bounds.unwrap();
+        let (tree_pane, _, _) = ElementsPanel::element_panes(bounds);
+
+        assert!(panel.click(Some((
+            f64::from(tree_pane.left() + 120.0),
+            f64::from(tree_pane.top() + 15.0),
+        ))));
+        assert!(panel.inspect_enabled());
+    }
+
+    #[test]
+    fn inspected_page_element_is_revealed_and_marked_distinctly() {
+        let mut panel = ElementsPanel::new(Some(&"<p>row</p>".repeat(100)));
+        panel.resize(1000.0, 300.0);
+        let target = *panel.row_nodes.last().unwrap();
+
+        panel.select_inspected_element(Some(target));
+
+        let index = panel
+            .row_nodes
+            .iter()
+            .position(|node| *node == target)
+            .unwrap();
+        assert!(index >= panel.offset);
+        assert!(index < panel.offset + panel.page_rows());
+        assert_eq!(panel.inspected_node, Some(target));
+        assert_eq!(panel.selected_element(), Some(target));
+    }
+
+    #[test]
+    fn single_click_selects_and_double_click_toggles_a_collapsible_row() {
         let mut panel = ElementsPanel::new(Some("<div><p>child</p></div>"));
         panel.resize(1000.0, 600.0);
         let bounds = panel.bounds.unwrap();
@@ -2768,6 +2883,19 @@ mod tests {
             f64::from((row.top() + row.bottom()) / 2.0),
         ));
         assert!(panel.click(click));
+        assert_eq!(panel.inspected_node, Some(node));
+        assert!(
+            !panel
+                .element_tree
+                .as_ref()
+                .unwrap()
+                .row(node)
+                .unwrap()
+                .collapsed
+        );
+        assert_eq!(panel.rows.len(), 2);
+
+        assert!(panel.double_click(click));
         assert!(
             panel
                 .element_tree
