@@ -444,6 +444,56 @@ fn node_mutations_move_nodes_and_fail_without_changing_the_tree() {
 }
 
 #[test]
+fn insert_before_expands_fragments_and_validates_the_reference() {
+    let mut realm = realm("<main id='p'><tail id='tail'></tail></main>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var tail = document.getElementById('tail');
+        var fragment = document.createDocumentFragment();
+        var first = document.createElement('first');
+        var text = document.createTextNode('text');
+        fragment.appendChild(first); fragment.appendChild(text);
+        var returned = p.insertBefore(fragment, tail);
+        var inserted = returned === fragment && fragment.childNodes.length === 0 &&
+            p.childNodes.length === 3 && p.firstChild === first &&
+            first.nextSibling === text && text.nextSibling === tail &&
+            first.parentNode === p && text.parentNode === p;
+        var detached = document.createElement('detached');
+        var unchanged = false;
+        try { p.insertBefore(detached, document.createElement('missing')); }
+        catch (error) { unchanged = error.name === 'NotFoundError'; }
+        inserted && unchanged && p.lastChild === tail && detached.parentNode === null
+    ",
+    );
+}
+
+#[test]
+fn insert_before_appends_with_null_and_rejects_invalid_fragments_atomically() {
+    let mut realm =
+        realm("<main id='p'><first id='first'></first></main><aside id='other'></aside>");
+    assert_script(
+        &mut realm,
+        "
+        var p = document.getElementById('p');
+        var first = document.getElementById('first');
+        var other = document.getElementById('other');
+        var moved = p.insertBefore(first, null) === first &&
+            p.lastChild === first && first.parentNode === p;
+        var fragment = document.createDocumentFragment();
+        fragment.appendChild(document.createElement('a'));
+        fragment.appendChild(document.createElement('b'));
+        var rejected = false;
+        try { document.insertBefore(fragment, other); }
+        catch (error) { rejected = error.name === 'HierarchyRequestError'; }
+        moved && rejected && fragment.childNodes.length === 2 &&
+            document.lastChild === other && other.parentNode === document
+    ",
+    );
+}
+
+#[test]
 fn remove_child_matches_dom_return_errors_and_reuses_the_removed_node() {
     let mut realm = realm("<main id='p'><b id='child'></b></main><aside id='other'></aside>");
     assert_script(
