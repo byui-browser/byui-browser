@@ -3237,7 +3237,11 @@ impl App {
             if let Some(layout) = &self.tab.page_layout {
                 let selected = panel.selected_element();
                 panel.set_element_details(selected.and_then(|node| layout.element_details(node)));
-                panel.set_box_model(selected.and_then(|node| layout.element_box_model(node)));
+                let selected_box = selected.and_then(|node| layout.element_box_model(node));
+                let selected_position = selected
+                    .and_then(|node| layout.node_rect(node))
+                    .map(|rect| [rect.x, rect.y]);
+                panel.set_layout_info(selected_box, selected_position);
                 if let (Some(node), Some(card)) = (panel.highlighted_element(), card)
                     && let Some(rect) = layout.node_rect(node)
                 {

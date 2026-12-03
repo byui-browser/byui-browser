@@ -66,7 +66,7 @@ pub(crate) struct ElementsPanel {
     element_tree: Option<ElementTree>,
     inspect: InspectController,
     details: Option<ElementDetails>,
-    box_model: Option<([f32; 2], [f32; 4], [f32; 4])>,
+    layout_info: Option<LayoutInfo>,
     details_tab: ElementDetailsTab,
     message: Option<&'static str>,
     offset: usize,
@@ -95,7 +95,14 @@ enum ElementDetailsTab {
     #[default]
     Styles,
     Computed,
-    Layout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayoutInfo {
+    size: [f32; 2],
+    margins: [f32; 4],
+    paddings: [f32; 4],
+    position: Option<[f32; 2]>,
 }
 
 impl ElementsPanel {
@@ -107,7 +114,7 @@ impl ElementsPanel {
             element_tree: None,
             inspect: InspectController::new(),
             details: None,
-            box_model: None,
+            layout_info: None,
             details_tab: ElementDetailsTab::Styles,
             message: None,
             offset: 0,
@@ -145,7 +152,7 @@ impl ElementsPanel {
         self.element_tree = None;
         self.inspect = InspectController::new();
         self.details = None;
-        self.box_model = None;
+        self.layout_info = None;
         self.message = None;
         self.offset = 0;
         self.wheel_remainder = 0.0;
@@ -197,8 +204,17 @@ impl ElementsPanel {
         self.details = details;
     }
 
-    pub(crate) fn set_box_model(&mut self, model: Option<([f32; 2], [f32; 4], [f32; 4])>) {
-        self.box_model = model;
+    pub(crate) fn set_layout_info(
+        &mut self,
+        model: Option<([f32; 2], [f32; 4], [f32; 4])>,
+        position: Option<[f32; 2]>,
+    ) {
+        self.layout_info = model.map(|(size, margins, paddings)| LayoutInfo {
+            size,
+            margins,
+            paddings,
+            position,
+        });
     }
 
     pub(crate) fn page_inspection_active_at(&self, cursor: Option<(f64, f64)>) -> bool {
@@ -536,17 +552,18 @@ impl ElementsPanel {
             self.toggle_inspect();
             return true;
         }
-        let (_, styles, _) = Self::element_panes(bounds);
+        let (_, styles, layout) = Self::element_panes(bounds);
         let tabs_y0 = f64::from(top);
         let tabs_y1 = tabs_y0 + f64::from(SUBHEADER);
         if y >= tabs_y0 && y < tabs_y1 && x >= f64::from(styles.left()) {
             let left = f64::from(styles.left() + 8.0);
+            if x >= f64::from(layout.left()) {
+                return true;
+            }
             self.details_tab = if x < left + 92.0 {
                 ElementDetailsTab::Styles
-            } else if x < left + 198.0 {
-                ElementDetailsTab::Computed
             } else {
-                ElementDetailsTab::Layout
+                ElementDetailsTab::Computed
             };
             return true;
         }
@@ -1412,9 +1429,8 @@ impl ElementsPanel {
         for (index, label, tab) in [
             (0, "Styles", ElementDetailsTab::Styles),
             (1, "Computed", ElementDetailsTab::Computed),
-            (2, "Layout", ElementDetailsTab::Layout),
         ] {
-            let x = styles_pane.left() + 12.0 + [0.0, 92.0, 198.0][index];
+            let x = styles_pane.left() + 12.0 + [0.0, 92.0][index];
             let active = tab == self.details_tab;
             toolbar::draw_text(
                 frame,
@@ -1620,24 +1636,6 @@ impl ElementsPanel {
                         &property.value,
                     );
                 }
-            } else {
-                toolbar::draw_text(
-                    frame,
-                    mono_font,
-                    device(TREE_SIZE),
-                    device(styles_pane.left() + 10.0),
-                    device(detail_top + 16.0),
-                    device(styles_pane.right() - 10.0),
-                    palette.text,
-                    &details
-                        .outer_html
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(160)
-                        .collect::<String>(),
-                );
             }
         } else {
             toolbar::draw_text(
@@ -1652,6 +1650,16 @@ impl ElementsPanel {
             );
         }
 
+        toolbar::draw_text(
+            frame,
+            ui_font,
+            device(13.0),
+            device(layout_pane.left() + 12.0),
+            device(layout_pane.top() + 21.0),
+            device(layout_pane.right() - 10.0),
+            palette.text,
+            "Layout",
+        );
         let model_top = layout_pane.top() + SUBHEADER + 24.0;
         self.draw_box_model(
             frame,
@@ -1662,17 +1670,6 @@ impl ElementsPanel {
             colors,
             transform,
             mono_font,
-        );
-        let label_y = layout_pane.bottom() - 36.0;
-        toolbar::draw_text(
-            frame,
-            ui_font,
-            device(12.0),
-            device(layout_pane.left() + 10.0),
-            device(label_y),
-            device(layout_pane.right() - 10.0),
-            palette.text_muted,
-            "Computed properties",
         );
     }
 
@@ -1772,9 +1769,9 @@ impl ElementsPanel {
                 label,
             );
         }
-        let size = self.box_model.map_or_else(
+        let size = self.layout_info.map_or_else(
             || "— × —".to_owned(),
-            |(size, _, _)| format!("{} × {}", size[0].round(), size[1].round()),
+            |info| format!("{} × {}", info.size[0].round(), info.size[1].round()),
         );
         toolbar::draw_text(
             frame,
@@ -1786,42 +1783,54 @@ impl ElementsPanel {
             palette.text,
             &size,
         );
-        if let Some((_, margins, paddings)) = self.box_model {
-            toolbar::draw_text(
-                frame,
-                font,
-                device(10.0),
-                device(margin.left() + margin.width() / 2.0 - 4.0),
-                device(margin.top() + 17.0),
-                device(margin.right() - 4.0),
-                palette.text_muted,
-                &format!("{}", margins[0].round()),
-            );
-            toolbar::draw_text(
-                frame,
-                font,
-                device(10.0),
-                device(padding.left() + padding.width() / 2.0 - 4.0),
-                device(padding.top() + 16.0),
-                device(padding.right() - 4.0),
-                palette.text_muted,
-                &format!("{}", paddings[0].round()),
-            );
-        }
         let properties_top = margin.bottom() + 18.0;
-        if let Some(details) = &self.details {
-            for (index, property) in details.computed_styles.iter().skip(26).take(6).enumerate() {
-                toolbar::draw_text(
-                    frame,
-                    font,
-                    device(11.5),
-                    device(pane.left() + 10.0),
-                    device(properties_top + index as f32 * 18.0),
-                    device(pane.right() - 10.0),
-                    palette.text_muted,
-                    &format!("{}: {}", property.name, property.value),
-                );
-            }
+        let values = self.layout_info.map(|info| {
+            let edge = |edges: [f32; 4]| {
+                format!(
+                    "{} {} {} {}",
+                    edges[0].round(),
+                    edges[1].round(),
+                    edges[2].round(),
+                    edges[3].round()
+                )
+            };
+            let position = info.position.map_or_else(
+                || "unavailable".to_owned(),
+                |position| format!("{}, {}", position[0].round(), position[1].round()),
+            );
+            [
+                format!("Size: {} × {}", info.size[0].round(), info.size[1].round()),
+                format!("Margin (T R B L): {}", edge(info.margins)),
+                "Border: unavailable".to_owned(),
+                format!("Padding (T R B L): {}", edge(info.paddings)),
+                format!("Position (x, y): {position}"),
+                "Flex/Grid: unavailable".to_owned(),
+            ]
+        });
+        for (index, line) in values
+            .unwrap_or_else(|| {
+                [
+                    "Size: unavailable".to_owned(),
+                    "Margin (T R B L): unavailable".to_owned(),
+                    "Border: unavailable".to_owned(),
+                    "Padding (T R B L): unavailable".to_owned(),
+                    "Position (x, y): unavailable".to_owned(),
+                    "Flex/Grid: unavailable".to_owned(),
+                ]
+            })
+            .into_iter()
+            .enumerate()
+        {
+            toolbar::draw_text(
+                frame,
+                font,
+                device(11.5),
+                device(pane.left() + 10.0),
+                device(properties_top + index as f32 * 18.0),
+                device(pane.right() - 10.0),
+                palette.text_muted,
+                &line,
+            );
         }
         let _ = transform;
     }
@@ -2794,5 +2803,39 @@ mod tests {
             assert_eq!(&frame.data()[..preserved], &before.data()[..preserved]);
             assert_ne!(frame.data(), before.data());
         }
+    }
+
+    #[test]
+    fn layout_is_owned_by_the_right_pane_and_tracks_geometry() {
+        let mut panel = ElementsPanel::new(Some("<div></div>"));
+        panel.resize(900.0, 600.0);
+        let bounds = panel.bounds.unwrap();
+        let (_, styles, layout) = ElementsPanel::element_panes(bounds);
+
+        panel.set_layout_info(
+            Some(([120.0, 48.0], [1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0])),
+            Some([32.0, 64.0]),
+        );
+        assert_eq!(
+            panel.layout_info,
+            Some(LayoutInfo {
+                size: [120.0, 48.0],
+                margins: [1.0, 2.0, 3.0, 4.0],
+                paddings: [5.0, 6.0, 7.0, 8.0],
+                position: Some([32.0, 64.0]),
+            })
+        );
+
+        let styles_tab = (
+            f64::from(styles.left() + 30.0),
+            f64::from(styles.top() + 10.0),
+        );
+        assert!(panel.click(Some(styles_tab)));
+        assert_eq!(panel.details_tab, ElementDetailsTab::Styles);
+        assert!(panel.click(Some((
+            f64::from(layout.left() + 20.0),
+            f64::from(layout.top() + 10.0),
+        ))));
+        assert_eq!(panel.details_tab, ElementDetailsTab::Styles);
     }
 }
