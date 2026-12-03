@@ -9,13 +9,14 @@ use std::sync::Arc;
 use css::CssColor;
 use html::NodeID;
 
-use crate::{BorderRadius, BoxShadow, Edges, ImageKey, Rect, ToggleControl};
+use crate::{BackgroundLayer, BorderRadius, BoxShadow, Edges, ImageKey, Rect, ToggleControl};
 
 /// Paint-relevant computed values for a box or inline box fragment.
 ///
 /// Colors, borders, corner radii, outlines, text decorations, outer box
 /// shadows, opacity, transforms, and overflow clipping are painted today.
-/// Inset shadows and full background layers are not supported yet.
+/// Background layers paint linear gradients only; see [`BackgroundLayer`].
+/// Inset shadows are not supported yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxStyle {
     /// Used selection mode for expanding user-select:all across descendant runs.
@@ -26,6 +27,11 @@ pub struct BoxStyle {
     pub hidden: bool,
     /// The background color, or `None` when it is transparent or unsupported.
     pub background_color: Option<CssColor>,
+    /// The background image layers, first (topmost) layer first; empty for
+    /// `none`. They paint above the color, clipped to the rounded border box
+    /// and placed in [`BoxStyle::background_area`]. On the viewport box they
+    /// are the canvas's, positioned against the root element's box.
+    pub background_layers: Arc<[BackgroundLayer]>,
     /// The computed `color`, used for text.
     pub text_color: CssColor,
     /// The computed `border-*-radius` values. The background is clipped to
@@ -69,6 +75,12 @@ pub struct BoxStyle {
     /// Whether the legacy `-webkit-overflow-scrolling: touch` value creates
     /// a stacking context. Touch momentum scrolling is not modeled.
     pub webkit_overflow_scrolling_touch: bool,
+    /// Whether the box is a form control drawn with the platform's native
+    /// look instead of its CSS border: the painter replaces the border with
+    /// a 1px `#767676` frame with 2px rounded corners at the outer edge of
+    /// the border area, filling the rest with the background, as Chromium's
+    /// light theme does. Geometry still uses [`Self::border_width`].
+    pub native_control_frame: bool,
     /// The computed `object-fit`, which positions the picture of a replaced
     /// box inside its content box.
     pub object_fit: crate::ObjectFit,
@@ -81,6 +93,7 @@ impl Default for BoxStyle {
             cursor: "auto".into(),
             hidden: false,
             background_color: None,
+            background_layers: Arc::from(Vec::new()),
             text_color: css::user_agent_default_color("color")
                 .expect("user-agent stylesheet must define html color"),
             border_radius: BorderRadius::default(),
@@ -98,6 +111,7 @@ impl Default for BoxStyle {
             clip_x: false,
             clip_y: false,
             webkit_overflow_scrolling_touch: false,
+            native_control_frame: false,
             object_fit: crate::ObjectFit::Fill,
         }
     }

@@ -116,9 +116,34 @@ fn decoded_images(page: &Page) -> Arc<ImageStore> {
     store
 }
 
+/// Computed properties of SVG elements that the SVG renderer needs from the
+/// page's style sheets, since it only sees the serialized markup.
+const SVG_STYLE_PROPERTIES: &[&str] = &[
+    "color",
+    "fill",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "opacity",
+    "display",
+    "visibility",
+];
+
 /// Adds every outermost inline `<svg>` element of `document` to `images`,
 /// keyed by its node, serialized from the parsed tree.
-fn add_inline_svgs(document: &html::HTMLDocument, images: &mut ImageStore) {
+///
+/// Page style sheets can style SVG content (`svg { color: gray }` with
+/// `fill: currentColor`, say), but the SVG renderer only reads the markup.
+/// So each SVG element's computed paint properties from `styles` are
+/// appended to its `style` attribute before serializing; the cascade
+/// already accounted for the element's own inline style, so the computed
+/// values are the ones that must win.
+fn add_inline_svgs(
+    document: &html::HTMLDocument,
+    styles: &css::ComputedStyles,
+    images: &mut ImageStore,
+) {
     let is_svg_element = |id: NodeID| {
         matches!(
             document.get_node(id).map(|node| node.get_kind()),
@@ -126,21 +151,62 @@ fn add_inline_svgs(document: &html::HTMLDocument, images: &mut ImageStore) {
                 if *element.get_namespace() == html::Namespace::Svg
         )
     };
+    let roots: Vec<NodeID> = (0..document.get_nodes().len())
+        .map(NodeID::new)
+        .filter(|id| {
+            matches!(
+                document.get_node(*id).map(|node| node.get_kind()),
+                Some(html::NodeKind::Element(element)) if element.get_name() == "svg"
+            ) && is_svg_element(*id)
+                && !document
+                    .get_node(*id)
+                    .and_then(|node| node.get_parent())
+                    .is_some_and(is_svg_element)
+        })
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+    let mut styled = document.clone();
     for index in 0..document.get_nodes().len() {
         let id = NodeID::new(index);
-        let Some(node) = document.get_node(id) else {
+        let Some(html::NodeKind::Element(element)) = document.get_node(id).map(|n| n.get_kind())
+        else {
             continue;
         };
-        let html::NodeKind::Element(element) = node.get_kind() else {
-            continue;
-        };
-        if element.get_name() != "svg"
-            || *element.get_namespace() != html::Namespace::Svg
-            || node.get_parent().is_some_and(is_svg_element)
-        {
+        if *element.get_namespace() != html::Namespace::Svg {
             continue;
         }
-        let Some(markup) = document.outer_html(id) else {
+        let computed: String = SVG_STYLE_PROPERTIES
+            .iter()
+            .filter_map(|property| {
+                styles
+                    .value_for(id, property)
+                    .map(|value| format!("{property}:{value};"))
+            })
+            .collect();
+        if computed.is_empty() {
+            continue;
+        }
+        let inline = element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == "style")
+            .map(|attribute| {
+                attribute
+                    .get_value()
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned()
+            })
+            .filter(|style| !style.is_empty())
+            .map_or_else(String::new, |style| format!("{style};"));
+        if let Err(error) = styled.set_attribute(id, "style", &format!("{inline}{computed}")) {
+            log::debug!("could not style inline <svg> content (node {id:?}): {error:?}");
+        }
+    }
+    for id in roots {
+        let Some(markup) = styled.outer_html(id) else {
             continue;
         };
         if !images.insert_svg(ImageKey::InlineSvg(id), &markup) {
@@ -161,6 +227,7 @@ fn page_fonts(page: &Page) -> FontCollection {
     let mut fonts = FontCollection::new(page_font().cloned());
     let resources = &page.resources.fonts;
     if resources.is_empty() {
+        crate::page_fonts::add_system_faces(&mut fonts);
         return fonts;
     }
     let mut cached = DECODED_FONTS
@@ -191,6 +258,7 @@ fn page_fonts(page: &Page) -> FontCollection {
         }
     };
     fonts.extend_faces(&faces);
+    crate::page_fonts::add_system_faces(&mut fonts);
     fonts
 }
 
@@ -314,6 +382,38 @@ pub(crate) fn css_viewport(width: u32, height: u32, scale_factor: f64) -> (u32, 
     )
 }
 
+/// What a page's media queries can observe besides its viewport size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PageMedia {
+    /// Whether the browser's appearance is dark, which pages see as
+    /// `prefers-color-scheme: dark`.
+    pub(crate) prefers_dark: bool,
+    /// Device pixels per CSS pixel.
+    pub(crate) device_pixel_ratio: f32,
+}
+
+impl Default for PageMedia {
+    fn default() -> Self {
+        Self {
+            prefers_dark: false,
+            device_pixel_ratio: 1.0,
+        }
+    }
+}
+
+impl PageMedia {
+    /// The style context for a `width` × `height` CSS-pixel viewport.
+    fn style_context(self, (width, height): (u32, u32)) -> css::StyleContext {
+        css::StyleContext {
+            viewport_width: width as f32,
+            viewport_height: height as f32,
+            screen: true,
+            prefers_dark: self.prefers_dark,
+            device_pixel_ratio: self.device_pixel_ratio,
+        }
+    }
+}
+
 /// Anchor and focus points in document CSS pixels.
 pub(crate) type Selection = ((f32, f32), (f32, f32));
 
@@ -328,6 +428,8 @@ pub(crate) type Selection = ((f32, f32), (f32, f32));
 pub(crate) struct PageLayout {
     /// The viewport width and height in CSS pixels.
     css_size: (u32, u32),
+    /// The color scheme and pixel ratio the page was styled for.
+    media: PageMedia,
     tree: LayoutTree,
     computed_styles: css::ComputedStyles,
     selection: std::cell::Cell<Option<Selection>>,
@@ -415,11 +517,33 @@ impl PageLayout {
     /// page's stylesheets, downloaded images and fonts still come from `page`:
     /// a script that adds a stylesheet or changes an `<img src>` is not
     /// reflected, while inline `<svg>` changes are.
+    #[cfg(test)]
     pub(crate) fn new_with_document_state_at(
         page: &Page,
         live: Option<&html::HTMLDocument>,
         width: u32,
         height: u32,
+        state: css::SelectorState,
+        elapsed: Duration,
+    ) -> Self {
+        Self::new_with_media(
+            page,
+            live,
+            (width, height),
+            PageMedia::default(),
+            state,
+            elapsed,
+        )
+    }
+
+    /// Lays out `page` like [`Self::new_with_document_state_at`] for a
+    /// `width` × `height` CSS-pixel viewport, with media queries seeing
+    /// `media`'s color scheme and pixel ratio.
+    pub(crate) fn new_with_media(
+        page: &Page,
+        live: Option<&html::HTMLDocument>,
+        (width, height): (u32, u32),
+        media: PageMedia,
         state: css::SelectorState,
         elapsed: Duration,
     ) -> Self {
@@ -474,11 +598,10 @@ impl PageLayout {
                 sheet
             })
             .collect();
-        let (images, event) = TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
-            let mut images = (*decoded_images(page)).clone();
-            add_inline_svgs(&document, &mut images);
-            images
-        });
+        let (mut images, event) =
+            TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
+                (*decoded_images(page)).clone()
+            });
         // Pages without pictures leave the stage out of the panel.
         if !images.is_empty() {
             timeline.push(event);
@@ -487,8 +610,8 @@ impl PageLayout {
         let (tree, running_animations, computed_styles, events) = style_and_layout(
             &document,
             &stylesheets,
-            (&fonts, &images),
-            (width, height),
+            (&fonts, &mut images),
+            media.style_context((width, height)),
             state,
             elapsed,
             "Recalculate style",
@@ -496,6 +619,7 @@ impl PageLayout {
         timeline.extend(events);
         Self {
             css_size: (width, height),
+            media,
             tree,
             computed_styles,
             focusable,
@@ -523,8 +647,8 @@ impl PageLayout {
         let (tree, running_animations, computed_styles, events) = style_and_layout(
             &self.document,
             &self.stylesheets,
-            (&self.fonts, &self.images),
-            self.css_size,
+            (&self.fonts, &mut self.images),
+            self.media.style_context(self.css_size),
             self.state,
             elapsed,
             "Animation frame: recalculate style",
@@ -548,6 +672,11 @@ impl PageLayout {
     pub(crate) fn for_device(page: &Page, width: u32, height: u32, scale_factor: f64) -> Self {
         let (css_width, css_height) = css_viewport(width, height, scale_factor);
         Self::new(page, css_width, css_height)
+    }
+
+    /// The color scheme and pixel ratio this layout was styled for.
+    pub(crate) fn media(&self) -> PageMedia {
+        self.media
     }
 
     /// The viewport width and height, in CSS pixels, this layout is for.
@@ -902,8 +1031,9 @@ impl PageLayout {
     }
 }
 
-/// Styles `document` with the pointer and focus `state` and CSS animations
-/// sampled at `elapsed`, and lays it out for a `width` × `height` CSS-pixel viewport, measuring text with
+/// Styles `document` with the pointer and focus `state`, CSS animations
+/// sampled at `elapsed`, and media queries evaluated against `context`, and
+/// lays it out for `context`'s CSS-pixel viewport, measuring text with
 /// `fonts` and sizing replaced elements with `images`.
 ///
 /// Returns the layout, the number of running animations, and Performance
@@ -911,30 +1041,29 @@ impl PageLayout {
 fn style_and_layout(
     document: &html::HTMLDocument,
     stylesheets: &[css::Stylesheet],
-    (fonts, images): (&FontCollection, &ImageStore),
-    (width, height): (u32, u32),
+    (fonts, images): (&FontCollection, &mut ImageStore),
+    context: css::StyleContext,
     state: css::SelectorState,
     elapsed: Duration,
     style_label: &str,
 ) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
+    let (width, height) = (context.viewport_width, context.viewport_height);
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
-        css::style_document_with_state_at(document, stylesheets, state, elapsed)
+        let styles = css::style_document_with_state_context_at(
+            document,
+            stylesheets,
+            state,
+            elapsed,
+            context,
+        );
+        // Inline SVG is drawn with the colors this styling gave it.
+        add_inline_svgs(document, &styles, images);
+        styles
     });
     let (tree, layout_event) = TimelineEvent::measure(
         EventCategory::Layout,
         format!("Layout {width}×{height}"),
-        || {
-            layout_document_with_images(
-                document,
-                &styles,
-                Size {
-                    width: width as f32,
-                    height: height as f32,
-                },
-                fonts,
-                images,
-            )
-        },
+        || layout_document_with_images(document, &styles, Size { width, height }, fonts, &*images),
     );
     (
         tree,
@@ -970,11 +1099,7 @@ fn text_range_rect(
 #[cfg(test)]
 fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: BrowserRuntime) {
     log::debug!("evaluating page script for {}", page.url);
-    let controller = browser::request_controller_with_observer_and_policy(
-        None,
-        None,
-        runtime.permission_policy(),
-    );
+    let controller = runtime.request_controller(None);
     runtime
         .open_page(
             page,
@@ -1036,6 +1161,20 @@ enum PageCommand {
     Snapshot(mpsc::Sender<String>),
     /// Answers once every earlier command has been handled.
     Flush(mpsc::Sender<()>),
+    /// Runs a script for an automation client and answers with its
+    /// completion value or error message. DOM changes are relayed for layout.
+    Evaluate {
+        source: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    /// Answers with a copy of the live DOM, or `None` without a session.
+    Document(mpsc::Sender<Option<html::HTMLDocument>>),
+    /// Clicks `node` for an automation client and answers whether listeners
+    /// left the default action allowed. DOM changes are relayed for layout.
+    ClickNode {
+        node: NodeID,
+        reply: mpsc::Sender<bool>,
+    },
 }
 
 /// Owns the page's JavaScript session on a thread that is not the UI thread.
@@ -1312,6 +1451,75 @@ impl PageEvents {
             .recv_timeout(std::time::Duration::from_millis(250))
             .ok()
     }
+
+    /// A handle that another thread, such as the MCP server, uses to reach
+    /// this tab's page session. It stays valid across navigations: it always
+    /// talks to whichever document the session holds when a command arrives.
+    pub(crate) fn handle(&self) -> PageHandle {
+        PageHandle {
+            commands: self.commands.clone(),
+            script_error: Arc::clone(&self.script_error),
+        }
+    }
+}
+
+/// Blocking access to a tab's page session from a thread other than the UI
+/// thread, for automation clients such as the MCP server.
+///
+/// Every method waits up to `timeout` for the session thread. Never call
+/// these from the UI thread: a script waiting on an `alert` dialog holds the
+/// session until the UI thread shows that dialog, so waiting there would
+/// deadlock.
+#[derive(Clone)]
+pub(crate) struct PageHandle {
+    commands: mpsc::Sender<PageCommand>,
+    script_error: Arc<Mutex<Option<String>>>,
+}
+
+impl PageHandle {
+    fn request<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<T>) -> PageCommand,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (sender, receiver) = mpsc::channel();
+        self.commands
+            .send(command(sender))
+            .map_err(|_| "the page session has stopped".to_owned())?;
+        receiver.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => format!(
+                "the page did not answer within {} seconds; it may be waiting for a dialog \
+                 in the browser window",
+                timeout.as_secs_f64()
+            ),
+            mpsc::RecvTimeoutError::Disconnected => "the page session has stopped".to_owned(),
+        })
+    }
+
+    /// Waits until the session has handled every earlier command, such as a
+    /// queued page load, then returns that page's first startup script error.
+    pub(crate) fn settle(&self, timeout: Duration) -> Result<Option<String>, String> {
+        self.request(PageCommand::Flush, timeout)?;
+        Ok(self.script_error.lock().map_or(None, |error| error.clone()))
+    }
+
+    /// Evaluates `source` in the current document and returns its completion
+    /// value as a string, or the script's error message.
+    pub(crate) fn evaluate(&self, source: &str, timeout: Duration) -> Result<String, String> {
+        let source = source.to_owned();
+        self.request(|reply| PageCommand::Evaluate { source, reply }, timeout)?
+    }
+
+    /// A copy of the live DOM, or `None` when no document has loaded.
+    pub(crate) fn document(&self, timeout: Duration) -> Result<Option<html::HTMLDocument>, String> {
+        self.request(PageCommand::Document, timeout)
+    }
+
+    /// Clicks `node`; returns `false` when a listener called
+    /// `preventDefault()`.
+    pub(crate) fn click(&self, node: NodeID, timeout: Duration) -> Result<bool, String> {
+        self.request(|reply| PageCommand::ClickNode { node, reply }, timeout)
+    }
 }
 
 /// Sends the session's DOM to `watcher` when it differs from `shown`, the
@@ -1370,11 +1578,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 performance = log;
                 // A previous page's failure must not be blamed on this one.
                 set_script_error(script_error, None);
-                let controller = browser::request_controller_with_observer_and_policy(
-                    None,
-                    None,
-                    runtime.permission_policy(),
-                );
+                let controller = runtime.request_controller(None);
                 let (result, event) =
                     TimelineEvent::measure(EventCategory::Script, "Evaluate scripts", || {
                         runtime.open_page_with_fetch_observer(
@@ -1516,6 +1720,47 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     .as_ref()
                     .map_or_else(String::new, browser::PageSession::document_html);
                 let _ = sender.send(html);
+            }
+            PageCommand::Evaluate { source, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Automation script", || {
+                        session.evaluate_script(&source)
+                    });
+                record(&performance, event);
+                let _ = reply.send(
+                    result
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string()),
+                );
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::Document(reply) => {
+                let _ = reply.send(session.as_ref().map(browser::PageSession::live_document));
+            }
+            PageCommand::ClickNode { node, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(true);
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Click listeners", || {
+                        session.dispatch_click_at(node)
+                    });
+                record(&performance, event);
+                let allowed = match result {
+                    Ok(js::Value::Boolean(allowed)) => allowed,
+                    Ok(_) => true,
+                    Err(error) => {
+                        log::warn!("page click failed: {error}");
+                        true
+                    }
+                };
+                let _ = reply.send(allowed);
+                report_dom_change(session, &mut shown, watcher.as_ref());
             }
         }
     }
@@ -1687,6 +1932,10 @@ fn draw_scrollbar(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, s
         None,
     );
 }
+
+#[cfg(test)]
+#[path = "content_coverage_tests.rs"]
+mod coverage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2301,6 +2550,82 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("document click should alert");
         assert_eq!(alert.messages.lock().unwrap().as_slice(), ["Clicked"]);
+    }
+
+    #[test]
+    fn page_handle_reads_runs_scripts_and_clicks_from_another_thread() {
+        let events = PageEvents::new();
+        let (dom_sender, relayed) = mpsc::channel();
+        events.watch_dom(Arc::new(move |dom| {
+            let _ = dom_sender.send(dom);
+        }));
+        events.load(
+            &Page {
+                url: String::new(),
+                html: "<main><p id='out'>Ready</p><button id='go'>Go</button>\
+                       <a id='stop' href='/x'>x</a></main>"
+                    .into(),
+                stylesheets: Vec::new(),
+                scripts: vec![
+                    "document.getElementById('go').addEventListener('click', function () {\n\
+                       document.getElementById('out').textContent = 'Clicked';\n\
+                     });\n\
+                     document.getElementById('stop').addEventListener('click', function (e) {\n\
+                       e.preventDefault();\n\
+                     });\n\
+                     throw new Error('late');"
+                        .into(),
+                ],
+                resources: Default::default(),
+            },
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+        );
+        let handle = events.handle();
+        let timeout = Duration::from_secs(5);
+        // The MCP server calls these from its own thread.
+        let (startup_error, allowed, blocked, text, failure) = thread::spawn(move || {
+            let startup_error = handle.settle(timeout).unwrap();
+            let document = handle
+                .document(timeout)
+                .unwrap()
+                .expect("a document loaded");
+            let go = document.get_element_by_id("go").unwrap();
+            let stop = document.get_element_by_id("stop").unwrap();
+            let allowed = handle.click(go, timeout).unwrap();
+            let blocked = handle.click(stop, timeout).unwrap();
+            let text = handle.evaluate("document.getElementById('out').textContent", timeout);
+            let failure = handle.evaluate("throw new Error('nope')", timeout);
+            (startup_error, allowed, blocked, text, failure)
+        })
+        .join()
+        .unwrap();
+
+        assert!(startup_error.is_some_and(|error| error.contains("late")));
+        assert!(allowed, "no listener prevented the button's default action");
+        assert!(!blocked, "the link's listener called preventDefault()");
+        assert_eq!(text, Ok("Clicked".to_owned()));
+        assert!(failure.is_err_and(|error| error.contains("nope")));
+        // The click's DOM change reached the shell for layout.
+        assert!(
+            relayed
+                .try_iter()
+                .any(|dom: html::HTMLDocument| dom.inner_html().contains("Clicked"))
+        );
+    }
+
+    #[test]
+    fn page_handle_without_a_document_reports_it() {
+        let handle = PageEvents::new().handle();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(handle.document(timeout), Ok(None));
+        assert_eq!(handle.settle(timeout), Ok(None));
+        assert!(
+            handle
+                .evaluate("1", timeout)
+                .is_err_and(|error| error.contains("no document"))
+        );
     }
 
     #[test]

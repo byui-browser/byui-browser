@@ -20,6 +20,7 @@ use crate::selector::{ComplexSelector, CompoundSelector, SimpleSelector, parse_s
 use crate::shorthands;
 use crate::specificity::complex_specificity;
 use crate::stylesheet::{Declaration, Specificity, Stylesheet};
+use crate::validate;
 use html::ElementData;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,11 +58,28 @@ pub(crate) fn compile_declarations(declarations: &[Declaration]) -> Vec<Compiled
             shorthands::expand(declaration)
         };
 
-        compiled.extend(expanded.into_iter().map(|longhand| CompiledDeclaration {
-            property: longhand.property,
-            value: longhand.value,
-            important,
-        }));
+        // Invalid values are dropped here, before the cascade, so that an
+        // earlier declaration or lower-priority rule applies instead.
+        compiled.extend(
+            expanded
+                .into_iter()
+                .filter(|longhand| {
+                    let valid = validate::is_valid_value(&longhand.property, &longhand.value);
+                    if !valid {
+                        log::debug!(
+                            "dropping invalid {} value `{}`",
+                            longhand.property,
+                            longhand.value
+                        );
+                    }
+                    valid
+                })
+                .map(|longhand| CompiledDeclaration {
+                    property: longhand.property,
+                    value: longhand.value,
+                    important,
+                }),
+        );
     }
 
     compiled

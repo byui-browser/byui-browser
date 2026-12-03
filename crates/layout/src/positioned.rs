@@ -478,10 +478,7 @@ impl Context<'_> {
         }
         let result = self.layout_block_container_at(
             &laid_out,
-            ContainingBlock {
-                width: cb.width,
-                height: Some(cb.height),
-            },
+            ContainingBlock::new(cb.width, Some(cb.height)),
             width,
             (margin_left, margin_right),
         );

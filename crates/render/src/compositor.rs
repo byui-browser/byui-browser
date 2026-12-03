@@ -2,6 +2,7 @@
 
 use crate::{
     BitmapFont, DisplayItem, FontCollection, Frame, ImageStore, OutlineFont, fonts::glyph,
+    gradient::GradientTile,
 };
 
 /// Which fonts [`Compositor::compose_scaled`] draws text with.
@@ -147,6 +148,7 @@ fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
             paint::DisplayItem::EndLayer | paint::DisplayItem::Clip { .. } => None,
             paint::DisplayItem::FillRect { rect, .. }
             | paint::DisplayItem::FillRoundedRect { rect, .. }
+            | paint::DisplayItem::LinearGradient { rect, .. }
             | paint::DisplayItem::Image { rect, .. } => Some(*rect),
             paint::DisplayItem::BoxShadow { rect, blur, .. } => {
                 let reach = 1.5 * blur.max(0.0) + 1.0;
@@ -202,6 +204,10 @@ fn translate_item(item: &paint::DisplayItem, dx: f32, dy: f32) -> paint::Display
         | paint::DisplayItem::FillRoundedRect { rect, .. }
         | paint::DisplayItem::BoxShadow { rect, .. }
         | paint::DisplayItem::Image { rect, .. } => *rect = rect.translate(dx, dy),
+        paint::DisplayItem::LinearGradient { rect, tile, .. } => {
+            *rect = rect.translate(dx, dy);
+            *tile = tile.translate(dx, dy);
+        }
         paint::DisplayItem::Text {
             x, baseline, clip, ..
         } => {
@@ -306,7 +312,7 @@ impl Compositor {
                     &mut frame,
                     [*left, *top, *right, *bottom],
                     *radii,
-                    *rgba,
+                    |_, _| *rgba,
                 ),
                 DisplayItem::Text {
                     x,
@@ -418,14 +424,15 @@ impl Compositor {
     }
 
     /// Fills the rectangle `[left, top, right, bottom]` (device pixels) with
-    /// elliptical corners. Pixels on a curve are blended by the fraction of
-    /// a 4x4 grid of samples that falls inside the shape.
+    /// elliptical corners, coloring each pixel with `color_at`. Pixels on a
+    /// curve are blended by the fraction of a 4x4 grid of samples that falls
+    /// inside the shape.
     fn fill_rounded_rect(
         &self,
         frame: &mut Canvas,
         [left, top, right, bottom]: [f32; 4],
         radii: [[f32; 2]; 4],
-        rgba: [u8; 4],
+        color_at: impl Fn(u32, u32) -> [u8; 4],
     ) {
         log::trace!("fill rounded rect ({left}, {top})-({right}, {bottom}) radii {radii:?}");
         if right <= left || bottom <= top {
@@ -488,6 +495,7 @@ impl Compositor {
                         0.0
                     }
                 };
+                let rgba = color_at(px, py);
                 let alpha = (coverage * f32::from(rgba[3])).round() as u8;
                 if alpha > 0 {
                     self.put_pixel(frame, px, py, [rgba[0], rgba[1], rgba[2], alpha]);
@@ -998,7 +1006,29 @@ impl Compositor {
                     rgba,
                 } = Self::rounded_rect_item(rect, radii, color, scale)
                 {
-                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, rgba);
+                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, |_, _| rgba);
+                }
+            }
+            paint::DisplayItem::LinearGradient {
+                rect,
+                radii,
+                tile,
+                repeat_x,
+                repeat_y,
+                start,
+                end,
+                stops,
+            } => {
+                let edge = |value: f32| (value * scale).round();
+                let (left, top) = (edge(rect.x), edge(rect.y));
+                let (right, bottom) = (edge(rect.right()), edge(rect.bottom()));
+                let radii = Self::device_radii(radii, scale, right - left, bottom - top);
+                if let Some(tile) =
+                    GradientTile::new(tile, [*repeat_x, *repeat_y], *start, *end, stops, scale)
+                {
+                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, |x, y| {
+                        tile.color_at(x, y)
+                    });
                 }
             }
             paint::DisplayItem::BoxShadow {
