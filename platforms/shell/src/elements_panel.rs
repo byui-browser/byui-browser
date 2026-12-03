@@ -16,6 +16,8 @@ use devtools::network::NetworkLog;
 use devtools::performance::{EventCategory, PerformanceLog};
 use devtools::{Console, Level};
 
+type LayoutModel = ([f32; 2], [f32; 4], [f32; 4], [f32; 4]);
+
 /// The dock's tabs, in header order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DockTab {
@@ -66,7 +68,8 @@ pub(crate) struct ElementsPanel {
     element_tree: Option<ElementTree>,
     inspect: InspectController,
     details: Option<ElementDetails>,
-    box_model: Option<([f32; 2], [f32; 4], [f32; 4])>,
+    layout_info: Option<LayoutInfo>,
+    inspected_node: Option<html::NodeID>,
     details_tab: ElementDetailsTab,
     message: Option<&'static str>,
     offset: usize,
@@ -95,7 +98,35 @@ enum ElementDetailsTab {
     #[default]
     Styles,
     Computed,
-    Layout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LayoutInfo {
+    size: [f32; 2],
+    margins: [f32; 4],
+    paddings: [f32; 4],
+    borders: [f32; 4],
+    position: Option<[f32; 2]>,
+    layout_properties: Vec<(String, String)>,
+}
+
+impl LayoutInfo {
+    fn content_size(&self) -> [f32; 2] {
+        [
+            (self.size[0]
+                - self.borders[1]
+                - self.borders[3]
+                - self.paddings[1]
+                - self.paddings[3])
+                .max(0.0),
+            (self.size[1]
+                - self.borders[0]
+                - self.borders[2]
+                - self.paddings[0]
+                - self.paddings[2])
+                .max(0.0),
+        ]
+    }
 }
 
 impl ElementsPanel {
@@ -107,7 +138,8 @@ impl ElementsPanel {
             element_tree: None,
             inspect: InspectController::new(),
             details: None,
-            box_model: None,
+            layout_info: None,
+            inspected_node: None,
             details_tab: ElementDetailsTab::Styles,
             message: None,
             offset: 0,
@@ -145,7 +177,8 @@ impl ElementsPanel {
         self.element_tree = None;
         self.inspect = InspectController::new();
         self.details = None;
-        self.box_model = None;
+        self.layout_info = None;
+        self.inspected_node = None;
         self.message = None;
         self.offset = 0;
         self.wheel_remainder = 0.0;
@@ -176,14 +209,18 @@ impl ElementsPanel {
     }
 
     pub(crate) fn hover_tree_at(&mut self, cursor: Option<(f64, f64)>) -> Option<html::NodeID> {
-        let node = self
-            .row_at(cursor)
-            .and_then(|row| self.row_nodes.get(self.offset + row).copied());
+        let node = self.tree_row_node_at(cursor);
         self.inspect.set_tree_hovered(node);
         node
     }
 
+    pub(crate) fn tree_row_node_at(&self, cursor: Option<(f64, f64)>) -> Option<html::NodeID> {
+        self.row_at(cursor)
+            .and_then(|row| self.row_nodes.get(self.offset + row).copied())
+    }
+
     pub(crate) fn select_element(&mut self, node: Option<html::NodeID>) {
+        self.inspected_node = None;
         if let Some(node) = node
             && let Some(tree) = &mut self.element_tree
         {
@@ -193,12 +230,68 @@ impl ElementsPanel {
         self.inspect.set_selected(node);
     }
 
+    pub(crate) fn select_inspected_element(&mut self, node: Option<html::NodeID>) {
+        self.select_element(node);
+        self.inspected_node = node;
+        if let Some(node) = node
+            && let Some(index) = self
+                .row_nodes
+                .iter()
+                .position(|candidate| *candidate == node)
+        {
+            let page = self.page_rows().max(1);
+            self.offset = index.saturating_sub(page / 2).min(self.max_offset());
+            self.wheel_remainder = 0.0;
+        }
+    }
+
+    pub(crate) fn double_click(&mut self, cursor: Option<(f64, f64)>) -> bool {
+        let Some(node_id) = self.tree_row_node_at(cursor) else {
+            return false;
+        };
+        if let Some(tree) = &mut self.element_tree
+            && tree.row(node_id).is_some_and(|row| row.has_children)
+        {
+            tree.toggle_collapsed(node_id);
+            self.rebuild_element_rows();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn set_element_details(&mut self, details: Option<ElementDetails>) {
         self.details = details;
     }
 
-    pub(crate) fn set_box_model(&mut self, model: Option<([f32; 2], [f32; 4], [f32; 4])>) {
-        self.box_model = model;
+    pub(crate) fn set_layout_info(
+        &mut self,
+        model: Option<LayoutModel>,
+        position: Option<[f32; 2]>,
+    ) {
+        let layout_properties = self
+            .details
+            .as_ref()
+            .map(|details| {
+                details
+                    .computed_styles
+                    .iter()
+                    .filter(|property| {
+                        property.name == "display"
+                            || property.name.starts_with("flex-")
+                            || property.name.starts_with("grid-")
+                    })
+                    .map(|property| (property.name.clone(), property.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.layout_info = model.map(|(size, margins, paddings, borders)| LayoutInfo {
+            size,
+            margins,
+            paddings,
+            borders,
+            position,
+            layout_properties,
+        });
     }
 
     pub(crate) fn page_inspection_active_at(&self, cursor: Option<(f64, f64)>) -> bool {
@@ -531,22 +624,22 @@ impl ElementsPanel {
         };
         let Some((x, y)) = cursor else { return false };
         let top = bounds.top() + HEADER;
-        let inspect = Rect::from_xywh(bounds.left() + 8.0, top + 3.0, 88.0, 22.0);
-        if Self::in_rect(inspect, cursor) {
+        let (tree_pane, styles, layout) = Self::element_panes(bounds);
+        if Self::in_rect(Self::hover_inspect_rect(tree_pane), cursor) {
             self.toggle_inspect();
             return true;
         }
-        let (_, styles, _) = Self::element_panes(bounds);
         let tabs_y0 = f64::from(top);
         let tabs_y1 = tabs_y0 + f64::from(SUBHEADER);
         if y >= tabs_y0 && y < tabs_y1 && x >= f64::from(styles.left()) {
             let left = f64::from(styles.left() + 8.0);
+            if x >= f64::from(layout.left()) {
+                return true;
+            }
             self.details_tab = if x < left + 92.0 {
                 ElementDetailsTab::Styles
-            } else if x < left + 198.0 {
-                ElementDetailsTab::Computed
             } else {
-                ElementDetailsTab::Layout
+                ElementDetailsTab::Computed
             };
             return true;
         }
@@ -557,19 +650,7 @@ impl ElementsPanel {
         let Some(node_id) = self.row_nodes.get(index).copied() else {
             return false;
         };
-        if let Some(tree) = &mut self.element_tree
-            && let Some(row) = tree.row(node_id)
-            && row.has_children
-        {
-            let tree_left = Self::element_panes(bounds).0.left();
-            let indent = tree_left + 10.0 + row.depth as f32 * INDENT;
-            if x < f64::from(indent + 18.0) {
-                tree.toggle_collapsed(node_id);
-                self.rebuild_element_rows();
-                return true;
-            }
-        }
-        self.select_element(Some(node_id));
+        self.select_inspected_element(Some(node_id));
         true
     }
 
@@ -598,6 +679,10 @@ impl ElementsPanel {
             )
             .unwrap(),
         )
+    }
+
+    fn hover_inspect_rect(tree_pane: Rect) -> Option<Rect> {
+        Rect::from_xywh(tree_pane.left() + 8.0, tree_pane.top() + 3.0, 132.0, 24.0)
     }
 
     /// Handles a secondary (right) click. On the Network table it opens the
@@ -852,7 +937,7 @@ impl ElementsPanel {
         {
             return None;
         }
-        let top = f64::from(bounds.top() + HEADER + SUBHEADER + TREE_PAD);
+        let top = f64::from(Self::element_row_rect(tree_pane, 0)?.top());
         let index = ((y - top) / f64::from(ROW)).floor();
         (index >= 0.0
             && (index as usize)
@@ -860,6 +945,15 @@ impl ElementsPanel {
                     .visible
                     .min(self.rows.len().saturating_sub(self.offset)))
         .then_some(index as usize)
+    }
+
+    fn element_row_rect(tree_pane: Rect, row: usize) -> Option<Rect> {
+        Rect::from_xywh(
+            tree_pane.left(),
+            tree_pane.top() + SUBHEADER + TREE_PAD + row as f32 * ROW,
+            tree_pane.width(),
+            ROW,
+        )
     }
 
     /// Draws the dock with its positioning popup above the active tab content.
@@ -1162,7 +1256,6 @@ impl ElementsPanel {
             0.0
         };
         let tree_bottom = bounds.bottom() - footer;
-        let hovered_row = self.row_at(cursor);
         let rows_shown = self
             .visible
             .saturating_sub(usize::from(self.tab == DockTab::Console))
@@ -1170,22 +1263,6 @@ impl ElementsPanel {
         let indent_x = |depth: usize| {
             bounds.left() + 14.0 + (depth as f32 * INDENT).min((bounds.width() - 120.0).max(0.0))
         };
-
-        if let Some(row) = hovered_row
-            && let Some(rect) = Rect::from_xywh(
-                bounds.left(),
-                tree_top + row as f32 * ROW,
-                bounds.width(),
-                ROW,
-            )
-        {
-            toolbar::fill(
-                frame,
-                &PathBuilder::from_rect(rect),
-                colors.row_hover,
-                transform,
-            );
-        }
 
         if self.tab == DockTab::Console {
             if let Some(font) = mono_font.or(ui_font) {
@@ -1369,39 +1446,78 @@ impl ElementsPanel {
             );
         }
 
-        let inspect = Rect::from_xywh(tree_pane.left() + 8.0, tree_pane.top() + 3.0, 88.0, 22.0);
-        if let Some(inspect) = inspect {
-            if self.inspect.is_inspect_enabled() {
+        if let Some(inspect) = Self::hover_inspect_rect(tree_pane) {
+            let hovered = Self::in_rect(Some(inspect), _cursor);
+            if let Some(path) = toolbar::rounded_rect(
+                inspect.x(),
+                inspect.y(),
+                inspect.width(),
+                inspect.height(),
+                5.0,
+            ) {
                 toolbar::fill(
                     frame,
-                    &PathBuilder::from_rect(inspect),
-                    palette.accent,
+                    &path,
+                    if self.inspect.is_inspect_enabled() {
+                        palette.accent
+                    } else if hovered {
+                        palette.hover
+                    } else {
+                        palette.field
+                    },
+                    transform,
+                );
+                toolbar::stroke(
+                    frame,
+                    &path,
+                    if self.inspect.is_inspect_enabled() {
+                        palette.accent
+                    } else {
+                        palette.field_border
+                    },
+                    1.0,
                     transform,
                 );
             }
             toolbar::draw_text(
                 frame,
                 ui_font,
-                device(SMALL_SIZE),
+                device(16.0),
                 device(inspect.left() + 8.0),
-                device(inspect.top() + 15.0),
-                device(inspect.right() - 6.0),
+                device(inspect.top() + 18.0),
+                device(inspect.left() + 26.0),
                 if self.inspect.is_inspect_enabled() {
-                    toolbar::rgba(255, 255, 255, 255)
+                    palette.on_accent
                 } else {
                     palette.text
                 },
-                "⌖ Inspect",
+                "⌖",
+            );
+            toolbar::draw_text(
+                frame,
+                ui_font,
+                device(11.5),
+                device(inspect.left() + 28.0),
+                device(inspect.top() + 16.5),
+                device(inspect.right() - 8.0),
+                if self.inspect.is_inspect_enabled() {
+                    palette.on_accent
+                } else {
+                    palette.text
+                },
+                "Hover Inspect",
             );
         }
         if let Some(node) = self.inspect.current_node()
             && let Some(row) = self.element_tree.as_ref().and_then(|tree| tree.row(node))
         {
+            let label_left = Self::hover_inspect_rect(tree_pane)
+                .map_or(tree_pane.left() + 108.0, |rect| rect.right() + 8.0);
             toolbar::draw_text(
                 frame,
                 ui_font,
                 device(SMALL_SIZE),
-                device(tree_pane.left() + 108.0),
+                device(label_left),
                 device(tree_pane.top() + 17.0),
                 device(tree_pane.right() - 8.0),
                 palette.text_muted,
@@ -1412,9 +1528,8 @@ impl ElementsPanel {
         for (index, label, tab) in [
             (0, "Styles", ElementDetailsTab::Styles),
             (1, "Computed", ElementDetailsTab::Computed),
-            (2, "Layout", ElementDetailsTab::Layout),
         ] {
-            let x = styles_pane.left() + 12.0 + [0.0, 92.0, 198.0][index];
+            let x = styles_pane.left() + 12.0 + [0.0, 92.0][index];
             let active = tab == self.details_tab;
             toolbar::draw_text(
                 frame,
@@ -1453,19 +1568,31 @@ impl ElementsPanel {
             let top = row_top + shown as f32 * ROW;
             let active = selected == node;
             let hovered = self.inspect.tree_hovered() == node;
-            if (active || hovered)
-                && let Some(rect) = Rect::from_xywh(tree_pane.left(), top, tree_pane.width(), ROW)
+            let inspected = self.inspected_node == node;
+            if (active || hovered || inspected)
+                && let Some(rect) = Self::element_row_rect(tree_pane, shown)
             {
                 toolbar::fill(
                     frame,
                     &PathBuilder::from_rect(rect),
-                    if active {
+                    if inspected {
+                        palette.selection
+                    } else if active {
                         palette.hover
                     } else {
                         colors.row_hover
                     },
                     transform,
                 );
+                if inspected {
+                    toolbar::stroke(
+                        frame,
+                        &PathBuilder::from_rect(rect),
+                        palette.accent,
+                        1.0,
+                        transform,
+                    );
+                }
             }
             let indent =
                 tree_pane.left() + 8.0 + (*depth as f32 * INDENT).min(tree_pane.width() - 140.0);
@@ -1620,24 +1747,6 @@ impl ElementsPanel {
                         &property.value,
                     );
                 }
-            } else {
-                toolbar::draw_text(
-                    frame,
-                    mono_font,
-                    device(TREE_SIZE),
-                    device(styles_pane.left() + 10.0),
-                    device(detail_top + 16.0),
-                    device(styles_pane.right() - 10.0),
-                    palette.text,
-                    &details
-                        .outer_html
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(160)
-                        .collect::<String>(),
-                );
             }
         } else {
             toolbar::draw_text(
@@ -1652,6 +1761,16 @@ impl ElementsPanel {
             );
         }
 
+        toolbar::draw_text(
+            frame,
+            ui_font,
+            device(13.0),
+            device(layout_pane.left() + 12.0),
+            device(layout_pane.top() + 21.0),
+            device(layout_pane.right() - 10.0),
+            palette.text,
+            "Layout",
+        );
         let model_top = layout_pane.top() + SUBHEADER + 24.0;
         self.draw_box_model(
             frame,
@@ -1662,17 +1781,6 @@ impl ElementsPanel {
             colors,
             transform,
             mono_font,
-        );
-        let label_y = layout_pane.bottom() - 36.0;
-        toolbar::draw_text(
-            frame,
-            ui_font,
-            device(12.0),
-            device(layout_pane.left() + 10.0),
-            device(label_y),
-            device(layout_pane.right() - 10.0),
-            palette.text_muted,
-            "Computed properties",
         );
     }
 
@@ -1690,20 +1798,65 @@ impl ElementsPanel {
         font: &FontVec,
     ) {
         let device = |value: f32| value * s;
-        let width = (pane.width() - 46.0).clamp(96.0, 270.0);
-        let height = 208.0_f32.min((pane.bottom() - top - 45.0).max(130.0));
+        let pane_width = pane.width().max(1.0);
+        let available_height = (pane.bottom() - top).max(1.0);
+        if pane_width < 64.0 || available_height < 64.0 {
+            if pane_width >= 20.0
+                && let Some(rect) =
+                    Rect::from_xywh(pane.left(), top, pane_width, available_height.min(24.0))
+            {
+                toolbar::draw_text(
+                    frame,
+                    font,
+                    device(9.0),
+                    device(rect.left() + 2.0),
+                    device(rect.top() + 12.0),
+                    device(rect.right().max(rect.left() + 1.0) - 2.0),
+                    palette.text_muted,
+                    "Pane too small",
+                );
+            }
+            return;
+        }
+        let width = (pane_width - 46.0).clamp(96.0, 270.0).min(pane_width);
+        let height = (((available_height - 126.0).max(100.0) * 0.62).clamp(100.0, 208.0))
+            .min((available_height - 20.0).max(80.0));
         let left = pane.left() + (pane.width() - width) / 2.0;
-        let margin = Rect::from_xywh(left, top, width, height).unwrap();
-        let border = Rect::from_xywh(left + 22.0, top + 24.0, width - 44.0, height - 48.0).unwrap();
-        let padding =
-            Rect::from_xywh(left + 42.0, top + 48.0, width - 84.0, height - 96.0).unwrap();
-        let content = Rect::from_xywh(
-            left + width * 0.32,
-            top + height * 0.39,
-            width * 0.36,
-            height * 0.22,
-        )
-        .unwrap();
+        let Some(margin) = Rect::from_xywh(left, top, width, height) else {
+            return;
+        };
+        let border_inset_x = ((width - 1.0) / 4.0).clamp(1.0, 22.0);
+        let border_inset_y = ((height - 1.0) / 4.0).clamp(1.0, 24.0);
+        let border_width = (width - 2.0 * border_inset_x).max(1.0);
+        let border_height = (height - 2.0 * border_inset_y).max(1.0);
+        let Some(border) = Rect::from_xywh(
+            left + border_inset_x,
+            top + border_inset_y,
+            border_width,
+            border_height,
+        ) else {
+            return;
+        };
+        let padding_inset_x = ((border.width() - 1.0) / 4.0).clamp(1.0, 20.0);
+        let padding_inset_y = ((border.height() - 1.0) / 4.0).clamp(1.0, 20.0);
+        let Some(padding) = Rect::from_xywh(
+            border.left() + padding_inset_x,
+            border.top() + padding_inset_y,
+            (border.width() - 2.0 * padding_inset_x).max(1.0),
+            (border.height() - 2.0 * padding_inset_y).max(1.0),
+        ) else {
+            return;
+        };
+        let content_width = (padding.width() * 0.36).max(1.0).min(padding.width());
+        let content_height = (padding.height() * 0.42).max(1.0).min(padding.height());
+        let Some(content) = Rect::from_xywh(
+            padding.left() + (padding.width() - content_width) / 2.0,
+            padding.top() + (padding.height() - content_height) / 2.0,
+            content_width,
+            content_height,
+        ) else {
+            return;
+        };
         toolbar::fill(
             frame,
             &PathBuilder::from_rect(margin),
@@ -1756,74 +1909,165 @@ impl ElementsPanel {
             1.0,
             transform,
         );
-        for (label, y) in [
-            ("margin", top + 16.0),
-            ("border", top + 40.0),
-            ("padding", top + 64.0),
-        ] {
+        if width >= 76.0 {
+            for (label, y) in [
+                ("margin", margin.top() + 16.0),
+                ("border", border.top() + 16.0),
+                ("padding", padding.top() + 16.0),
+            ] {
+                toolbar::draw_text(
+                    frame,
+                    font,
+                    device(12.0),
+                    device(left + 8.0),
+                    device(y),
+                    device(left + width - 8.0),
+                    palette.text,
+                    label,
+                );
+            }
+        }
+        if content.width() >= 30.0 && content.height() >= 14.0 {
             toolbar::draw_text(
                 frame,
                 font,
                 device(12.0),
-                device(left + 8.0),
-                device(y),
-                device(left + width - 8.0),
+                device(content.left() + 3.0),
+                device(content.top() + content.height() / 2.0 + 4.0),
+                device(content.right() - 3.0),
                 palette.text,
-                label,
+                &self.layout_info.as_ref().map_or_else(
+                    || "— × —".to_owned(),
+                    |info| {
+                        let content_size = info.content_size();
+                        format!("{} × {}", content_size[0].round(), content_size[1].round())
+                    },
+                ),
             );
         }
-        let size = self.box_model.map_or_else(
-            || "— × —".to_owned(),
-            |(size, _, _)| format!("{} × {}", size[0].round(), size[1].round()),
-        );
-        toolbar::draw_text(
-            frame,
-            font,
-            device(12.0),
-            device(content.left() + 3.0),
-            device(content.top() + content.height() / 2.0 + 4.0),
-            device(content.right() - 3.0),
-            palette.text,
-            &size,
-        );
-        if let Some((_, margins, paddings)) = self.box_model {
-            toolbar::draw_text(
-                frame,
-                font,
-                device(10.0),
-                device(margin.left() + margin.width() / 2.0 - 4.0),
-                device(margin.top() + 17.0),
-                device(margin.right() - 4.0),
-                palette.text_muted,
-                &format!("{}", margins[0].round()),
-            );
-            toolbar::draw_text(
-                frame,
-                font,
-                device(10.0),
-                device(padding.left() + padding.width() / 2.0 - 4.0),
-                device(padding.top() + 16.0),
-                device(padding.right() - 4.0),
-                palette.text_muted,
-                &format!("{}", paddings[0].round()),
-            );
-        }
-        let properties_top = margin.bottom() + 18.0;
-        if let Some(details) = &self.details {
-            for (index, property) in details.computed_styles.iter().skip(26).take(6).enumerate() {
+        let side_value = |edges: Option<[f32; 4]>, index: usize| {
+            edges.map_or_else(
+                || "—".to_owned(),
+                |values| format!("{}", values[index].round()),
+            )
+        };
+        let mut draw_side_labels = |rect: Rect, edges: Option<[f32; 4]>| {
+            if rect.width() < 36.0 || rect.height() < 24.0 {
+                return;
+            }
+            let labels = [
+                (
+                    format!("T {}", side_value(edges, 0)),
+                    rect.left() + 7.0,
+                    rect.top() + 15.0,
+                ),
+                (
+                    format!("L {}", side_value(edges, 3)),
+                    rect.left() + 5.0,
+                    rect.top() + rect.height() / 2.0 + 4.0,
+                ),
+                (
+                    format!("R {}", side_value(edges, 1)),
+                    rect.right() - 31.0,
+                    rect.top() + rect.height() / 2.0 + 4.0,
+                ),
+                (
+                    format!("B {}", side_value(edges, 2)),
+                    rect.left() + rect.width() / 2.0 - 12.0,
+                    rect.bottom() - 5.0,
+                ),
+            ];
+            for (label, x, y) in labels {
                 toolbar::draw_text(
                     frame,
                     font,
-                    device(11.5),
-                    device(pane.left() + 10.0),
-                    device(properties_top + index as f32 * 18.0),
-                    device(pane.right() - 10.0),
+                    device(9.0),
+                    device(x),
+                    device(y),
+                    device((x + 31.0).min(rect.right() - 2.0)),
                     palette.text_muted,
-                    &format!("{}: {}", property.name, property.value),
+                    &label,
                 );
             }
+        };
+        let info = self.layout_info.as_ref();
+        draw_side_labels(margin, info.map(|info| info.margins));
+        draw_side_labels(border, info.map(|info| info.borders));
+        draw_side_labels(padding, info.map(|info| info.paddings));
+
+        let properties_top = margin.bottom() + 18.0;
+        let edge = |edges: Option<[f32; 4]>| {
+            edges.map_or_else(
+                || "unavailable".to_owned(),
+                |values| {
+                    format!(
+                        "{} / {} / {} / {}",
+                        values[0].round(),
+                        values[1].round(),
+                        values[2].round(),
+                        values[3].round()
+                    )
+                },
+            )
+        };
+        let mut lines = Vec::new();
+        if let Some(info) = info {
+            let content_size = info.content_size();
+            lines.push(format!(
+                "Size: {} × {}",
+                info.size[0].round(),
+                info.size[1].round()
+            ));
+            lines.push(format!(
+                "Content: {} × {}",
+                content_size[0].round(),
+                content_size[1].round()
+            ));
+            lines.push(format!("Margin (T/R/B/L): {}", edge(Some(info.margins))));
+            lines.push(format!("Border (T/R/B/L): {}", edge(Some(info.borders))));
+            lines.push(format!("Padding (T/R/B/L): {}", edge(Some(info.paddings))));
+            lines.push(format!(
+                "Position (x, y): {}",
+                info.position.map_or_else(
+                    || "unavailable".to_owned(),
+                    |position| format!("{}, {}", position[0].round(), position[1].round()),
+                )
+            ));
+            if info.layout_properties.is_empty() {
+                lines.push("Flex/Grid: unavailable".to_owned());
+            } else {
+                lines.extend(
+                    info.layout_properties
+                        .iter()
+                        .map(|(name, value)| format!("{name}: {value}")),
+                );
+            }
+        } else {
+            lines.extend([
+                "Size: unavailable".to_owned(),
+                "Content: unavailable".to_owned(),
+                "Margin (T/R/B/L): unavailable".to_owned(),
+                "Border (T/R/B/L): unavailable".to_owned(),
+                "Padding (T/R/B/L): unavailable".to_owned(),
+                "Position (x, y): unavailable".to_owned(),
+                "Flex/Grid: unavailable".to_owned(),
+            ]);
         }
-        let _ = transform;
+        let max_lines = ((pane.bottom() - properties_top - 6.0) / 18.0)
+            .floor()
+            .max(0.0) as usize;
+        for (index, line) in lines.into_iter().take(max_lines).enumerate() {
+            toolbar::draw_text(
+                frame,
+                font,
+                device(11.5),
+                device(pane.left() + 10.0),
+                device(properties_top + index as f32 * 18.0),
+                device(pane.right() - 10.0),
+                palette.text_muted,
+                &line,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2557,6 +2801,114 @@ mod tests {
     }
 
     #[test]
+    fn element_tree_hover_is_identified_and_clipped_to_the_tree_pane() {
+        let mut panel = ElementsPanel::new(Some("<div><p>one</p><span>two</span></div>"));
+        panel.resize(1000.0, 600.0);
+        let bounds = panel.bounds.unwrap();
+        let (tree_pane, styles_pane, _) = ElementsPanel::element_panes(bounds);
+        let first = ElementsPanel::element_row_rect(tree_pane, 0).unwrap();
+        let second = ElementsPanel::element_row_rect(tree_pane, 1).unwrap();
+        let center_y = |rect: Rect| f64::from((rect.top() + rect.bottom()) / 2.0);
+
+        assert_eq!(first.left(), tree_pane.left());
+        assert_eq!(first.right(), tree_pane.right());
+        assert!(first.right() < bounds.right());
+        assert_eq!(
+            panel.hover_tree_at(Some((f64::from(first.left() + 24.0), center_y(first)))),
+            panel.row_nodes.first().copied()
+        );
+        assert_eq!(
+            panel.hover_tree_at(Some((f64::from(second.left() + 24.0), center_y(second)))),
+            panel.row_nodes.get(1).copied()
+        );
+        assert_eq!(
+            panel.hover_tree_at(Some((f64::from(styles_pane.left() + 8.0), center_y(first)))),
+            None
+        );
+    }
+
+    #[test]
+    fn hover_inspect_button_uses_a_wide_click_target() {
+        let mut panel = ElementsPanel::new(Some("<p>row</p>"));
+        panel.resize(1000.0, 600.0);
+        let bounds = panel.bounds.unwrap();
+        let (tree_pane, _, _) = ElementsPanel::element_panes(bounds);
+
+        assert!(panel.click(Some((
+            f64::from(tree_pane.left() + 120.0),
+            f64::from(tree_pane.top() + 15.0),
+        ))));
+        assert!(panel.inspect_enabled());
+    }
+
+    #[test]
+    fn inspected_page_element_is_revealed_and_marked_distinctly() {
+        let mut panel = ElementsPanel::new(Some(&"<p>row</p>".repeat(100)));
+        panel.resize(1000.0, 300.0);
+        let target = *panel.row_nodes.last().unwrap();
+
+        panel.select_inspected_element(Some(target));
+
+        let index = panel
+            .row_nodes
+            .iter()
+            .position(|node| *node == target)
+            .unwrap();
+        assert!(index >= panel.offset);
+        assert!(index < panel.offset + panel.page_rows());
+        assert_eq!(panel.inspected_node, Some(target));
+        assert_eq!(panel.selected_element(), Some(target));
+    }
+
+    #[test]
+    fn single_click_selects_and_double_click_toggles_a_collapsible_row() {
+        let mut panel = ElementsPanel::new(Some("<div><p>child</p></div>"));
+        panel.resize(1000.0, 600.0);
+        let bounds = panel.bounds.unwrap();
+        let (tree_pane, _, _) = ElementsPanel::element_panes(bounds);
+        let row = ElementsPanel::element_row_rect(tree_pane, 0).unwrap();
+        let node = panel.row_nodes[0];
+        assert!(
+            !panel
+                .element_tree
+                .as_ref()
+                .unwrap()
+                .row(node)
+                .unwrap()
+                .collapsed
+        );
+
+        let click = Some((
+            f64::from(tree_pane.right() - SCROLLBAR_GUTTER - 6.0),
+            f64::from((row.top() + row.bottom()) / 2.0),
+        ));
+        assert!(panel.click(click));
+        assert_eq!(panel.inspected_node, Some(node));
+        assert!(
+            !panel
+                .element_tree
+                .as_ref()
+                .unwrap()
+                .row(node)
+                .unwrap()
+                .collapsed
+        );
+        assert_eq!(panel.rows.len(), 2);
+
+        assert!(panel.double_click(click));
+        assert!(
+            panel
+                .element_tree
+                .as_ref()
+                .unwrap()
+                .row(node)
+                .unwrap()
+                .collapsed
+        );
+        assert_eq!(panel.rows.len(), 1);
+    }
+
+    #[test]
     fn scrolling_and_resizing_keep_the_panel_and_close_button_visible() {
         let mut panel = ElementsPanel::new(Some(&"<p>row</p>".repeat(100)));
         for (width, height) in [(800.0, 600.0), (420.0, 280.0), (1200.0, 900.0)] {
@@ -2794,5 +3146,92 @@ mod tests {
             assert_eq!(&frame.data()[..preserved], &before.data()[..preserved]);
             assert_ne!(frame.data(), before.data());
         }
+    }
+
+    #[test]
+    fn layout_is_owned_by_the_right_pane_and_tracks_geometry() {
+        let mut panel = ElementsPanel::new(Some("<div></div>"));
+        panel.resize(900.0, 600.0);
+        let bounds = panel.bounds.unwrap();
+        let (_, styles, layout) = ElementsPanel::element_panes(bounds);
+
+        panel.set_layout_info(
+            Some((
+                [120.0, 48.0],
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            )),
+            Some([32.0, 64.0]),
+        );
+        assert_eq!(
+            panel.layout_info,
+            Some(LayoutInfo {
+                size: [120.0, 48.0],
+                margins: [1.0, 2.0, 3.0, 4.0],
+                paddings: [5.0, 6.0, 7.0, 8.0],
+                borders: [9.0, 10.0, 11.0, 12.0],
+                position: Some([32.0, 64.0]),
+                layout_properties: Vec::new(),
+            })
+        );
+        assert_eq!(
+            panel.layout_info.as_ref().unwrap().content_size(),
+            [84.0, 16.0]
+        );
+
+        let styles_tab = (
+            f64::from(styles.left() + 30.0),
+            f64::from(styles.top() + 10.0),
+        );
+        assert!(panel.click(Some(styles_tab)));
+        assert_eq!(panel.details_tab, ElementDetailsTab::Styles);
+        assert!(panel.click(Some((
+            f64::from(layout.left() + 20.0),
+            f64::from(layout.top() + 10.0),
+        ))));
+        assert_eq!(panel.details_tab, ElementDetailsTab::Styles);
+    }
+
+    #[test]
+    fn drawing_a_short_or_narrow_layout_pane_does_not_panic() {
+        let Some(font) = crate::page_source::load_font() else {
+            eprintln!("skipping: system font unavailable");
+            return;
+        };
+        let mut panel = ElementsPanel::new(Some("<div></div>"));
+        panel.set_layout_info(
+            Some((
+                [120.0, 48.0],
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            )),
+            Some([32.0, 64.0]),
+        );
+        let palette = toolbar::palette(false);
+        let colors = Colors::new(false);
+        let mut frame = Pixmap::new(160, 120).unwrap();
+
+        panel.draw_box_model(
+            &mut frame,
+            1.0,
+            Rect::from_xywh(0.0, 0.0, 100.0, 70.0).unwrap(),
+            30.0,
+            &palette,
+            colors,
+            Transform::identity(),
+            &font,
+        );
+        panel.draw_box_model(
+            &mut frame,
+            1.0,
+            Rect::from_xywh(0.0, 0.0, 40.0, 120.0).unwrap(),
+            10.0,
+            &palette,
+            Colors::new(false),
+            Transform::identity(),
+            &font,
+        );
     }
 }

@@ -184,6 +184,7 @@ struct App {
     frame: Vec<u32>,
     frame_key: Option<(u32, u32, u64, bool)>,
     last_toolbar_click: Option<Instant>,
+    last_elements_click: Option<(Instant, html::NodeID)>,
     runtime: browser::BrowserRuntime,
     alerts: Arc<PageAlerts>,
     page_press: bool,
@@ -370,6 +371,7 @@ impl App {
             frame: Vec::new(),
             frame_key: None,
             last_toolbar_click: None,
+            last_elements_click: None,
             runtime,
             alerts,
             page_press: false,
@@ -478,6 +480,7 @@ impl App {
         self.tab.chrome.hovered = None;
         self.tab.chrome.pressed = None;
         self.last_toolbar_click = None;
+        self.last_elements_click = None;
         self.address_press = None;
         self.devtools_cursor = None;
         self.sync_navigation_controls();
@@ -2874,11 +2877,26 @@ impl App {
                         self.page_press = false;
                         self.tab.chrome.address_focused = false;
                         if let Some(tab) = tab {
+                            self.last_elements_click = None;
                             self.select_dock_tab(tab);
-                        } else if let Some(panel) = &mut self.tab.elements
-                            && panel.click(self.cursor)
-                        {
-                            self.redraw();
+                        } else if let Some(panel) = &mut self.tab.elements {
+                            let node = panel.tree_row_node_at(self.cursor);
+                            let now = Instant::now();
+                            let double = node.is_some_and(|node| {
+                                self.last_elements_click.is_some_and(|(last, last_node)| {
+                                    last_node == node && now.duration_since(last) < DOUBLE_CLICK
+                                })
+                            });
+                            self.last_elements_click = node.map(|node| (now, node));
+                            let changed = if double {
+                                self.last_elements_click = None;
+                                panel.double_click(self.cursor)
+                            } else {
+                                panel.click(self.cursor)
+                            };
+                            if changed {
+                                self.redraw();
+                            }
                         }
                         self.tab.console_input.focused = self
                             .tab
@@ -2931,7 +2949,7 @@ impl App {
                     if let Some(panel) = &mut self.tab.elements
                         && panel.inspect_enabled()
                     {
-                        panel.select_element(page_target);
+                        panel.select_inspected_element(page_target);
                         self.redraw();
                     } else if self.is_error_retry(page_target) {
                         if retry_pressed {
@@ -3237,7 +3255,11 @@ impl App {
             if let Some(layout) = &self.tab.page_layout {
                 let selected = panel.selected_element();
                 panel.set_element_details(selected.and_then(|node| layout.element_details(node)));
-                panel.set_box_model(selected.and_then(|node| layout.element_box_model(node)));
+                let selected_box = selected.and_then(|node| layout.element_box_model(node));
+                let selected_position = selected
+                    .and_then(|node| layout.node_rect(node))
+                    .map(|rect| [rect.x, rect.y]);
+                panel.set_layout_info(selected_box, selected_position);
                 if let (Some(node), Some(card)) = (panel.highlighted_element(), card)
                     && let Some(rect) = layout.node_rect(node)
                 {
@@ -3740,10 +3762,26 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         let changed = match panel.tab_at(Some(cursor)) {
                             Some(tab) => {
+                                self.last_elements_click = None;
                                 panel.set_tab(tab);
                                 true
                             }
-                            None => panel.click(Some(cursor)),
+                            None => {
+                                let node = panel.tree_row_node_at(Some(cursor));
+                                let now = Instant::now();
+                                let double = node.is_some_and(|node| {
+                                    self.last_elements_click.is_some_and(|(last, last_node)| {
+                                        last_node == node && now.duration_since(last) < DOUBLE_CLICK
+                                    })
+                                });
+                                self.last_elements_click = node.map(|node| (now, node));
+                                if double {
+                                    self.last_elements_click = None;
+                                    panel.double_click(Some(cursor))
+                                } else {
+                                    panel.click(Some(cursor))
+                                }
+                            }
                         };
                         self.tab.console_input.focused = panel.tab() == DockTab::Console;
                         panel.set_console_prompt(self.tab.console_input.text().to_owned());
