@@ -341,7 +341,9 @@ pub(crate) struct PageLayout {
     /// The parsed document and stylesheets, kept so animation frames only
     /// redo style and layout.
     document: html::HTMLDocument,
-    stylesheets: Vec<css::Stylesheet>,
+    stylesheets: Arc<[css::Stylesheet]>,
+    /// Compiled author stylesheets reused by animation and interaction passes.
+    style_cache: css::StyleCache,
     /// The pointer and focus state the tree was styled with; animation frames
     /// reuse it.
     state: css::SelectorState,
@@ -461,19 +463,22 @@ impl PageLayout {
                 (has_tabindex || naturally_focusable).then(|| NodeID::new(index))
             })
             .collect();
-        let stylesheets: Vec<_> = page
-            .stylesheets
-            .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                let label = format!("Parse stylesheet {}", index + 1);
-                let (sheet, event) = TimelineEvent::measure(EventCategory::Parse, label, || {
-                    css::parse_stylesheet(source)
-                });
-                timeline.push(event);
-                sheet
-            })
-            .collect();
+        let stylesheets = page.parsed_stylesheets().unwrap_or_else(|| {
+            page.stylesheets
+                .iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    let label = format!("Parse stylesheet {}", index + 1);
+                    let (sheet, event) =
+                        TimelineEvent::measure(EventCategory::Parse, label, || {
+                            css::parse_stylesheet(source)
+                        });
+                    timeline.push(event);
+                    sheet
+                })
+                .collect()
+        });
+        let style_cache = css::prepare_style_cache(&stylesheets);
         let (images, event) = TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
             let mut images = (*decoded_images(page)).clone();
             add_inline_svgs(&document, &mut images);
@@ -488,6 +493,7 @@ impl PageLayout {
             &document,
             &stylesheets,
             (&fonts, &images),
+            &style_cache,
             (width, height),
             state,
             elapsed,
@@ -503,6 +509,7 @@ impl PageLayout {
             fonts,
             document,
             stylesheets,
+            style_cache,
             state,
             selection: std::cell::Cell::new(None),
             running_animations,
@@ -524,6 +531,7 @@ impl PageLayout {
             &self.document,
             &self.stylesheets,
             (&self.fonts, &self.images),
+            &self.style_cache,
             self.css_size,
             self.state,
             elapsed,
@@ -912,13 +920,14 @@ fn style_and_layout(
     document: &html::HTMLDocument,
     stylesheets: &[css::Stylesheet],
     (fonts, images): (&FontCollection, &ImageStore),
+    style_cache: &css::StyleCache,
     (width, height): (u32, u32),
     state: css::SelectorState,
     elapsed: Duration,
     style_label: &str,
 ) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
-        css::style_document_with_state_at(document, stylesheets, state, elapsed)
+        css::style_document_with_cache(document, stylesheets, style_cache, state, elapsed)
     });
     let (tree, layout_event) = TimelineEvent::measure(
         EventCategory::Layout,
@@ -2216,6 +2225,31 @@ mod tests {
             ]
         );
         assert!(layout.take_timeline().is_empty());
+    }
+
+    #[test]
+    fn page_layout_reuses_loader_stylesheets_until_the_source_changes() {
+        let controller = browser::request_controller(None);
+        let mut page = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(browser::load_page(&controller, "byui://welcome/page"))
+            .unwrap();
+        let parsed = page.parsed_stylesheets().unwrap();
+        assert!(!parsed.is_empty());
+
+        let mut layout = PageLayout::new(&page, 320, 200);
+        assert!(Arc::ptr_eq(&parsed, &layout.stylesheets));
+        assert!(!layout.take_timeline().iter().any(|event| {
+            event.category == EventCategory::Parse && event.label.starts_with("Parse stylesheet")
+        }));
+
+        page.stylesheets[0] = "body { color: red }".into();
+        let layout = PageLayout::new(&page, 320, 200);
+        assert!(!Arc::ptr_eq(&parsed, &layout.stylesheets));
+        assert_eq!(layout.stylesheets[0].source, page.stylesheets[0]);
+        assert_eq!(layout.stylesheets[0].rules[0].selector.0, "body");
     }
 
     #[test]

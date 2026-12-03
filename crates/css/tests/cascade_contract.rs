@@ -1,8 +1,8 @@
 //! Public integration tests for CSS cascade and computed styles.
 
 use css::{
-    ComputedStyles, Declaration, PseudoElement, StyleContext, parse_stylesheet, style_document,
-    style_document_with_context,
+    ComputedStyles, Declaration, PseudoElement, StyleContext, parse_stylesheet,
+    prepare_style_cache, style_document, style_document_with_cache, style_document_with_context,
 };
 use html::parse_raw_html;
 
@@ -30,6 +30,41 @@ fn applies_matching_stylesheet_rules() {
         value(&styles, &document, "target", "margin-top").as_deref(),
         Some("5px")
     );
+}
+
+#[test]
+fn selector_measurement_counts_candidates_and_stateful_matches() {
+    let document = parse_raw_html(
+        "<article class='card'><p id='hovered' class='label'>One</p></article>
+         <p class='label'>Two</p>"
+            .into(),
+    );
+    let sheet = parse_stylesheet(
+        ".card > .label { color: red; }
+         .missing .label { color: blue; }
+         .label:hover { color: green; }
+         .label::before { content: 'label'; }
+         .unused { color: gray; }",
+    );
+    let cache = prepare_style_cache(&[sheet]);
+    let baseline =
+        css::measure_selector_matching(&document, &prepare_style_cache(&[]), Default::default());
+    let resting = css::measure_selector_matching(&document, &cache, Default::default());
+    let hovering = css::measure_selector_matching(
+        &document,
+        &cache,
+        css::SelectorState {
+            hovered: document.get_element_by_id("hovered"),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(resting.elements, baseline.elements);
+    assert_eq!(resting.indexed_selectors, baseline.indexed_selectors + 5);
+    assert_eq!(resting.candidates_checked, baseline.candidates_checked + 8);
+    assert_eq!(resting.matches, baseline.matches + 3);
+    assert_eq!(hovering.candidates_checked, resting.candidates_checked);
+    assert_eq!(hovering.matches, resting.matches + 1);
 }
 
 #[test]
@@ -380,4 +415,78 @@ fn invalid_variable_cycles_remove_the_invalid_declaration() {
     let styles = style_document(&document, &[sheet]);
 
     assert_eq!(value(&styles, &document, "target", "width"), None);
+}
+
+#[test]
+fn cached_styles_match_uncached_styles() {
+    let document =
+        parse_raw_html("<main id='main'><p id='target' class='selected'>Hello</p></main>".into());
+    let sheet = parse_stylesheet(
+        "main { margin: 2px; } p { color: red; } p.selected { margin: 4px; padding: 3px; }",
+    );
+    let cache = prepare_style_cache(std::slice::from_ref(&sheet));
+    let uncached = style_document(&document, std::slice::from_ref(&sheet));
+    let cached = style_document_with_cache(
+        &document,
+        &[sheet],
+        &cache,
+        Default::default(),
+        Default::default(),
+    );
+
+    for id in ["main", "target"] {
+        for property in ["margin-top", "color", "padding-top"] {
+            assert_eq!(
+                value(&cached, &document, id, property),
+                value(&uncached, &document, id, property),
+                "cached value differs for #{id} {property}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cached_inline_styles_follow_attribute_edits_and_inherited_values() {
+    let mut document = parse_raw_html(
+        "<div id='parent' style='--accent: blue'>\
+         <p id='target' style='broken; color: var(--accent) !important; margin: 4px'>Hello</p>\
+         </div>"
+            .into(),
+    );
+    let sheets = [parse_stylesheet("p { color: red !important; margin: 2px }")];
+    let cache = prepare_style_cache(&sheets);
+    let parent = document.get_element_by_id("parent").unwrap();
+    let target = document.get_element_by_id("target").unwrap();
+    let check = |document: &html::HTMLDocument, color, margin| {
+        let cached = style_document_with_cache(
+            document,
+            &sheets,
+            &cache,
+            Default::default(),
+            Default::default(),
+        );
+        assert_eq!(cached.styles, style_document(document, &sheets).styles);
+        assert_eq!(cached.value_for(target, "color"), Some(color));
+        assert_eq!(cached.value_for(target, "margin-top"), Some(margin));
+    };
+
+    check(&document, "blue", "4px");
+    document
+        .set_attribute(parent, "style", "--accent: green")
+        .unwrap();
+    check(&document, "green", "4px");
+    document
+        .set_attribute(target, "style", "color: purple !important; margin: 6px")
+        .unwrap();
+    check(&document, "purple", "6px");
+    assert!(document.remove_attribute(target, "style").unwrap());
+    check(&document, "red", "2px");
+    document
+        .set_attribute(
+            target,
+            "style",
+            "broken; color: var(--accent) !important; margin: 4px",
+        )
+        .unwrap();
+    check(&document, "green", "4px");
 }

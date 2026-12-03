@@ -32,8 +32,9 @@ mod user_agent;
 pub mod values;
 
 pub use cascade::{
-    style_document, style_document_at, style_document_with_context, style_document_with_state,
-    style_document_with_state_at,
+    SelectorMatchStats, StyleCache, measure_selector_matching, prepare_style_cache, style_document,
+    style_document_at, style_document_with_cache, style_document_with_context,
+    style_document_with_state, style_document_with_state_at,
 };
 pub use color::{CssColor, parse_color};
 pub use computed::{ComputedStyles, PseudoElement};

@@ -23,7 +23,7 @@ use security::{
     permissions::{PermissionKind, PermissionPolicy, PermissionState},
 };
 
-use crate::{FontResource, ImageResource, Page, PageResources, attribute};
+use crate::{FontResource, ImageResource, Page, PageResources, ParsedStylesheets, attribute};
 
 /// Why a page, or the main document of a page, could not be loaded.
 ///
@@ -167,8 +167,9 @@ async fn fetch_bytes(
 /// [`error_page`] in that case.
 ///
 /// The returned [`Page`] holds the document plus, in document order, every
-/// `<link rel="stylesheet">` and `<style>` as [`Page::stylesheets`] and every
-/// `<script>` as [`Page::scripts`]. Relative `href`/`src` values are resolved
+/// `<link rel="stylesheet">` and `<style>` as [`Page::stylesheets`], along
+/// with their imports, and every `<script>` as [`Page::scripts`]. The parsed
+/// sheets are shared through [`Page::parsed_stylesheets`]. Relative `href`/`src` values are resolved
 /// against the document's final URL. A stylesheet or script that fails to
 /// load is skipped with a logged warning; it does not fail the page.
 /// Every distinct `<img src>` is downloaded as bytes into
@@ -190,9 +191,9 @@ pub async fn load_page(controller: &RequestController, address: &str) -> Result<
 ///
 /// The timeline holds one [`EventCategory::Network`] event per download (the
 /// document, then each remote stylesheet and script, including failed ones)
-/// and one [`EventCategory::Parse`] event for parsing the document's HTML to
-/// discover subresources. It is returned even when the load fails, covering
-/// the work done before the failure.
+/// and [`EventCategory::Parse`] events for parsing the document's HTML and
+/// each loaded stylesheet. It is returned even when the load fails,
+/// covering the work done before the failure.
 pub async fn load_page_timed(
     controller: &RequestController,
     address: &str,
@@ -360,7 +361,8 @@ where
         images.len(),
         fonts.len()
     );
-    let stylesheets = stylesheets.into_iter().map(|(_, source)| source).collect();
+    let parsed: Arc<[_]> = stylesheets.into_iter().map(|(_, sheet)| sheet).collect();
+    let stylesheets = parsed.iter().map(|sheet| sheet.source.clone()).collect();
     let scripts = scripts.into_iter().map(|(_, source)| source).collect();
     log::info!(
         "page loaded: {} ({} ms)",
@@ -375,20 +377,20 @@ where
         resources: PageResources {
             images: images.into(),
             fonts: fonts.into(),
+            parsed_stylesheets: Some(ParsedStylesheets(parsed)),
         },
     })
 }
 
-/// Fetches imported stylesheets and places them before the stylesheet that
-/// imports them, as required by the cascade. Import URLs resolve against the
-/// containing stylesheet's final response URL.
 type LoaderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Parses each stylesheet, fetching and placing imports before their importer.
+/// Import URLs resolve against the containing stylesheet's final response URL.
 fn expand_imports<'a, F, Fut>(
     fetch: &'a F,
     sheets: Vec<(Url, String)>,
     timeline: &'a Mutex<Vec<TimelineEvent>>,
-) -> LoaderFuture<'a, Vec<(Url, String)>>
+) -> LoaderFuture<'a, Vec<(Url, css::Stylesheet)>>
 where
     F: Fn(Url) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
@@ -409,7 +411,7 @@ fn expand_one<'a, F, Fut>(
     timeline: &'a Mutex<Vec<TimelineEvent>>,
     active: &'a mut HashSet<String>,
     depth: usize,
-    output: &'a mut Vec<(Url, String)>,
+    output: &'a mut Vec<(Url, css::Stylesheet)>,
 ) -> LoaderFuture<'a, ()>
 where
     F: Fn(Url) -> Fut + Sync + 'a,
@@ -422,13 +424,18 @@ where
             log::warn!("skipping cyclic CSS @import {base}");
             return;
         }
+        let (parsed, event) =
+            TimelineEvent::measure(EventCategory::Parse, "Parse stylesheet", || {
+                css::parse_stylesheet(&source)
+            });
+        push_event(timeline, event);
+        drop(source);
         if depth < 32 {
-            let imports = css::parse_stylesheet(&source)
+            let imports = parsed
                 .at_rules
-                .into_iter()
+                .iter()
                 .filter(|rule| rule.name == "import")
-                .filter_map(|rule| import_reference(&rule.prelude))
-                .collect::<Vec<_>>();
+                .filter_map(|rule| import_reference(&rule.prelude));
             for reference in imports {
                 let url = match subresource_url(&base, &reference) {
                     Ok(url) => url,
@@ -459,7 +466,7 @@ where
                 }
             }
         }
-        output.push((base, source));
+        output.push((base, parsed));
         active.remove(&sheet_key);
     })
 }
@@ -537,22 +544,18 @@ where
 /// download is appended to `timeline`.
 async fn fetch_fonts<G, GFut>(
     fetch_bytes: &G,
-    stylesheets: &[(Url, String)],
+    stylesheets: &[(Url, css::Stylesheet)],
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<FontResource>
 where
     G: Fn(Url) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
 {
-    let rules = stylesheets
-        .iter()
-        // Skip parsing sheets that cannot contain a rule.
-        .filter(|(_, source)| source.to_ascii_lowercase().contains("@font-face"))
-        .flat_map(|(base, source)| {
-            css::font_face_rules(&css::parse_stylesheet(source))
-                .into_iter()
-                .map(move |rule| (base, rule))
-        });
+    let rules = stylesheets.iter().flat_map(|(base, sheet)| {
+        css::font_face_rules(sheet)
+            .into_iter()
+            .map(move |rule| (base, rule))
+    });
     let fetched = join_all(rules.map(|(base, rule)| async move {
         for source in rule
             .sources
@@ -1042,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn timeline_records_each_download_and_the_html_parse() {
+    fn timeline_records_each_download_and_parse() {
         let (result, _, timeline) = load_timed(
             &[
                 (
@@ -1068,6 +1071,8 @@ mod tests {
                 (EventCategory::Network, "Download https://example.test/"),
                 (EventCategory::Network, "Download style.css"),
                 (EventCategory::Parse, "Parse HTML"),
+                (EventCategory::Parse, "Parse stylesheet"),
+                (EventCategory::Parse, "Parse stylesheet"),
             ],
             "inline <style> is not a download; failed downloads still appear"
         );
@@ -1107,6 +1112,18 @@ mod tests {
         );
         assert!(requested.contains(&"https://example.test/pages/css/base.css".to_owned()));
         assert!(requested.contains(&"https://example.test/pages/nested.css".to_owned()));
+        let parsed = page
+            .parsed_stylesheets()
+            .expect("loader preserves parsed sheets");
+        let selectors: Vec<_> = parsed
+            .iter()
+            .map(|sheet| sheet.rules[0].selector.0.as_str())
+            .collect();
+        assert_eq!(selectors, [".nested", ".base", ".site"]);
+        let mut edited = page.clone();
+        assert!(Arc::ptr_eq(&parsed, &edited.parsed_stylesheets().unwrap()));
+        edited.stylesheets.swap(0, 1);
+        assert!(edited.parsed_stylesheets().is_none());
     }
 
     #[test]

@@ -31,6 +31,9 @@ ab_glyph = "0.2"
 # System clipboard for pasting into the address field.
 arboard = { version = "3", default-features = false }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }

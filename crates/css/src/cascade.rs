@@ -7,7 +7,7 @@ use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
 use crate::color::parse_color;
 use crate::computed::{ComputedStyles, PseudoElement, computed_style};
 use crate::matching::{ElementTree, SelectorState, attribute};
-use crate::parser::parse_declarations;
+use crate::parser::parse_inline_style;
 use crate::rule_index::{CompiledDeclaration, CompiledSheet, RuleIndex, compile_declarations};
 use crate::stylesheet::{
     AtRule, Declaration, Dom, Rule, Selector, Specificity, StyleContext, Stylesheet,
@@ -17,7 +17,8 @@ use crate::values;
 use html::{NodeID, NodeKind};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Cascade precedence for a declaration, compared lexicographically.
 ///
@@ -147,12 +148,189 @@ pub fn style_document_with_state_at(
     style_document_with_stats_context(dom, stylesheets, state, time, StyleContext::default()).0
 }
 
+/// Precompiled author stylesheets and memoized inline declarations for restyles.
+///
+/// The author sheets must match those passed to [`prepare_style_cache`].
+/// Inline declarations are keyed by the current attribute text, so DOM edits
+/// and node ID reuse require no invalidation. Computed values are resolved
+/// anew on every pass.
+pub struct StyleCache {
+    author_sheets: Vec<CompiledSheet>,
+    inline_styles: Mutex<InlineStyleCache>,
+}
+
+const MAX_INLINE_ENTRIES: usize = 512;
+const MAX_INLINE_SOURCE_BYTES: usize = 2 * 1024;
+const MAX_INLINE_PAYLOAD_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct InlineStyleCache {
+    entries: HashMap<Box<str>, Arc<[CompiledDeclaration]>>,
+    payload_bytes: usize,
+}
+
+impl InlineStyleCache {
+    fn get_or_compile(cache: &Mutex<Self>, source: &str) -> Arc<[CompiledDeclaration]> {
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(declarations) = guard.entries.get(source) {
+            return Arc::clone(declarations);
+        }
+        drop(guard);
+
+        // Keep parser and shorthand work outside the lock. Other restyles may
+        // compile the same text concurrently, so look it up again before inserting.
+        let declarations: Arc<[_]> = compile_declarations(&parse_inline_style(source)).into();
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = guard.entries.get(source) {
+            return Arc::clone(existing);
+        }
+        // The byte budget covers the owned payload. Entry count also bounds the
+        // hash table and Arc headers. Keep admitted entries for this cache's
+        // lifetime and fall back to compiling new text when the budget is full.
+        let bytes = source.len()
+            + size_of_val(declarations.as_ref())
+            + declarations
+                .iter()
+                .map(|declaration| declaration.property.capacity() + declaration.value.capacity())
+                .sum::<usize>();
+        if guard.entries.len() < MAX_INLINE_ENTRIES
+            && bytes <= MAX_INLINE_PAYLOAD_BYTES - guard.payload_bytes
+        {
+            guard
+                .entries
+                .insert(source.into(), Arc::clone(&declarations));
+            guard.payload_bytes += bytes;
+        }
+        declarations
+    }
+}
+
+/// Compiles author stylesheets for reuse with [`style_document_with_cache`].
+pub fn prepare_style_cache(stylesheets: &[Stylesheet]) -> StyleCache {
+    let author_sheets = stylesheets
+        .iter()
+        .map(|sheet| expand_stylesheet(sheet, StyleContext::default()))
+        .map(|sheet| CompiledSheet::compile(&sheet))
+        .collect();
+    StyleCache {
+        author_sheets,
+        inline_styles: Mutex::default(),
+    }
+}
+
+/// Measurements from an isolated pass through the cascade's selector matcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectorMatchStats {
+    /// Number of document elements visited.
+    pub elements: usize,
+    /// Number of indexed selectors, including user-agent selectors.
+    pub indexed_selectors: usize,
+    /// Number of candidate selectors tested across all elements.
+    pub candidates_checked: usize,
+    /// Number of successful checks, including matches for pseudo-elements.
+    pub matches: usize,
+    /// Elapsed wall-clock time for element traversal, candidate lookup, and matching.
+    pub matching_time: Duration,
+    /// Elapsed wall-clock time to build the rule index and element tree.
+    /// May include lazy user-agent stylesheet initialization on the first call.
+    pub setup_time: Duration,
+}
+
+/// Measures selector matching with precompiled author stylesheets and `state`.
+///
+/// Pass a cache from [`prepare_style_cache`] and use node IDs from `dom` in
+/// `state`. The pass uses the same candidate lookup and selector matcher as
+/// [`style_document_with_cache`]. It does not parse inline styles, apply
+/// declarations, compute styles, or sample animations. Normal styling does
+/// not run this diagnostic pass or take timings.
+pub fn measure_selector_matching(
+    dom: &Dom,
+    cache: &StyleCache,
+    state: SelectorState,
+) -> SelectorMatchStats {
+    let start = Instant::now();
+    let index = build_rule_index(&cache.author_sheets);
+    let tree = ElementTree::new(dom, state);
+    let setup_time = start.elapsed();
+
+    let start = Instant::now();
+    let mut elements = 0;
+    let mut candidates = Vec::new();
+    let mut candidates_checked = 0;
+    let mut matches = 0;
+    for (node_index, node) in dom.get_nodes().iter().enumerate() {
+        let NodeKind::Element(element) = node.get_kind() else {
+            continue;
+        };
+        elements += 1;
+        index.candidates(element, &mut candidates);
+        candidates_checked += candidates.len();
+        for &candidate in &candidates {
+            let selector = &index.rules[candidate as usize].rule.selector;
+            matches += usize::from(tree.matches(selector, node_index));
+        }
+    }
+
+    SelectorMatchStats {
+        elements,
+        indexed_selectors: index.rules.len(),
+        candidates_checked,
+        matches,
+        matching_time: start.elapsed(),
+        setup_time,
+    }
+}
+
+fn build_rule_index(author_sheets: &[CompiledSheet]) -> RuleIndex<'_> {
+    let mut index = RuleIndex::default();
+    index.add_sheet(
+        user_agent_compiled(),
+        0,
+        USER_AGENT_NORMAL,
+        USER_AGENT_IMPORTANT,
+    );
+    for (position, sheet) in author_sheets.iter().enumerate() {
+        index.add_sheet(sheet, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
+    }
+    index
+}
+
+/// Applies styles using a previously prepared author stylesheet cache.
+pub fn style_document_with_cache(
+    dom: &Dom,
+    stylesheets: &[Stylesheet],
+    cache: &StyleCache,
+    state: SelectorState,
+    time: Duration,
+) -> ComputedStyles {
+    style_document_with_stats_context_and_cache(
+        dom,
+        stylesheets,
+        state,
+        time,
+        StyleContext::default(),
+        Some(cache),
+    )
+    .0
+}
+
 fn style_document_with_stats_context(
     dom: &Dom,
     stylesheets: &[Stylesheet],
     state: SelectorState,
     time: Duration,
     context: StyleContext,
+) -> (ComputedStyles, CascadeStats) {
+    style_document_with_stats_context_and_cache(dom, stylesheets, state, time, context, None)
+}
+
+fn style_document_with_stats_context_and_cache(
+    dom: &Dom,
+    stylesheets: &[Stylesheet],
+    state: SelectorState,
+    time: Duration,
+    context: StyleContext,
+    cache: Option<&StyleCache>,
 ) -> (ComputedStyles, CascadeStats) {
     log::debug!(
         "styling document: {} nodes, {} author stylesheets",
@@ -175,21 +353,19 @@ fn style_document_with_stats_context(
         }
     }
 
-    let author_sheets: Vec<CompiledSheet> = stylesheets
-        .iter()
-        .map(|sheet| expand_stylesheet(sheet, context))
-        .map(|sheet| CompiledSheet::compile(&sheet))
-        .collect();
-    let mut index = RuleIndex::default();
-    index.add_sheet(
-        user_agent_compiled(),
-        0,
-        USER_AGENT_NORMAL,
-        USER_AGENT_IMPORTANT,
-    );
-    for (position, sheet) in author_sheets.iter().enumerate() {
-        index.add_sheet(sheet, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
-    }
+    let owned_author_sheets;
+    let author_sheets: &[CompiledSheet] = match cache {
+        Some(cache) => &cache.author_sheets,
+        None => {
+            owned_author_sheets = stylesheets
+                .iter()
+                .map(|sheet| expand_stylesheet(sheet, context))
+                .map(|sheet| CompiledSheet::compile(&sheet))
+                .collect::<Vec<_>>();
+            &owned_author_sheets
+        }
+    };
+    let index = build_rule_index(author_sheets);
     let keyframes = KeyframesRegistry::new(stylesheets);
     let time = time.as_secs_f64();
     let mut running_animations = 0;
@@ -214,12 +390,20 @@ fn style_document_with_stats_context(
             .and_then(|parent| computed_style(&computed, parent));
 
         // Inline declarations must outlive `cascaded`, which borrows them.
-        let inline: Vec<CompiledDeclaration> = match attribute(element, "style") {
-            Some(style) => {
-                let mut inline_errors = Stylesheet::default();
-                compile_declarations(&parse_declarations(style, &mut inline_errors, 0))
-            }
-            None => Vec::new(),
+        let cached_inline;
+        let uncached_inline;
+        let inline: &[CompiledDeclaration] = match attribute(element, "style") {
+            Some(style) if !style.is_empty() => match cache {
+                Some(cache) if style.len() <= MAX_INLINE_SOURCE_BYTES => {
+                    cached_inline = InlineStyleCache::get_or_compile(&cache.inline_styles, style);
+                    &cached_inline
+                }
+                _ => {
+                    uncached_inline = compile_declarations(&parse_inline_style(style));
+                    &uncached_inline
+                }
+            },
+            _ => &[],
         };
 
         let mut cascaded = HashMap::<&str, (CascadePriority, &str)>::new();
@@ -1137,6 +1321,76 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "text-rendering"
             | "user-select"
     )
+}
+
+#[cfg(test)]
+mod inline_cache_tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn identical_text_shares_compiled_declarations_and_entry_count_is_bounded() {
+        let cache = Mutex::default();
+        let source = "margin: 4px !important";
+        let first = InlineStyleCache::get_or_compile(&cache, source);
+        assert_eq!(first.len(), 4);
+        assert!(first.iter().all(|declaration| declaration.important));
+        assert!(Arc::ptr_eq(
+            &first,
+            &InlineStyleCache::get_or_compile(&cache, source),
+        ));
+        for width in 0..MAX_INLINE_ENTRIES {
+            InlineStyleCache::get_or_compile(&cache, &format!("width: {width}px"));
+        }
+        let overflow = "height: 32px";
+        let first = InlineStyleCache::get_or_compile(&cache, overflow);
+        let second = InlineStyleCache::get_or_compile(&cache, overflow);
+        assert_eq!(first, second);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            cache.into_inner().unwrap().entries.len(),
+            MAX_INLINE_ENTRIES
+        );
+    }
+
+    #[test]
+    fn expanded_declarations_count_toward_the_payload_budget() {
+        let cache = Mutex::default();
+        let shorthands = "margin: 1px;".repeat(100);
+        for index in 0..MAX_INLINE_ENTRIES {
+            let mut source = shorthands.clone();
+            write!(source, "height: {index}px").unwrap();
+            assert!(source.len() <= MAX_INLINE_SOURCE_BYTES);
+            InlineStyleCache::get_or_compile(&cache, &source);
+            let guard = cache.lock().unwrap();
+            if guard.entries.len() <= index {
+                assert!(guard.payload_bytes <= MAX_INLINE_PAYLOAD_BYTES);
+                assert!(index > 0);
+                return;
+            }
+        }
+        panic!("expanded declarations should exhaust the byte budget before the entry limit");
+    }
+
+    #[test]
+    fn long_inline_attributes_still_apply_without_being_retained() {
+        let mut markup = "<p id='target' style='color: red;".to_owned();
+        markup.push_str(&" ".repeat(MAX_INLINE_SOURCE_BYTES));
+        markup.push_str("margin: 7px'>Test</p>");
+        let document = html::parse_raw_html(markup);
+        let target = document.get_element_by_id("target").unwrap();
+        let cache = prepare_style_cache(&[]);
+        let styles = style_document_with_cache(
+            &document,
+            &[],
+            &cache,
+            SelectorState::default(),
+            Duration::ZERO,
+        );
+        assert_eq!(styles.value_for(target, "color"), Some("red"));
+        assert_eq!(styles.value_for(target, "margin-top"), Some("7px"));
+        assert!(cache.inline_styles.into_inner().unwrap().entries.is_empty());
+    }
 }
 
 #[cfg(test)]

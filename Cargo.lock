@@ -304,6 +304,7 @@ dependencies = [
  "security",
  "softbuffer",
  "tiny-skia",
+ "tokio",
  "unicode-segmentation",
  "webapis",
  "winit",

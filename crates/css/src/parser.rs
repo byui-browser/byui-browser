@@ -54,27 +54,14 @@ pub fn parse_stylesheet_with_errors(input: &str) -> (Stylesheet, Vec<ParseError>
     (stylesheet, errors)
 }
 
-/// Parses the contents of a declaration block, such as a `style` attribute.
-///
-/// Errors are appended to `stylesheet.errors`, offset by `offset` bytes.
-pub(crate) fn parse_declarations(
-    input: &str,
-    stylesheet: &mut Stylesheet,
-    offset: usize,
-) -> Vec<Declaration> {
+/// Parses an inline `style` attribute, keeping valid declarations and discarding diagnostics.
+pub(crate) fn parse_inline_style(input: &str) -> Vec<Declaration> {
     let tokens = tokenize(input);
     let mut parser = Parser {
         source: input,
         errors: Vec::new(),
     };
-    let declarations = parser.consume_declaration_list(&tokens).declarations;
-    stylesheet
-        .errors
-        .extend(parser.errors.into_iter().map(|error| ParseError {
-            message: error.message,
-            offset: error.offset + offset,
-        }));
-    declarations
+    parser.consume_declaration_list(&tokens).declarations
 }
 
 /// At-rules whose block holds a nested rule list, rather than declarations.

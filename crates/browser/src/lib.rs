@@ -291,8 +291,7 @@ pub fn request_controller_with_observer_and_policy(
 ///
 /// [`load_page`] fetches the resources through the request controller and
 /// resolves relative links against the document URL, so native shells do not
-/// depend on the process working directory. CSS `@import` inside a stylesheet
-/// is not followed.
+/// depend on the process working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     /// Final URL the document was served from, after redirects. Empty when the
@@ -302,23 +301,43 @@ pub struct Page {
     /// HTML document source.
     pub html: String,
     /// Stylesheet sources in document order: one entry per
-    /// `<link rel="stylesheet">` that loaded and per `<style>` element. Later
-    /// entries win ties in the cascade.
+    /// `<link rel="stylesheet">` that loaded and per `<style>` element, with
+    /// imported sheets before their importers. Later entries win cascade ties.
     pub stylesheets: Vec<String>,
     /// Script sources in document order: one entry per `<script>` element,
     /// holding its inline text or the fetched body of its `src`. A `src` that
     /// failed to load is an empty entry, so entries stay aligned with elements.
     pub scripts: Vec<String>,
-    /// Other downloaded subresources, such as images.
+    /// Other downloaded subresources and shared parsed stylesheets.
     pub resources: PageResources,
 }
 
-/// Subresources of a [`Page`] other than its stylesheets and scripts:
-/// images and web fonts.
+impl Page {
+    /// Shares the loader's parsed stylesheets in cascade order, if available.
+    /// Returns `None` for hand-built pages or when the current stylesheet text
+    /// or order differs from the parsed sources. Callers can parse
+    /// [`Self::stylesheets`] in that case.
+    pub fn parsed_stylesheets(&self) -> Option<Arc<[css::Stylesheet]>> {
+        let parsed = &self.resources.parsed_stylesheets.as_ref()?.0;
+        (parsed.len() == self.stylesheets.len()
+            && parsed
+                .iter()
+                .zip(&self.stylesheets)
+                .all(|(sheet, source)| &sheet.source == source))
+        .then(|| Arc::clone(parsed))
+    }
+}
+
+/// Loader-owned parsed stylesheets. Use [`Page::parsed_stylesheets`] to
+/// access the sheets after checking them against the page's current sources.
+#[derive(Debug, Clone)]
+pub struct ParsedStylesheets(Arc<[css::Stylesheet]>);
+
+/// Downloaded images and web fonts, plus derived stylesheet data.
 ///
 /// Pages built by hand (tests, built-in pages) use
 /// `PageResources::default()`, which holds nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct PageResources {
     /// One entry per distinct `<img src>` that downloaded successfully, in
     /// document order. The list is shared, so cloning a page does not copy
@@ -328,7 +347,19 @@ pub struct PageResources {
     /// One entry per `@font-face` rule whose font downloaded, in stylesheet
     /// order. Shared like [`Self::images`].
     pub fonts: Arc<[FontResource]>,
+    /// Parsed stylesheets from the loader. Use [`Page::parsed_stylesheets`]
+    /// to check whether they still match the page. Defaults to `None`.
+    pub parsed_stylesheets: Option<ParsedStylesheets>,
 }
+
+impl PartialEq for PageResources {
+    fn eq(&self, other: &Self) -> bool {
+        // The parsed sheets are derived from the page's source text.
+        self.images == other.images && self.fonts == other.fonts
+    }
+}
+
+impl Eq for PageResources {}
 
 /// A web font downloaded for an `@font-face` rule. The bytes are still in
 /// their file format (WOFF2, WOFF, TrueType, OpenType); parsing is up to the
