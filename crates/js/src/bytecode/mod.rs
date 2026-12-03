@@ -71,6 +71,11 @@ pub use compiler::{CompileError, Compiler};
 pub use instruction::{Instruction, IterationKind};
 
 /// Compiles a parsed program into an executable bytecode chunk.
+///
+/// Runs on the engine thread from the engine's dedicated stack so recursive AST lowering
+/// does not depend on the caller's stack size. Deep trees that exhaust the
+/// measured stack budget fail with a limit [`CompileError`] rather than
+/// aborting the process.
 pub fn compile(program: &crate::Program) -> Result<Chunk, CompileError> {
-    Compiler::new().compile(program)
+    crate::stack::with_engine_stack(|| Compiler::new().compile(program))
 }

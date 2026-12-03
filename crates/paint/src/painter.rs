@@ -45,13 +45,13 @@ pub const CANVAS_COLOR: Color = Color {
 /// [`LayoutTree::paint_order`]. Text whose face lacks the wanted weight or
 /// slant is marked for synthetic bold or italic.
 ///
-/// Replaced boxes (`<img>`, inline `<svg>`) produce a [`DisplayItem::Image`]
+/// Replaced boxes (`<img>`, `<video>` posters, inline `<svg>`) produce a [`DisplayItem::Image`]
 /// covering their content box, after their background. Their pictures are
 /// not clipped to `border-radius`. Checkbox and radio inputs instead draw
 /// their control in the content box with [`DisplayItem::FillRoundedRect`]
 /// and, for a check mark, [`DisplayItem::StrokeLine`]; see [`crate::ACCENT`].
 pub fn paint_document(tree: &LayoutTree) -> DisplayList {
-    paint(tree, 0.0, false, |_| Vec::new())
+    paint(tree, 0.0, false, None, |_| Vec::new())
 }
 
 /// Paints the part of a layout tree visible when its viewport is scrolled
@@ -67,7 +67,24 @@ pub fn paint_document(tree: &LayoutTree) -> DisplayList {
 /// Only vertical scrolling is supported. With `scroll_y` of `0.0` this
 /// matches [`paint_document`] minus the culled off-screen items.
 pub fn paint_document_scrolled(tree: &LayoutTree, scroll_y: f32) -> DisplayList {
-    paint(tree, scroll_y, true, |_| Vec::new())
+    paint(tree, scroll_y, true, None, |_| Vec::new())
+}
+
+/// Paints a band of the document taller than the layout viewport.
+///
+/// Like [`paint_document_scrolled`], but the visible area is `height` CSS
+/// pixels tall instead of the tree's viewport height, so callers can
+/// rasterize a screenful of margin above and below once and reuse it while
+/// scrolling. Coordinates are relative to `top`, the document y of the
+/// band's first row. Culling and the canvas fill use `height`; `top` and
+/// `height` should be non-negative and finite.
+pub fn paint_document_band(
+    tree: &LayoutTree,
+    top: f32,
+    height: f32,
+    backgrounds: impl FnMut(&layout::TextFragment) -> Vec<PaintBox>,
+) -> DisplayList {
+    paint(tree, top, true, Some(height), backgrounds)
 }
 
 /// Paints a scrolled document with optional backgrounds immediately before each text run.
@@ -82,17 +99,21 @@ pub fn paint_document_scrolled_with_text_backgrounds(
     scroll_y: f32,
     backgrounds: impl FnMut(&layout::TextFragment) -> Vec<PaintBox>,
 ) -> DisplayList {
-    paint(tree, scroll_y, true, backgrounds)
+    paint(tree, scroll_y, true, None, backgrounds)
 }
 
 fn paint(
     tree: &LayoutTree,
     scroll_y: f32,
     cull: bool,
+    viewport_height: Option<f32>,
     mut backgrounds: impl FnMut(&layout::TextFragment) -> Vec<PaintBox>,
 ) -> DisplayList {
     log::trace!("building display list (scroll_y {scroll_y}, cull {cull})");
-    let viewport = tree.root.rect;
+    let mut viewport = tree.root.rect;
+    if let Some(height) = viewport_height {
+        viewport.height = height;
+    }
     // How many enclosing layers are transformed. Their content may be drawn
     // far from where it was laid out, so it is never culled.
     let mut transformed = 0_usize;
@@ -234,6 +255,14 @@ fn paint(
             }
             PaintItem::Image(layout_box) => {
                 let rect = layout_box.content_rect();
+                if let Some(embed) = layout_box.embed
+                    && rect.width > 0.0
+                    && rect.height > 0.0
+                    && visible(&rect)
+                {
+                    // The backdrop goes under the poster, if any.
+                    items.extend(crate::embed::backdrop_items(scrolled(rect), embed));
+                }
                 if let Some(image) = &layout_box.image
                     && rect.width > 0.0
                     && rect.height > 0.0
@@ -242,6 +271,7 @@ fn paint(
                     items.push(DisplayItem::Image {
                         rect: scrolled(rect),
                         image: image.clone(),
+                        fit: layout_box.style.object_fit,
                     });
                 }
                 if let Some(control) = layout_box.control
@@ -250,6 +280,13 @@ fn paint(
                     && visible(&rect)
                 {
                     items.extend(crate::control::control_items(scrolled(rect), control));
+                }
+                if let Some(embed) = layout_box.embed
+                    && rect.width > 0.0
+                    && rect.height > 0.0
+                    && visible(&rect)
+                {
+                    items.extend(crate::embed::overlay_items(scrolled(rect), embed));
                 }
             }
         }
@@ -345,6 +382,9 @@ fn shadows(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<Shadow> {
 /// order: a rounded ring when [`rounded_ring`] applies, otherwise the
 /// background followed by square border strips.
 fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem> {
+    if style.native_control_frame {
+        return decorations(rect, &native_frame(style));
+    }
     let mut items = if let Some(ring) = rounded_ring(rect, style) {
         ring
     } else {
@@ -379,6 +419,40 @@ fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem>
         items.extend(borders(outline_rect, &outline));
     }
     items
+}
+
+/// The color of the native form-control frame: Chromium's light-theme
+/// control border, the `#767676` the user-agent style sheet also uses.
+const NATIVE_FRAME_COLOR: css::CssColor = css::CssColor {
+    r: 0x76,
+    g: 0x76,
+    b: 0x76,
+    a: 255,
+};
+
+/// `style` with its border replaced by the native form-control frame (see
+/// [`layout::BoxStyle::native_control_frame`]): every border side at most
+/// 1px of solid `#767676`, with 2px corners unless the author rounded them.
+fn native_frame(style: &layout::BoxStyle) -> layout::BoxStyle {
+    let frame = |width: f32| width.min(1.0);
+    let mut framed = style.clone();
+    framed.native_control_frame = false;
+    framed.border_width = layout::Edges {
+        top: frame(style.border_width.top),
+        right: frame(style.border_width.right),
+        bottom: frame(style.border_width.bottom),
+        left: frame(style.border_width.left),
+    };
+    framed.border_color = layout::Sides::from_array([NATIVE_FRAME_COLOR; 4]);
+    framed.border_style = layout::Sides::from_array(std::array::from_fn(|_| "solid".to_owned()));
+    if framed.border_radius == layout::BorderRadius::default() {
+        let corner = layout::CornerRadius {
+            horizontal: layout::LengthPercentage::Px(2.0),
+            vertical: layout::LengthPercentage::Px(2.0),
+        };
+        framed.border_radius = layout::Corners::from_array([corner; 4]);
+    }
+    framed
 }
 
 /// A rounded border drawn as a ring: the rounded border box filled with the
@@ -777,11 +851,75 @@ mod tests {
         // Only the canvas.
         assert_eq!(list.items.len(), 1);
         let grey = Color::from(css::parse_color("#767676").unwrap());
+        // An unstyled control draws the native frame: a 2px-rounded grey
+        // ring at the outer edge of its border box.
         let list = paint("<body><input></body>", "body { margin: 0 }");
+        assert!(list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRoundedRect { color, rect, .. }
+                if *color == grey && rect.x == 0.0 && rect.y == 0.0
+        )));
+        // A control whose author set its border paints that border instead.
+        let red = Color::from(css::parse_color("red").unwrap());
+        let list = paint(
+            "<body><input></body>",
+            "body { margin: 0 } input { border: 3px solid red }",
+        );
         assert!(
             list.items
                 .iter()
-                .any(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == grey))
+                .any(|item| matches!(item, DisplayItem::FillRect { color, rect }
+                    if *color == red && rect.height == 3.0))
+        );
+        assert!(!list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRoundedRect { color, .. } if *color == grey
+        )));
+    }
+
+    #[test]
+    fn video_paints_a_backdrop_play_button_and_controls_but_not_when_autoplaying() {
+        let black = Color::from(css::parse_color("#0f0f0f").unwrap());
+        let is_backdrop = |item: &DisplayItem| {
+            matches!(item, DisplayItem::FillRect { color, rect }
+                if *color == black && rect.width == 300.0 && rect.height == 150.0)
+        };
+        let rounded = |list: &DisplayList| {
+            list.items
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::FillRoundedRect { .. }))
+                .count()
+        };
+        let plain = paint("<body><video></video></body>", "body { margin: 0 }");
+        assert!(plain.items.iter().any(is_backdrop));
+        assert_eq!(rounded(&plain), 1, "play button disc");
+        let background = paint(
+            "<body><video autoplay muted loop></video></body>",
+            "body { margin: 0 }",
+        );
+        assert!(background.items.iter().any(is_backdrop));
+        assert_eq!(rounded(&background), 0);
+        let controls = paint(
+            "<body><video controls></video></body>",
+            "body { margin: 0 }",
+        );
+        assert!(controls.items.len() > plain.items.len(), "control bar");
+    }
+
+    #[test]
+    fn youtube_iframes_paint_a_player_placeholder() {
+        let list = paint(
+            "<body><iframe width=200 height=100 src='https://www.youtube.com/embed/x'></iframe></body>",
+            "body { margin: 0 }",
+        );
+        assert!(list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRect { rect, .. } if rect.width == 200.0 && rect.height == 100.0
+        )));
+        assert!(
+            list.items
+                .iter()
+                .any(|item| matches!(item, DisplayItem::FillRoundedRect { .. }))
         );
     }
 
@@ -1229,6 +1367,7 @@ mod image_tests {
                     height: 10.0
                 },
                 image: ImageKey::Src("a.png".into()),
+                fit: layout::ObjectFit::Fill,
             }
         );
         // The second image is far below the viewport and culled.

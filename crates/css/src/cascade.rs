@@ -40,6 +40,33 @@ const AUTHOR_IMPORTANT: u8 = 4;
 const INLINE_IMPORTANT: u8 = 5;
 const USER_AGENT_IMPORTANT: u8 = 6;
 
+/// The internal computed property naming which of `border` and `background`
+/// author-origin declarations set on an element, as space-separated words;
+/// absent when neither is. Layout reads it to decide whether a form control
+/// keeps its native appearance (HTML §15.5.1: a control the author has given
+/// a border or background is drawn with plain CSS). Not inherited.
+pub const AUTHOR_STYLED_PROPERTY: &str = "-internal-author-styled";
+
+/// The parts (`border`, `background`) that author-origin declarations in
+/// `cascaded` set, as the value of [`AUTHOR_STYLED_PROPERTY`].
+fn author_styled_parts(cascaded: &HashMap<&str, (CascadePriority, &str)>) -> String {
+    let author = |prefix: &str| {
+        cascaded.iter().any(|(property, (priority, _))| {
+            property.starts_with(prefix)
+                && !property.ends_with("-radius")
+                && (AUTHOR_NORMAL..=INLINE_IMPORTANT).contains(&priority.level)
+        })
+    };
+    let mut parts = Vec::new();
+    if author("border-") {
+        parts.push("border");
+    }
+    if author("background") {
+        parts.push("background");
+    }
+    parts.join(" ")
+}
+
 /// Counters from one cascade run, used for logging and regression tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CascadeStats {
@@ -57,6 +84,10 @@ pub(crate) struct CascadeStats {
 
 /// Applies the bundled user-agent stylesheet, author stylesheets, inline
 /// styles, and inheritance to an HTML document.
+///
+/// Legacy presentational attributes (`<td width valign bgcolor>`, `<table
+/// cellpadding>`, `<font color>`, ...) take part as author declarations with
+/// zero specificity that precede every author style sheet (HTML §15.1).
 ///
 /// Declarations compete by origin and importance (`!important` is honored and
 /// stripped from the value), then specificity, then source order. Shorthands
@@ -146,6 +177,19 @@ pub fn style_document_with_state_at(
     style_document_with_stats_context(dom, stylesheets, state, time, StyleContext::default()).0
 }
 
+/// Styles the document like [`style_document_with_state_at`], evaluating
+/// media queries and viewport units against `context` (the real viewport
+/// size, color-scheme preference, and pixel ratio) instead of the defaults.
+pub fn style_document_with_state_context_at(
+    dom: &Dom,
+    stylesheets: &[Stylesheet],
+    state: SelectorState,
+    time: Duration,
+    context: StyleContext,
+) -> ComputedStyles {
+    style_document_with_stats_context(dom, stylesheets, state, time, context).0
+}
+
 fn style_document_with_stats_context(
     dom: &Dom,
     stylesheets: &[Stylesheet],
@@ -221,7 +265,31 @@ fn style_document_with_stats_context(
             None => Vec::new(),
         };
 
+        // Presentational hints (HTML §15.1) are author-level declarations
+        // with zero specificity that precede every author style sheet.
+        let hint_text = crate::presentational::presentational_hints(dom, NodeID::new(node_index));
+        let hints: Vec<CompiledDeclaration> = if hint_text.is_empty() {
+            Vec::new()
+        } else {
+            let mut hint_errors = Stylesheet::default();
+            compile_declarations(&parse_declarations(&hint_text, &mut hint_errors, 0))
+        };
+
         let mut cascaded = HashMap::<&str, (CascadePriority, &str)>::new();
+        for (position, declaration) in hints.iter().enumerate() {
+            stats.declarations_applied += 1;
+            apply(
+                &mut cascaded,
+                declaration,
+                CascadePriority {
+                    level: AUTHOR_NORMAL,
+                    specificity: Specificity(0, 0, 0),
+                    sheet: 0,
+                    rule: 0,
+                    declaration: position,
+                },
+            );
+        }
         let mut before = HashMap::<&str, (CascadePriority, &str)>::new();
         let mut after = HashMap::<&str, (CascadePriority, &str)>::new();
         index.candidates(element, &mut candidates);
@@ -283,6 +351,11 @@ fn style_document_with_stats_context(
             );
         }
 
+        // Whether author-origin declarations (style sheets, presentational
+        // hints, inline styles) set the border or background, which turns
+        // off a form control's native appearance.
+        let author_styled = author_styled_parts(&cascaded);
+
         // Animations do not override `!important` declarations.
         let important: Vec<&str> = cascaded
             .iter()
@@ -291,7 +364,7 @@ fn style_document_with_stats_context(
             .collect();
         let parent_declarations = parent.map(Vec::as_slice);
         let root_size = root_font_size.unwrap_or(values::MEDIUM_FONT_SIZE);
-        let (declarations, font_size) = compute(
+        let (mut declarations, font_size) = compute(
             parent_declarations,
             cascaded,
             &initial_color,
@@ -313,6 +386,12 @@ fn style_document_with_stats_context(
                 );
             },
         );
+        if !author_styled.is_empty() {
+            declarations.push(Declaration {
+                property: AUTHOR_STYLED_PROPERTY.to_owned(),
+                value: author_styled,
+            });
+        }
         if root_font_size.is_none() {
             root_font_size = Some(font_size);
         }
@@ -481,32 +560,133 @@ fn media_query_tokens(query: &str) -> Vec<String> {
     tokens
 }
 
+/// Whether one parenthesized media feature holds for `context` (Media
+/// Queries 5).
+///
+/// Supported: `width`, `height`, `aspect-ratio`, their `min-`/`max-` forms
+/// and the `device-` variants (the viewport stands in for the screen);
+/// `orientation`; `resolution` (`dppx`, `x`, `dpi`, `dpcm`) and the
+/// `-webkit-device-pixel-ratio` aliases; `prefers-color-scheme`; and the
+/// features of a desktop screen with a mouse: `hover`/`any-hover: hover`,
+/// `pointer`/`any-pointer: fine`, `color`, `scan`-less `grid: 0`,
+/// `prefers-reduced-motion`, `prefers-reduced-transparency`,
+/// `prefers-contrast: no-preference`, `forced-colors: none`, and
+/// `inverted-colors: none`. Boolean forms such as `(hover)` test that the
+/// value is not `none` or `0`. Unknown features never match.
 fn media_feature_applies(token: &str, context: StyleContext) -> bool {
     let feature = token.trim_matches(|c| c == '(' || c == ')').trim();
-    let Some((name, value)) = feature.split_once(':') else {
-        return false;
+    let (name, value) = match feature.split_once(':') {
+        Some((name, value)) => (name.trim(), Some(value.trim())),
+        None => (feature, None),
     };
-    let name = name.trim();
-    let value = value.trim();
-    let actual = match name {
-        "width" | "min-width" | "max-width" => context.viewport_width,
-        "height" | "min-height" | "max-height" => context.viewport_height,
-        _ => return false,
-    };
-    let wanted = if let Some(length) = values::parse_length(value) {
-        length.to_px(&values::LengthContext {
-            font_size: values::MEDIUM_FONT_SIZE,
-            root_font_size: values::MEDIUM_FONT_SIZE,
-            viewport_width: context.viewport_width,
-            viewport_height: context.viewport_height,
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+    let length = |value: &str| {
+        values::parse_length(value).map(|length| {
+            length.to_px(&values::LengthContext {
+                font_size: values::MEDIUM_FONT_SIZE,
+                root_font_size: values::MEDIUM_FONT_SIZE,
+                viewport_width: context.viewport_width,
+                viewport_height: context.viewport_height,
+            })
         })
+    };
+    // Range features: (prefix, actual value, parser for the wanted value).
+    let (bare, prefix) = if let Some(rest) = name.strip_prefix("min-") {
+        (rest, Some(true))
+    } else if let Some(rest) = name.strip_prefix("max-") {
+        (rest, Some(false))
     } else {
-        return false;
+        (name, None)
+    };
+    let bare = bare.strip_prefix("device-").unwrap_or(bare);
+    let range: Option<(f32, Option<f32>)> = match bare {
+        "width" => Some((context.viewport_width, value.and_then(length))),
+        "height" => Some((context.viewport_height, value.and_then(length))),
+        "aspect-ratio" => Some((
+            context.viewport_width / context.viewport_height.max(1.0),
+            value.and_then(|value| {
+                let (w, h) = value.split_once('/').unwrap_or((value, "1"));
+                let (w, h) = (w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?);
+                (h > 0.0).then_some(w / h)
+            }),
+        )),
+        "resolution" => Some((
+            context.device_pixel_ratio,
+            value.and_then(|value| {
+                let value = value.to_ascii_lowercase();
+                let number = |suffix: &str| {
+                    value
+                        .strip_suffix(suffix)
+                        .and_then(|number| number.trim().parse::<f32>().ok())
+                };
+                number("dppx")
+                    .or_else(|| number("x"))
+                    .or_else(|| number("dpi").map(|dpi| dpi / 96.0))
+                    .or_else(|| number("dpcm").map(|dpcm| dpcm * 2.54 / 96.0))
+            }),
+        )),
+        "-webkit-pixel-ratio" | "pixel-ratio" | "-webkit-device-pixel-ratio" => Some((
+            context.device_pixel_ratio,
+            value.and_then(|value| value.parse::<f32>().ok()),
+        )),
+        _ => None,
+    };
+    // `-webkit-min-device-pixel-ratio` has its prefix in the middle.
+    let range = range.or_else(|| match name {
+        "-webkit-min-device-pixel-ratio" | "-webkit-max-device-pixel-ratio" => Some((
+            context.device_pixel_ratio,
+            value.and_then(|value| value.parse::<f32>().ok()),
+        )),
+        _ => None,
+    });
+    let prefix = prefix.or(match name {
+        "-webkit-min-device-pixel-ratio" => Some(true),
+        "-webkit-max-device-pixel-ratio" => Some(false),
+        _ => None,
+    });
+    if let Some((actual, wanted)) = range {
+        return match (wanted, prefix, value) {
+            (Some(wanted), Some(true), _) => actual >= wanted - 0.001,
+            (Some(wanted), Some(false), _) => actual <= wanted + 0.001,
+            (Some(wanted), None, _) => (actual - wanted).abs() < 0.001,
+            // `(width)` alone: true when the value is not zero.
+            (None, None, None) => actual != 0.0,
+            _ => false,
+        };
+    }
+    let value = value.map(str::to_ascii_lowercase);
+    let discrete = |actual: &str| match value.as_deref() {
+        Some(wanted) => wanted == actual,
+        None => actual != "none" && actual != "no-preference" && actual != "0",
     };
     match name {
-        "min-width" | "min-height" => actual >= wanted,
-        "max-width" | "max-height" => actual <= wanted,
-        "width" | "height" => (actual - wanted).abs() < 0.001,
+        "orientation" => discrete(if context.viewport_height >= context.viewport_width {
+            "portrait"
+        } else {
+            "landscape"
+        }),
+        "prefers-color-scheme" => discrete(if context.prefers_dark {
+            "dark"
+        } else {
+            "light"
+        }),
+        "hover" | "any-hover" => discrete("hover"),
+        "pointer" | "any-pointer" => discrete("fine"),
+        "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-contrast" => {
+            discrete("no-preference")
+        }
+        "forced-colors" | "inverted-colors" => discrete("none"),
+        "grid" => discrete("0"),
+        "color" => match value.as_deref() {
+            Some(bits) => bits.parse::<u32>().is_ok_and(|bits| bits == 8),
+            None => true,
+        },
+        "min-color" => value
+            .as_deref()
+            .and_then(|bits| bits.parse::<u32>().ok())
+            .is_some_and(|bits| bits <= 8),
+        "monochrome" => discrete("0"),
         _ => false,
     }
 }
@@ -540,6 +720,10 @@ const PHYSICAL_PROPERTIES: &[&str] = &[
     "min-height",
     "max-width",
     "max-height",
+    "top",
+    "right",
+    "bottom",
+    "left",
     "user-select",
 ];
 
@@ -548,6 +732,8 @@ const PHYSICAL_PROPERTIES: &[&str] = &[
 /// `property` is not a supported logical property.
 ///
 /// Supported: `{margin,padding}-{block,inline}-{start,end}`,
+/// `inset-{block,inline}-{start,end}` (which map to `top`, `right`,
+/// `bottom`, or `left`),
 /// `border-{block,inline}-{start,end}-{color,style,width}`, and
 /// `{,min-,max-}{inline,block}-size`. The cascade maps axes this way, but
 /// layout itself only lays text out horizontally.
@@ -568,7 +754,7 @@ fn logical_to_physical(property: &str, writing_mode: &str, rtl: bool) -> Option<
         };
         return Some(format!("{prefix}{dimension}"));
     }
-    let (head, rest) = ["margin-", "padding-", "border-"]
+    let (head, rest) = ["margin-", "padding-", "border-", "inset-"]
         .into_iter()
         .find_map(|head| property.strip_prefix(head).map(|rest| (head, rest)))?;
     let (axis, rest) = rest.split_once('-')?;
@@ -582,7 +768,8 @@ fn logical_to_physical(property: &str, writing_mode: &str, rtl: bool) -> Option<
         _ => return None,
     };
     match (head, tail) {
-        ("border-", Some("color" | "style" | "width")) | ("margin-" | "padding-", None) => {}
+        ("border-", Some("color" | "style" | "width"))
+        | ("margin-" | "padding-" | "inset-", None) => {}
         _ => return None,
     }
     let side = match (axis, vertical) {
@@ -612,6 +799,7 @@ fn logical_to_physical(property: &str, writing_mode: &str, rtl: bool) -> Option<
     };
     Some(match tail {
         Some(tail) => format!("{head}{side}-{tail}"),
+        None if head == "inset-" => side.to_owned(),
         None => format!("{head}{side}"),
     })
 }
@@ -791,7 +979,14 @@ fn resolve_computed_values(properties: &mut BTreeMap<String, String>) {
         let Some(value) = properties.get(&property).cloned() else {
             continue;
         };
-        let Some(mut value) = substitute_variables(&value, &variables, &mut Vec::new()) else {
+        // A longhand of a shorthand that used `var()` is expanded now that
+        // the variables are known (CSS Variables 1 §3.2).
+        let resolved = match crate::shorthands::pending_shorthand(&value) {
+            Some((shorthand, raw)) => substitute_variables(raw, &variables, &mut Vec::new())
+                .and_then(|raw| crate::shorthands::resolve_pending(shorthand, &raw, &property)),
+            None => substitute_variables(&value, &variables, &mut Vec::new()),
+        };
+        let Some(mut value) = resolved else {
             properties.remove(&property);
             continue;
         };
@@ -949,6 +1144,25 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "cursor"
             | "text-rendering"
             | "user-select"
+            | "border-spacing"
+            | "border-collapse"
+            | "caption-side"
+            | "empty-cells"
+            // SVG presentation properties that inherit (SVG 2 §13, §11).
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-opacity"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "paint-order"
+            | "clip-rule"
+            | "text-anchor"
     )
 }
 

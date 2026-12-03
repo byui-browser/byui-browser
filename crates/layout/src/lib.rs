@@ -25,6 +25,7 @@ mod rectangle;
 mod replaced;
 mod shadow;
 mod style;
+mod table;
 mod transform;
 mod tree;
 
@@ -34,8 +35,9 @@ pub use geometry::{Edges, Rect, Sides, Size};
 pub use layout::{layout_document, layout_document_with_images};
 pub use radius::{BorderRadius, CornerRadii, CornerRadius, Corners, LengthPercentage};
 pub use rectangle::create_rectangle;
-pub use replaced::{ImageKey, ImageMetrics, NoImages};
+pub use replaced::{Embed, ImageKey, ImageMetrics, NoImages};
 pub use shadow::BoxShadow;
+pub use style::ObjectFit;
 pub use transform::{Affine, Transform, TransformFunction};
 pub use tree::{
     BoxKind, BoxStyle, InlineBoxFragment, LayoutBox, LayoutTree, LineBox, LineFragment, PaintItem,

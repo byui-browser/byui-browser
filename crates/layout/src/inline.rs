@@ -25,7 +25,7 @@ use crate::block::{BlockResult, ContainingBlock};
 use crate::box_tree::{BlockBox, InlineItem, WhiteSpace, is_document_white_space};
 use crate::layout::Context;
 use crate::positioned::{FloatScope, PendingAbsolute, relative_offset};
-use crate::style::{ComputedStyle, Position, TextAlign};
+use crate::style::{ComputedStyle, Position, TextAlign, VerticalAlign};
 use crate::tree::{InlineBoxFragment, LayoutBox, LineBox, LineFragment, Placement, TextFragment};
 
 /// Tolerance for floating-point error when testing whether content fits.
@@ -100,6 +100,8 @@ struct AtomicInfo {
     width: f32,
     /// The min-content contribution.
     min_width: f32,
+    /// The box's `vertical-align` keyword and baseline shift.
+    vertical_align: (VerticalAlign, f32),
 }
 
 struct Prepared<'a> {
@@ -507,6 +509,10 @@ impl Context<'_> {
                     result: Some(result),
                     width,
                     min_width: width,
+                    vertical_align: (
+                        block.style.vertical_align,
+                        block.style.vertical_align_offset,
+                    ),
                 }
             }
             None => {
@@ -515,6 +521,10 @@ impl Context<'_> {
                     result: None,
                     width,
                     min_width,
+                    vertical_align: (
+                        block.style.vertical_align,
+                        block.style.vertical_align_offset,
+                    ),
                 }
             }
         }
@@ -730,41 +740,154 @@ impl Context<'_> {
                 metrics.descent + half_leading,
             )
         };
+        let container_metrics = self
+            .fonts
+            .font_vertical_metrics(container.font, container.font_size);
+        // `vertical-align` of inline boxes (CSS 2.2 §10.8.1). Each box part
+        // on the line gets a baseline shift (positive is down) relative to
+        // its parent box. Nested shifts compound, except that the shift of
+        // a `top`/`bottom` box is relative to the line box, so its
+        // descendants are positioned relative to it. Approximation: the
+        // `top`/`bottom` alignment of a box is computed from its own
+        // extents only, not those of its descendants, and the content of a
+        // `top`/`bottom` box does not take part in baseline alignment.
+        let mut order: Vec<usize> = (0..box_ranges.len()).collect();
+        order.sort_by_key(|index| box_ranges[*index].1);
+        let range_count = box_ranges.len();
+        let mut parents: Vec<Option<usize>> = vec![None; range_count];
+        let mut own_shift = vec![0.0_f32; range_count];
+        let mut cumulative = vec![0.0_f32; range_count];
+        let mut line_relative_box = vec![false; range_count];
+        let mut extents = vec![(0.0_f32, 0.0_f32); range_count];
+        let mut line_relative_heights: Vec<f32> = Vec::new();
+        for (position, &i) in order.iter().enumerate() {
+            let (box_index, start, end) = box_ranges[i];
+            let parent = order[..position]
+                .iter()
+                .rev()
+                .copied()
+                .find(|j| box_ranges[*j].2 >= end && box_ranges[*j].1 < start);
+            parents[i] = parent;
+            let style = prepared.boxes[box_index].style;
+            let parent_style = parent.map_or(container, |j| prepared.boxes[box_ranges[j].0].style);
+            let (ascent, descent) = leaded(style);
+            extents[i] = (ascent, descent);
+            let own_metrics = self
+                .fonts
+                .font_vertical_metrics(style.font, style.font_size);
+            let parent_metrics = self
+                .fonts
+                .font_vertical_metrics(parent_style.font, parent_style.font_size);
+            own_shift[i] = match style.vertical_align {
+                VerticalAlign::Baseline => style.vertical_align_offset,
+                VerticalAlign::Middle => (ascent - descent) / 2.0 - parent_style.font_size * 0.25,
+                VerticalAlign::TextTop => own_metrics.ascent - parent_metrics.ascent,
+                VerticalAlign::TextBottom => parent_metrics.descent - own_metrics.descent,
+                VerticalAlign::Top | VerticalAlign::Bottom => {
+                    line_relative_heights.push(ascent + descent);
+                    0.0
+                }
+            };
+            let parent_line_relative = parent.is_some_and(|j| line_relative_box[j]);
+            line_relative_box[i] = parent_line_relative
+                || matches!(
+                    style.vertical_align,
+                    VerticalAlign::Top | VerticalAlign::Bottom
+                );
+            cumulative[i] = parent.map_or(0.0, |j| cumulative[j]) + own_shift[i];
+        }
+        // The innermost box part holding each fragment.
+        let mut innermost: Vec<Option<usize>> = vec![None; fragments.len()];
+        for &i in &order {
+            for slot in &mut innermost[box_ranges[i].1..box_ranges[i].2] {
+                *slot = Some(i);
+            }
+        }
         let (mut above, mut below) = leaded(container);
         let mut include = |(a, b): (f32, f32)| {
             above = above.max(a);
             below = below.max(b);
         };
-        for (box_index, _) in &boxes_on_line {
-            include(leaded(prepared.boxes[*box_index].style));
-        }
-        for fragment in &fragments {
-            if let LineFragment::Text(text) = fragment
-                && let Some(source) = prepared
-                    .sources
-                    .iter()
-                    .find(|source| source.node == text.node)
-            {
-                include(leaded(source.style));
+        for (position, fragment) in fragments.iter().enumerate() {
+            let shift = innermost[position].map_or(0.0, |i| cumulative[i]);
+            let skip = innermost[position].is_some_and(|i| line_relative_box[i]);
+            match fragment {
+                LineFragment::InlineBox(_) => {
+                    if let Some(i) = innermost[position]
+                        && !skip
+                    {
+                        include((extents[i].0 - shift, extents[i].1 + shift));
+                    }
+                }
+                LineFragment::Text(text) if !skip => {
+                    if let Some(source) = prepared
+                        .sources
+                        .iter()
+                        .find(|source| source.node == text.node)
+                    {
+                        let (a, b) = leaded(source.style);
+                        include((a - shift, b + shift));
+                    }
+                }
+                _ => {}
             }
         }
+        // Atomic inlines sit by their `vertical-align` (CSS 2.2 §10.8.1):
+        // baseline-relative ones contribute an ascent and descent, while
+        // `top` and `bottom` ones align with the finished line box.
+        // The CSS fallback x-height of 0.5em; font metrics do not expose it.
+        let half_x_height = container.font_size * 0.25;
+        let mut line_relative = Vec::new();
         let atomic_ascents = atomics_on_line
             .iter()
-            .map(|(_, fragment)| {
+            .map(|(atomic_index, fragment)| {
                 let LineFragment::Atomic(atomic) = &fragments[*fragment] else {
                     unreachable!("atomic indices point at atomic fragments");
                 };
-                let margin_box_height =
-                    atomic.margin.top + atomic.rect.height + atomic.margin.bottom;
-                let ascent = atomic.margin.top
+                let height = atomic.margin.top + atomic.rect.height + atomic.margin.bottom;
+                let natural = atomic.margin.top
                     + last_baseline(atomic).unwrap_or(atomic.rect.height + atomic.margin.bottom);
-                (ascent, margin_box_height - ascent)
+                let (align, shift) = prepared.atomics[*atomic_index].vertical_align;
+                let ascent = match align {
+                    VerticalAlign::Baseline => natural - shift,
+                    VerticalAlign::Middle => height / 2.0 + half_x_height,
+                    VerticalAlign::TextTop => container_metrics.ascent,
+                    VerticalAlign::TextBottom => height - container_metrics.descent,
+                    VerticalAlign::Top | VerticalAlign::Bottom => {
+                        line_relative.push(height);
+                        return None;
+                    }
+                };
+                Some((ascent, height - ascent))
             })
             .collect::<Vec<_>>();
-        for extent in &atomic_ascents {
-            include(*extent);
+        for ((_, fragment), extent) in atomics_on_line.iter().zip(&atomic_ascents) {
+            if let Some((a, b)) = extent {
+                let shift = innermost[*fragment].map_or(0.0, |i| cumulative[i]);
+                include((a - shift, b + shift));
+            }
+        }
+        // A line-relative box taller than the line grows it downward.
+        for height in line_relative.into_iter().chain(line_relative_heights) {
+            below = below.max(height - above);
         }
         let baseline = y + above;
+        // Now the line is sized, align the `top`/`bottom` boxes with it and
+        // settle the shifts of their descendants.
+        for &i in &order {
+            let style = prepared.boxes[box_ranges[i].0].style;
+            let (ascent, descent) = extents[i];
+            let target = match style.vertical_align {
+                VerticalAlign::Top => Some(y + ascent),
+                VerticalAlign::Bottom => Some(y + above + below - descent),
+                _ => None,
+            };
+            let parent_shift = parents[i].map_or(0.0, |j| cumulative[j]);
+            if let Some(target) = target {
+                own_shift[i] = target - baseline - parent_shift;
+            }
+            cumulative[i] = parent_shift + own_shift[i];
+        }
 
         for fragment in &mut fragments {
             if let LineFragment::Text(text) = fragment {
@@ -785,10 +908,24 @@ impl Context<'_> {
                     metrics.ascent + metrics.descent + info.padding_top + info.padding_bottom;
             }
         }
-        for ((_, fragment), (ascent, _)) in atomics_on_line.iter().zip(atomic_ascents) {
+        for ((atomic_index, fragment), extent) in atomics_on_line.iter().zip(atomic_ascents) {
             if let LineFragment::Atomic(atomic) = &mut fragments[*fragment] {
-                let top = baseline - ascent + atomic.margin.top;
-                atomic.translate(0.0, top);
+                let height = atomic.margin.top + atomic.rect.height + atomic.margin.bottom;
+                let margin_top = match extent {
+                    Some((ascent, _)) => baseline - ascent,
+                    None if prepared.atomics[*atomic_index].vertical_align.0
+                        == VerticalAlign::Bottom =>
+                    {
+                        y + above + below - height
+                    }
+                    None => y,
+                } - if extent.is_none() {
+                    // Enclosing boxes translate their content afterwards.
+                    innermost[*fragment].map_or(0.0, |i| cumulative[i])
+                } else {
+                    0.0
+                };
+                atomic.translate(0.0, margin_top + atomic.margin.top);
             }
         }
         for (fragment, (dx, dy), nested) in atomic_extras {
@@ -801,15 +938,12 @@ impl Context<'_> {
             }
         }
         // Relatively positioned inline boxes move with their content.
-        let cb = ContainingBlock {
-            width: available_width,
-            height: None,
-        };
-        for (box_index, start, end) in box_ranges {
+        let cb = ContainingBlock::new(available_width, None);
+        for (range_index, (box_index, start, end)) in box_ranges.into_iter().enumerate() {
             let style = prepared.boxes[box_index].style;
-            if style.vertical_align_offset != 0.0 {
+            if own_shift[range_index] != 0.0 {
                 for fragment in &mut fragments[start..end] {
-                    translate_fragment(fragment, 0.0, style.vertical_align_offset);
+                    translate_fragment(fragment, 0.0, own_shift[range_index]);
                 }
             }
             if style.position != Position::Relative {

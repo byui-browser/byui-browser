@@ -43,7 +43,10 @@ pub use event::{
     dispatch_click_at, dispatch_click_at_live, dispatch_event, event_constructor,
     hashchange_event_constructor, remove_event_listener, report_window_error,
 };
-pub use fetch::{fetch, register_fetch, register_fetch_with_url};
+pub use fetch::{
+    FetchObserver, FetchRecord, fetch, register_fetch, register_fetch_with_url,
+    register_fetch_with_url_and_observer,
+};
 pub use location::{
     LocationNavigate, NavigationBehavior, register_location, register_location_with_navigation,
 };

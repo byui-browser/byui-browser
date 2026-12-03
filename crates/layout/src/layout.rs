@@ -37,8 +37,20 @@ pub(crate) struct Context<'a> {
 /// baseline/stretch alignment, and anonymous flex items for mixed text are
 /// not implemented.
 /// Grid modes are preserved distinctly in computed display values, but still
-/// use ordinary flow layout. Tables lay out direct children in one row; full
-/// row groups, column sizing, and collapsed borders are not implemented.
+/// use ordinary flow layout.
+/// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
+///   model with the automatic table layout algorithm: anonymous table boxes
+///   for misplaced content, captions, header and footer groups, `colspan`
+///   and `rowspan`, percentage, fixed, and content-sized columns, a
+///   shrink-to-fit `auto` width, `border-spacing`, and cell
+///   `vertical-align`. See the `table` module for its limitations
+///   (collapsed borders are not merged, and `table-layout: fixed` uses the
+///   automatic algorithm).
+/// - The legacy `-webkit-left`, `-webkit-center`, and `-webkit-right` values
+///   of `text-align`, which the user-agent style sheet uses for `<center>`
+///   and `align` attributes, also align block-level children whose
+///   horizontal margins are not `auto`.
+///
 /// Non-replaced boxes support `min-width`, `max-width`, `min-height`,
 /// `max-height`, and `width: min-content`, `max-content`, and `fit-content`;
 /// intrinsic sizing keywords on `height` and replaced boxes
@@ -94,8 +106,9 @@ pub fn layout_document(
 /// Lays out `document` like [`layout_document`], sizing replaced elements
 /// with `images`.
 ///
-/// Replaced elements are `<img>` and every `<svg>` element that is not inside
-/// another SVG element. Each generates an atomic box of kind
+/// Replaced elements are `<img>`, `<video>`, `<iframe>`, `<embed>`, and every
+/// `<svg>` element that is not inside another SVG element. Video and frames
+/// are placeholders: nothing is decoded or loaded, see [`crate::Embed`]. Each generates an atomic box of kind
 /// [`crate::BoxKind::Replaced`] whose [`LayoutBox::image`] names the picture
 /// to paint in its content box. Sizes follow CSS 2.2 §10.3.2, §10.4 and
 /// §10.6.2: `width`/`height` (or the element's `width`/`height` attributes
@@ -104,8 +117,8 @@ pub fn layout_document(
 /// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
 /// size is laid out as that text.
 ///
-/// Limitations: `object-fit` and `object-position` are not supported (the
-/// picture always stretches to the content box), `srcset`/`<picture>` are
+/// Limitations: `object-position` is not supported (pictures are centered
+/// by `object-fit`), `srcset`/`<picture>` are
 /// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
 pub fn layout_document_with_images(
     document: &HTMLDocument,

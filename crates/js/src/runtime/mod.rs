@@ -523,11 +523,12 @@ impl Function {
         }
     }
 
-    /// Reads an own property of a host or bytecode function.
+    /// Reads an own property of a host or bytecode function, running an own
+    /// host getter when one is defined. A getter error reads as missing.
     pub(crate) fn get_own(&self, key: &str) -> Option<Value> {
         match &*self.0 {
             FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.get_own(key)
+                properties.get_own_or_accessor(key)
             }
             _ => None,
         }
@@ -863,6 +864,55 @@ impl GlobalState {
                 declare_lexical(&self.lexical, name, kind == VarKind::Let, None)
             }
         }
+    }
+
+    /// Probe-then-apply Global Declaration Instantiation for a bytecode chunk.
+    ///
+    /// Every conflict is checked before any binding is created, so a
+    /// redeclaration error leaves existing Realm globals untouched.
+    pub(crate) fn instantiate_bytecode_bindings(
+        &self,
+        bindings: &[(String, VarKind)],
+    ) -> JsResult<()> {
+        let mut var_names: Vec<&str> = Vec::new();
+        let mut lexical: Vec<(&str, VarKind)> = Vec::new();
+        for (name, kind) in bindings {
+            match kind {
+                VarKind::Var => var_names.push(name.as_str()),
+                VarKind::Let | VarKind::Const => lexical.push((name.as_str(), *kind)),
+            }
+        }
+
+        {
+            let lexical_scope = self.lexical.lock_scope();
+            let object = self.object.lock_scope();
+            for (index, (name, _)) in lexical.iter().enumerate() {
+                let conflicts = lexical[..index].iter().any(|(other, _)| other == name)
+                    || var_names.iter().any(|var| var == name)
+                    || lexical_scope.bindings.contains_key(*name)
+                    || object
+                        .bindings
+                        .get(*name)
+                        .is_some_and(|binding| !binding.host);
+                if conflicts {
+                    return Err(already_declared(name));
+                }
+            }
+            if let Some(name) = var_names
+                .iter()
+                .find(|name| lexical_scope.bindings.contains_key(**name))
+            {
+                return Err(already_declared(name));
+            }
+        }
+
+        for name in &var_names {
+            self.bytecode_declare(name, VarKind::Var)?;
+        }
+        for (name, kind) in lexical {
+            self.bytecode_declare(name, kind)?;
+        }
+        Ok(())
     }
 
     /// Reads a global binding for bytecode, including host-provided globals.

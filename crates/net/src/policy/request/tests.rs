@@ -170,3 +170,33 @@ fn keepalive_request_is_rejected_until_lifetime_is_supported() {
         RequestError::UnsupportedFeature("keepalive lifetime")
     ));
 }
+
+#[test]
+fn http_navigation_requires_browser_document_metadata_and_supports_only_get() {
+    let mut request = Request::get("https://example.test/page");
+    request.set_mode(crate::RequestMode::Navigate).unwrap();
+    request.set_environment(
+        crate::FetchEnvironment::from_url(crate::Url::parse("https://example.test/").unwrap())
+            .unwrap(),
+    );
+    request.set_destination(crate::RequestDestination::Document);
+    request.set_initiator(crate::InitiatorType::Document);
+    assert!(RequestPolicy.validate_request(&request, 65_536).is_ok());
+    request.set_initiator(crate::InitiatorType::Fetch);
+    assert!(matches!(
+        RequestPolicy.validate_request(&request, 65_536),
+        Err(RequestError::UnsupportedFeature("navigation fetch"))
+    ));
+    request.set_initiator(crate::InitiatorType::Document);
+    request.set_method("POST").unwrap();
+    assert!(matches!(
+        RequestPolicy.validate_request(&request, 65_536),
+        Err(RequestError::UnsupportedFeature("navigation fetch"))
+    ));
+    request.set_method("GET").unwrap();
+    request.set_destination(crate::RequestDestination::Empty);
+    assert!(matches!(
+        RequestPolicy.validate_request(&request, 65_536),
+        Err(RequestError::UnsupportedFeature("navigation fetch"))
+    ));
+}

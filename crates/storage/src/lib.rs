@@ -1,4 +1,20 @@
 //! Origin-scoped browser storage.
+//!
+//! # Persistent storage lifecycle
+//!
+//! [`PersistentOriginStorage`] is owned by the browser process. The browser
+//! chooses and retains the storage root, opens one backend for the browser
+//! lifecycle, and drops it during shutdown. Opening a new backend at the same
+//! root models a browser restart and reloads the last valid snapshot for each
+//! origin.
+//!
+//! Each write is published as a complete, synchronized snapshot. A temporary
+//! snapshot is never treated as committed data, and a corrupt newest snapshot
+//! falls back to the newest valid snapshot for that same origin. If no valid
+//! snapshot remains, the backend returns [`StorageError::CorruptRecord`] rather
+//! than panicking or returning another origin's data. The IPC conversion at the
+//! storage boundary intentionally hides record and filesystem details while
+//! preserving quota failures as a distinct error.
 
 #![forbid(unsafe_code)]
 
@@ -382,6 +398,11 @@ pub struct PersistentOriginStorage {
 
 impl PersistentOriginStorage {
     /// Opens storage under the browser-owned directory `root`.
+    ///
+    /// The caller owns the lifecycle of this backend. Dropping it flushes no
+    /// additional in-memory state; committed writes are already synchronized
+    /// before this method returns. Reopen the same browser-owned root after a
+    /// shutdown to recover persistent origin data.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::open_with_limits(root, StorageLimits::default())
     }

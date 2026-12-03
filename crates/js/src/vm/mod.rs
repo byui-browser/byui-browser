@@ -5,6 +5,7 @@
 //! of the caller is saved while a callee runs. Top-level bindings live in the
 //! outermost frame's first scope and are reachable from every frame.
 
+use crate::ast::UnaryOperator;
 use crate::bytecode::{CallableKind, Chunk, FunctionTemplate, Instruction, IterationKind};
 use crate::runtime::{
     BytecodeCapture, ExecutionLimits, array_len, binary, builtins, copy_data_properties,
@@ -17,6 +18,8 @@ use std::sync::{Arc, Mutex};
 
 mod resume;
 mod tier;
+
+use tier::Profiled;
 
 /// Executes a [`Chunk`] using an owned operand stack.
 #[derive(Default)]
@@ -75,6 +78,9 @@ struct Frame {
     /// receiver in the tree-walk compatibility semantics.
     method_without_receiver: bool,
     mode: ReturnMode,
+    /// Execution counters of the function this frame runs, present only
+    /// while a profiling engine is attached.
+    profile: Option<Arc<crate::jit::FunctionCounters>>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,7 +273,32 @@ impl Vm {
         self.call_depth_limit = usize::try_from(limits.call_depth_limit).unwrap_or(usize::MAX);
         self.globals = globals;
         self.persistent_globals = self.globals.is_some();
+        if let Err(error) = self.prepare_persistent_globals(chunk) {
+            self.globals = None;
+            self.persistent_globals = false;
+            return Err(error);
+        }
         self.run_and_reset(0)
+    }
+
+    /// Atomically declares every `DeclareGlobal` in `chunk` against the
+    /// persistent global state before any instruction runs, matching the
+    /// tree-walk "probe then apply" instantiation pass.
+    fn prepare_persistent_globals(&self, chunk: &Chunk) -> JsResult<()> {
+        let Some(globals) = &self.globals else {
+            return Ok(());
+        };
+        let mut bindings = Vec::new();
+        for instruction in &chunk.code {
+            if let Instruction::DeclareGlobal { kind, name, .. } = instruction {
+                let name = chunk
+                    .names
+                    .get(usize::from(*name))
+                    .ok_or_else(|| JsError::runtime("bytecode binding name is missing"))?;
+                bindings.push((name.clone(), *kind));
+            }
+        }
+        globals.instantiate_bytecode_bindings(&bindings)
     }
 
     /// Runs from `start` in the running frame, logs the outcome, and clears
@@ -1013,9 +1044,9 @@ impl Vm {
                         .ok_or_else(|| JsError::runtime("bytecode scope underflow"))?;
                 }
                 Instruction::DeclareGlobal { slot, kind, name } => {
-                    if let Some(globals) = &self.globals {
-                        let name = self.binding_name(name, &chunk)?;
-                        globals.bytecode_declare(name, kind)?;
+                    if self.globals.is_some() {
+                        // Persistent globals were declared atomically in
+                        // `prepare_persistent_globals` before the run started.
                     } else {
                         self.declare(Target::Global, slot, kind, name, &chunk)?;
                     }
@@ -1075,6 +1106,21 @@ impl Vm {
                         continue;
                     }
                     return Err(JsError::new(format!("`{name}` is not defined")));
+                }
+                Instruction::TypeofUnresolved { name } => {
+                    let name = self.binding_name(name, &chunk)?;
+                    if let Some(globals) = &self.globals
+                        && globals.bytecode_has(name)
+                    {
+                        let value = globals.bytecode_load(name)?;
+                        self.push(unary(UnaryOperator::Typeof, &value));
+                        continue;
+                    }
+                    if let Some(value) = builtins::value(name) {
+                        self.push(unary(UnaryOperator::Typeof, &value));
+                        continue;
+                    }
+                    self.push(Value::String("undefined".to_owned()));
                 }
                 Instruction::StoreUnresolved { name } => {
                     let name = self.binding_name(name, &chunk)?;
@@ -1204,14 +1250,16 @@ impl Vm {
         }
         // Hot, capture-free functions may run in the optimized tier; any
         // decline or absence of an engine leaves the call to the VM.
-        if function
+        let optimizable = function
             .captures()
-            .is_none_or(|captures| captures.is_empty())
-            && let Some(value) = self.try_optimized_call(&template, &receiver, &arguments)?
-        {
-            self.push(value);
-            return Ok(false);
-        }
+            .is_none_or(|captures| captures.is_empty());
+        let profile = match self.profile_call(&template, optimizable, &receiver, &arguments)? {
+            Profiled::Completed(value) => {
+                self.push(value);
+                return Ok(false);
+            }
+            Profiled::Run(profile) => profile,
+        };
         let method_without_receiver = template.kind == CallableKind::Function
             && self
                 .globals
@@ -1238,6 +1286,7 @@ impl Vm {
                 callee: Some(function),
                 captures,
                 mode: ReturnMode::Call,
+                profile,
                 ..Frame::default()
             },
             resume,
@@ -1366,6 +1415,9 @@ impl Vm {
     }
 
     fn next_loop_iteration(&mut self) -> JsResult<()> {
+        if let Some(profile) = &self.frame.profile {
+            profile.record_loop_iteration();
+        }
         if self.loop_iterations_remaining == 0 {
             log::warn!("loop iteration limit reached in the bytecode VM");
             return Err(JsError::with_context(
