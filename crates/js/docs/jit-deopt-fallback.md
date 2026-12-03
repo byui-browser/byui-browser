@@ -62,6 +62,13 @@ depth), and remaining steps, loop iterations, and call-depth limit.
 `Vm::resume(state)` validates the state, rebuilds the VM, and runs. An invalid
 state fails with a runtime error before any code executes.
 
+A backend that is running a call inside a larger VM computation does not use
+`Vm::resume` directly. It returns `BackendOutcome::Deoptimized(DeoptExit)`; the
+VM splices the exit's frames onto its own call stack and continues, and an
+invalid exit fails closed with a `JsErrorCategory::Jit` error. The obligations
+and the validation order are in `jit-vm-integration.md` ("Deoptimizing
+mid-call").
+
 ## Limits and errors
 
 - Limit errors are never converted to fallback and are never catchable.
@@ -69,10 +76,12 @@ state fails with a runtime error before any code executes.
   as the VM, or deoptimize before work it cannot charge. The record carries
   the exact remainder so the VM exhausts at the same instruction.
 - Thrown, runtime, and host errors keep their category and value.
+- An inconsistent exit is a contract violation, not a script error: it uses
+  `JsErrorCategory::Jit`, which scripts cannot catch.
 
 ## Current limitations
 
-- No native backend exists; tests play the backend by filling a
+- No production native backend exists; tests play the backend by filling a
   `RuntimeEnv`. Lowering does not yet emit speculative guards.
 - Iterators cannot be represented: a safe point may not be inside one.
 - Captured mutable bindings are out of the first subset, so a frame's

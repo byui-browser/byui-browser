@@ -143,6 +143,11 @@ and thrown errors may be handled by JavaScript handlers when the VM contract
 allows it. Syntax and limit errors are not converted into ordinary fallback;
 they return to the host exactly as they do today.
 
+A running backend reports a guard failure with `BackendOutcome::Deoptimized`,
+carrying a safe-point identity and the materialized frame state. The VM
+validates it and continues from it, or fails closed with a
+`JsErrorCategory::Jit` error; see `jit-vm-integration.md`.
+
 ## Native code ownership and safety
 
 All executable-memory ownership belongs inside `crates/js`. The public engine

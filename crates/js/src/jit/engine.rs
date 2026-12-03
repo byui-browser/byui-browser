@@ -9,6 +9,7 @@
 //! See `docs/jit-vm-integration.md` for the policy table and the rules a
 //! backend must follow.
 
+use super::deopt::DeoptExit;
 use super::guard::CodeValidity;
 use super::ir::IrFunction;
 use super::lower::{LowerError, lower_function};
@@ -206,6 +207,10 @@ pub struct CallRequest<'a> {
     pub steps_available: u64,
     /// Backward jumps still available. A backend must not charge more.
     pub loop_iterations_available: u64,
+    /// The VM's call-depth limit, to copy into
+    /// [`RemainingBudget::call_depth_limit`](super::RemainingBudget::call_depth_limit)
+    /// when deoptimizing.
+    pub call_depth_limit: u64,
 }
 
 /// What a backend did with a call.
@@ -222,6 +227,11 @@ pub enum BackendOutcome {
         /// Loop iterations the VM would have charged.
         loop_iterations: u64,
     },
+    /// Left optimized code part-way through the call, for example because a
+    /// guard failed. The VM continues the call from the described safe point
+    /// (see [`DeoptExit`]); nothing the backend did before the safe point is
+    /// repeated.
+    Deoptimized(Box<DeoptExit>),
 }
 
 /// Executes [`CompiledArtifact`]s.
@@ -238,6 +248,19 @@ pub enum BackendOutcome {
 /// - **Charge exactly what the VM would.** `steps` and `loop_iterations`
 ///   must equal the VM's accounting. A backend that cannot guarantee that
 ///   within the available budget must decline.
+/// - **Deoptimizing is final too.** [`BackendOutcome::Deoptimized`] may be
+///   returned after observable effects, but only with a [`DeoptExit`] whose
+///   safe point precedes every effect the VM would still perform and
+///   follows every effect already performed. The backend must have
+///   materialized every operand, local, and frame the VM needs, and must
+///   report the budget left after the work it already did (steps and loop
+///   iterations never more than [`CallRequest`] offered). An exit that fails
+///   validation ends the call with a [`JsErrorCategory::Jit`](crate::JsErrorCategory::Jit)
+///   error and is never resumed.
+/// - **Do not convert errors into deoptimization.** Thrown values, host
+///   errors, and limit errors are `Completed` results (or are raised by the
+///   VM after resuming); only a guard failure or an unsupported operation is
+///   a reason to deoptimize.
 /// - **Check validity.** Do not run an artifact whose
 ///   [`CompiledArtifact::validity`] is invalid.
 pub trait OptimizedBackend: Send + Sync {
@@ -260,6 +283,10 @@ pub struct JitStats {
     pub optimized_calls: u64,
     /// Calls a backend declined.
     pub declined_calls: u64,
+    /// Calls a backend deoptimized and the VM resumed.
+    pub deoptimized_calls: u64,
+    /// Deoptimization exits refused because they failed validation.
+    pub rejected_exits: u64,
     /// Tier-up requests generated (including any dropped).
     pub tier_up_requests: u64,
     /// Tier-up requests dropped because the pending queue was full.
@@ -593,6 +620,14 @@ impl JitEngine {
 
     pub(crate) fn note_optimized(&self) {
         self.state().stats.optimized_calls += 1;
+    }
+
+    pub(crate) fn note_deoptimized(&self) {
+        self.state().stats.deoptimized_calls += 1;
+    }
+
+    pub(crate) fn note_rejected_exit(&self) {
+        self.state().stats.rejected_exits += 1;
     }
 
     pub(crate) fn note_declined(&self) {
