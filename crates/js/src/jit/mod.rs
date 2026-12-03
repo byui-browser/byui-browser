@@ -63,6 +63,7 @@ mod engine;
 mod guard;
 mod ir;
 mod lower;
+mod osr;
 mod profile;
 
 pub use deopt::{
@@ -82,4 +83,6 @@ pub use ir::{
     Terminator, ValueId, VerifyError,
 };
 pub use lower::{LowerError, MalformedReason, lower_chunk, lower_function};
+pub(crate) use osr::OsrSession;
+pub use osr::{LoopKey, LoopRecord, OsrArtifact, OsrEntry, OsrOutcome, OsrRejection, ScriptId};
 pub use profile::{FunctionCounters, ProfileSnapshot, TierUpReason, TierUpRequest};

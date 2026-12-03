@@ -76,6 +76,12 @@ the realm must invalidate it when that state changes.
 - The call-depth limit is checked by the VM first; at the limit the VM runs the
   call itself and raises its usual error.
 
+## Top-level loops
+
+Hot loops at the top level of a script enter the backend through
+`OptimizedBackend::enter_loop` (on-stack replacement). The policy, entry
+contract, rejections, and invalidation are in [jit-osr.md](jit-osr.md).
+
 ## Current limitations
 
 - No native backend exists yet. Tests use a small IR-executing backend to prove
