@@ -763,7 +763,7 @@ fn descendant_text(source: &HTMLDocument, id: NodeID) -> String {
 pub(crate) fn base_uri(document: &SharedDocument) -> String {
     let base = {
         let locked = document.lock().unwrap();
-        let base = locked.html_document().and_then(|source| {
+        locked.html_document().and_then(|source| {
             fn find(source: &HTMLDocument, id: NodeID) -> Option<String> {
                 if let NodeKind::Element(element) = source.get_nodes()[id.get()].get_kind()
                     && *element.get_namespace() == Namespace::Html
@@ -781,8 +781,7 @@ pub(crate) fn base_uri(document: &SharedDocument) -> String {
                     .find_map(|child| find(source, *child))
             }
             find(source, *source.get_root())
-        });
-        base
+        })
     };
     let href = document_url(document);
     base.and_then(|base| net::Url::parse(&href).ok()?.join(&base).ok())
