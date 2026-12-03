@@ -15,6 +15,8 @@ use tiny_skia::Pixmap;
 use unicode_segmentation::UnicodeSegmentation;
 use webapis::{AlertSink, ConsoleSink, LocationNavigate, ViewportSize};
 
+type ElementBoxModel = ([f32; 2], [f32; 4], [f32; 4], [f32; 4]);
+
 pub(crate) struct DevtoolsConsole(pub(crate) Arc<Mutex<devtools::Console>>);
 
 impl ConsoleSink for DevtoolsConsole {
@@ -673,8 +675,8 @@ impl PageLayout {
         )
     }
 
-    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
-        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
+    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<ElementBoxModel> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<ElementBoxModel> {
             if box_.node == Some(node) {
                 return Some((
                     [box_.rect.width, box_.rect.height],
@@ -690,6 +692,12 @@ impl PageLayout {
                         box_.padding.bottom,
                         box_.padding.left,
                     ],
+                    [
+                        box_.style.border_width.top,
+                        box_.style.border_width.right,
+                        box_.style.border_width.bottom,
+                        box_.style.border_width.left,
+                    ],
                 ));
             }
             for line in &box_.lines {
@@ -698,6 +706,7 @@ impl PageLayout {
                         layout::LineFragment::InlineBox(inline) if inline.node == node => {
                             return Some((
                                 [inline.rect.width, inline.rect.height],
+                                [0.0; 4],
                                 [0.0; 4],
                                 [0.0; 4],
                             ));
