@@ -758,8 +758,10 @@ fn descendant_text(source: &HTMLDocument, id: NodeID) -> String {
     result
 }
 
-fn base_uri(document: &SharedDocument) -> String {
-    let (bindings, base) = {
+/// Returns the current document base URL for resolving relative node URLs.
+/// A first HTML `base[href]` overrides the document URL when it parses.
+pub(crate) fn base_uri(document: &SharedDocument) -> String {
+    let base = {
         let locked = document.lock().unwrap();
         let base = locked.html_document().and_then(|source| {
             fn find(source: &HTMLDocument, id: NodeID) -> Option<String> {
@@ -780,18 +782,27 @@ fn base_uri(document: &SharedDocument) -> String {
             }
             find(source, *source.get_root())
         });
-        (locked.script_bindings(), base)
+        base
     };
-    let href = bindings
+    let href = document_url(document);
+    base.and_then(|base| net::Url::parse(&href).ok()?.join(&base).ok())
+        .map_or(href, |url| url.to_string())
+}
+
+/// Returns the document URL from its shared location, or `about:blank` when
+/// this document has no location binding.
+pub(crate) fn document_url(document: &SharedDocument) -> String {
+    document
+        .lock()
+        .unwrap()
+        .script_bindings()
         .and_then(|b| b.document.get("location"))
         .and_then(|location| match location {
             Value::Object(location) => location.get("href"),
             _ => None,
         })
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "about:blank".into());
-    base.and_then(|base| net::Url::parse(&href).ok()?.join(&base).ok())
-        .map_or(href, |url| url.to_string())
+        .unwrap_or_else(|| "about:blank".into())
 }
 
 fn child_list(document: &SharedDocument, id: NodeID) -> Object {
