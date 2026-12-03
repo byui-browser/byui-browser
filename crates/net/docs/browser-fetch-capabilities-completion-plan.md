@@ -9,8 +9,10 @@ browser-owned store keyed by profile namespace and top-level site; callers may
 persist only non-session records and restore them before controller
 construction. Session-owned service workers now match initial requests by
 scope and top-level-site partition, and may return a browser-owned response
-through the normal filtering and body-lifecycle path. The remaining work is
-security policy and durable network-partition identity.
+through the normal filtering and body-lifecycle path. Browser request policy
+now enforces a configured CSP `connect-src` subset and blocks active mixed
+content before browser capability work. The remaining work is URL upgrading,
+response security policy, and durable network-partition identity.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -142,19 +144,25 @@ lifecycle scheduling remain browser/storage-owned follow-up work.
 
 ## 4. Implement browser security-policy services
 
-1. Add a security-owned request-policy evaluator for CSP `connect-src` and
-   destination-aware directives, mixed-content blocking, and Upgrade Insecure
-   Requests. Run it during `RequestPolicyService::check_request` for every
-   HTTP hop before cookies, cache lookup, preflight, or transport.
-2. Model URL upgrading as an explicit request-target transformation with
-   redirect-safe provenance and tests; do not mutate caller-supplied headers
-   or original URL state.
-3. Add response-policy evaluation for CORP, MIME type/nosniff, and
+Implemented request-policy boundary: the security crate owns a typed CSP
+`connect-src` subset (`'self'` and exact HTTP(S) origins), and browser
+capabilities apply it on the initial request and every redirect hop before
+service workers, cookies, cache lookup, preflight, or transport. The same gate
+blocks HTTPS-to-HTTP scripts, styles, and workers. A `'self'` source and lock
+failures fail closed when client identity is unavailable. Images, media,
+document navigation, URL upgrading, CSP parsing, and response-delivered policy
+installation remain intentionally outside this partial slice.
+
+1. Extend the security-owned request-policy evaluator with destination-aware
+   directives and Upgrade Insecure Requests. URL upgrading must be an explicit
+   request-target transformation with redirect-safe provenance; do not mutate
+   caller-supplied headers or original URL state.
+2. Add response-policy evaluation for CORP, MIME type/nosniff, and
    destination-aware content acceptance before response exposure.
-4. Design streaming SRI verification so a failed digest cannot expose a
+3. Design streaming SRI verification so a failed digest cannot expose a
    successful response body. If body buffering is required, document the size
    and lifecycle limits; otherwise leave SRI unsupported and fail closed.
-5. Ensure response-policy checks apply consistently to transport responses,
+4. Ensure response-policy checks apply consistently to transport responses,
    cache hits, revalidated responses, provider responses where applicable,
    and service-worker responses.
 

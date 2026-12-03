@@ -37,7 +37,7 @@ pub enum ProviderErrorKind {
 /// | Variants | Recovery and body effect |
 /// | --- | --- |
 /// | `Initialization` | Fix client configuration; no request or response body exists. |
-/// | `InvalidUrl`, `InvalidOrigin`, `InvalidMethod`, `ForbiddenMethod`, `NoCorsMethod`, `ForbiddenHeader`, `InvalidHeaderName`, `InvalidHeaderValue`, `ImmutableHeaders`, `InvalidHeaderGuardTransition`, `BodyNotAllowed`, `StreamingBodyRequiresDuplex`, `KeepaliveBodyTooLarge`, `UnsupportedScheme`, `UnsupportedFeature`, `MissingProvider`, `Provider`, `InvalidResponse` | Correct the request, provider, or response metadata; no body is exposed by this failed attempt. |
+/// | `InvalidUrl`, `InvalidOrigin`, `InvalidMethod`, `ForbiddenMethod`, `NoCorsMethod`, `ForbiddenHeader`, `InvalidHeaderName`, `InvalidHeaderValue`, `ImmutableHeaders`, `InvalidHeaderGuardTransition`, `BodyNotAllowed`, `StreamingBodyRequiresDuplex`, `KeepaliveBodyTooLarge`, `ContentSecurityPolicyDenied`, `MixedContentBlocked`, `UnsupportedScheme`, `UnsupportedFeature`, `MissingProvider`, `Provider`, `InvalidResponse` | Correct the request, provider, or response metadata; no body is exposed by this failed attempt. |
 /// | `SchedulerClosed` | Use a live controller; the request body was not sent. |
 /// | `NetworkError` | A cache-only miss; retry after cache state changes or choose another cache mode. No body was consumed. |
 /// | `BodyAlreadyConsumed` | The request body was spent by a prior attempt; create a fresh body. |
@@ -59,6 +59,10 @@ pub enum RequestError {
     CorsDenied,
     /// Same-origin mode rejected a cross-origin result before exposure.
     SameOriginViolation,
+    /// Browser-owned Content Security Policy denied the request before side effects.
+    ContentSecurityPolicyDenied,
+    /// An HTTPS client requested active HTTP content before side effects.
+    MixedContentBlocked,
     /// A redirect could not be processed under the selected redirect mode.
     RedirectFailure,
     /// A request selected a capability without an installed provider.
@@ -139,6 +143,10 @@ impl std::fmt::Display for RequestError {
             Self::Initialization(error) => write!(f, "HTTP client initialization failed: {error}"),
             Self::CorsDenied => f.write_str("CORS check denied the response"),
             Self::SameOriginViolation => f.write_str("Same-origin request crossed origins"),
+            Self::ContentSecurityPolicyDenied => {
+                f.write_str("Content Security Policy denied the request")
+            }
+            Self::MixedContentBlocked => f.write_str("Active mixed content was blocked"),
             Self::RedirectFailure => f.write_str("Redirect could not be processed"),
             Self::UnsupportedFeature(feature) => write!(f, "Unsupported Fetch feature: {feature}"),
             Self::MissingProvider(provider) => write!(f, "Missing Fetch provider: {provider}"),

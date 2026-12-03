@@ -7,6 +7,7 @@ use net::{
 };
 use security::{
     CookieAccess, CookieJar, CookieRequest, Origin,
+    fetch_policy::{ContentSecurityPolicy, blocks_active_mixed_content},
     permissions::{PermissionKind, PermissionPolicy},
 };
 use std::{
@@ -220,11 +221,11 @@ impl Default for BrowserFetchProfile {
 
 /// Browser-owned Fetch policy defaults for the current composition slice.
 ///
-/// The service permits requests and responses after the engine's own Fetch
-/// validation. Cookies are validated by security using browser-owned request
-/// context and the current permission policy. Service workers use the
-/// session-owned registration store when a matching active worker exists. HTTP
-/// cache partitions combine a
+/// The service enforces its configured CSP `connect-src` policy and blocks
+/// active mixed content before the engine begins browser capability work.
+/// Cookies are validated by security using browser-owned request context and
+/// the current permission policy. Service workers use the session-owned
+/// registration store when a matching active worker exists. HTTP cache partitions combine a
 /// process-local namespace with the request's network partition key; they are
 /// not durable cache identities.
 #[derive(Clone, Debug)]
@@ -233,6 +234,7 @@ pub struct BrowserFetchCapabilities {
     profile: BrowserFetchProfile,
     cookies: Arc<Mutex<CookieJar>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
+    request_security_policy: Arc<RwLock<ContentSecurityPolicy>>,
     service_workers: BrowserServiceWorkerStore,
 }
 
@@ -247,6 +249,7 @@ impl BrowserFetchCapabilities {
             profile: BrowserFetchProfile::default(),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
+            request_security_policy: Arc::new(RwLock::new(ContentSecurityPolicy::default())),
         }
     }
 
@@ -268,6 +271,21 @@ impl BrowserFetchCapabilities {
         permission_policy: Arc<RwLock<PermissionPolicy>>,
     ) -> Self {
         self.permission_policy = permission_policy;
+        self
+    }
+
+    /// Replaces the browser-owned request security policy shared by future Fetches.
+    ///
+    /// The supported policy subset enforces CSP `connect-src` and blocks active
+    /// mixed content (scripts, styles, and workers). Policy parsing,
+    /// response-delivered policy installation, URL upgrading, and response-side
+    /// CORP/MIME checks remain outside this request-policy slice.
+    #[must_use]
+    pub fn with_request_security_policy(
+        mut self,
+        request_security_policy: Arc<RwLock<ContentSecurityPolicy>>,
+    ) -> Self {
+        self.request_security_policy = request_security_policy;
         self
     }
 
@@ -293,6 +311,7 @@ impl BrowserFetchCapabilities {
             cache_partition_namespace,
             profile: BrowserFetchProfile::default(),
             permission_policy,
+            request_security_policy: Arc::new(RwLock::new(ContentSecurityPolicy::default())),
             cookies,
         }
     }
@@ -373,7 +392,34 @@ impl Default for BrowserFetchCapabilities {
 }
 
 impl RequestPolicyService for BrowserFetchCapabilities {
-    fn check_request(&self, _request: &Request) -> Result<(), RequestError> {
+    fn check_request(&self, request: &Request) -> Result<(), RequestError> {
+        let target = Url::parse(request.active_url())
+            .map_err(|_| RequestError::InvalidUrl(request.active_url().to_owned()))?;
+        if !matches!(target.scheme(), "http" | "https") {
+            return Ok(());
+        }
+        let client = request
+            .environment()
+            .origin
+            .as_ref()
+            .and_then(|origin| Url::parse(&origin.as_str()).ok());
+        let policy = self
+            .request_security_policy
+            .read()
+            .map_err(|_| RequestError::ContentSecurityPolicyDenied)?;
+        if !policy.allows_connect(client.as_ref(), &target) {
+            return Err(RequestError::ContentSecurityPolicyDenied);
+        }
+        if blocks_active_mixed_content(
+            client.as_ref(),
+            &target,
+            matches!(
+                request.destination(),
+                RequestDestination::Script | RequestDestination::Style | RequestDestination::Worker
+            ),
+        ) {
+            return Err(RequestError::MixedContentBlocked);
+        }
         Ok(())
     }
 
@@ -501,6 +547,7 @@ impl CachePartitionService for BrowserFetchCapabilities {
 mod tests {
     use super::*;
     use net::{FetchEnvironment, Url};
+    use security::fetch_policy::ConnectSource;
     use security::permissions::PermissionState;
 
     struct OfflineWorker;
@@ -844,5 +891,47 @@ mod tests {
             assert_eq!(headers.get("sec-fetch-dest").as_deref(), Some("document"));
             assert_eq!(headers.get("sec-fetch-user").as_deref(), Some("?1"));
         }
+    }
+
+    #[test]
+    fn request_policy_enforces_connect_src_before_http_work() {
+        let policy = Arc::new(RwLock::new(
+            ContentSecurityPolicy::with_connect_sources([ConnectSource::Self_]).unwrap(),
+        ));
+        let capabilities =
+            BrowserFetchCapabilities::new("test").with_request_security_policy(policy);
+        let mut denied = Request::get("https://api.test/data");
+        denied.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
+        );
+
+        assert!(matches!(
+            capabilities.check_request(&denied),
+            Err(RequestError::ContentSecurityPolicyDenied)
+        ));
+
+        let mut allowed = Request::get("https://app.test/data");
+        allowed.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
+        );
+        assert!(capabilities.check_request(&allowed).is_ok());
+    }
+
+    #[test]
+    fn request_policy_blocks_active_mixed_content_but_not_images() {
+        let capabilities = BrowserFetchCapabilities::new("test");
+        let mut request = Request::get("http://cdn.test/app.js");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
+        );
+        request.set_destination(RequestDestination::Script);
+
+        assert!(matches!(
+            capabilities.check_request(&request),
+            Err(RequestError::MixedContentBlocked)
+        ));
+
+        request.set_destination(RequestDestination::Image);
+        assert!(capabilities.check_request(&request).is_ok());
     }
 }
