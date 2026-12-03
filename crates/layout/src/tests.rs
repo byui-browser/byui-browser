@@ -483,7 +483,9 @@ fn match_parent_takes_the_parents_alignment() {
         "body { margin: 0 } ul { padding: 0; margin: 0 }",
         100.0,
     );
-    assert_eq!(text_xs(box_for(&tree, &document, "li")), [[84.0]]);
+    // The generated marker shares the right-aligned text run and precedes the
+    // item text; the content still ends at the container's right edge.
+    assert_eq!(text_xs(box_for(&tree, &document, "li")), [[68.0, 84.0]]);
 }
 
 #[test]
@@ -2342,8 +2344,43 @@ fn object_fit_places_the_picture_inside_the_content_box() {
     assert_eq!(place(Cover), (-100.0, 0.0, 400.0, 200.0));
     assert_eq!(place(None), (50.0, 75.0, 100.0, 50.0));
     assert_eq!(place(ScaleDown), (50.0, 75.0, 100.0, 50.0));
+    assert_eq!(
+        Contain.destination_at_position(
+            (100.0, 50.0),
+            200.0,
+            200.0,
+            (
+                crate::LengthPercentage::Percent(0.0),
+                crate::LengthPercentage::Percent(100.0),
+            ),
+        ),
+        (0.0, 100.0, 200.0, 100.0)
+    );
     assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
     assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
+}
+
+#[test]
+fn aspect_ratio_sets_auto_height_from_the_content_width() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id=a style='width:240px;aspect-ratio:16/9'></div></body>",
+        "",
+        800.0,
+    );
+    let rect = box_for(&tree, &document, "a").content_rect();
+    assert_eq!((rect.width, rect.height), (240.0, 135.0));
+}
+
+#[test]
+fn object_position_is_retained_on_the_computed_box_style() {
+    let (document, tree) = lay_out(
+        "<body><img id=a style='object-position:right bottom'></body>",
+        "",
+        800.0,
+    );
+    let position = box_for(&tree, &document, "a").style.object_position;
+    assert_eq!(position.0, crate::LengthPercentage::Percent(100.0));
+    assert_eq!(position.1, crate::LengthPercentage::Percent(100.0));
 }
 
 #[test]

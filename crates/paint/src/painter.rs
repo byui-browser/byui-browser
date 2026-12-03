@@ -262,12 +262,39 @@ fn paint(
                                 "line-through" => text.baseline - text.font_size * 0.3 - scroll_y,
                                 _ => text.baseline + text.font_size * 0.08 - scroll_y,
                             };
-                            items.push(DisplayItem::StrokeLine {
-                                from: (text.rect.x, y),
-                                to: (text.rect.right(), y),
-                                width: 1.0,
-                                color: text.color.into(),
-                            });
+                            if decoration == "underline" && text.text_decoration_skip_ink {
+                                let chars: Vec<char> = text.text.chars().collect();
+                                let advance = text.rect.width / chars.len().max(1) as f32;
+                                let mut run_start = 0;
+                                for (index, ch) in chars.iter().enumerate() {
+                                    if matches!(ch, 'g' | 'j' | 'p' | 'q' | 'y') {
+                                        if run_start < index {
+                                            items.push(decoration_line(
+                                                text.rect.x + run_start as f32 * advance,
+                                                text.rect.x + index as f32 * advance,
+                                                y,
+                                                text.color.into(),
+                                            ));
+                                        }
+                                        run_start = index + 1;
+                                    }
+                                }
+                                if run_start < chars.len() {
+                                    items.push(decoration_line(
+                                        text.rect.x + run_start as f32 * advance,
+                                        text.rect.right(),
+                                        y,
+                                        text.color.into(),
+                                    ));
+                                }
+                            } else {
+                                items.push(decoration_line(
+                                    text.rect.x,
+                                    text.rect.right(),
+                                    y,
+                                    text.color.into(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -291,6 +318,7 @@ fn paint(
                         rect: scrolled(rect),
                         image: image.clone(),
                         fit: layout_box.style.object_fit,
+                        position: layout_box.style.object_position,
                     });
                 }
                 if let Some(control) = layout_box.control
@@ -317,6 +345,15 @@ fn paint(
         }
     }
     DisplayList { items }
+}
+
+fn decoration_line(x1: f32, x2: f32, y: f32, color: Color) -> DisplayItem {
+    DisplayItem::StrokeLine {
+        from: (x1, y),
+        to: (x2, y),
+        width: 1.0,
+        color,
+    }
 }
 
 /// One outer shadow's shape, before scrolling.
@@ -1401,6 +1438,10 @@ mod image_tests {
                 },
                 image: ImageKey::Src("a.png".into()),
                 fit: layout::ObjectFit::Fill,
+                position: (
+                    layout::LengthPercentage::Percent(50.0),
+                    layout::LengthPercentage::Percent(50.0),
+                ),
             }
         );
         // The second image is far below the viewport and culled.

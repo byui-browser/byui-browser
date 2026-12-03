@@ -126,9 +126,11 @@ pub enum DisplayItem {
         rect: Rect,
         /// Which picture to draw.
         image: ImageKey,
-        /// How the picture is fitted into `rect` (`object-fit`). The renderer
-        /// scales and centers it, and clips what overflows `rect`.
+        /// How the picture is fitted into `rect` (`object-fit`).
         fit: ObjectFit,
+        /// Horizontal and vertical alignment within the remaining free space
+        /// (`object-position`); percentages resolve against that free space.
+        position: (layout::LengthPercentage, layout::LengthPercentage),
     },
     /// Clips the items that follow, up to the next `Clip` or the end of the
     /// current layer, to `rect`; `None` removes the clip.
