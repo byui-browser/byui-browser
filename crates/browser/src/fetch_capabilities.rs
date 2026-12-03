@@ -50,6 +50,90 @@ impl BrowserFetchCapabilities {
         }
     }
 
+    pub(crate) fn cookies_for_devtools(
+        &self,
+        origin: &Origin,
+    ) -> Result<Vec<security::Cookie>, crate::storage_bridge::StorageBridgeError> {
+        self.authorize_devtools_cookie_access(origin)?;
+        Ok(self
+            .cookies
+            .lock()
+            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
+            .cookies_for(origin)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
+    pub(crate) fn set_cookie_from_devtools(
+        &self,
+        origin: &Origin,
+        name: &str,
+        value: &str,
+    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
+        self.authorize_devtools_cookie_access(origin)?;
+        if name.trim().is_empty() {
+            return Err(crate::storage_bridge::StorageBridgeError::InvalidEntry);
+        }
+        let domain = origin.host().to_owned();
+        self.cookies
+            .lock()
+            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
+            .store(
+                origin,
+                security::Cookie {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                    domain,
+                    secure: origin.scheme() == "https",
+                },
+            );
+        Ok(())
+    }
+
+    pub(crate) fn remove_cookie_from_devtools(
+        &self,
+        origin: &Origin,
+        name: &str,
+    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
+        self.authorize_devtools_cookie_access(origin)?;
+        self.cookies
+            .lock()
+            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
+            .remove_for_origin(origin, name);
+        Ok(())
+    }
+
+    pub(crate) fn clear_cookies_from_devtools(
+        &self,
+        origin: &Origin,
+    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
+        self.authorize_devtools_cookie_access(origin)?;
+        self.cookies
+            .lock()
+            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
+            .clear_for_origin(origin);
+        Ok(())
+    }
+
+    fn authorize_devtools_cookie_access(
+        &self,
+        origin: &Origin,
+    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
+        let granted = !origin.is_opaque()
+            && self
+                .permission_policy
+                .read()
+                .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
+                .check(origin, PermissionKind::Cookies)
+                == security::permissions::PermissionState::Granted;
+        if granted {
+            Ok(())
+        } else {
+            Err(crate::storage_bridge::StorageBridgeError::AccessDenied)
+        }
+    }
+
     fn request_origin(&self, request: &Request) -> Option<Origin> {
         let url = request.environment().base_url.as_ref()?;
         let host = url.host_str()?;

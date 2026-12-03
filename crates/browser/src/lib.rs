@@ -34,6 +34,12 @@ pub mod fetch_capabilities;
 pub mod file_provider;
 mod load;
 pub mod refresh;
+mod storage_bridge;
+
+pub use storage_bridge::{
+    StorageAction, StorageAvailability, StorageBridgeError, StorageEntry, StorageKind,
+    StorageSnapshot,
+};
 
 pub use load::{
     LoadError, Navigation, PageLoader, error_page, error_page_stylesheet, load_page,
@@ -249,6 +255,20 @@ pub fn request_controller_with_observer_and_policy(
     observer: Option<Arc<dyn net::NetworkObserver>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
 ) -> Arc<RequestController> {
+    let capabilities = Arc::new(
+        fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
+            "browser-default",
+            permission_policy,
+        ),
+    );
+    request_controller_with_capabilities(file_access, observer, capabilities)
+}
+
+fn request_controller_with_capabilities(
+    file_access: Option<FileAccessConfiguration>,
+    observer: Option<Arc<dyn net::NetworkObserver>>,
+    capabilities: Arc<fetch_capabilities::BrowserFetchCapabilities>,
+) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
     log::debug!(
         "building request controller (file provider: {})",
@@ -267,12 +287,6 @@ pub fn request_controller_with_observer_and_policy(
             file_access.content_policy,
         ));
     }
-    let capabilities = Arc::new(
-        fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
-            "browser-default",
-            permission_policy,
-        ),
-    );
     let builder = RequestController::builder(net::Config::default())
         .with_browser_capabilities(capabilities)
         .with_scheme_providers(providers);
@@ -479,6 +493,7 @@ fn home_directory() -> io::Result<PathBuf> {
 pub struct BrowserRuntime {
     storage: SharedStorage,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
+    fetch_capabilities: Arc<fetch_capabilities::BrowserFetchCapabilities>,
 }
 
 impl BrowserRuntime {
@@ -496,9 +511,17 @@ impl BrowserRuntime {
             );
         })?;
         log::info!("runtime opened: data directory {}", root.display());
+        let permission_policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let fetch_capabilities = Arc::new(
+            fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
+                "browser-default",
+                Arc::clone(&permission_policy),
+            ),
+        );
         Ok(Self {
             storage: shared_storage(storage),
-            permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
+            permission_policy,
+            fetch_capabilities,
         })
     }
 
@@ -506,9 +529,17 @@ impl BrowserRuntime {
     #[must_use]
     pub fn in_memory() -> Self {
         log::debug!("runtime opened with in-memory storage");
+        let permission_policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let fetch_capabilities = Arc::new(
+            fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
+                "browser-default",
+                Arc::clone(&permission_policy),
+            ),
+        );
         Self {
             storage: shared_storage(OriginStorage::new()),
-            permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
+            permission_policy,
+            fetch_capabilities,
         }
     }
 
@@ -560,6 +591,20 @@ impl BrowserRuntime {
     #[must_use]
     pub fn permission_policy(&self) -> Arc<RwLock<PermissionPolicy>> {
         Arc::clone(&self.permission_policy)
+    }
+
+    /// Builds a request controller sharing this runtime's cookie jar and
+    /// permission policy with active page sessions.
+    pub fn request_controller_with_observer(
+        &self,
+        file_access: Option<FileAccessConfiguration>,
+        observer: Option<Arc<dyn net::NetworkObserver>>,
+    ) -> Arc<RequestController> {
+        request_controller_with_capabilities(
+            file_access,
+            observer,
+            Arc::clone(&self.fetch_capabilities),
+        )
     }
 
     /// Creates a renderer security context using this runtime's shared
@@ -886,7 +931,7 @@ impl BrowserRuntime {
             security_context.clone(),
             initial_url,
         )?;
-        register_session_storage(&mut realm, security_context)?;
+        register_session_storage(&mut realm, security_context.clone())?;
 
         // Without caller-supplied sources only inline script text is available.
         let sources = match input.scripts {
@@ -926,6 +971,10 @@ impl BrowserRuntime {
                 document,
                 source_url: initial_url.to_owned(),
                 initial_script_errors,
+                storage_context: storage_bridge::PageStorageContext::new(
+                    security_context,
+                    Arc::clone(&self.fetch_capabilities),
+                ),
             },
             results,
         })
@@ -946,6 +995,7 @@ pub struct PageSession {
     document: Arc<Mutex<Document>>,
     source_url: String,
     initial_script_errors: Vec<js::JsError>,
+    storage_context: storage_bridge::PageStorageContext,
 }
 
 impl PageSession {

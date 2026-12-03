@@ -576,6 +576,25 @@ impl CookieJar {
         matching_cookies
     }
 
+    /// Removes a cookie visible to `origin` by name and returns whether it existed.
+    pub fn remove_for_origin(&mut self, origin: &Origin, name: &str) -> bool {
+        let before = self.cookies.len();
+        let secure_origin = origin.scheme() == "https";
+        self.cookies.retain(|cookie| {
+            cookie.name != name
+                || cookie.domain != origin.host()
+                || (cookie.secure && !secure_origin)
+        });
+        self.cookies.len() != before
+    }
+
+    /// Removes every cookie whose stored domain exactly matches `origin`.
+    pub fn clear_for_origin(&mut self, origin: &Origin) {
+        let secure_origin = origin.scheme() == "https";
+        self.cookies
+            .retain(|cookie| cookie.domain != origin.host() || (cookie.secure && !secure_origin));
+    }
+
     /// Formats the cookies visible to `origin` as an HTTP `Cookie` header.
     pub fn header_for(&self, origin: &Origin) -> Option<String> {
         let header = self

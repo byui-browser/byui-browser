@@ -1386,11 +1386,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 performance = log;
                 // A previous page's failure must not be blamed on this one.
                 set_script_error(script_error, None);
-                let controller = browser::request_controller_with_observer_and_policy(
-                    None,
-                    None,
-                    runtime.permission_policy(),
-                );
+                let controller = runtime.request_controller_with_observer(None, None);
                 let (result, event) =
                     TimelineEvent::measure(EventCategory::Script, "Evaluate scripts", || {
                         runtime.open_page_with_fetch_observer(
