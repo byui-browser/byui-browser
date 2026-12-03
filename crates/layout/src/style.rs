@@ -16,8 +16,11 @@ use std::sync::Arc;
 use css::values::{LengthContext, parse_length, parse_percentage};
 use css::{CssColor, Declaration};
 
+use crate::background::{build_layers, parse_background_image};
 use crate::shadow::parse_box_shadow;
-use crate::{BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides};
+use crate::{
+    BackgroundLayer, BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides,
+};
 
 /// The outer display type: how a box participates in its parent's formatting
 /// context (CSS Display 3 §2.1).
@@ -795,6 +798,8 @@ pub(crate) struct ComputedStyle {
     /// border or background (HTML §15.5.1). Meaningless for other elements.
     pub native_appearance: bool,
     pub background_color: Option<CssColor>,
+    /// The computed `background-image` list, first (topmost) layer first.
+    pub background_layers: Arc<[BackgroundLayer]>,
     pub borders: crate::BoxStyle,
     /// Outline color; `currentcolor` resolves to the computed text color.
     pub outline_color: CssColor,
@@ -1045,6 +1050,7 @@ impl ComputedStyle {
             caption_bottom: parent.is_some_and(|parent| parent.caption_bottom),
             native_appearance: true,
             background_color: None,
+            background_layers: Arc::from(Vec::new()),
             content: None,
             borders: crate::BoxStyle::default(),
             outline_color: css::user_agent_default_color("color")
@@ -1675,6 +1681,18 @@ impl ComputedStyle {
                 None if is_css_wide_keyword(value) => {}
                 None => {
                     log::debug!("ignoring invalid box-sizing value {value:?}; using content-box")
+                }
+            }
+        }
+        if let Some(value) = get("background-image") {
+            match parse_background_image(value, &context, style.color) {
+                Some(images) => {
+                    let get = |property: &str| get(property).map(str::to_owned);
+                    style.background_layers = build_layers(images, get, &context).into();
+                }
+                None if is_css_wide_keyword(value) => {}
+                None => {
+                    log::debug!("ignoring invalid background-image value {value:?}; using none")
                 }
             }
         }
