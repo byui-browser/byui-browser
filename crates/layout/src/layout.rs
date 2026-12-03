@@ -122,9 +122,9 @@ pub fn layout_document(
 /// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
 /// size is laid out as that text.
 ///
-/// Limitations: `object-position` is not supported (pictures are centered
-/// by `object-fit`), `srcset`/`<picture>` are
-/// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
+/// Limitations: `srcset`/`<picture>` are ignored, edge-offset three- and
+/// four-component `object-position` values are unsupported, and `min-*`/`max-*`
+/// sizes apply only to replaced elements.
 pub fn layout_document_with_images(
     document: &HTMLDocument,
     styles: &css::ComputedStyles,

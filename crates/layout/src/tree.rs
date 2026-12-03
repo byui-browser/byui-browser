@@ -84,6 +84,9 @@ pub struct BoxStyle {
     /// The computed `object-fit`, which positions the picture of a replaced
     /// box inside its content box.
     pub object_fit: crate::ObjectFit,
+    /// The horizontal and vertical `object-position` components. Percentages
+    /// resolve against free space after `object-fit` sizes the picture.
+    pub object_position: (crate::LengthPercentage, crate::LengthPercentage),
 }
 
 impl Default for BoxStyle {
@@ -113,6 +116,10 @@ impl Default for BoxStyle {
             webkit_overflow_scrolling_touch: false,
             native_control_frame: false,
             object_fit: crate::ObjectFit::Fill,
+            object_position: (
+                crate::LengthPercentage::Percent(50.0),
+                crate::LengthPercentage::Percent(50.0),
+            ),
         }
     }
 }
@@ -402,6 +409,9 @@ pub struct TextFragment {
     pub synthetic_italic: bool,
     /// Text decoration lines such as `underline`; empty for undecorated text.
     pub text_decoration: Vec<String>,
+    /// Whether underlines approximately skip descenders, based on character
+    /// advances rather than actual glyph ink bounds.
+    pub text_decoration_skip_ink: bool,
     /// A rectangle the glyphs must not paint outside, in the same absolute
     /// coordinates as `rect`; `None` means unclipped. Set for text inside
     /// form controls, which is clipped to the control's padding box. The
@@ -1012,6 +1022,7 @@ mod tests {
                 synthetic_bold: false,
                 synthetic_italic: false,
                 text_decoration: Vec::new(),
+                text_decoration_skip_ink: true,
                 clip: None,
             })],
         });

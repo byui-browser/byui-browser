@@ -1287,6 +1287,12 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
                 )
             })
         })),
+        // The fixture text includes descenders, so auto should break the
+        // underline into multiple strokes while none keeps a continuous line.
+        "text-decoration-skip-ink" => Some(differs(
+            "#t{text-decoration:underline;text-decoration-skip-ink:auto}",
+            "#t{text-decoration:underline;text-decoration-skip-ink:none}",
+        )),
 
         "animation" => Some(same(
             "@keyframes probe{from{height:40px}to{height:40px}}#t{animation:probe 1s linear infinite}",
@@ -1661,6 +1667,11 @@ mod tests {
             find_property(css, "justify-content").map(|o| line_at(css, o)),
             Some(1)
         );
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_changes_underlined_descenders() {
+        assert!(property_has_effect("text-decoration-skip-ink", &[]));
     }
 
     #[test]

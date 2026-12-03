@@ -1120,8 +1120,15 @@ impl Compositor {
                 *width * scale,
                 [color.r, color.g, color.b, color.a],
             ),
-            paint::DisplayItem::Image { rect, image, fit } => match images {
-                Some(images) => self.draw_image(frame, images, image, (rect, *fit), scale),
+            paint::DisplayItem::Image {
+                rect,
+                image,
+                fit,
+                position,
+            } => match images {
+                Some(images) => {
+                    self.draw_image(frame, images, image, (rect, *fit, *position), scale)
+                }
                 None => log::trace!("no image store to draw {image:?}"),
             },
             paint::DisplayItem::Clip { .. }
@@ -1177,7 +1184,11 @@ impl Compositor {
         frame: &mut Canvas,
         images: &ImageStore,
         key: &paint::ImageKey,
-        (rect, fit): (&paint::Rect, paint::ObjectFit),
+        (rect, fit, position): (
+            &paint::Rect,
+            paint::ObjectFit,
+            (layout::LengthPercentage, layout::LengthPercentage),
+        ),
         scale: f32,
     ) {
         let edge = |value: f32| (value * scale).round();
@@ -1191,7 +1202,13 @@ impl Compositor {
         let natural = images
             .natural_size(key)
             .map_or((0.0, 0.0), |(w, h)| (w * scale, h * scale));
-        let (dx, dy, dw, dh) = fit.destination(natural, right - left, bottom - top);
+        let scale_position = |component| match component {
+            layout::LengthPercentage::Px(px) => layout::LengthPercentage::Px(px * scale),
+            percent => percent,
+        };
+        let position = (scale_position(position.0), scale_position(position.1));
+        let (dx, dy, dw, dh) =
+            fit.destination_at_position(natural, right - left, bottom - top, position);
         let (pic_left, pic_top) = ((left + dx).round(), (top + dy).round());
         let (pic_right, pic_bottom) = ((left + dx + dw).round(), (top + dy + dh).round());
         if pic_right <= pic_left || pic_bottom <= pic_top {
@@ -2018,6 +2035,10 @@ mod image_tests {
             },
             image: key(name),
             fit: paint::ObjectFit::Fill,
+            position: (
+                layout::LengthPercentage::Percent(50.0),
+                layout::LengthPercentage::Percent(50.0),
+            ),
         }
     }
 
@@ -2061,6 +2082,10 @@ mod image_tests {
             },
             image: key("wide.png"),
             fit,
+            position: (
+                layout::LengthPercentage::Percent(50.0),
+                layout::LengthPercentage::Percent(50.0),
+            ),
         };
         let draw = |fit| {
             let list = paint::DisplayList {
