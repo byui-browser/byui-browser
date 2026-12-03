@@ -1032,6 +1032,20 @@ enum PageCommand {
     Snapshot(mpsc::Sender<String>),
     /// Answers once every earlier command has been handled.
     Flush(mpsc::Sender<()>),
+    /// Runs a script for an automation client and answers with its
+    /// completion value or error message. DOM changes are relayed for layout.
+    Evaluate {
+        source: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    /// Answers with a copy of the live DOM, or `None` without a session.
+    Document(mpsc::Sender<Option<html::HTMLDocument>>),
+    /// Clicks `node` for an automation client and answers whether listeners
+    /// left the default action allowed. DOM changes are relayed for layout.
+    ClickNode {
+        node: NodeID,
+        reply: mpsc::Sender<bool>,
+    },
 }
 
 /// Owns the page's JavaScript session on a thread that is not the UI thread.
@@ -1308,6 +1322,75 @@ impl PageEvents {
             .recv_timeout(std::time::Duration::from_millis(250))
             .ok()
     }
+
+    /// A handle that another thread, such as the MCP server, uses to reach
+    /// this tab's page session. It stays valid across navigations: it always
+    /// talks to whichever document the session holds when a command arrives.
+    pub(crate) fn handle(&self) -> PageHandle {
+        PageHandle {
+            commands: self.commands.clone(),
+            script_error: Arc::clone(&self.script_error),
+        }
+    }
+}
+
+/// Blocking access to a tab's page session from a thread other than the UI
+/// thread, for automation clients such as the MCP server.
+///
+/// Every method waits up to `timeout` for the session thread. Never call
+/// these from the UI thread: a script waiting on an `alert` dialog holds the
+/// session until the UI thread shows that dialog, so waiting there would
+/// deadlock.
+#[derive(Clone)]
+pub(crate) struct PageHandle {
+    commands: mpsc::Sender<PageCommand>,
+    script_error: Arc<Mutex<Option<String>>>,
+}
+
+impl PageHandle {
+    fn request<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<T>) -> PageCommand,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (sender, receiver) = mpsc::channel();
+        self.commands
+            .send(command(sender))
+            .map_err(|_| "the page session has stopped".to_owned())?;
+        receiver.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => format!(
+                "the page did not answer within {} seconds; it may be waiting for a dialog \
+                 in the browser window",
+                timeout.as_secs_f64()
+            ),
+            mpsc::RecvTimeoutError::Disconnected => "the page session has stopped".to_owned(),
+        })
+    }
+
+    /// Waits until the session has handled every earlier command, such as a
+    /// queued page load, then returns that page's first startup script error.
+    pub(crate) fn settle(&self, timeout: Duration) -> Result<Option<String>, String> {
+        self.request(PageCommand::Flush, timeout)?;
+        Ok(self.script_error.lock().map_or(None, |error| error.clone()))
+    }
+
+    /// Evaluates `source` in the current document and returns its completion
+    /// value as a string, or the script's error message.
+    pub(crate) fn evaluate(&self, source: &str, timeout: Duration) -> Result<String, String> {
+        let source = source.to_owned();
+        self.request(|reply| PageCommand::Evaluate { source, reply }, timeout)?
+    }
+
+    /// A copy of the live DOM, or `None` when no document has loaded.
+    pub(crate) fn document(&self, timeout: Duration) -> Result<Option<html::HTMLDocument>, String> {
+        self.request(PageCommand::Document, timeout)
+    }
+
+    /// Clicks `node`; returns `false` when a listener called
+    /// `preventDefault()`.
+    pub(crate) fn click(&self, node: NodeID, timeout: Duration) -> Result<bool, String> {
+        self.request(|reply| PageCommand::ClickNode { node, reply }, timeout)
+    }
 }
 
 /// Sends the session's DOM to `watcher` when it differs from `shown`, the
@@ -1508,6 +1591,47 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     .as_ref()
                     .map_or_else(String::new, browser::PageSession::document_html);
                 let _ = sender.send(html);
+            }
+            PageCommand::Evaluate { source, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Automation script", || {
+                        session.evaluate_script(&source)
+                    });
+                record(&performance, event);
+                let _ = reply.send(
+                    result
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string()),
+                );
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::Document(reply) => {
+                let _ = reply.send(session.as_ref().map(browser::PageSession::live_document));
+            }
+            PageCommand::ClickNode { node, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(true);
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Click listeners", || {
+                        session.dispatch_click_at(node)
+                    });
+                record(&performance, event);
+                let allowed = match result {
+                    Ok(js::Value::Boolean(allowed)) => allowed,
+                    Ok(_) => true,
+                    Err(error) => {
+                        log::warn!("page click failed: {error}");
+                        true
+                    }
+                };
+                let _ = reply.send(allowed);
+                report_dom_change(session, &mut shown, watcher.as_ref());
             }
         }
     }
@@ -2293,6 +2417,82 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("document click should alert");
         assert_eq!(alert.messages.lock().unwrap().as_slice(), ["Clicked"]);
+    }
+
+    #[test]
+    fn page_handle_reads_runs_scripts_and_clicks_from_another_thread() {
+        let events = PageEvents::new();
+        let (dom_sender, relayed) = mpsc::channel();
+        events.watch_dom(Arc::new(move |dom| {
+            let _ = dom_sender.send(dom);
+        }));
+        events.load(
+            &Page {
+                url: String::new(),
+                html: "<main><p id='out'>Ready</p><button id='go'>Go</button>\
+                       <a id='stop' href='/x'>x</a></main>"
+                    .into(),
+                stylesheets: Vec::new(),
+                scripts: vec![
+                    "document.getElementById('go').addEventListener('click', function () {\n\
+                       document.getElementById('out').textContent = 'Clicked';\n\
+                     });\n\
+                     document.getElementById('stop').addEventListener('click', function (e) {\n\
+                       e.preventDefault();\n\
+                     });\n\
+                     throw new Error('late');"
+                        .into(),
+                ],
+                resources: Default::default(),
+            },
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+        );
+        let handle = events.handle();
+        let timeout = Duration::from_secs(5);
+        // The MCP server calls these from its own thread.
+        let (startup_error, allowed, blocked, text, failure) = thread::spawn(move || {
+            let startup_error = handle.settle(timeout).unwrap();
+            let document = handle
+                .document(timeout)
+                .unwrap()
+                .expect("a document loaded");
+            let go = document.get_element_by_id("go").unwrap();
+            let stop = document.get_element_by_id("stop").unwrap();
+            let allowed = handle.click(go, timeout).unwrap();
+            let blocked = handle.click(stop, timeout).unwrap();
+            let text = handle.evaluate("document.getElementById('out').textContent", timeout);
+            let failure = handle.evaluate("throw new Error('nope')", timeout);
+            (startup_error, allowed, blocked, text, failure)
+        })
+        .join()
+        .unwrap();
+
+        assert!(startup_error.is_some_and(|error| error.contains("late")));
+        assert!(allowed, "no listener prevented the button's default action");
+        assert!(!blocked, "the link's listener called preventDefault()");
+        assert_eq!(text, Ok("Clicked".to_owned()));
+        assert!(failure.is_err_and(|error| error.contains("nope")));
+        // The click's DOM change reached the shell for layout.
+        assert!(
+            relayed
+                .try_iter()
+                .any(|dom: html::HTMLDocument| dom.inner_html().contains("Clicked"))
+        );
+    }
+
+    #[test]
+    fn page_handle_without_a_document_reports_it() {
+        let handle = PageEvents::new().handle();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(handle.document(timeout), Ok(None));
+        assert_eq!(handle.settle(timeout), Ok(None));
+        assert!(
+            handle
+                .evaluate("1", timeout)
+                .is_err_and(|error| error.contains("no document"))
+        );
     }
 
     #[test]

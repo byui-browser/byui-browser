@@ -18,6 +18,8 @@ net = { workspace = true }
 webapis = { workspace = true }
 chrome = { workspace = true }
 devtools = { workspace = true }
+# Protocol and tools for `--mcp`, which lets AI assistants drive the window.
+mcp = { workspace = true }
 css = { workspace = true }
 html = { workspace = true }
 js = { workspace = true }

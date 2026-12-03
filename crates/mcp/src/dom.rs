@@ -551,6 +551,18 @@ pub fn resolve(base: Option<&Url>, href: &str) -> String {
         .map_or_else(|| href.to_owned(), |url| url.to_string())
 }
 
+/// Whether URL `next` differs from `current` only in its fragment, so going
+/// there scrolls within the document instead of loading a new one. `false`
+/// when either is not a valid URL.
+pub fn same_document(current: &str, next: &str) -> bool {
+    let (Ok(mut current), Ok(mut next)) = (Url::parse(current), Url::parse(next)) else {
+        return false;
+    };
+    current.set_fragment(None);
+    next.set_fragment(None);
+    current == next
+}
+
 /// A hyperlink on the page.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Link {
@@ -747,6 +759,17 @@ mod tests {
              <textarea></textarea><button>Go</button></form>",
         );
         assert_eq!(form_controls(&document).len(), 4);
+    }
+
+    #[test]
+    fn same_document_ignores_only_the_fragment() {
+        assert!(same_document(
+            "https://a.test/p#one",
+            "https://a.test/p#two"
+        ));
+        assert!(same_document("https://a.test/p", "https://a.test/p#x"));
+        assert!(!same_document("https://a.test/p", "https://a.test/q#x"));
+        assert!(!same_document("not a url", "https://a.test/"));
     }
 
     #[test]
