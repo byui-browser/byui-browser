@@ -12,6 +12,7 @@ log = { workspace = true }
 cap-std = "4"
 cap-fs-ext = "4"
 common = { workspace = true }
+url = "2"
 
 [lints]
 workspace = true

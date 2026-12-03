@@ -2,14 +2,13 @@
 //!
 //! Run ignored tests with `cargo test -p security -- --ignored` to see the backlog.
 
-use security::{Cookie, CookieJar, Origin, same_origin};
+use security::{Cookie, CookieJar, Origin, SecurityError, same_origin};
 
 mod support;
 
 use support::primary_origin;
 
 #[test]
-#[ignore = "TODO(security): origin parsing not implemented"]
 fn parses_origin_with_default_port() {
     let origin = Origin::parse("https://byui.instructure.com/courses/1").expect("origin");
     assert_eq!(origin.scheme(), "https");
@@ -18,11 +17,36 @@ fn parses_origin_with_default_port() {
 }
 
 #[test]
-#[ignore = "TODO(security): origin parsing not implemented"]
 fn path_does_not_affect_origin() {
     let a = Origin::parse("https://example.test/a").expect("origin");
     let b = Origin::parse("https://example.test/b").expect("origin");
     assert!(same_origin(&a, &b));
+}
+
+#[test]
+fn parses_non_default_port_and_normalizes_tuple_fields() {
+    let origin = Origin::parse("HTTPS://EXAMPLE.TEST:8443/path?query#fragment").expect("origin");
+
+    assert_eq!(origin.scheme(), "https");
+    assert_eq!(origin.host(), "example.test");
+    assert_eq!(origin.port(), 8443);
+}
+
+#[test]
+fn rejects_invalid_and_opaque_urls_without_panicking() {
+    for value in [
+        "",
+        "not a URL",
+        "https:///missing-host",
+        "file:///tmp/page",
+        "data:text/html,hello",
+        "ftp://example.test/",
+    ] {
+        assert!(matches!(
+            Origin::parse(value),
+            Err(SecurityError::InvalidOrigin(actual)) if actual == value
+        ));
+    }
 }
 
 #[test]

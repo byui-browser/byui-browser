@@ -2629,6 +2629,7 @@ dependencies = [
  "cap-std",
  "common",
  "log",
+ "url",
 ]
 
 [[package]]
