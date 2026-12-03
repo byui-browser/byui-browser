@@ -11,10 +11,12 @@ construction. Session-owned service workers now match initial requests by
 scope and top-level-site partition, and may return a browser-owned response
 through the normal filtering and body-lifecycle path. Browser request policy
 now enforces a configured CSP `connect-src` subset and blocks active mixed
-content before browser capability work. Secure-client HTTP subresources now
+content before browser capability work. Response policy rejects a malformed or
+disallowed CORP field and `nosniff` script, worker, or stylesheet MIME mismatch
+before response exposure. Secure-client HTTP subresources now
 upgrade to HTTPS before request authorization, cache lookup, cookies,
-preflight, or transport; redirects follow the same rule. The remaining work
-is response security policy and durable network-partition identity.
+preflight, or transport; redirects follow the same rule. The remaining work is
+streaming SRI and durable network-partition identity.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -161,8 +163,14 @@ installation remain intentionally outside this partial slice.
    hops. It preserves the caller URL and request headers while replacing the
    controller target, URL list, cache identity, and transport target. Document
    navigation upgrading remains outside this partial slice.
-2. Add response-policy evaluation for CORP, MIME type/nosniff, and
-   destination-aware content acceptance before response exposure.
+2. Response-policy evaluation for CORP and MIME type/nosniff is complete.
+   The security crate accepts `cross-origin`, `same-origin`, and `same-site`
+   CORP values; malformed or repeated values fail closed. `nosniff` requires a
+   JavaScript MIME type for script/worker destinations and `text/css` for
+   stylesheets. Images and documents are deliberately not MIME-sniffed by this
+   subset. The browser applies this check through `ResponsePolicyService`
+   before public exposure for transport, cached, revalidated, and service-worker
+   responses.
 3. Design streaming SRI verification so a failed digest cannot expose a
    successful response body. If body buffering is required, document the size
    and lifecycle limits; otherwise leave SRI unsupported and fail closed.
@@ -175,7 +183,7 @@ Tests:
 - CSP allowed/blocked resource destinations and redirect targets;
 - active mixed content block, upgrade behavior, and no downgrade bypass;
 - CORP and MIME/nosniff success and rejection for script, style, image, and
-  document destinations;
+  document destinations, including cached and service-worker response paths;
 - SRI valid digest, mismatch, malformed metadata, aborted body, and oversized
   verification behavior;
 - every denial proves no public response or post-denial storage mutation.

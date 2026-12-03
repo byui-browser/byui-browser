@@ -30,7 +30,8 @@ pub enum ProviderErrorKind {
 /// the request before retrying; a one-shot request body can still be unusable
 /// if an earlier attempt consumed it. `Transport` and `Aborted` can also occur
 /// while a response body is being streamed. In that case the stream is spent.
-/// `CorsDenied`, `SameOriginViolation`, and `RedirectFailure` occur after
+/// `CorsDenied`, `SameOriginViolation`, `CrossOriginResourcePolicyDenied`,
+/// `MimeTypeBlocked`, and `RedirectFailure` occur after
 /// internal headers but before public exposure; the internal body is dropped.
 /// A retry always requires a new request and a replayable request body.
 ///
@@ -43,7 +44,7 @@ pub enum ProviderErrorKind {
 /// | `BodyAlreadyConsumed` | The request body was spent by a prior attempt; create a fresh body. |
 /// | `BodyNotCloneable` | Clone before disturbing the body, or use a replayable source. The original body remains authoritative. |
 /// | `BodyDecode`, `BodyJson`, `BodyFormData` | The body was read but could not be decoded or parsed; retry with a fresh response body. |
-/// | `CorsDenied`, `SameOriginViolation`, `RedirectFailure` | Internal headers arrived; the internal response body is discarded. The request body may have been sent. |
+/// | `CorsDenied`, `SameOriginViolation`, `CrossOriginResourcePolicyDenied`, `MimeTypeBlocked`, `RedirectFailure` | Internal headers arrived; the internal response body is discarded. The request body may have been sent. |
 /// | `Transport`, `Aborted` | May occur before public headers or during streaming. The request body may have been sent; a delivered response stream is spent. |
 #[derive(Clone, Debug)]
 pub enum RequestError {
@@ -63,6 +64,10 @@ pub enum RequestError {
     ContentSecurityPolicyDenied,
     /// An HTTPS client requested active HTTP content before side effects.
     MixedContentBlocked,
+    /// `Cross-Origin-Resource-Policy` denied the response before exposure.
+    CrossOriginResourcePolicyDenied,
+    /// `X-Content-Type-Options: nosniff` rejected the response MIME type.
+    MimeTypeBlocked,
     /// A redirect could not be processed under the selected redirect mode.
     RedirectFailure,
     /// A request selected a capability without an installed provider.
@@ -147,6 +152,12 @@ impl std::fmt::Display for RequestError {
                 f.write_str("Content Security Policy denied the request")
             }
             Self::MixedContentBlocked => f.write_str("Active mixed content was blocked"),
+            Self::CrossOriginResourcePolicyDenied => {
+                f.write_str("Cross-Origin-Resource-Policy denied the response")
+            }
+            Self::MimeTypeBlocked => {
+                f.write_str("X-Content-Type-Options blocked the response MIME type")
+            }
             Self::RedirectFailure => f.write_str("Redirect could not be processed"),
             Self::UnsupportedFeature(feature) => write!(f, "Unsupported Fetch feature: {feature}"),
             Self::MissingProvider(provider) => write!(f, "Missing Fetch provider: {provider}"),

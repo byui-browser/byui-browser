@@ -210,7 +210,7 @@ proving that their scheduler permit is released and their response is not
 cached; cloned-response failure and abort paths have the same coverage.
 
 Add tests for keepalive quotas, durable service-worker installation/lifecycle,
-CSP/mixed-content/CORP/MIME policy, offline behavior, timing hooks,
+response-delivered policy, streaming SRI, offline behavior, timing hooks,
 decompression limits and failures, range requests, explicit
 `Accept-Encoding`, per-origin scheduling, and connection failures.
 

@@ -186,6 +186,19 @@ impl Headers {
         self.store.get(name)
     }
 
+    /// Returns every raw value for `name` in insertion order.
+    ///
+    /// Unlike [`Self::get`], this does not combine duplicate HTTP fields. Use
+    /// it for security policies whose duplicate-field semantics are distinct
+    /// from ordinary comma-joined header processing.
+    pub fn values(&self, name: &str) -> Vec<String> {
+        self.store
+            .iter()
+            .filter(|(entry, _)| entry.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, value)| header_value_string(value))
+            .collect()
+    }
+
     /// Returns each `Set-Cookie` value without combining cookie attributes.
     pub fn get_set_cookie(&self) -> Vec<String> {
         self.store

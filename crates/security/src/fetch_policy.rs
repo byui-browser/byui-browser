@@ -1,9 +1,9 @@
 //! Browser-owned request security policy primitives.
 //!
 //! This module deliberately models only the request-time rules currently used
-//! by the browser Fetch integration: CSP `connect-src` and blocking active
-//! mixed content. CSP parsing, response-delivered policy installation, URL
-//! upgrading, and response policy are owned by later slices.
+//! by the browser Fetch integration: CSP `connect-src`, active mixed-content
+//! blocking, a CORP subset, and MIME/nosniff checks. CSP parsing and
+//! response-delivered policy installation remain browser-owned follow-up work.
 
 use url::Url;
 
@@ -144,6 +144,89 @@ pub fn blocks_active_mixed_content(client: Option<&Url>, target: &Url, active: b
     active && client.is_some_and(|client| client.scheme() == "https") && target.scheme() == "http"
 }
 
+/// Response destination used by the supported MIME/nosniff policy subset.
+///
+/// The browser maps its Fetch destination to this intentionally small,
+/// security-owned classification before evaluating a response. `Other`
+/// preserves the response for destinations whose MIME requirements are not
+/// part of this slice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponseDestination {
+    /// An HTML or other document response.
+    Document,
+    /// An image response.
+    Image,
+    /// A JavaScript or ECMAScript module response.
+    Script,
+    /// A CSS stylesheet response.
+    Style,
+    /// A worker script response.
+    Worker,
+    /// A destination without a MIME/nosniff requirement in this subset.
+    Other,
+}
+
+/// Stable reason browser response policy rejected a response before exposure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponsePolicyError {
+    /// A `Cross-Origin-Resource-Policy` value did not allow the client site.
+    CrossOriginResourcePolicy,
+    /// `X-Content-Type-Options: nosniff` rejected a script, worker, or style.
+    MimeType,
+}
+
+/// Evaluates the supported response security-policy subset.
+///
+/// `Cross-Origin-Resource-Policy` is enforced when present: `same-origin`
+/// requires matching HTTP(S) tuple origins, `same-site` requires matching
+/// schemeful sites, and `cross-origin` permits every client. Missing,
+/// malformed, or repeated CORP fields are handled conservatively: missing
+/// permits the response, while malformed or repeated fields reject it.
+///
+/// MIME checking is deliberately limited to script, worker, and stylesheet
+/// destinations when `X-Content-Type-Options: nosniff` is present. A missing
+/// or incompatible `Content-Type` then rejects the response. Images and
+/// documents are not MIME-sniffed or rejected by this subset.
+pub fn validate_response_policy(
+    client: Option<&Url>,
+    response_url: &Url,
+    destination: ResponseDestination,
+    corp_values: impl IntoIterator<Item = String>,
+    nosniff_values: impl IntoIterator<Item = String>,
+    content_type_values: impl IntoIterator<Item = String>,
+) -> Result<(), ResponsePolicyError> {
+    let corp_values: Vec<_> = corp_values.into_iter().collect();
+    if !corp_values.is_empty() {
+        if corp_values.len() != 1 {
+            return Err(ResponsePolicyError::CrossOriginResourcePolicy);
+        }
+        match corp_values[0].trim().to_ascii_lowercase().as_str() {
+            "cross-origin" => {}
+            "same-origin" if client.is_some_and(|client| same_origin(client, response_url)) => {}
+            "same-site" if client.is_some_and(|client| same_site(client, response_url)) => {}
+            _ => return Err(ResponsePolicyError::CrossOriginResourcePolicy),
+        }
+    }
+
+    let nosniff_values: Vec<_> = nosniff_values.into_iter().collect();
+    if nosniff_values
+        .iter()
+        .any(|value| value.trim().eq_ignore_ascii_case("nosniff"))
+        && matches!(
+            destination,
+            ResponseDestination::Script | ResponseDestination::Worker | ResponseDestination::Style
+        )
+    {
+        let content_type_values: Vec<_> = content_type_values.into_iter().collect();
+        if content_type_values.len() != 1
+            || !mime_matches(destination, content_type_values[0].as_str())
+        {
+            return Err(ResponsePolicyError::MimeType);
+        }
+    }
+    Ok(())
+}
+
 fn validate_origin(url: &Url) -> Result<(), PolicyConfigurationError> {
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -164,6 +247,37 @@ fn same_origin(first: &Url, second: &Url) -> bool {
         && first.scheme() == second.scheme()
         && first.host_str() == second.host_str()
         && first.port_or_known_default() == second.port_or_known_default()
+}
+
+fn same_site(first: &Url, second: &Url) -> bool {
+    first.scheme().eq_ignore_ascii_case(second.scheme())
+        && first
+            .host_str()
+            .zip(second.host_str())
+            .is_some_and(|(first, second)| {
+                psl::domain_str(first)
+                    .unwrap_or(first)
+                    .eq_ignore_ascii_case(psl::domain_str(second).unwrap_or(second))
+            })
+}
+
+fn mime_matches(destination: ResponseDestination, value: &str) -> bool {
+    let mime = value.split(';').next().unwrap_or_default().trim();
+    match destination {
+        ResponseDestination::Script | ResponseDestination::Worker => matches!(
+            mime.to_ascii_lowercase().as_str(),
+            "application/ecmascript"
+                | "application/javascript"
+                | "application/x-ecmascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "text/javascript"
+        ),
+        ResponseDestination::Style => mime.eq_ignore_ascii_case("text/css"),
+        ResponseDestination::Document | ResponseDestination::Image | ResponseDestination::Other => {
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -241,5 +355,128 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn corp_limits_cross_origin_responses_by_origin_or_site() {
+        let client = Url::parse("https://app.example.test/page").unwrap();
+        let same_origin = Url::parse("https://app.example.test/app.js").unwrap();
+        let same_site = Url::parse("https://cdn.example.test/app.js").unwrap();
+        let cross_site = Url::parse("https://other.test/app.js").unwrap();
+
+        assert!(
+            validate_response_policy(
+                Some(&client),
+                &same_origin,
+                ResponseDestination::Script,
+                ["same-origin".into()],
+                [],
+                [],
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_response_policy(
+                Some(&client),
+                &same_site,
+                ResponseDestination::Script,
+                ["same-origin".into()],
+                [],
+                [],
+            ),
+            Err(ResponsePolicyError::CrossOriginResourcePolicy)
+        );
+        assert!(
+            validate_response_policy(
+                Some(&client),
+                &same_site,
+                ResponseDestination::Image,
+                ["same-site".into()],
+                [],
+                [],
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_response_policy(
+                Some(&client),
+                &cross_site,
+                ResponseDestination::Image,
+                ["same-site".into()],
+                [],
+                [],
+            ),
+            Err(ResponsePolicyError::CrossOriginResourcePolicy)
+        );
+    }
+
+    #[test]
+    fn malformed_or_repeated_corp_fails_closed() {
+        let url = Url::parse("https://app.test/resource").unwrap();
+        for values in [
+            vec!["invalid".into()],
+            vec!["same-origin".into(), "same-site".into()],
+        ] {
+            assert_eq!(
+                validate_response_policy(
+                    Some(&url),
+                    &url,
+                    ResponseDestination::Document,
+                    values,
+                    [],
+                    [],
+                ),
+                Err(ResponsePolicyError::CrossOriginResourcePolicy)
+            );
+        }
+    }
+
+    #[test]
+    fn nosniff_checks_script_worker_and_style_without_blocking_images_or_documents() {
+        let url = Url::parse("https://app.test/resource").unwrap();
+        for (destination, content_type) in [
+            (
+                ResponseDestination::Script,
+                "application/javascript; charset=utf-8",
+            ),
+            (ResponseDestination::Worker, "text/javascript"),
+            (ResponseDestination::Style, "text/css"),
+        ] {
+            assert!(
+                validate_response_policy(
+                    Some(&url),
+                    &url,
+                    destination,
+                    [],
+                    ["nosniff".into()],
+                    [content_type.into()],
+                )
+                .is_ok()
+            );
+        }
+        for destination in [ResponseDestination::Script, ResponseDestination::Style] {
+            assert_eq!(
+                validate_response_policy(
+                    Some(&url),
+                    &url,
+                    destination,
+                    [],
+                    ["nosniff".into()],
+                    ["text/plain".into()],
+                ),
+                Err(ResponsePolicyError::MimeType)
+            );
+        }
+        for destination in [ResponseDestination::Image, ResponseDestination::Document] {
+            assert!(validate_response_policy(
+                Some(&url),
+                &url,
+                destination,
+                [],
+                ["nosniff".into()],
+                [],
+            )
+            .is_ok());
+        }
     }
 }

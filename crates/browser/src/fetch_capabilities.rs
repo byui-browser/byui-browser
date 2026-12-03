@@ -7,7 +7,10 @@ use net::{
 };
 use security::{
     CookieAccess, CookieJar, CookieRequest, Origin,
-    fetch_policy::{ContentSecurityPolicy, blocks_active_mixed_content},
+    fetch_policy::{
+        ContentSecurityPolicy, ResponseDestination, ResponsePolicyError,
+        blocks_active_mixed_content, validate_response_policy,
+    },
     permissions::{PermissionKind, PermissionPolicy},
 };
 use std::{
@@ -276,10 +279,11 @@ impl BrowserFetchCapabilities {
 
     /// Replaces the browser-owned request security policy shared by future Fetches.
     ///
-    /// The supported policy subset enforces CSP `connect-src` and blocks active
-    /// mixed content (scripts, styles, and workers). Policy parsing,
-    /// response-delivered policy installation, URL upgrading, and response-side
-    /// CORP/MIME checks remain outside this request-policy slice.
+    /// The supported request-policy subset enforces CSP `connect-src` and
+    /// blocks active mixed content (scripts, styles, and workers). The same
+    /// browser-owned policy boundary evaluates CORP and MIME/nosniff before a
+    /// response becomes visible. Policy parsing and response-delivered policy
+    /// installation remain outside this partial slice.
     #[must_use]
     pub fn with_request_security_policy(
         mut self,
@@ -502,8 +506,45 @@ fn fetch_site(request: &Request, target: &Url) -> Result<&'static str, RequestEr
 }
 
 impl ResponsePolicyService for BrowserFetchCapabilities {
-    fn check_response(&self, _request: &Request, _info: &ResponseInfo) -> Result<(), RequestError> {
-        Ok(())
+    fn check_response(&self, request: &Request, info: &ResponseInfo) -> Result<(), RequestError> {
+        let response_url = Url::parse(&info.url).map_err(|_| {
+            RequestError::InvalidResponse("response policy received invalid URL".into())
+        })?;
+        let client = request
+            .environment()
+            .origin
+            .as_ref()
+            .and_then(|origin| Url::parse(&origin.as_str()).ok());
+        validate_response_policy(
+            client.as_ref(),
+            &response_url,
+            response_destination(request.destination()),
+            info.headers.values("cross-origin-resource-policy"),
+            info.headers.values("x-content-type-options"),
+            info.headers.values("content-type"),
+        )
+        .map_err(|error| match error {
+            ResponsePolicyError::CrossOriginResourcePolicy => {
+                RequestError::CrossOriginResourcePolicyDenied
+            }
+            ResponsePolicyError::MimeType => RequestError::MimeTypeBlocked,
+        })
+    }
+}
+
+fn response_destination(destination: RequestDestination) -> ResponseDestination {
+    match destination {
+        RequestDestination::Document => ResponseDestination::Document,
+        RequestDestination::Image => ResponseDestination::Image,
+        RequestDestination::Script => ResponseDestination::Script,
+        RequestDestination::Style => ResponseDestination::Style,
+        RequestDestination::Worker => ResponseDestination::Worker,
+        RequestDestination::Empty
+        | RequestDestination::Font
+        | RequestDestination::Json
+        | RequestDestination::Text
+        | RequestDestination::Audio
+        | RequestDestination::Video => ResponseDestination::Other,
     }
 }
 
@@ -567,7 +608,7 @@ impl CachePartitionService for BrowserFetchCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use net::{FetchEnvironment, Url};
+    use net::{FetchEnvironment, Headers, ResponseType, Url};
     use security::fetch_policy::ConnectSource;
     use security::permissions::PermissionState;
 
@@ -975,5 +1016,82 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(upgraded.as_str(), "https://cdn.test/app.js");
+    }
+
+    fn response_info(url: &str, headers: &[(&str, &str)]) -> ResponseInfo {
+        ResponseInfo {
+            status: 200,
+            status_text: "OK".into(),
+            url: url.into(),
+            headers: Headers::try_from_strings(headers.iter().copied()).unwrap(),
+            response_origin: Some(net::Origin::from_url(&Url::parse(url).unwrap()).unwrap()),
+            request_origin: Some(net::Origin::parse("https://app.example.test").unwrap()),
+            request_mode: RequestMode::NoCors,
+            response_type: ResponseType::Basic,
+            redirect_count: 0,
+            from_cache: false,
+        }
+    }
+
+    fn subresource(destination: RequestDestination) -> Request {
+        let mut request = Request::get("https://cdn.example.test/resource");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://app.example.test/page").unwrap())
+                .unwrap(),
+        );
+        request.set_destination(destination);
+        request
+    }
+
+    #[test]
+    fn response_policy_enforces_corp_for_cross_origin_resources() {
+        let capabilities = BrowserFetchCapabilities::new("test");
+        let request = subresource(RequestDestination::Image);
+
+        assert!(
+            capabilities
+                .check_response(
+                    &request,
+                    &response_info(
+                        "https://cdn.example.test/image.png",
+                        &[("cross-origin-resource-policy", "same-site")],
+                    ),
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            capabilities.check_response(
+                &request,
+                &response_info(
+                    "https://other.test/image.png",
+                    &[("cross-origin-resource-policy", "same-site")],
+                ),
+            ),
+            Err(RequestError::CrossOriginResourcePolicyDenied)
+        ));
+    }
+
+    #[test]
+    fn response_policy_applies_nosniff_only_to_executable_destinations() {
+        let capabilities = BrowserFetchCapabilities::new("test");
+        for (destination, content_type, expected) in [
+            (RequestDestination::Script, "text/plain", false),
+            (RequestDestination::Style, "text/plain", false),
+            (RequestDestination::Worker, "application/javascript", true),
+            (RequestDestination::Image, "text/plain", true),
+            (RequestDestination::Document, "text/plain", true),
+        ] {
+            let result = capabilities.check_response(
+                &subresource(destination),
+                &response_info(
+                    "https://cdn.example.test/resource",
+                    &[
+                        ("x-content-type-options", "nosniff"),
+                        ("content-type", content_type),
+                    ],
+                ),
+            );
+            assert_eq!(result.is_ok(), expected, "{destination:?}");
+        }
     }
 }
