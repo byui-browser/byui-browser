@@ -82,6 +82,24 @@ pub struct ResponseInfo {
 
 /// Browser-owned authorization and header generation for request phases.
 pub trait RequestPolicyService: Send + Sync {
+    /// Returns an upgraded target for one request hop when browser policy
+    /// requires replacing an insecure URL.
+    ///
+    /// The controller invokes this before request authorization, cache lookup,
+    /// cookies, preflight, or transport for the initial request and each
+    /// followed redirect. Returning `Some` replaces only the controller's
+    /// active target; [`Request::url`] continues to return the caller's
+    /// original input. Implementations must return a fully parsed target and
+    /// must not mutate request headers or caller-owned request configuration.
+    /// The default keeps the supplied target unchanged.
+    fn upgrade_insecure_request(
+        &self,
+        _request: &Request,
+        _target: &Url,
+    ) -> Result<Option<Url>, RequestError> {
+        Ok(None)
+    }
+
     /// Authorizes a request before cache lookup, cookies, or network I/O.
     ///
     /// The controller invokes this once for the initial request and again for

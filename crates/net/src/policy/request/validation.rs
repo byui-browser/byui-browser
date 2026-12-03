@@ -74,7 +74,7 @@ impl RequestPolicy {
         );
         Ok(ValidatedUrl { url, scheme })
     }
-    pub(super) fn validate_target(
+    pub(crate) fn validate_target(
         &self,
         request: &Request,
         url: &reqwest::Url,

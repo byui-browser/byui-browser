@@ -11,8 +11,10 @@ construction. Session-owned service workers now match initial requests by
 scope and top-level-site partition, and may return a browser-owned response
 through the normal filtering and body-lifecycle path. Browser request policy
 now enforces a configured CSP `connect-src` subset and blocks active mixed
-content before browser capability work. The remaining work is URL upgrading,
-response security policy, and durable network-partition identity.
+content before browser capability work. Secure-client HTTP subresources now
+upgrade to HTTPS before request authorization, cache lookup, cookies,
+preflight, or transport; redirects follow the same rule. The remaining work
+is response security policy and durable network-partition identity.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -154,9 +156,11 @@ document navigation, URL upgrading, CSP parsing, and response-delivered policy
 installation remain intentionally outside this partial slice.
 
 1. Extend the security-owned request-policy evaluator with destination-aware
-   directives and Upgrade Insecure Requests. URL upgrading must be an explicit
-   request-target transformation with redirect-safe provenance; do not mutate
-   caller-supplied headers or original URL state.
+   directives. The supported Upgrade Insecure Requests subset upgrades HTTP
+   subresources from secure clients to HTTPS before initial and redirected
+   hops. It preserves the caller URL and request headers while replacing the
+   controller target, URL list, cache identity, and transport target. Document
+   navigation upgrading remains outside this partial slice.
 2. Add response-policy evaluation for CORP, MIME type/nosniff, and
    destination-aware content acceptance before response exposure.
 3. Design streaming SRI verification so a failed digest cannot expose a

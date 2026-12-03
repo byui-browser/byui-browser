@@ -463,6 +463,7 @@ impl RequestController {
         })?;
         self.finalize_http_response(request, url, &mut response, ResponseFinalization::Standard)
             .inspect_err(|_| self.clear_preflight_cache_after_failure(request, url))?;
+        let next_url = self.upgrade_insecure_request_target(request, next_url)?;
         self.inner
             .policy
             .validate_redirect_location(&next_url)

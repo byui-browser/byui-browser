@@ -30,6 +30,7 @@ pub enum ConnectSource {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContentSecurityPolicy {
     connect_sources: Option<Vec<ConnectSource>>,
+    upgrade_insecure_requests: bool,
 }
 
 impl ContentSecurityPolicy {
@@ -38,6 +39,7 @@ impl ContentSecurityPolicy {
     pub fn deny_all() -> Self {
         Self {
             connect_sources: Some(Vec::new()),
+            upgrade_insecure_requests: false,
         }
     }
 
@@ -56,7 +58,19 @@ impl ContentSecurityPolicy {
         }
         Ok(Self {
             connect_sources: Some(sources),
+            upgrade_insecure_requests: false,
         })
+    }
+
+    /// Enables the supported Upgrade Insecure Requests subset.
+    ///
+    /// When a secure client requests an HTTP subresource, the browser replaces
+    /// its target with the equivalent HTTPS URL before authorization or network
+    /// work. Document navigations remain outside this focused subset.
+    #[must_use]
+    pub fn with_upgrade_insecure_requests(mut self) -> Self {
+        self.upgrade_insecure_requests = true;
+        self
     }
 
     /// Returns whether this policy permits a connection from `client` to
@@ -74,6 +88,30 @@ impl ContentSecurityPolicy {
             ConnectSource::Self_ => client.is_some_and(|client| same_origin(client, target)),
             ConnectSource::Origin(origin) => same_origin(origin, target),
         })
+    }
+
+    /// Returns an HTTPS target when the configured subset upgrades `target`.
+    ///
+    /// Only HTTP subresources requested by an HTTPS client are upgraded. The
+    /// caller supplies whether the request is a document navigation because
+    /// document navigation policy is intentionally outside this partial slice.
+    #[must_use]
+    pub fn upgrade_insecure_request(
+        &self,
+        client: Option<&Url>,
+        target: &Url,
+        document_navigation: bool,
+    ) -> Option<Url> {
+        if !self.upgrade_insecure_requests
+            || document_navigation
+            || client.is_none_or(|client| client.scheme() != "https")
+            || target.scheme() != "http"
+        {
+            return None;
+        }
+        let mut upgraded = target.clone();
+        upgraded.set_scheme("https").ok()?;
+        Some(upgraded)
     }
 }
 
@@ -174,5 +212,34 @@ mod tests {
             &target,
             true
         ));
+    }
+
+    #[test]
+    fn upgrade_insecure_requests_upgrades_only_secure_client_subresources() {
+        let policy = ContentSecurityPolicy::default().with_upgrade_insecure_requests();
+        let client = Url::parse("https://app.test/page").unwrap();
+        let target = Url::parse("http://cdn.test/script.js?version=1#source").unwrap();
+
+        assert_eq!(
+            policy
+                .upgrade_insecure_request(Some(&client), &target, false)
+                .unwrap()
+                .as_str(),
+            "https://cdn.test/script.js?version=1#source"
+        );
+        assert!(
+            policy
+                .upgrade_insecure_request(Some(&client), &target, true)
+                .is_none()
+        );
+        assert!(
+            policy
+                .upgrade_insecure_request(
+                    Some(&Url::parse("http://app.test/page").unwrap()),
+                    &target,
+                    false,
+                )
+                .is_none()
+        );
     }
 }

@@ -10,7 +10,7 @@ use net::{
     ServiceWorkerResponse, ServiceWorkerService,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -62,6 +62,75 @@ struct RecordingServices {
     cookie_writes: AtomicUsize,
     worker_checks: AtomicUsize,
     cache_partitions: AtomicUsize,
+}
+
+#[derive(Default)]
+struct UpgradingServices {
+    checked_urls: Mutex<Vec<String>>,
+    worker_urls: Mutex<Vec<String>>,
+    cache_partitions: AtomicUsize,
+}
+
+impl RequestPolicyService for UpgradingServices {
+    fn upgrade_insecure_request(
+        &self,
+        _request: &Request,
+        target: &net::Url,
+    ) -> Result<Option<net::Url>, RequestError> {
+        if target.scheme() != "http" {
+            return Ok(None);
+        }
+        let mut upgraded = target.clone();
+        upgraded.set_scheme("https").unwrap();
+        Ok(Some(upgraded))
+    }
+
+    fn check_request(&self, request: &Request) -> Result<(), RequestError> {
+        self.checked_urls
+            .lock()
+            .unwrap()
+            .push(request.active_url().to_owned());
+        Ok(())
+    }
+}
+
+impl ResponsePolicyService for UpgradingServices {
+    fn check_response(&self, _request: &Request, _info: &ResponseInfo) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
+
+impl CookieService for UpgradingServices {
+    fn cookie_header(&self, _request: &Request) -> Result<Option<String>, RequestError> {
+        panic!("upgraded request must stop at service-worker selection")
+    }
+
+    fn store_set_cookie(
+        &self,
+        _request: &Request,
+        _values: &[net::HeaderValue],
+    ) -> Result<(), RequestError> {
+        panic!("upgraded request must stop at service-worker selection")
+    }
+}
+
+impl ServiceWorkerService for UpgradingServices {
+    fn service_worker(&self, request: &Request) -> Result<ServiceWorkerDecision, RequestError> {
+        self.worker_urls
+            .lock()
+            .unwrap()
+            .push(request.active_url().to_owned());
+        Ok(ServiceWorkerDecision::Refused(
+            ServiceWorkerRefusal::Rejected,
+        ))
+    }
+}
+
+impl CachePartitionService for UpgradingServices {
+    fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
+        self.cache_partitions.fetch_add(1, Ordering::SeqCst);
+        panic!("upgraded request must stop at service-worker selection")
+    }
 }
 
 impl RecordingServices {
@@ -167,6 +236,35 @@ fn controller_builder_supports_all_capability_combinations() {
         .with_scheme_providers(SchemeProviders::new())
         .build()
         .unwrap();
+}
+
+#[test]
+fn insecure_target_upgrade_precedes_request_checks_and_all_http_side_effects() {
+    let services = Arc::new(UpgradingServices::default());
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get("http://cdn.test/app.js");
+    request.set_environment(
+        FetchEnvironment::from_url(net::Url::parse("https://app.test/page").unwrap()).unwrap(),
+    );
+
+    assert!(matches!(
+        runtime().block_on(controller.fetch(request)),
+        Err(RequestError::ServiceWorkerRefused(
+            ServiceWorkerRefusal::Rejected
+        ))
+    ));
+    assert_eq!(
+        services.checked_urls.lock().unwrap().as_slice(),
+        ["https://cdn.test/app.js"]
+    );
+    assert_eq!(
+        services.worker_urls.lock().unwrap().as_slice(),
+        ["https://cdn.test/app.js"]
+    );
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);
 }
 
 #[test]

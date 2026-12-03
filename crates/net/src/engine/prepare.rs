@@ -77,6 +77,11 @@ impl RequestController {
         }
 
         let worker_response = if let Some(policy) = &self.inner.request_policy {
+            if let Some(upgraded) = policy.upgrade_insecure_request(request, &prepared.url)? {
+                self.inner.policy.validate_target(request, &upgraded)?;
+                request.upgrade_current_url(upgraded.clone());
+                prepared.url = upgraded;
+            }
             policy.check_request(request)?;
             if validated_url.scheme != crate::policy::FetchScheme::File
                 && request.service_workers_mode() == ServiceWorkersMode::All
@@ -124,7 +129,21 @@ impl RequestController {
             validated_url.scheme,
             request.is_cacheable_method()
         );
-        Ok((prepared, validated_url.scheme, worker_response))
+        let scheme = crate::policy::FetchScheme::from_url(&prepared.url)?;
+        Ok((prepared, scheme, worker_response))
+    }
+
+    /// Applies a browser-owned insecure-URL upgrade before a redirect hop.
+    pub(crate) fn upgrade_insecure_request_target(
+        &self,
+        request: &Request,
+        target: crate::Url,
+    ) -> Result<crate::Url, RequestError> {
+        let Some(policy) = &self.inner.request_policy else {
+            return Ok(target);
+        };
+        let upgraded = policy.upgrade_insecure_request(request, &target)?;
+        Ok(upgraded.unwrap_or(target))
     }
 }
 

@@ -392,6 +392,27 @@ impl Default for BrowserFetchCapabilities {
 }
 
 impl RequestPolicyService for BrowserFetchCapabilities {
+    fn upgrade_insecure_request(
+        &self,
+        request: &Request,
+        target: &Url,
+    ) -> Result<Option<Url>, RequestError> {
+        let client = request
+            .environment()
+            .origin
+            .as_ref()
+            .and_then(|origin| Url::parse(&origin.as_str()).ok());
+        let policy = self
+            .request_security_policy
+            .read()
+            .map_err(|_| RequestError::ContentSecurityPolicyDenied)?;
+        Ok(policy.upgrade_insecure_request(
+            client.as_ref(),
+            target,
+            request.is_document_navigation(),
+        ))
+    }
+
     fn check_request(&self, request: &Request) -> Result<(), RequestError> {
         let target = Url::parse(request.active_url())
             .map_err(|_| RequestError::InvalidUrl(request.active_url().to_owned()))?;
@@ -933,5 +954,26 @@ mod tests {
 
         request.set_destination(RequestDestination::Image);
         assert!(capabilities.check_request(&request).is_ok());
+    }
+
+    #[test]
+    fn request_policy_upgrades_insecure_subresources_before_mixed_content_checks() {
+        let policy = Arc::new(RwLock::new(
+            ContentSecurityPolicy::default().with_upgrade_insecure_requests(),
+        ));
+        let capabilities =
+            BrowserFetchCapabilities::new("test").with_request_security_policy(policy);
+        let mut request = Request::get("http://cdn.test/app.js");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
+        );
+        request.set_destination(RequestDestination::Script);
+        let target = Url::parse(request.url()).unwrap();
+
+        let upgraded = capabilities
+            .upgrade_insecure_request(&request, &target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded.as_str(), "https://cdn.test/app.js");
     }
 }

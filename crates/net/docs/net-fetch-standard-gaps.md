@@ -39,7 +39,7 @@ cancellation branch does not emit that phase.
 | CORS and response tainting  | Simple and preflighted CORS checks, URL-list-derived redirect taint, a partitioned preflight cache, and filtered views exist on every HTTP redirect hop; browser-generated headers participate in the same per-hop preflight decision, while browser policy values remain partial | High         |
 | Redirects                   | Controller follows validated HTTP(S) redirects with per-hop policy, credentials, origin/referrer transitions, cache lookup, and `follow`, `error`, and `manual` modes; broader browser subsystems remain partial                                  | Medium       |
 | HTTP cache                  | Process-local bounded cache with network-key-derived partitions, `Vary` variants, validators, revalidation, stale extensions, cache modes, and invalidation; durable persistence and complete shared HTTP admission/freshness policy remain absent | High |
-| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; CSP, mixed content, CORP, SRI, and worker interception remain provider/later-step work                                                                                                         | Critical     |
+| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; CSP `connect-src`, active mixed-content blocking, and the supported Upgrade Insecure Requests subset are integrated. CORP, MIME/nosniff, SRI, and response-delivered policy remain provider/later-step work | Critical     |
 | Cancellation and lifecycle  | Basic abort signal and broad best-effort lifecycle observer events work, but Fetch controller state, abort reasons, body timing, and abort-event reporting are absent                                                               | Medium       |
 | Fetch API surface           | Rust `Request`, filtered `Response`, guarded `Headers`, shared `Body`, response cloning, and body helpers exist; complete JavaScript bindings remain                                                                                             | High         |
 | Scheduling and transport    | HTTP/2, compression, pooling, priority mapping, and lifecycle diagnostics are available; scheduler ordering, body timing, and HTTP/3 are absent                                                                                          | Low/Medium   |
@@ -206,7 +206,6 @@ The referrer-policy enum and explicit/client referrer reduction logic are presen
 The Fetch Standard coordinates with other web-platform policies. Remaining integrations include:
 
 - Content Security Policy and mixed-content checks;
-- Upgrade Insecure Requests;
 - durable service-worker installation, lifecycle, and worker-runtime behavior;
 - Fetch Metadata request headers and navigation/client context;
 - Cross-Origin-Resource-Policy and MIME/nosniff blocking;
