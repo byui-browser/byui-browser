@@ -1,6 +1,6 @@
 //! Errors exposed by the networking client.
 
-use crate::HeaderGuard;
+use crate::{HeaderGuard, ServiceWorkerRefusal};
 
 /// Stable categories returned by browser-owned Fetch scheme providers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +72,8 @@ pub enum RequestError {
         /// Stable failure category that callers may match.
         kind: ProviderErrorKind,
     },
+    /// A matching service worker refused the request before network work.
+    ServiceWorkerRefused(ServiceWorkerRefusal),
     /// The URL uses a scheme unsupported by the HTTP transport.
     UnsupportedScheme(String),
     /// A provider or transport adapter returned invalid response metadata.
@@ -142,6 +144,9 @@ impl std::fmt::Display for RequestError {
             Self::MissingProvider(provider) => write!(f, "Missing Fetch provider: {provider}"),
             Self::Provider { provider, kind } => {
                 write!(f, "Fetch provider {provider} failed: {kind:?}")
+            }
+            Self::ServiceWorkerRefused(refusal) => {
+                write!(f, "Service worker refused the request: {refusal:?}")
             }
             Self::UnsupportedScheme(scheme) => write!(f, "Unsupported URL scheme: {scheme}"),
             Self::InvalidResponse(response) => write!(f, "Invalid response: {response}"),

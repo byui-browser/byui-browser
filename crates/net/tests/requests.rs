@@ -6,7 +6,8 @@ use common::{TestServer, runtime};
 use net::{
     Body, CacheMode, CachePartitionService, Config, CookieService, FetchEnvironment, Request,
     RequestController, RequestError, RequestMode, RequestPolicyService, ResponseInfo,
-    ResponsePolicyService, SchemeProviders, ServiceWorkerDecision, ServiceWorkerService,
+    ResponsePolicyService, SchemeProviders, ServiceWorkerDecision, ServiceWorkerRefusal,
+    ServiceWorkerResponse, ServiceWorkerService,
 };
 use std::sync::{
     Arc,
@@ -125,7 +126,7 @@ impl ServiceWorkerService for RecordingServices {
     fn service_worker(&self, _request: &Request) -> Result<ServiceWorkerDecision, RequestError> {
         self.worker_checks.fetch_add(1, Ordering::SeqCst);
         Ok(if self.intercept {
-            ServiceWorkerDecision::Intercept
+            ServiceWorkerDecision::Refused(ServiceWorkerRefusal::Rejected)
         } else {
             ServiceWorkerDecision::Network
         })
@@ -594,7 +595,7 @@ fn unsupported_request_features_fail_before_browser_service_or_network_side_effe
 }
 
 #[test]
-fn service_worker_interception_fails_before_cache_cookie_or_transport_work() {
+fn service_worker_refusal_fails_before_cache_cookie_or_transport_work() {
     let services = Arc::new(RecordingServices::new(true));
     let controller = RequestController::builder(Config::default())
         .with_browser_capabilities(services.clone())
@@ -607,11 +608,118 @@ fn service_worker_interception_fails_before_cache_cookie_or_transport_work() {
 
     assert!(matches!(
         error,
-        RequestError::UnsupportedFeature("service-worker interception")
+        RequestError::ServiceWorkerRefused(ServiceWorkerRefusal::Rejected)
     ));
     assert_eq!(services.request_checks.load(Ordering::SeqCst), 1);
     assert_eq!(services.worker_checks.load(Ordering::SeqCst), 1);
     assert_eq!(services.response_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cookie_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cookie_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn service_worker_response_uses_response_policy_without_http_side_effects() {
+    struct WorkerResponseServices {
+        response_checks: AtomicUsize,
+        cookie_reads: AtomicUsize,
+        cookie_writes: AtomicUsize,
+        cache_partitions: AtomicUsize,
+    }
+
+    impl RequestPolicyService for WorkerResponseServices {
+        fn check_request(&self, _request: &Request) -> Result<(), RequestError> {
+            Ok(())
+        }
+    }
+
+    impl ResponsePolicyService for WorkerResponseServices {
+        fn check_response(
+            &self,
+            _request: &Request,
+            _info: &ResponseInfo,
+        ) -> Result<(), RequestError> {
+            self.response_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl CookieService for WorkerResponseServices {
+        fn cookie_header(&self, _request: &Request) -> Result<Option<String>, RequestError> {
+            self.cookie_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn store_set_cookie(
+            &self,
+            _request: &Request,
+            _values: &[net::HeaderValue],
+        ) -> Result<(), RequestError> {
+            self.cookie_writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl ServiceWorkerService for WorkerResponseServices {
+        fn service_worker(
+            &self,
+            _request: &Request,
+        ) -> Result<ServiceWorkerDecision, RequestError> {
+            Ok(ServiceWorkerDecision::Response(Box::new(
+                ServiceWorkerResponse {
+                    url: reqwest::Url::parse("https://worker.test/app/data").unwrap(),
+                    status: 200,
+                    status_text: Some("Worker OK".into()),
+                    headers: vec![
+                        (
+                            "content-type".parse().unwrap(),
+                            "text/plain".parse().unwrap(),
+                        ),
+                        (
+                            "set-cookie".parse().unwrap(),
+                            "sid=must-not-store".parse().unwrap(),
+                        ),
+                    ],
+                    media_type: Some("text/plain".parse().unwrap()),
+                    origin: net::Origin::parse("https://worker.test").unwrap(),
+                    body: net::SchemeBody::Bytes(b"offline".to_vec()),
+                },
+            )))
+        }
+    }
+
+    impl CachePartitionService for WorkerResponseServices {
+        fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
+            self.cache_partitions.fetch_add(1, Ordering::SeqCst);
+            Ok("must-not-use".into())
+        }
+    }
+
+    let services = Arc::new(WorkerResponseServices {
+        response_checks: AtomicUsize::new(0),
+        cookie_reads: AtomicUsize::new(0),
+        cookie_writes: AtomicUsize::new(0),
+        cache_partitions: AtomicUsize::new(0),
+    });
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get("https://worker.test/app/data");
+    request.set_environment(
+        FetchEnvironment::from_url(reqwest::Url::parse("https://worker.test/app/").unwrap())
+            .unwrap(),
+    );
+    let response = runtime().block_on(controller.fetch(request)).unwrap();
+
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Worker OK");
+    assert_eq!(
+        runtime().block_on(response.body.bytes()).unwrap(),
+        b"offline"
+    );
+    assert!(!response.headers.has("set-cookie"));
+    assert_eq!(services.response_checks.load(Ordering::SeqCst), 1);
     assert_eq!(services.cookie_reads.load(Ordering::SeqCst), 0);
     assert_eq!(services.cookie_writes.load(Ordering::SeqCst), 0);
     assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);

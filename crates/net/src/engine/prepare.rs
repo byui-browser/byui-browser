@@ -7,7 +7,7 @@ use crate::{
             CredentialsMode, InitiatorType, PreparedRequest, Request, RequestDestination,
             ServiceWorkersMode,
         },
-        services::ServiceWorkerDecision,
+        services::{ServiceWorkerDecision, ServiceWorkerResponse},
     },
     engine::RequestController,
 };
@@ -17,7 +17,14 @@ impl RequestController {
     pub(crate) fn prepare_request(
         &self,
         request: Request,
-    ) -> Result<(PreparedRequest, crate::policy::FetchScheme), RequestError> {
+    ) -> Result<
+        (
+            PreparedRequest,
+            crate::policy::FetchScheme,
+            Option<Box<ServiceWorkerResponse>>,
+        ),
+        RequestError,
+    > {
         if request.signal().is_aborted() {
             log::debug!(
                 "request aborted before preparation: {}",
@@ -69,24 +76,32 @@ impl RequestController {
             return Err(missing_capability(request, "service-worker service"));
         }
 
-        if let Some(policy) = &self.inner.request_policy {
+        let worker_response = if let Some(policy) = &self.inner.request_policy {
             policy.check_request(request)?;
             if validated_url.scheme != crate::policy::FetchScheme::File
                 && request.service_workers_mode() == ServiceWorkersMode::All
                 && let Some(service_workers) = &self.inner.service_workers
-                && service_workers.service_worker(request)? == ServiceWorkerDecision::Intercept
             {
-                log::warn!(
-                    "service-worker interception is unsupported: {}",
-                    crate::log_url::loggable(request.url())
-                );
-                return Err(RequestError::UnsupportedFeature(
-                    "service-worker interception",
-                ));
+                match service_workers.service_worker(request)? {
+                    ServiceWorkerDecision::Network => None,
+                    ServiceWorkerDecision::Response(response) => Some(response),
+                    ServiceWorkerDecision::Refused(refusal) => {
+                        log::warn!(
+                            "service worker refused request {:?}: {}",
+                            refusal,
+                            crate::log_url::loggable(request.url())
+                        );
+                        return Err(RequestError::ServiceWorkerRefused(refusal));
+                    }
+                }
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        if validated_url.scheme.is_http() {
+        if worker_response.is_none() && validated_url.scheme.is_http() {
             let partition = self
                 .inner
                 .cache_partitions
@@ -109,7 +124,7 @@ impl RequestController {
             validated_url.scheme,
             request.is_cacheable_method()
         );
-        Ok((prepared, validated_url.scheme))
+        Ok((prepared, validated_url.scheme, worker_response))
     }
 }
 

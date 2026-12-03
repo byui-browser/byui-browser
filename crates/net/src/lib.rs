@@ -75,7 +75,8 @@ pub use api::{
     response::{Response, ResponseType},
     services::{
         CachePartitionService, CookieService, RequestPolicyService, ResponseInfo,
-        ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerService,
+        ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerRefusal, ServiceWorkerResponse,
+        ServiceWorkerService,
     },
 };
 pub use engine::{RequestController, RequestControllerBuilder};

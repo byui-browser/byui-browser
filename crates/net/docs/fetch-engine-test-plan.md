@@ -195,9 +195,11 @@ audit of complete HTTP admission and invalidation rules.
 
 The current tests prove integrity, cache-revalidation, priority, keepalive,
 navigation requests fail before browser-service or network
-side effects. They also prove service-worker interception fails before cache,
-cookie, response, or transport work, and that canceling a scheduler-queued
-request releases admission for the next request.
+side effects. They also prove service-worker refusals fail before cache,
+cookie, response, or transport work; worker responses pass response policy and
+filtering without HTTP cookie/cache side effects; and network redirects bypass
+renewed worker matching. Canceling a scheduler-queued request releases
+admission for the next request.
 
 The hardening slice also covers forbidden request methods/headers, no-CORS
 content-type and range safelisting, known keepalive body-size boundaries,
@@ -207,7 +209,7 @@ read. Failed, dropped, and aborted HTTP bodies now each have a regression
 proving that their scheduler permit is released and their response is not
 cached; cloned-response failure and abort paths have the same coverage.
 
-Add tests for keepalive quotas, service-worker decisions beyond interception,
+Add tests for keepalive quotas, durable service-worker installation/lifecycle,
 CSP/mixed-content/CORP/MIME policy, offline behavior, timing hooks,
 decompression limits and failures, range requests, explicit
 `Accept-Encoding`, per-origin scheduling, and connection failures.

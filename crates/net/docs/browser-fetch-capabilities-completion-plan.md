@@ -1,11 +1,16 @@
 # Plan: complete browser Fetch capabilities
 
-Status: browser identity, language, Fetch Metadata headers, and partitioned
-cookie selection/storage are generated through `BrowserFetchCapabilities`.
-Cookies use a browser-owned store keyed by profile namespace and top-level
-site; callers may persist only non-session records and restore them before
-controller construction. The remaining work is service-worker decisions,
-security policy, and durable network-partition identity.
+Status: browser identity, language, Fetch Metadata headers, client-hint
+opt-ins, and partitioned cookie selection/storage are integrated through the
+browser-owned capability boundary. `net` now assembles browser-generated
+headers once per validated HTTP hop and supports the persisted
+`Sec-CH-Prefers-Color-Scheme` opt-in used by the browser loader. Cookies use a
+browser-owned store keyed by profile namespace and top-level site; callers may
+persist only non-session records and restore them before controller
+construction. Session-owned service workers now match initial requests by
+scope and top-level-site partition, and may return a browser-owned response
+through the normal filtering and body-lifecycle path. The remaining work is
+security policy and durable network-partition identity.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -30,18 +35,27 @@ Run `cargo fmt --all`, focused tests for changed crates, and
    replaceable.
 2. Record fail-closed behavior for an omitted provider, a denied provider
    decision, and a provider error. In particular, a matching service worker
-   must not silently fall back to network while worker response execution is
-   unsupported.
+   must not silently fall back to network when it refuses or fails to provide
+   a response.
 3. Define serializable browser-owned identities for cookie and cache
    partitions. Do not use an origin serialization alone where a network
    partition key is required.
 4. Add only the minimal `net` contract changes required to carry a decision or
    response. Durable records, cookie parsing, policy evaluation, and worker
-   registration stay outside `net`.
+   registration stay outside `net`. The completed header boundary also keeps
+   browser identity, language, Fetch Metadata, and client-hint fields separate
+   from caller-controlled request headers.
 
 Acceptance: a test double can independently provide, deny, or fail each
 capability without changing Fetch ordering or leaking credentials into another
 capability.
+
+Completed integration: `RequestController` accepts a shared `ClientHints`
+store, records secure document `Accept-CH` opt-ins, and sends the supported
+`Sec-CH-Prefers-Color-Scheme` value on later same-origin requests. The current
+implementation intentionally does not retry `Critical-CH`, process delegated
+third-party hints, or process meta-based opt-ins; those remain documented
+client-hints limitations rather than browser capability-completion work.
 
 ## 2. Replace the partial cookie jar — complete
 
@@ -86,7 +100,7 @@ record snapshots. Invalid fields and missing partitions have no storage side
 effect. Disk I/O remains the browser profile/storage owner's responsibility;
 session records are intentionally excluded from snapshots.
 
-## 3. Add service-worker matching and execution
+## 3. Add service-worker matching and execution — complete for the session slice
 
 1. Define a browser-owned registration store with scope, active worker,
    profile/partition identity, lifecycle state, and revocation/removal rules.
@@ -113,6 +127,18 @@ Tests:
 
 Acceptance: an application-shell page can serve a controlled response offline,
 while unrelated URLs retain normal HTTP Fetch behavior.
+
+Implemented boundary: the browser owns an in-memory registration store for a
+profile namespace. Active registrations are scoped by same-origin URL path and
+top-level-site partition; deactivation and removal affect future requests.
+The longest matching scope returns either a browser-owned response, a network
+decision, or a stable refusal. `net` invokes this decision once after initial
+request authorization and before cache, cookie, or transport work. A worker
+response passes normal response policy, filtering, diagnostics, cancellation,
+and body handling, but deliberately does not enter `net`'s HTTP cache or
+process `Set-Cookie`. Followed network redirects do not re-run matching.
+Registration persistence, script installation, and asynchronous worker
+lifecycle scheduling remain browser/storage-owned follow-up work.
 
 ## 4. Implement browser security-policy services
 
@@ -178,10 +204,12 @@ identity without making `net` responsible for persistence.
 1. Compose the completed capability implementations in browser controller
    construction, while retaining focused builder setters for standalone `net`
    consumers and test doubles.
-2. Update `fetch-engine-implementation-plan.md`, the Fetch contract, standard
-   gap audit, and test plan after each completed slice. Correct the current
-   wording that describes browser cookie behavior as a no-op: it is presently
-   a partial, in-memory, permission-gated implementation.
+2. Keep `fetch-engine-implementation-plan.md`, the Fetch contract, standard
+   gap audit, and test plan synchronized after each completed slice. Those
+   documents now record the browser's origin-aware cookie implementation,
+   per-hop identity/language and Fetch Metadata headers, and the client-hints
+   integration; do not reintroduce wording that describes cookies or generated
+   browser headers as no-ops.
 3. Add end-to-end page tests that load a document plus script, stylesheet,
    image, and API requests under a shared profile and partition.
 4. Before declaring the whole capability slice complete, run focused `net`,

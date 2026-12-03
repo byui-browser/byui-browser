@@ -201,13 +201,13 @@ The referrer-policy enum and explicit/client referrer reduction logic are presen
 
 ### 9. Security and browser integration hooks
 
-**Evidence:** Browser-context requests require [`RequestPolicyService`](../src/api/services.rs), while response authorization and service-worker decisions use their own focused capabilities. Integrity, navigation fetch, and keepalive lifetime are rejected before transport. A provider may authorize destination/initiator context and return a service-worker network decision; an interception decision fails closed until worker responses are supported.
+**Evidence:** Browser-context requests require [`RequestPolicyService`](../src/api/services.rs), while response authorization and service-worker decisions use their own focused capabilities. Integrity, navigation fetch, and keepalive lifetime are rejected before transport. A service worker may return a browser-owned response, continue to network, or refuse before HTTP cache, cookie, or transport work; worker responses use the shared response policy and filtering path.
 
 The Fetch Standard coordinates with other web-platform policies. Remaining integrations include:
 
 - Content Security Policy and mixed-content checks;
 - Upgrade Insecure Requests;
-- service-worker interception and bypass behavior;
+- durable service-worker installation, lifecycle, and worker-runtime behavior;
 - Fetch Metadata request headers and navigation/client context;
 - Cross-Origin-Resource-Policy and MIME/nosniff blocking;
 - Subresource Integrity verification of the response body;
@@ -237,9 +237,9 @@ including an in-quota request, until lifetime handling exists. Integrity still
 fails explicitly. Navigation is currently permitted only for the authorized
 `file:` provider path; other navigation fetches fail explicitly. The browser's
 current `BrowserFetchCapabilities` supplies partitioned cookie selection and
-`Set-Cookie` storage through a profile-owned record store, and always selects
-the network path for service workers. Browser policy, durable cache state,
-worker-network,
+`Set-Cookie` storage through a profile-owned record store, plus session-owned
+service-worker matching by scope and top-level-site partition. Browser policy,
+durable cache state, worker installation/lifecycle,
 diagnostics, and scheme-provider inputs remain outside this crate.
 
 ### 10. Cancellation and fetch lifecycle

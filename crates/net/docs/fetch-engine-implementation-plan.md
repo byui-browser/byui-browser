@@ -38,9 +38,8 @@ sequenced as follows:
 
 1. Wire browser identity, language, and Fetch Metadata policy into the
    completed per-hop generated-header and CORS-preflight boundary.
-2. Replace the browser's conservative capability defaults with origin-aware
-   cookies, service-worker decisions, security-policy checks, and durable
-   cache partition state.
+2. Replace the remaining browser capability defaults with security-policy
+   checks and durable cache partition state.
 3. Decide whether `net` or the browser/storage owner should provide a
    standards-aware, durable HTTP cache, then complete the remaining shared-cache
    policy.
@@ -89,13 +88,15 @@ The current browser composition installs a profile-namespace and top-level-site
 partitioned cookie store. It validates separate `Set-Cookie` fields, applies
 host/domain/path/secure/SameSite/expiry matching, preserves session-versus-
 persistent records, and exposes persistent records for the profile/storage
-owner to restore before controller construction. It still always selects the
-network for service workers and uses a process-local cache partition. Replace
-the remaining defaults with browser-owned implementations for:
+owner to restore before controller construction. It also owns a session
+service-worker registration store that matches an initial request by scope and
+top-level-site partition, returning a response, network decision, or stable
+refusal. It still uses a process-local cache partition. Replace the remaining
+defaults with browser-owned implementations for:
 
 - TLS client certificates and HTTP authentication;
 - CSP, mixed-content, Upgrade Insecure Requests, CORP, MIME/nosniff, and SRI;
-- service-worker interception and bypass decisions;
+- durable service-worker registration, installation, and lifecycle scheduling;
 - keepalive quotas and lifetime handling;
 - offline/network state, complete timing coverage, and browser integrations for
   the existing diagnostics hooks; and

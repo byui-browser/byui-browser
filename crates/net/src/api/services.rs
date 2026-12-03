@@ -1,14 +1,55 @@
 //! Browser-owned capability boundaries for the process-local Fetch engine.
 
-use crate::{Headers, Origin, Request, RequestError, RequestMode, ResponseType, Url};
+use crate::{
+    HeaderName, HeaderValue, Headers, Origin, Request, RequestError, RequestMode, ResponseType,
+    SchemeBody, Url,
+};
 
 /// Decision made by the service-worker owner before network I/O.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServiceWorkerDecision {
     /// No worker intercepts this request, so the network path may continue.
     Network,
-    /// A worker would intercept this request; this engine slice cannot execute it.
-    Intercept,
+    /// A browser-owned worker response that replaces network execution.
+    Response(Box<ServiceWorkerResponse>),
+    /// A matching worker declined to provide a usable response.
+    ///
+    /// The engine fails the fetch before HTTP cache, cookie, or transport work.
+    Refused(ServiceWorkerRefusal),
+}
+
+/// Stable reason a matching service worker cannot handle a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceWorkerRefusal {
+    /// The matching worker was disabled or no longer active.
+    Inactive,
+    /// The worker rejected this particular request.
+    Rejected,
+    /// The worker could not produce a response because it failed internally.
+    Failed,
+}
+
+/// Browser-owned response produced by a service worker.
+///
+/// This is a transport- and JavaScript-free handoff. The engine validates the
+/// metadata, applies normal response policy and filtering, and makes `body`
+/// abort-aware before exposing it. Worker responses never enter `net`'s HTTP
+/// cache and do not process `Set-Cookie`; a worker's own storage and cookie
+/// semantics remain browser-owned.
+pub struct ServiceWorkerResponse {
+    /// Response URL used for response-origin and filtered-response decisions.
+    pub url: Url,
+    /// HTTP-like status code assigned by the worker.
+    pub status: u16,
+    /// Optional printable HTTP reason phrase.
+    pub status_text: Option<String>,
+    /// Ordered response headers before Fetch filtering.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Optional media type, which must agree with a `Content-Type` header.
+    pub media_type: Option<HeaderValue>,
+    /// Origin associated with the worker-produced response.
+    pub origin: Origin,
+    /// Response bytes, stream, or explicit null-body state.
+    pub body: SchemeBody,
 }
 
 /// Immutable response metadata supplied to browser policy and diagnostics.
@@ -101,10 +142,11 @@ pub trait CookieService: Send + Sync {
 
 /// Browser-owned service-worker interception decisions.
 pub trait ServiceWorkerService: Send + Sync {
-    /// Decides whether a service worker intercepts the initial request.
+    /// Chooses network execution or a worker response for the initial request.
     ///
-    /// An [`ServiceWorkerDecision::Intercept`] decision fails closed until
-    /// worker response execution is implemented.
+    /// The controller invokes this once, after initial request authorization
+    /// and before HTTP cache, cookies, or transport. Followed network
+    /// redirects bypass renewed service-worker selection.
     fn service_worker(&self, request: &Request) -> Result<ServiceWorkerDecision, RequestError>;
 }
 

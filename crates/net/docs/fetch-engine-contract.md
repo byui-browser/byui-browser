@@ -129,16 +129,17 @@ work.
   controller without request policy is for standalone requests without client
   context. A request carrying browser client context requires a browser-owned
   `RequestPolicyService`; the other focused traits supply response decisions,
-  credential selection and storage, a service-worker network decision, a cache
-  partition, and a response-header observation hook. `Set-Cookie` reaches only
+  credential selection and storage, a service-worker response/network/refusal
+  decision, a cache partition, and a response-header observation hook. `Set-Cookie` reaches only
   the trusted cookie capability. Credential mode still decides whether the
   engine invokes it.
 - Integrity, navigation fetch, keepalive lifetime, and nondefault priority
   scheduling fail with `UnsupportedFeature`.
   Manual/error redirect modes are handled by the controller. A service-worker
-  `Intercept` decision also
-  fails closed until worker responses are integrated. The default standalone
-  service-worker mode means no worker is installed.
+  response follows the normal response-policy and filtering path without
+  entering the HTTP cache or cookie store; a worker refusal fails closed before
+  those HTTP side effects. The default standalone service-worker mode means no
+  worker is installed.
 - Reqwest never follows redirects. The controller handles the supported
   redirect loop and returns filtered `OpaqueRedirect` results for manual mode;
   error mode fails before public headers. Per-hop policy checks remain

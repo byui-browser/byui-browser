@@ -3,7 +3,7 @@
 use net::{
     CachePartitionService, CookieService, Request, RequestDestination, RequestError, RequestMode,
     RequestPolicyService, ResponseInfo, ResponsePolicyService, ServiceWorkerDecision,
-    ServiceWorkerService, Url,
+    ServiceWorkerRefusal, ServiceWorkerResponse, ServiceWorkerService, Url,
 };
 use security::{
     CookieAccess, CookieJar, CookieRequest, Origin,
@@ -13,6 +13,175 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::SystemTime,
 };
+
+/// A browser-owned active worker capable of answering one intercepted Fetch.
+///
+/// Implementations own worker execution and must return only the
+/// transport-neutral [`ServiceWorkerResponse`] handoff. A refusal fails the
+/// Fetch before HTTP cache, cookies, or transport work begins.
+pub trait BrowserServiceWorker: Send + Sync {
+    /// Produces the response for a request matched to this worker's scope.
+    fn respond(&self, request: &Request) -> Result<ServiceWorkerResponse, ServiceWorkerRefusal>;
+}
+
+/// Identifier assigned to one registration in a [`BrowserServiceWorkerStore`].
+pub type ServiceWorkerRegistrationId = u64;
+
+/// Reason a browser-owned service-worker registration was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceWorkerRegistrationError {
+    /// The scope is not an HTTP(S) URL.
+    UnsupportedScope,
+    /// The registration partition has an opaque top-level origin.
+    OpaquePartition,
+}
+
+#[derive(Clone)]
+struct ServiceWorkerRegistration {
+    id: ServiceWorkerRegistrationId,
+    scope: Url,
+    top_level_site: net::Origin,
+    worker: Arc<dyn BrowserServiceWorker>,
+    active: bool,
+}
+
+/// In-memory browser-owned service-worker registrations for one profile.
+///
+/// Registrations are isolated by this store's profile namespace and by the
+/// request's top-level-site partition. They are intentionally session-only:
+/// persistence, script installation, and worker lifecycle scheduling remain
+/// browser/storage responsibilities outside this Fetch boundary.
+#[derive(Clone)]
+pub struct BrowserServiceWorkerStore {
+    profile_namespace: Arc<str>,
+    registrations: Arc<Mutex<Vec<ServiceWorkerRegistration>>>,
+    next_id: Arc<Mutex<ServiceWorkerRegistrationId>>,
+}
+
+impl std::fmt::Debug for BrowserServiceWorkerStore {
+    /// Formats store identity without exposing registered worker code.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserServiceWorkerStore")
+            .field("profile_namespace", &self.profile_namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BrowserServiceWorkerStore {
+    /// Creates an empty registration store for one browser profile namespace.
+    pub fn new(profile_namespace: impl Into<String>) -> Self {
+        Self {
+            profile_namespace: Arc::from(profile_namespace.into()),
+            registrations: Arc::new(Mutex::new(Vec::new())),
+            next_id: Arc::new(Mutex::new(1)),
+        }
+    }
+
+    /// Registers an active worker for `scope` and one top-level-site partition.
+    ///
+    /// When scopes overlap, the longest matching path wins. Removing or
+    /// deactivating a registration affects future requests only.
+    pub fn register(
+        &self,
+        scope: Url,
+        top_level_site: net::Origin,
+        worker: Arc<dyn BrowserServiceWorker>,
+    ) -> Result<ServiceWorkerRegistrationId, ServiceWorkerRegistrationError> {
+        if !matches!(scope.scheme(), "http" | "https") {
+            return Err(ServiceWorkerRegistrationError::UnsupportedScope);
+        }
+        if top_level_site.is_opaque() {
+            return Err(ServiceWorkerRegistrationError::OpaquePartition);
+        }
+        let mut next_id = self
+            .next_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = *next_id;
+        *next_id += 1;
+        self.registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(ServiceWorkerRegistration {
+                id,
+                scope,
+                top_level_site,
+                worker,
+                active: true,
+            });
+        Ok(id)
+    }
+
+    /// Activates or deactivates a registration without removing its scope.
+    /// Returns `false` when no registration has `id`.
+    pub fn set_active(&self, id: ServiceWorkerRegistrationId, active: bool) -> bool {
+        let mut registrations = self
+            .registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(registration) = registrations.iter_mut().find(|entry| entry.id == id) else {
+            return false;
+        };
+        registration.active = active;
+        true
+    }
+
+    /// Removes a registration and returns whether it was present.
+    pub fn remove(&self, id: ServiceWorkerRegistrationId) -> bool {
+        let mut registrations = self
+            .registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = registrations.len();
+        registrations.retain(|entry| entry.id != id);
+        before != registrations.len()
+    }
+
+    fn decision(&self, request: &Request) -> ServiceWorkerDecision {
+        let Some(partition) = request.environment().network_partition_key.as_ref() else {
+            return ServiceWorkerDecision::Network;
+        };
+        let Ok(url) = Url::parse(request.active_url()) else {
+            return ServiceWorkerDecision::Network;
+        };
+        let Ok(target_origin) = net::Origin::from_url(&url) else {
+            return ServiceWorkerDecision::Network;
+        };
+        let worker = self
+            .registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|entry| {
+                entry.active
+                    && entry.top_level_site == partition.top_level_origin
+                    && net::Origin::from_url(&entry.scope)
+                        .is_ok_and(|origin| origin.is_same_origin(&target_origin))
+                    && scope_matches(&entry.scope, &url)
+            })
+            .max_by_key(|entry| entry.scope.path().len())
+            .map(|registration| Arc::clone(&registration.worker));
+        match worker {
+            Some(worker) => match worker.respond(request) {
+                Ok(response) => ServiceWorkerDecision::Response(Box::new(response)),
+                Err(refusal) => ServiceWorkerDecision::Refused(refusal),
+            },
+            None => ServiceWorkerDecision::Network,
+        }
+    }
+}
+
+fn scope_matches(scope: &Url, target: &Url) -> bool {
+    let scope_path = scope.path();
+    let target_path = target.path();
+    target_path == scope_path
+        || (target_path.starts_with(scope_path)
+            && (scope_path.ends_with('/')
+                || target_path
+                    .as_bytes()
+                    .get(scope_path.len())
+                    .is_some_and(|byte| *byte == b'/')))
+}
 
 /// Browser identity and language preferences used for generated HTTP headers.
 ///
@@ -53,8 +222,9 @@ impl Default for BrowserFetchProfile {
 ///
 /// The service permits requests and responses after the engine's own Fetch
 /// validation. Cookies are validated by security using browser-owned request
-/// context and the current permission policy. Service workers continue on the
-/// network path. HTTP cache partitions combine a
+/// context and the current permission policy. Service workers use the
+/// session-owned registration store when a matching active worker exists. HTTP
+/// cache partitions combine a
 /// process-local namespace with the request's network partition key; they are
 /// not durable cache identities.
 #[derive(Clone, Debug)]
@@ -63,14 +233,17 @@ pub struct BrowserFetchCapabilities {
     profile: BrowserFetchProfile,
     cookies: Arc<Mutex<CookieJar>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
+    service_workers: BrowserServiceWorkerStore,
 }
 
 impl BrowserFetchCapabilities {
     /// Creates browser services using `cache_partition_namespace` to scope
     /// network-key-derived HTTP response and CORS-preflight cache partitions.
     pub fn new(cache_partition_namespace: impl Into<String>) -> Self {
+        let cache_partition_namespace = cache_partition_namespace.into();
         Self {
-            cache_partition_namespace: cache_partition_namespace.into(),
+            service_workers: BrowserServiceWorkerStore::new(cache_partition_namespace.clone()),
+            cache_partition_namespace,
             profile: BrowserFetchProfile::default(),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
@@ -98,6 +271,13 @@ impl BrowserFetchCapabilities {
         self
     }
 
+    /// Replaces the session's browser-owned service-worker registration store.
+    #[must_use]
+    pub fn with_service_worker_store(mut self, service_workers: BrowserServiceWorkerStore) -> Self {
+        self.service_workers = service_workers;
+        self
+    }
+
     /// Shares the browser session's cookie jar across independent controllers.
     ///
     /// Use the same jar and policy for loading documents and executing scripts.
@@ -107,8 +287,10 @@ impl BrowserFetchCapabilities {
         permission_policy: Arc<RwLock<PermissionPolicy>>,
         cookies: Arc<Mutex<CookieJar>>,
     ) -> Self {
+        let cache_partition_namespace = cache_partition_namespace.into();
         Self {
-            cache_partition_namespace: cache_partition_namespace.into(),
+            service_workers: BrowserServiceWorkerStore::new(cache_partition_namespace.clone()),
+            cache_partition_namespace,
             profile: BrowserFetchProfile::default(),
             permission_policy,
             cookies,
@@ -294,7 +476,7 @@ impl CookieService for BrowserFetchCapabilities {
 
 impl ServiceWorkerService for BrowserFetchCapabilities {
     fn service_worker(&self, _request: &Request) -> Result<ServiceWorkerDecision, RequestError> {
-        Ok(ServiceWorkerDecision::Network)
+        Ok(self.service_workers.decision(_request))
     }
 }
 
@@ -320,6 +502,84 @@ mod tests {
     use super::*;
     use net::{FetchEnvironment, Url};
     use security::permissions::PermissionState;
+
+    struct OfflineWorker;
+
+    impl BrowserServiceWorker for OfflineWorker {
+        fn respond(
+            &self,
+            _request: &Request,
+        ) -> Result<ServiceWorkerResponse, ServiceWorkerRefusal> {
+            Ok(ServiceWorkerResponse {
+                url: Url::parse("https://app.test/app/offline").unwrap(),
+                status: 200,
+                status_text: None,
+                headers: vec![(
+                    "content-type".parse().unwrap(),
+                    "text/plain".parse().unwrap(),
+                )],
+                media_type: Some("text/plain".parse().unwrap()),
+                origin: net::Origin::parse("https://app.test").unwrap(),
+                body: net::SchemeBody::Bytes(b"offline".to_vec()),
+            })
+        }
+    }
+
+    #[test]
+    fn service_workers_match_the_longest_scope_in_their_partition_and_lifecycle() {
+        let store = BrowserServiceWorkerStore::new("test");
+        let partition = net::Origin::parse("https://shell.test").unwrap();
+        let registration = store
+            .register(
+                Url::parse("https://app.test/app/").unwrap(),
+                partition.clone(),
+                Arc::new(OfflineWorker),
+            )
+            .unwrap();
+        let mut request = Request::get("https://app.test/app/offline");
+        let mut environment =
+            FetchEnvironment::from_url(Url::parse("https://shell.test/page").unwrap()).unwrap();
+        environment.network_partition_key = Some(net::NetworkPartitionKey::new(partition));
+        request.set_environment(environment);
+
+        assert!(matches!(
+            store.decision(&request),
+            ServiceWorkerDecision::Response(_)
+        ));
+        assert!(store.set_active(registration, false));
+        assert!(matches!(
+            store.decision(&request),
+            ServiceWorkerDecision::Network
+        ));
+        assert!(store.set_active(registration, true));
+        assert!(store.remove(registration));
+        assert!(matches!(
+            store.decision(&request),
+            ServiceWorkerDecision::Network
+        ));
+    }
+
+    #[test]
+    fn service_workers_do_not_cross_scope_or_top_level_partitions() {
+        let store = BrowserServiceWorkerStore::new("test");
+        store
+            .register(
+                Url::parse("https://app.test/app").unwrap(),
+                net::Origin::parse("https://shell.test").unwrap(),
+                Arc::new(OfflineWorker),
+            )
+            .unwrap();
+        let mut request = Request::get("https://app.test/application");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://other-shell.test/page").unwrap())
+                .unwrap(),
+        );
+
+        assert!(matches!(
+            store.decision(&request),
+            ServiceWorkerDecision::Network
+        ));
+    }
 
     #[test]
     fn cache_partitions_follow_the_network_partition_key() {
