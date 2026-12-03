@@ -85,17 +85,19 @@ for what each shell needs.
 
 ## Using the browser from an AI assistant
 
-`crates/mcp` builds `byui-browser-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
-server that lets assistants such as Claude Code open pages, read them, click,
-and run JavaScript with this engine:
+AI assistants such as Claude Code can drive the browser over the
+[Model Context Protocol](https://modelcontextprotocol.io): open pages, read
+them, click, and run JavaScript. Let one drive the real window you are looking
+at with `--mcp`, or run the headless `byui-browser-mcp` server from
+`crates/mcp`:
 
 ```bash
-cargo build --release -p mcp
-claude mcp add byui-browser -- "$PWD/target/release/byui-browser-mcp"
+cargo build --release -p browser-linux
+claude mcp add byui-browser -- "$PWD/target/release/browser-linux" --mcp
 ```
 
-See [`crates/mcp/README.md`](crates/mcp/README.md) for other clients and the
-full tool list.
+See [`crates/mcp/README.md`](crates/mcp/README.md) for the headless server,
+other clients, and the full tool list.
 
 ## Logging
 

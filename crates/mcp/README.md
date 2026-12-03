@@ -1,35 +1,60 @@
 # mcp: let AI assistants use the browser
 
-`byui-browser-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
-server. MCP clients such as Claude Code, Claude Desktop, and VS Code launch it
-and can then open pages, read them, click, and run JavaScript with the BYUI
-Browser engine.
+The browser can be driven by AI assistants over the
+[Model Context Protocol](https://modelcontextprotocol.io). MCP clients such as
+Claude Code, Claude Desktop, and VS Code launch the browser and can then open
+pages, read them, click, and run JavaScript with the BYUI Browser engine.
 
-The server runs the engine **headless**: it uses the same page loader and
-script host as the native shells, but opens no window. Storage is in memory
-unless you pass `--profile`, so an assistant's browsing never touches your
-own profile.
+There are two ways to run it. Both offer the same tools.
 
-## Build
+| | **Window** (`--mcp`) | **Headless** (`byui-browser-mcp`) |
+| --- | --- | --- |
+| What the assistant drives | The real browser window; you watch every page and click | A private engine instance with no window |
+| Storage and sign-ins | Your own browser profile | In memory (or `--profile <dir>`) |
+| Tab | Whichever tab you have selected | Its own single tab |
+| Good for | Browsing together, demos, checking what the engine renders | Automation, tests, CI, machines without a display |
+
+## Window mode
+
+Every native shell (`browser-linux`, `byui-browser` on macOS,
+`byui-browser-windows`) accepts `--mcp`:
+
+```bash
+cargo build --release -p browser-linux
+claude mcp add byui-browser-window -- /path/to/byui-browser/target/release/browser-linux --mcp
+```
+
+The client starts the browser; the window opens, and the assistant's tool
+calls act on the selected tab, just like your own clicks. The browser quits
+when the client disconnects.
+
+Things to know:
+
+- The assistant uses **your profile**, including sites you are signed in to.
+- If a page calls `alert()`, the dialog waits for you; the tool call fails
+  after 30 seconds if you leave it open.
+- If you switch tabs, the next tool call works on the tab you switched to.
+- A minimized window may not run new pages' scripts until it is shown again,
+  so tool calls can time out while it is minimized.
+- Clicking a link through MCP follows it. (Mouse clicks on links in the window
+  do not navigate yet; that is a separate shell feature.)
+
+## Headless mode
 
 ```bash
 cargo build --release -p mcp
-```
-
-The binary is `target/release/byui-browser-mcp`.
-
-## Connect a client
-
-### Claude Code
-
-```bash
 claude mcp add byui-browser -- /path/to/byui-browser/target/release/byui-browser-mcp
 ```
 
-### Claude Desktop, VS Code, and other clients
+The headless server uses the same page loader and script host as the native
+shells, but opens no window. Storage is in memory unless you pass
+`--profile`, so an assistant's browsing never touches your own profile.
+
+## Other clients
 
 Add the server to the client's MCP configuration (for Claude Desktop,
-`claude_desktop_config.json`):
+`claude_desktop_config.json`). For window mode use the shell binary with
+`"args": ["--mcp"]`:
 
 ```json
 {
@@ -64,7 +89,7 @@ Elements can be addressed three ways: a CSS selector, the text a user reads on
 them (`"Sign in"`), or the `node_id` from a previous listing. Node ids change
 after every navigation.
 
-## Options
+## Headless options
 
 ```text
 --timeout <seconds>    Longest time a page load may take. Default: 30.
@@ -78,22 +103,25 @@ protocol.
 
 ## Limitations
 
-- No screenshots or coordinate clicks: the headless browser does not lay out
-  or paint pages.
+- No screenshots or coordinate clicks yet, in either mode.
 - Selectors are the engine's `querySelectorAll` subset: tag, `*`, `#id`,
   `.class`, compound selectors, and comma lists. No combinators or attribute
   selectors yet.
 - Visibility comes from markup (`hidden`, `<script>`, `<head>`, ...); CSS such
   as `display: none` is not applied to `get_page_text`.
-- `file:` URLs are not served.
-- Timers run once after each load; intervals do not keep running between tool
-  calls.
+- Headless: `file:` URLs are not served, and timers run once after each load;
+  intervals do not keep running between tool calls.
 - The engine is still growing, so some pages and scripts behave differently
   from other browsers.
 
 ## Design
 
 `McpServer` (protocol) → `tools` (tool schemas and output) → `BrowserBackend`
-(trait) → `HeadlessBrowser` (implementation). A native shell can implement
-`BrowserBackend` to let an assistant drive the window you are looking at; the
-protocol and tools would not change.
+(trait), with two implementations:
+
+- `HeadlessBrowser` in this crate.
+- `ShellBackend` in `platforms/shell/src/mcp_bridge.rs`. The MCP server runs
+  on its own thread in the browser process. Navigation and history are sent
+  to the UI thread as events and run like the toolbar actions; DOM reads,
+  scripts, and clicks go straight to the selected tab's page session, the
+  same one mouse clicks reach, so the window relays every change on screen.

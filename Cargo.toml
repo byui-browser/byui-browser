@@ -46,6 +46,7 @@ security = { path = "crates/security" }
 chrome = { path = "crates/chrome" }
 devtools = { path = "crates/devtools" }
 browser = { path = "crates/browser" }
+mcp = { path = "crates/mcp" }
 # Logging facade used by every crate; `common::logging` installs the logger.
 log = { version = "0.4", features = ["std"] }
 psl = "2"

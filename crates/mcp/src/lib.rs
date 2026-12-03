@@ -20,28 +20,32 @@
 //!   and turns a call into backend operations and a text result.
 //! - [`backend::BrowserBackend`] is the small set of operations the tools need
 //!   from a browser. [`headless::HeadlessBrowser`] implements it with the same
-//!   page loader and script host as the native shells, without a window. A
-//!   future backend can implement the same trait to drive a live shell window.
+//!   page loader and script host as the native shells, without a window. The
+//!   native shell (`platforms/shell`) implements it too, to let an assistant
+//!   drive the window the user sees when started with `--mcp`.
 //! - [`dom`] reads snapshots of the live DOM: readable page text, links,
 //!   element summaries, and selector matching.
 //!
 //! # Running
 //!
+//! Two programs speak MCP on standard input and output and log to standard
+//! error, so an MCP client can launch either one directly:
+//!
 //! ```bash
-//! cargo run -p mcp --bin byui-browser-mcp
+//! cargo run -p mcp --bin byui-browser-mcp   # headless, private storage
+//! cargo run -p browser-linux -- --mcp       # the real window (any shell)
 //! ```
 //!
-//! The binary speaks MCP on standard input and output and logs to standard
-//! error, so an MCP client can launch it directly. See the crate README for
-//! client configuration.
+//! See the crate README for client configuration.
 //!
 //! # Limitations
 //!
-//! The headless backend does not lay out or paint pages, so there is no
-//! screenshot tool and no coordinate-based clicking; elements are addressed by
-//! CSS selector, visible text, or the node IDs that [`tools`] report. Selector
-//! support is the engine's `querySelectorAll` subset (type, `*`, `#id`,
-//! `.class`, compound selectors, and selector lists; no combinators).
+//! There is no screenshot tool and no coordinate-based clicking yet (the
+//! headless backend does not lay out or paint pages at all). Elements are
+//! addressed by CSS selector, visible text, or the node IDs that [`tools`]
+//! report. Selector support is the engine's `querySelectorAll` subset (type,
+//! `*`, `#id`, `.class`, compound selectors, and selector lists; no
+//! combinators).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

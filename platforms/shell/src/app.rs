@@ -213,6 +213,9 @@ struct App {
     /// Set when the last tab is closed; `about_to_wait` then exits the event
     /// loop, which quits the application like closing its window.
     exit_requested: bool,
+    /// MCP clients waiting for the active tab to become idle; answered by
+    /// [`App::answer_mcp_waiters`] after each turn of the event loop.
+    mcp_waiters: Vec<std::sync::mpsc::Sender<crate::mcp_bridge::ActivePage>>,
 }
 
 /// Messages that background threads post to the UI thread's event loop.
@@ -262,6 +265,8 @@ pub(crate) enum UserEvent {
         document: u64,
         dom: Box<html::HTMLDocument>,
     },
+    /// An MCP client (`--mcp`) asked the window to do something.
+    Mcp(crate::mcp_bridge::McpRequest),
     /// A background compatibility audit finished.
     AuditFinished {
         tab: TabId,
@@ -402,6 +407,7 @@ impl App {
             client_hints,
             proxy: None,
             exit_requested: false,
+            mcp_waiters: Vec::new(),
         }
     }
 
@@ -695,6 +701,73 @@ impl App {
             UserEvent::AuditFinished { tab, id, report } => {
                 self.with_tab(tab, |app| app.audit_finished(id, *report))
             }
+            UserEvent::Mcp(request) => self.handle_mcp(request),
+        }
+    }
+
+    /// Carries out a request from the MCP thread on the active tab, the same
+    /// way the matching toolbar action would.
+    fn handle_mcp(&mut self, request: crate::mcp_bridge::McpRequest) {
+        use crate::mcp_bridge::McpRequest;
+        match request {
+            McpRequest::WhenIdle(reply) => {
+                self.mcp_waiters.push(reply);
+                // A frame must be presented before page scripts start.
+                self.redraw();
+            }
+            McpRequest::Navigate(address) => {
+                log::info!("MCP navigation to {address}");
+                self.tab.suggestion_selected = None;
+                self.tab.address = address;
+                self.submit_address();
+            }
+            McpRequest::Back(reply) => {
+                let possible = self.tab.error_document || self.tab.browser_state.can_go_back();
+                if possible {
+                    self.activate(Control::Back);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Forward(reply) => {
+                let possible = self.tab.browser_state.can_go_forward();
+                if possible {
+                    self.activate(Control::Forward);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Reload => self.activate(Control::Reload),
+            McpRequest::Closed => self.exit_requested = true,
+        }
+    }
+
+    /// Whether the active tab has nothing left to do for an MCP client: no
+    /// load or reload is in flight and the shown document's scripts have
+    /// been handed to its page session.
+    fn mcp_tab_idle(&self) -> bool {
+        !self.tab.chrome.loading
+            && self.tab.reload_completion.is_none()
+            && (self.tab.scripts_evaluated || self.tab.loaded_page.is_none())
+    }
+
+    /// Answers every waiting MCP client once the active tab is idle.
+    fn answer_mcp_waiters(&mut self) {
+        if self.mcp_waiters.is_empty() || !self.mcp_tab_idle() {
+            return;
+        }
+        let url = match (&self.tab.failed_address, &self.tab.loaded_page) {
+            (Some(failed), _) if self.tab.error_document => failed.clone(),
+            (_, Some(page)) if !page.url.is_empty() => page.url.clone(),
+            _ => self.tab.address.clone(),
+        };
+        for waiter in self.mcp_waiters.drain(..) {
+            let _ = waiter.send(crate::mcp_bridge::ActivePage {
+                tab: self.tab.id,
+                document_id: self.tab.document_id,
+                url: url.clone(),
+                failed: self.tab.error_document,
+                page: self.tab.page_events.handle(),
+                console: Arc::clone(&self.tab.console),
+            });
         }
     }
 
@@ -3957,6 +4030,15 @@ impl ApplicationHandler<UserEvent> for App {
             },
         );
 
+        self.evaluate_pending_scripts();
+        self.answer_mcp_waiters();
+    }
+}
+
+impl App {
+    /// Hands the shown document to its page session once a frame is on
+    /// screen, so its scripts run.
+    fn evaluate_pending_scripts(&mut self) {
         // `frame_key` is set only after a frame has been presented, so the
         // window is on screen before the page script can request an alert.
         if self.tab.scripts_evaluated || self.frame_key.is_none() {
@@ -4225,15 +4307,21 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         common::logging::init_from_command_line_with_default_file(default_log.clone());
     if command_line.help_requested {
         println!(
-            "Usage: {} [options]\n\n{}\n\n{}",
+            "Usage: {} [options]\n\n{}\n\n{}\n\n{}",
             env!("CARGO_PKG_NAME"),
+            crate::mcp_bridge::USAGE,
             common::logging::USAGE,
             browser::log_file_help(default_log.as_deref())
         );
         return Ok(());
     }
+    let mut mcp = false;
     for argument in &command_line.remaining {
-        log::warn!("ignoring unrecognized argument `{argument}`");
+        if argument == crate::mcp_bridge::FLAG {
+            mcp = true;
+        } else {
+            log::warn!("ignoring unrecognized argument `{argument}`");
+        }
     }
     log::info!(
         "starting BYUI Browser {} on {}",
@@ -4248,6 +4336,9 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
     let mut app = App::new(platform);
     app.alerts.set_proxy(event_loop.create_proxy());
     app.proxy = Some(event_loop.create_proxy());
+    if mcp {
+        crate::mcp_bridge::spawn(event_loop.create_proxy());
+    }
     let result = event_loop.run_app(&mut app);
     log::info!("event loop exited");
     result
@@ -5094,6 +5185,60 @@ mod tests {
         assert!(app.tab.loaded_page.is_some());
         assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
         assert_eq!(app.tab.browser_state.visited_urls(), &["byui://welcome"]);
+    }
+
+    #[test]
+    fn mcp_waiters_are_answered_once_the_tab_is_idle() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::WhenIdle(sender)));
+
+        // No frame has been presented, so the page's scripts have not started.
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err());
+        app.tab.scripts_evaluated = true;
+        app.tab.chrome.loading = true;
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err(), "a load is still in flight");
+
+        app.tab.chrome.loading = false;
+        app.answer_mcp_waiters();
+        let active = receiver.try_recv().expect("an idle tab answers");
+        assert_eq!(active.tab, app.tab.id);
+        assert_eq!(active.document_id, app.tab.document_id);
+        assert_eq!(active.url, app.tab.loaded_page.as_ref().unwrap().url);
+        assert!(!active.failed);
+        assert!(app.mcp_waiters.is_empty());
+    }
+
+    #[test]
+    fn mcp_requests_act_like_the_toolbar() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Back(sender)));
+        assert!(!receiver.recv().unwrap(), "no earlier page");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Forward(sender)));
+        assert!(!receiver.recv().unwrap(), "no later page");
+
+        app.tab.address = "typed text".into();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Navigate(
+            "byui://welcome".into(),
+        )));
+        assert_eq!(app.tab.address, "byui://welcome");
+        assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
+
+        assert!(!app.exit_requested);
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Closed));
+        assert!(
+            app.exit_requested,
+            "the client that started the browser left"
+        );
     }
 
     #[test]
