@@ -67,8 +67,8 @@ pub mod native;
 mod profile;
 
 pub use deopt::{
-    DeoptError, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState, HandlerState,
-    MaterializedFrame, RemainingBudget, ReturnKind, SlotState,
+    DeoptError, DeoptExit, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState,
+    HandlerState, MaterializedFrame, RemainingBudget, ReturnKind, SafePoint, SlotState,
 };
 pub use engine::{
     ArtifactState, BackendOutcome, CallPlan, CallRequest, CodeKey, CompiledArtifact, ExecutionTier,
