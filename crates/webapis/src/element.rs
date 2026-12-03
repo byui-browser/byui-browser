@@ -10,6 +10,7 @@ use crate::node_tree::NodeInput;
 
 // One submodule per Element API; each installs its members on the wrapper.
 mod append;
+mod check_validity;
 mod children;
 mod class_list;
 mod class_name;
@@ -201,6 +202,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     matches::install(&object, &element, &document);
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
+    check_validity::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
