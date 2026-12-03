@@ -261,3 +261,39 @@ fn reset_script_state_drops_script_bindings_but_keeps_host_globals() {
     // The host value is restored, and the shared object kept its property.
     assert_eq!(realm.evaluate_script("console.seen"), number(1.0));
 }
+
+#[test]
+fn typeof_sees_prior_script_bindings_and_builtins() {
+    let realm = Realm::new();
+    assert_eq!(
+        realm.evaluate_script("typeof missing"),
+        Ok(Value::String("undefined".into()))
+    );
+    realm.evaluate_script("let answer = 42;").unwrap();
+    assert_eq!(
+        realm.evaluate_script("typeof answer"),
+        Ok(Value::String("number".into()))
+    );
+    assert_eq!(
+        realm.evaluate_script("typeof parseInt"),
+        Ok(Value::String("function".into()))
+    );
+    assert_eq!(
+        realm.evaluate_script("typeof Map"),
+        Ok(Value::String("function".into()))
+    );
+}
+
+#[test]
+fn typeof_of_uninitialized_lexical_is_still_a_tdz_error() {
+    let realm = Realm::new();
+    assert!(
+        realm
+            .evaluate_script("var before = 1; missing(); let later = 2;")
+            .is_err()
+    );
+    assert_eq!(
+        error(&realm, "typeof later"),
+        "Cannot access `later` before initialization"
+    );
+}

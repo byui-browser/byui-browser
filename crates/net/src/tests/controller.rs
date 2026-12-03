@@ -93,7 +93,7 @@ fn default_config_sets_pool_and_identity() {
 
     assert_eq!(config.pool_max_idle_per_host, 8);
     assert!(config.pool_idle_timeout.is_some());
-    assert_eq!(config.user_agent.unwrap(), "byui-browser/0.1");
+    assert_eq!(config.user_agent.unwrap(), common::USER_AGENT);
 }
 
 #[test]

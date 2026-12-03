@@ -118,6 +118,7 @@ pub const WORKSPACE_CRATES: &[&str] = &[
     "html",
     "js",
     "layout",
+    "mcp",
     "net",
     "paint",
     "render",

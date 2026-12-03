@@ -101,8 +101,9 @@ impl Compiler {
         Ok(())
     }
 
-    /// Lowers a unary operator. `typeof` of a name the program never declares
-    /// is the constant `"undefined"`; every other operand is evaluated first.
+    /// Lowers a unary operator. `typeof` of a name this chunk does not declare
+    /// becomes [`Instruction::TypeofUnresolved`] so Realm globals and builtins
+    /// are resolved at runtime; every other operand is evaluated first.
     pub(super) fn compile_unary(
         &mut self,
         operator: UnaryOperator,
@@ -112,7 +113,9 @@ impl Compiler {
             && let Expr::Identifier(name) = operand
             && self.resolve(name)?.is_none()
         {
-            return self.constant(Value::String("undefined".to_owned()));
+            let name = self.name(name)?;
+            self.chunk.emit(Instruction::TypeofUnresolved { name });
+            return Ok(());
         }
         self.compile_expression(operand)?;
         self.chunk.emit(Instruction::Unary(operator));

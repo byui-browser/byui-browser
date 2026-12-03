@@ -186,7 +186,9 @@ impl Chunk {
                     .unwrap_or("<invalid>");
                 format!("{instruction:?} ({binding:?}, slot {slot})")
             }
-            Instruction::LoadUnresolved { name } | Instruction::StoreUnresolved { name } => {
+            Instruction::LoadUnresolved { name }
+            | Instruction::StoreUnresolved { name }
+            | Instruction::TypeofUnresolved { name } => {
                 let binding = self
                     .names
                     .get(usize::from(*name))

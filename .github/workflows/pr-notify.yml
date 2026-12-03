@@ -109,7 +109,8 @@ jobs:
                 elif startswith("crates/chrome/")
                   or startswith("crates/browser/")
                   or startswith("platforms/")       then "BROWS_UX_DISC_PR"
-                elif startswith("crates/devtools/") then "DEV_TOOLS_DISC_PR"
+                elif startswith("crates/devtools/")
+                  or startswith("crates/mcp/")      then "DEV_TOOLS_DISC_PR"
                 else empty end
             ] | unique | .[]' | tr '\n' ' ')
 

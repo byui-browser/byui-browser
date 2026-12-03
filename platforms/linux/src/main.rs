@@ -19,6 +19,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         window_changed: |_| false,
         ui_font_files: linux::ui_font_files,
         page_font_files: linux::page_font_files,
+        page_font_faces: linux::page_font_faces,
         window_controls_inset: 0.0,
     })
 }
@@ -80,6 +81,123 @@ mod linux {
         );
         files.extend(ui_font_files());
         files
+    }
+
+    /// The installed faces for the families page text can name.
+    ///
+    /// The generic families (`sans-serif`, `serif`, `monospace`) use the
+    /// desktop's configured fonts from fontconfig, falling back to common
+    /// distribution files. Arial, Times New Roman, and Courier New get faces
+    /// of their own only when fontconfig resolves them to that font or to a
+    /// metric-compatible replacement (Liberation, Croscore), the aliases
+    /// pages written for those fonts are laid out for; otherwise they fall
+    /// back to their generic family like any uninstalled font would.
+    pub fn page_font_faces() -> Vec<browser_shell::PageFontFace> {
+        // (family, fallback file stems by distribution, before the style suffix).
+        const GENERICS: [(&str, &[&str]); 3] = [
+            (
+                "sans-serif",
+                &[
+                    "google-noto/NotoSans",
+                    "noto/NotoSans",
+                    "truetype/noto/NotoSans",
+                    "truetype/dejavu/DejaVuSans",
+                    "dejavu-sans-fonts/DejaVuSans",
+                    "TTF/DejaVuSans",
+                ],
+            ),
+            (
+                "serif",
+                &[
+                    "google-noto/NotoSerif",
+                    "noto/NotoSerif",
+                    "truetype/noto/NotoSerif",
+                    "truetype/dejavu/DejaVuSerif",
+                    "dejavu-serif-fonts/DejaVuSerif",
+                    "TTF/DejaVuSerif",
+                ],
+            ),
+            (
+                "monospace",
+                &[
+                    "google-noto/NotoSansMono",
+                    "noto/NotoSansMono",
+                    "truetype/noto/NotoSansMono",
+                    "truetype/dejavu/DejaVuSansMono",
+                    "dejavu-sans-mono-fonts/DejaVuSansMono",
+                    "TTF/DejaVuSansMono",
+                ],
+            ),
+        ];
+        // (family, the families fontconfig may resolve it to).
+        const CORE_FONTS: [(&str, &[&str]); 3] = [
+            ("Arial", &["Arial", "Liberation Sans", "Arimo"]),
+            (
+                "Times New Roman",
+                &["Times New Roman", "Liberation Serif", "Tinos"],
+            ),
+            (
+                "Courier New",
+                &["Courier New", "Liberation Mono", "Cousine"],
+            ),
+        ];
+        // (bold, italic, fontconfig style, Noto suffix, DejaVu suffix).
+        const STYLES: [(bool, bool, &str, &str, &str); 4] = [
+            (false, false, "regular", "-Regular", ""),
+            (true, false, "bold", "-Bold", "-Bold"),
+            (false, true, "italic", "-Italic", "-Oblique"),
+            (true, true, "bold:italic", "-BoldItalic", "-BoldOblique"),
+        ];
+        let mut faces = Vec::new();
+        for (bold, italic, style, noto, dejavu) in STYLES {
+            for (family, stems) in GENERICS {
+                let mut files: Vec<PathBuf> = fontconfig_match(&format!("{family}:{style}"))
+                    .into_iter()
+                    .collect();
+                files.extend(stems.iter().map(|stem| {
+                    let suffix = if stem.contains("Noto") { noto } else { dejavu };
+                    PathBuf::from(format!("/usr/share/fonts/{stem}{suffix}.ttf"))
+                }));
+                faces.push(browser_shell::PageFontFace::new(
+                    family, bold, italic, files,
+                ));
+            }
+            for (family, accepted) in CORE_FONTS {
+                if let Some(file) = fontconfig_family_match(&format!("{family}:{style}"), accepted)
+                {
+                    faces.push(browser_shell::PageFontFace::new(
+                        family,
+                        bold,
+                        italic,
+                        vec![file],
+                    ));
+                }
+            }
+        }
+        faces
+    }
+
+    /// Asks fontconfig for `pattern` and returns the matched file only when
+    /// the matched family is one of `accepted`, so a font that is merely the
+    /// desktop's fallback does not pose as the requested one.
+    fn fontconfig_family_match(pattern: &str, accepted: &[&str]) -> Option<PathBuf> {
+        let output = Command::new("fc-match")
+            .args(["--format=%{family[0]}\n%{file}", pattern])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let (family, file) = text.split_once('\n')?;
+        let family = family.trim();
+        if !accepted
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(family))
+        {
+            log::debug!("fontconfig has no {pattern} face (matched {family:?})");
+            return None;
+        }
+        log::debug!("fontconfig {pattern} font: {family} at {}", file.trim());
+        Some(PathBuf::from(file.trim()))
     }
 
     /// Asks fontconfig for the file backing the user's default font for

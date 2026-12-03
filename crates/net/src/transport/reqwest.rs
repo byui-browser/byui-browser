@@ -44,6 +44,8 @@ pub(crate) fn reqwest_transport(config: Config) -> Result<Arc<dyn Transport>, re
 /// HTTP transport implementation that owns one reusable reqwest client.
 struct ReqwestTransport {
     client: Client,
+    /// `Accept-Language` added to requests that lack one.
+    accept_language: Option<HeaderValue>,
 }
 
 impl ReqwestTransport {
@@ -63,6 +65,7 @@ impl ReqwestTransport {
         }
         Ok(Self {
             client: builder.build()?,
+            accept_language: config.accept_language,
         })
     }
 }
@@ -76,6 +79,7 @@ impl Transport for ReqwestTransport {
         Box<dyn std::future::Future<Output = Result<InternalResponse, RequestError>> + Send>,
     > {
         let client = self.client.clone();
+        let accept_language = self.accept_language.clone();
         Box::pin(async move {
             let ValidatedHop {
                 mut request,
@@ -89,6 +93,11 @@ impl Transport for ReqwestTransport {
             let context = request.context().clone();
             let mut headers = request_headers.to_reqwest();
             headers.remove(REFERER);
+            if let Some(accept_language) = accept_language
+                && !headers.contains_key(reqwest::header::ACCEPT_LANGUAGE)
+            {
+                headers.insert(reqwest::header::ACCEPT_LANGUAGE, accept_language);
+            }
             if let Some(referrer) = request.referrer_value(&url) {
                 match HeaderValue::try_from(referrer) {
                     Ok(value) => {

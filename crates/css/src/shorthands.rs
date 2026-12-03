@@ -38,7 +38,8 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "
 /// omitted components to `normal` (CSS Fonts 4 §2.8). System font keywords
 /// such as `caption` are not supported and drop the declaration. `overflow`
 /// expands to `overflow-x` and `overflow-y`. The logical box shorthands
-/// `margin-block`, `margin-inline`, `padding-block`, and `padding-inline` take
+/// `margin-block`, `margin-inline`, `padding-block`, `padding-inline`,
+/// `inset-block`, and `inset-inline` take
 /// one or two values and set their `-start` and `-end` longhands (CSS Logical
 /// Properties 1 §4.4); the cascade maps those to physical sides. The `-webkit-`, `-ms-`,
 /// `-moz-`, and `-o-` prefixed `transform` and `transform-origin` map to the
@@ -50,7 +51,72 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "
 /// Other declarations are returned unchanged. An invalid shorthand value
 /// expands to nothing, matching CSS's rule that invalid declarations are
 /// dropped. CSS-wide keywords such as `inherit` are copied to every longhand.
+///
+/// A shorthand whose value uses `var()` cannot be expanded until the
+/// variables are known, so each of its longhands gets a pending-substitution
+/// value instead (CSS Variables 1 §3.2). The cascade resolves it at
+/// computed-value time with [`resolve_pending`]: the variables are
+/// substituted into the shorthand's value, which is then expanded, and the
+/// longhand takes its part. Pending values are opaque; read them only
+/// through [`pending_shorthand`].
 pub fn expand(declaration: &Declaration) -> Vec<Declaration> {
+    if !declaration.property.starts_with("--") && contains_var(&declaration.value) {
+        // A shorthand's longhands are what its CSS-wide keyword sets.
+        let longhands = expand_now(&Declaration {
+            property: declaration.property.clone(),
+            value: "initial".to_owned(),
+        });
+        let is_shorthand = !(longhands.len() == 1 && longhands[0].property == declaration.property);
+        if is_shorthand {
+            let pending = format!(
+                "{PENDING}{}{PENDING}{}",
+                declaration.property, declaration.value
+            );
+            return longhands
+                .into_iter()
+                .map(|longhand| Declaration {
+                    property: longhand.property,
+                    value: pending.clone(),
+                })
+                .collect();
+        }
+    }
+    expand_now(declaration)
+}
+
+/// Delimits the parts of a pending-substitution value. Control characters
+/// cannot appear in a parsed declaration value, so it never collides with a
+/// real one.
+const PENDING: &str = "\u{1}pending-substitution\u{1}";
+
+/// Whether `value` holds a `var()` reference, ignoring ASCII case.
+fn contains_var(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("var(")
+}
+
+/// The shorthand property and its unsubstituted value when `value` is a
+/// pending-substitution value made by [`expand`]; `None` otherwise.
+pub fn pending_shorthand(value: &str) -> Option<(&str, &str)> {
+    value.strip_prefix(PENDING)?.split_once(PENDING)
+}
+
+/// The value of `longhand` once its pending shorthand has been substituted:
+/// `substituted` is the shorthand's value with every `var()` replaced. The
+/// shorthand is expanded and `longhand`'s part returned; `None` means the
+/// substituted value is invalid, which makes the longhand invalid at
+/// computed-value time (it then behaves as `unset`).
+pub fn resolve_pending(shorthand: &str, substituted: &str, longhand: &str) -> Option<String> {
+    expand_now(&Declaration {
+        property: shorthand.to_owned(),
+        value: substituted.to_owned(),
+    })
+    .into_iter()
+    .find(|declaration| declaration.property == longhand)
+    .map(|declaration| declaration.value)
+}
+
+/// [`expand`] for a value without pending `var()` references.
+fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     // `-ms-`, `-moz-`, and `-o-` only ever prefixed the transform properties
     // this engine supports; other prefixed properties pass through unchanged.
     for prefix in ["-ms-", "-moz-", "-o-"] {
@@ -67,19 +133,27 @@ pub fn expand(declaration: &Declaration) -> Vec<Declaration> {
         let (property, value) = match property {
             "box-align" => ("align-items", legacy_box_align(&declaration.value)),
             "box-pack" => ("justify-content", legacy_box_pack(&declaration.value)),
-            "align-items" | "justify-content" | "animation" | "transform" | "transform-origin" => {
-                (property, declaration.value.clone())
-            }
+            "align-items" | "align-self" | "align-content" | "justify-content" | "animation"
+            | "transform" | "transform-origin" => (property, declaration.value.clone()),
             "box-shadow" => ("box-shadow", declaration.value.clone()),
             "box-sizing" => ("box-sizing", declaration.value.clone()),
             "box-flex" => ("flex-grow", declaration.value.clone()),
+            "box-orient" => ("flex-direction", legacy_box_orient(&declaration.value)),
             "flex" => return expand_flex(&declaration.value),
+            "flex-flow" => return expand_flex_flow(&declaration.value),
+            "flex-wrap" | "flex-direction" | "order" => (property, declaration.value.clone()),
             _ => return vec![declaration.clone()],
         };
         return expand(&Declaration {
             property: property.to_owned(),
             value,
         });
+    }
+    if declaration.property == "display" {
+        return vec![Declaration {
+            property: "display".to_owned(),
+            value: legacy_display(&declaration.value),
+        }];
     }
     if declaration.property == "background" {
         return expand_background(&declaration.value);
@@ -95,6 +169,9 @@ pub fn expand(declaration: &Declaration) -> Vec<Declaration> {
     }
     if declaration.property == "flex" {
         return expand_flex(&declaration.value);
+    }
+    if declaration.property == "flex-flow" {
+        return expand_flex_flow(&declaration.value);
     }
     if declaration.property == "font" {
         return expand_font(&declaration.value).unwrap_or_else(|| {
@@ -149,7 +226,12 @@ pub fn expand(declaration: &Declaration) -> Vec<Declaration> {
     }
     if matches!(
         declaration.property.as_str(),
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline"
+        "margin-block"
+            | "margin-inline"
+            | "padding-block"
+            | "padding-inline"
+            | "inset-block"
+            | "inset-inline"
     ) {
         return expand_logical_pair(declaration);
     }
@@ -215,6 +297,28 @@ pub fn expand(declaration: &Declaration) -> Vec<Declaration> {
             value: value.to_owned(),
         })
         .collect()
+}
+
+/// Maps the legacy WebKit `display` spellings to their standard flexbox
+/// equivalents: `-webkit-box` and `-webkit-flex` are `flex`, and
+/// `-webkit-inline-box` and `-webkit-inline-flex` are `inline-flex`. Other
+/// values are returned unchanged.
+fn legacy_display(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "-webkit-box" | "-webkit-flex" => "flex".to_owned(),
+        "-webkit-inline-box" | "-webkit-inline-flex" => "inline-flex".to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+/// Maps the legacy `-webkit-box-orient` to `flex-direction`: `vertical` and
+/// `block-axis` are `column`, `horizontal` and `inline-axis` are `row`.
+fn legacy_box_orient(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vertical" | "block-axis" => "column".to_owned(),
+        "horizontal" | "inline-axis" => "row".to_owned(),
+        _ => value.to_owned(),
+    }
 }
 
 fn legacy_box_align(value: &str) -> String {
@@ -460,6 +564,55 @@ fn valid_border_width(value: &str) -> bool {
             "thin" | "medium" | "thick"
         )
         || crate::values::parse_length(value).is_some_and(|length| length.value >= 0.0)
+}
+
+/// Expands `flex-flow` into `flex-direction` and `flex-wrap`. Either keyword
+/// may come first; an omitted longhand resets to its initial value, and an
+/// invalid value drops the whole declaration.
+fn expand_flex_flow(value: &str) -> Vec<Declaration> {
+    let trimmed = value.trim();
+    if CSS_WIDE_KEYWORDS
+        .iter()
+        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+    {
+        return ["flex-direction", "flex-wrap"]
+            .into_iter()
+            .map(|property| Declaration {
+                property: property.to_owned(),
+                value: trimmed.to_owned(),
+            })
+            .collect();
+    }
+    let (mut direction, mut wrap) = ("row".to_owned(), "nowrap".to_owned());
+    let (mut seen_direction, mut seen_wrap) = (false, false);
+    let parts = split_components(trimmed);
+    if parts.is_empty() || parts.len() > 2 {
+        return Vec::new();
+    }
+    for part in parts {
+        let part = part.to_ascii_lowercase();
+        match part.as_str() {
+            "row" | "row-reverse" | "column" | "column-reverse" if !seen_direction => {
+                seen_direction = true;
+                direction = part;
+            }
+            "nowrap" | "wrap" | "wrap-reverse" if !seen_wrap => {
+                seen_wrap = true;
+                wrap = part;
+            }
+            _ => return Vec::new(),
+        }
+    }
+    vec![
+        Declaration {
+            property: "flex-direction".to_owned(),
+            value: direction,
+        },
+        Declaration {
+            property: "flex-wrap".to_owned(),
+            value: wrap,
+        },
+    ]
 }
 
 /// Expands the numeric and keyword forms of the `flex` shorthand.
@@ -740,6 +893,28 @@ mod tests {
         );
         assert_eq!(expanded("border-radius", "1px / "), []);
         assert_eq!(expanded("border-radius", "1px 2px 3px 4px 5px"), []);
+    }
+
+    #[test]
+    fn flex_flow_expands_in_either_order_and_accepts_webkit_aliases() {
+        let expected = vec![
+            ("flex-direction".to_owned(), "column".to_owned()),
+            ("flex-wrap".to_owned(), "wrap".to_owned()),
+        ];
+        assert_eq!(expanded("flex-flow", "column wrap"), expected);
+        assert_eq!(expanded("-webkit-flex-flow", "wrap column"), expected);
+        assert_eq!(
+            expanded("flex-flow", "wrap-reverse"),
+            [
+                ("flex-direction".to_owned(), "row".to_owned()),
+                ("flex-wrap".to_owned(), "wrap-reverse".to_owned())
+            ]
+        );
+        assert!(expanded("flex-flow", "wrap wrap").is_empty());
+        assert_eq!(
+            expanded("-webkit-flex-wrap", "wrap"),
+            [("flex-wrap".to_owned(), "wrap".to_owned())]
+        );
     }
 
     #[test]
