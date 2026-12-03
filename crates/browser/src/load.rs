@@ -17,7 +17,10 @@ use std::{
 use devtools::performance::{EventCategory, TimelineEvent};
 
 use futures_util::future::join_all;
-use net::{NetworkEvent, NetworkObserver, NetworkPhase, Request, RequestController, Url};
+use net::{
+    NetworkEvent, NetworkObserver, NetworkPhase, Request, RequestController, RequestDestination,
+    Url,
+};
 use security::{
     Origin, RendererSecurityContext, StoragePermission,
     permissions::{PermissionKind, PermissionPolicy, PermissionState},
@@ -133,19 +136,22 @@ fn resource_request(url: &Url, document_url: Option<&Url>, is_main: bool) -> Req
     request
 }
 
-/// Fetches `url` as text, failing on a non-2xx status.
+/// Fetches `url` as text with the request `destination`, failing on a
+/// non-2xx status.
 ///
 /// `on_request`, when given, receives the request's ID before it is sent so a
 /// caller can match the request's network events (such as redirects).
 async fn fetch_document(
     controller: &RequestController,
     url: Url,
+    destination: RequestDestination,
     on_request: Option<&(dyn Fn(u64) + Sync)>,
     document_url: Option<&Url>,
     is_main: bool,
 ) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
-    let request = resource_request(&url, document_url, is_main);
+    let mut request = resource_request(&url, document_url, is_main);
+    request.set_destination(destination);
     if let Some(on_request) = on_request {
         on_request(request.id());
     }
@@ -264,7 +270,7 @@ async fn load_page_observed_from(
     let document_url: Mutex<Option<Url>> = Mutex::new(None);
     let result = load_page_with(
         address,
-        |url| {
+        |url, destination| {
             let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
             let document_url = &document_url;
             async move {
@@ -272,6 +278,7 @@ async fn load_page_observed_from(
                 let fetched = fetch_document(
                     controller,
                     url,
+                    destination,
                     on_main_request.filter(|_| is_main),
                     if is_main {
                         initiating_document
@@ -319,7 +326,8 @@ fn download_label(url: &Url) -> String {
 }
 
 /// [`load_page`] with the fetch steps injected so tests need no network:
-/// `fetch` downloads text (the document, stylesheets, scripts) and
+/// `fetch` downloads text (the document, stylesheets, scripts) for a request
+/// destination (`document` for the page itself) and
 /// `fetch_bytes` binary files (images). Each stage's timing is appended to
 /// `timeline`.
 async fn load_page_with<F, Fut, G, GFut>(
@@ -329,7 +337,7 @@ async fn load_page_with<F, Fut, G, GFut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Result<Page, LoadError>
 where
-    F: Fn(Url) -> Fut + Sync,
+    F: Fn(Url, RequestDestination) -> Fut + Sync,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send,
     G: Fn(Url) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
@@ -340,7 +348,9 @@ where
     })?;
     log::info!("navigation started: {url}");
     let download_started = Instant::now();
-    let main = fetch(url.clone()).await;
+    // The page itself is a navigation, whose destination is `document`
+    // (Fetch §2.2.5); servers' `Accept-CH` opt-ins apply to it.
+    let main = fetch(url.clone(), RequestDestination::Document).await;
     push_event(
         timeline,
         TimelineEvent::since(
@@ -372,15 +382,29 @@ where
         let inline = || document.text_content(id).unwrap_or_default();
         match element.get_name().as_str() {
             "link" => {
-                let is_stylesheet = attribute(attributes, "rel").is_some_and(|rel| {
+                let rel = attribute(attributes, "rel").unwrap_or_default();
+                let has_rel = |wanted: &str| {
                     rel.split_ascii_whitespace()
-                        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-                });
-                if let (true, Some(href)) = (is_stylesheet, attribute(attributes, "href")) {
-                    sheet_slots.push(Slot::Remote(subresource_url(&main.url, href)));
+                        .any(|token| token.eq_ignore_ascii_case(wanted))
+                };
+                // Alternate style sheets are not applied unless the user
+                // selects them (HTML 4.6.7.1); the browser has no selector.
+                let is_stylesheet = has_rel("stylesheet") && !has_rel("alternate");
+                if let (true, Some(href), false) = (
+                    is_stylesheet,
+                    attribute(attributes, "href"),
+                    attribute(attributes, "disabled").is_some(),
+                ) {
+                    sheet_slots.push((
+                        Slot::Remote(subresource_url(&main.url, href)),
+                        media_condition(attribute(attributes, "media")),
+                    ));
                 }
             }
-            "style" => sheet_slots.push(Slot::Inline(inline())),
+            "style" if attribute(attributes, "disabled").is_none() => sheet_slots.push((
+                Slot::Inline(inline()),
+                media_condition(attribute(attributes, "media")),
+            )),
             "video" if *element.get_namespace() == html::Namespace::Html => {
                 // A video's `poster` is the only picture it shows; layout
                 // looks it up by the trimmed attribute text, like `<img src>`.
@@ -396,10 +420,13 @@ where
                     image_sources.push(src.to_owned());
                 }
             }
-            "script" => script_slots.push(match attribute(attributes, "src") {
-                Some(src) => Slot::Remote(subresource_url(&main.url, src)),
-                None => Slot::Inline(inline()),
-            }),
+            "script" => script_slots.push((
+                match attribute(attributes, "src") {
+                    Some(src) => Slot::Remote(subresource_url(&main.url, src)),
+                    None => Slot::Inline(inline()),
+                },
+                None,
+            )),
             _ => {}
         }
     }
@@ -433,8 +460,14 @@ where
         images.len(),
         fonts.len()
     );
-    let stylesheets = stylesheets.into_iter().map(|(_, source)| source).collect();
-    let scripts = scripts.into_iter().map(|(_, source)| source).collect();
+    let stylesheets = stylesheets
+        .into_iter()
+        .map(|(_, source, media)| match media {
+            Some(media) => format!("@media {media} {{\n{source}\n}}"),
+            None => source,
+        })
+        .collect();
+    let scripts = scripts.into_iter().map(|(_, source, _)| source).collect();
     log::info!(
         "page loaded: {} ({} ms)",
         main.url,
@@ -459,11 +492,11 @@ type LoaderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 fn expand_imports<'a, F, Fut>(
     fetch: &'a F,
-    sheets: Vec<(Url, String)>,
+    sheets: Vec<LoadedSheet>,
     timeline: &'a Mutex<Vec<TimelineEvent>>,
-) -> LoaderFuture<'a, Vec<(Url, String)>>
+) -> LoaderFuture<'a, Vec<LoadedSheet>>
 where
-    F: Fn(Url) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -478,18 +511,18 @@ where
 
 fn expand_one<'a, F, Fut>(
     fetch: &'a F,
-    sheet: (Url, String),
+    sheet: LoadedSheet,
     timeline: &'a Mutex<Vec<TimelineEvent>>,
     active: &'a mut HashSet<String>,
     depth: usize,
-    output: &'a mut Vec<(Url, String)>,
+    output: &'a mut Vec<LoadedSheet>,
 ) -> LoaderFuture<'a, ()>
 where
-    F: Fn(Url) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
-        let (base, source) = sheet;
+        let (base, source, media) = sheet;
         let sheet_key = base.as_str().to_owned();
         if !active.insert(sheet_key.clone()) {
             log::warn!("skipping cyclic CSS @import {base}");
@@ -511,7 +544,7 @@ where
                     }
                 };
                 let started = Instant::now();
-                let result = fetch(url.clone()).await;
+                let result = fetch(url.clone(), RequestDestination::Empty).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -520,7 +553,7 @@ where
                     Ok(fetched) => {
                         expand_one(
                             fetch,
-                            (fetched.url, fetched.body),
+                            (fetched.url, fetched.body, media.clone()),
                             timeline,
                             active,
                             depth + 1,
@@ -532,7 +565,7 @@ where
                 }
             }
         }
-        output.push((base, source));
+        output.push((base, source, media));
         active.remove(&sheet_key);
     })
 }
@@ -610,7 +643,7 @@ where
 /// download is appended to `timeline`.
 async fn fetch_fonts<G, GFut>(
     fetch_bytes: &G,
-    stylesheets: &[(Url, String)],
+    stylesheets: &[LoadedSheet],
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<FontResource>
 where
@@ -620,8 +653,8 @@ where
     let rules = stylesheets
         .iter()
         // Skip parsing sheets that cannot contain a rule.
-        .filter(|(_, source)| source.to_ascii_lowercase().contains("@font-face"))
-        .flat_map(|(base, source)| {
+        .filter(|(_, source, _)| source.to_ascii_lowercase().contains("@font-face"))
+        .flat_map(|(base, source, _)| {
             css::font_face_rules(&css::parse_stylesheet(source))
                 .into_iter()
                 .map(move |rule| (base, rule))
@@ -673,6 +706,27 @@ where
     fetched.into_iter().flatten().collect()
 }
 
+/// A fetched stylesheet or script: its final URL, source text, and the media
+/// query list that gates it (see [`media_condition`]).
+type LoadedSheet = (Url, String, Option<String>);
+
+/// The media query list of a `media` attribute that restricts a stylesheet,
+/// or `None` when the sheet always applies.
+///
+/// An absent, blank, or `all` value applies everywhere. A value that could not
+/// be wrapped in an `@media` block (it holds `{`, `}` or `;`) is invalid and
+/// becomes `not all`, which matches nothing (Media Queries 4 3.1).
+fn media_condition(media: Option<&str>) -> Option<String> {
+    let media = media?.trim();
+    if media.is_empty() || media.eq_ignore_ascii_case("all") {
+        None
+    } else if media.contains(['{', '}', ';']) {
+        Some("not all".to_owned())
+    } else {
+        Some(media.to_owned())
+    }
+}
+
 /// A stylesheet or script as found in the document, before fetching.
 enum Slot {
     Inline(String),
@@ -702,26 +756,26 @@ fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
 /// `timeline`.
 async fn resolve_slots<F, Fut>(
     fetch: &F,
-    slots: Vec<Slot>,
+    slots: Vec<(Slot, Option<String>)>,
     kind: &str,
     keep_gap: bool,
     document: &Url,
     timeline: &Mutex<Vec<TimelineEvent>>,
-) -> Vec<(Url, String)>
+) -> Vec<LoadedSheet>
 where
-    F: Fn(Url) -> Fut,
+    F: Fn(Url, RequestDestination) -> Fut,
     Fut: Future<Output = Result<Fetched, LoadError>>,
 {
-    let fetched = join_all(slots.into_iter().map(|slot| async move {
+    let fetched = join_all(slots.into_iter().map(|(slot, media)| async move {
         match slot {
-            Slot::Inline(text) => Some((document.clone(), text)),
+            Slot::Inline(text) => Some((document.clone(), text, media)),
             Slot::Remote(Err(reason)) => {
                 log::warn!("skipping {kind}: {reason}");
                 None
             }
             Slot::Remote(Ok(url)) => {
                 let started = Instant::now();
-                let fetched = fetch(url.clone()).await;
+                let fetched = fetch(url.clone(), RequestDestination::Empty).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -729,7 +783,7 @@ where
                 match fetched {
                     Ok(fetched) => {
                         log::debug!("fetched {kind} {url}: {} bytes", fetched.body.len());
-                        Some((fetched.url, fetched.body))
+                        Some((fetched.url, fetched.body, media))
                     }
                     Err(error) => {
                         log::warn!("skipping {kind} {url}: {error}");
@@ -742,7 +796,9 @@ where
     .await;
     fetched
         .into_iter()
-        .filter_map(|source| source.or_else(|| keep_gap.then(|| (document.clone(), String::new()))))
+        .filter_map(|source| {
+            source.or_else(|| keep_gap.then(|| (document.clone(), String::new(), None)))
+        })
         .collect()
 }
 
@@ -966,6 +1022,16 @@ impl PageLoader {
         Self::with_runtime(&crate::BrowserRuntime::in_memory())
     }
 
+    /// Like [`Self::new`], sending the client hints that origins opt in to
+    /// from `client_hints`, which the browser UI shares to update the user's
+    /// preferences (such as the color scheme) and which records the
+    /// opt-ins. The loader owns an isolated in-memory browser session; use
+    /// [`Self::with_runtime_and_client_hints`] to share cookies and
+    /// permissions with script controllers.
+    pub fn with_client_hints(client_hints: Arc<net::ClientHints>) -> io::Result<Self> {
+        Self::with_runtime_and_client_hints(&crate::BrowserRuntime::in_memory(), client_hints)
+    }
+
     /// Starts a loader whose cookie checks use the browser's current policy.
     ///
     /// This compatibility constructor owns an isolated cookie jar. Use
@@ -986,6 +1052,7 @@ impl PageLoader {
 
     /// Creates a loader sharing the runtime's session cookies and permissions.
     /// Keep the runtime for subsequent navigations and script controllers.
+    /// No client hints are sent; see [`Self::with_runtime_and_client_hints`].
     /// Fails when the operating system cannot start the background runtime.
     pub fn with_runtime(runtime: &crate::BrowserRuntime) -> io::Result<Self> {
         let network_events = Arc::new(NetworkEventCollector::default());
@@ -993,6 +1060,26 @@ impl PageLoader {
             runtime: tokio::runtime::Runtime::new()?,
             controller: runtime
                 .request_controller_with_observer(None, Some(network_events.clone())),
+            network_events,
+        })
+    }
+
+    /// [`Self::with_runtime`] that also sends the client hints origins opt in
+    /// to from `client_hints`, which the browser UI shares to update the
+    /// user's preferences (such as the color scheme) and which records the
+    /// opt-ins from document responses. Fails when the operating system
+    /// cannot start the background runtime.
+    pub fn with_runtime_and_client_hints(
+        runtime: &crate::BrowserRuntime,
+        client_hints: Arc<net::ClientHints>,
+    ) -> io::Result<Self> {
+        let network_events = Arc::new(NetworkEventCollector::default());
+        Ok(Self {
+            runtime: tokio::runtime::Runtime::new()?,
+            controller: runtime.request_controller_with_client_hints(
+                Some(network_events.clone()),
+                Some(client_hints),
+            ),
             network_events,
         })
     }
@@ -1090,6 +1177,10 @@ impl PageLoader {
 }
 
 #[cfg(test)]
+#[path = "load_destination_coverage_tests.rs"]
+mod destination_coverage_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{collections::HashMap, sync::Mutex};
 
@@ -1163,7 +1254,7 @@ mod tests {
             .unwrap()
             .block_on(load_page_with(
                 address,
-                |url| serve(&pages, &requested, url),
+                |url, _| serve(&pages, &requested, url),
                 |url| async {
                     let fetched = serve(&pages, &requested, url).await?;
                     Ok(Fetched {
@@ -1442,6 +1533,83 @@ mod tests {
 
         assert_eq!(page.stylesheets, ["one{}", "two{}", "three{}"]);
         assert_eq!(page.scripts, ["inline()", "external()"]);
+    }
+
+    #[test]
+    fn media_attributes_wrap_stylesheets_and_alternates_and_disabled_are_skipped() {
+        let (page, requested) = load(
+            &[
+                (
+                    "https://example.com/",
+                    "<link rel=stylesheet href=print.css media=print>\
+                     <link rel=stylesheet href=all.css media=ALL>\
+                     <link rel=stylesheet href=blank.css media=\"  \">\
+                     <link rel=\"alternate stylesheet\" href=alt.css>\
+                     <link rel=stylesheet href=off.css disabled>\
+                     <style media=\"(min-width: 600px)\">wide{}</style>\
+                     <style disabled>off{}</style>\
+                     <style media=\"screen; } x{\">bad{}</style>\
+                     <style>plain{}</style>",
+                ),
+                ("https://example.com/print.css", "p{}"),
+                ("https://example.com/all.css", "a{}"),
+                ("https://example.com/blank.css", "b{}"),
+                ("https://example.com/alt.css", "alt{}"),
+                ("https://example.com/off.css", "off{}"),
+            ],
+            "https://example.com/",
+        );
+        let page = page.unwrap();
+
+        assert_eq!(
+            page.stylesheets,
+            [
+                "@media print {\np{}\n}",
+                "a{}",
+                "b{}",
+                "@media (min-width: 600px) {\nwide{}\n}",
+                "@media not all {\nbad{}\n}",
+                "plain{}",
+            ]
+        );
+        assert!(
+            !requested
+                .iter()
+                .any(|url| url.ends_with("alt.css") || url.ends_with("off.css"))
+        );
+    }
+
+    #[test]
+    fn imports_inherit_the_importing_sheets_media_and_keep_fonts_loading() {
+        let (page, _) = load(
+            &[
+                (
+                    "https://example.com/",
+                    "<link rel=stylesheet href=main.css media=print>",
+                ),
+                (
+                    "https://example.com/main.css",
+                    "@import \"base.css\"; @font-face { font-family: F; src: url(f.woff2) } m{}",
+                ),
+                ("https://example.com/base.css", "base{}"),
+                ("https://example.com/f.woff2", "font"),
+            ],
+            "https://example.com/",
+        );
+        let page = page.unwrap();
+
+        assert_eq!(page.stylesheets.len(), 2);
+        assert!(
+            page.stylesheets
+                .iter()
+                .all(|sheet| sheet.starts_with("@media print {"))
+        );
+        assert!(page.stylesheets[0].contains("base{}"));
+        assert_eq!(page.resources.fonts.len(), 1);
+        let sheet = css::parse_stylesheet(&page.stylesheets[1]);
+        assert_eq!(sheet.at_rules.len(), 1);
+        assert_eq!(sheet.at_rules[0].name, "media");
+        assert_eq!(sheet.at_rules[0].prelude.trim(), "print");
     }
 
     #[test]

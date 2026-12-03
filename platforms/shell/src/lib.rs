@@ -26,6 +26,8 @@ mod elements_panel;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod find_in_page;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+mod page_fonts;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod page_source;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod site_info;
@@ -45,6 +47,8 @@ mod theme_preference;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use app::{Platform, run};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use page_fonts::PageFontFace;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use tab_strip::ROW_CENTER as TAB_ROW_CENTER;
 

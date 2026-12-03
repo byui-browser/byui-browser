@@ -81,8 +81,10 @@ address {
   font-style: italic;
 }
 
+/* `center` also centers its block-level descendants (HTML §15.3.3), which
+   the `-webkit-center` keyword expresses. */
 center {
-  text-align: center;
+  text-align: -webkit-center;
 }
 
 pre, listing, plaintext, xmp {
@@ -415,19 +417,22 @@ table[align=center i] {
   margin-right: auto;
 }
 
+/* Table parts align their block-level descendants too (HTML §15.3.3). */
 thead[align=left i], tbody[align=left i], tfoot[align=left i],
 tr[align=left i], td[align=left i], th[align=left i] {
-  text-align: left;
+  text-align: -webkit-left;
 }
 
 thead[align=right i], tbody[align=right i], tfoot[align=right i],
 tr[align=right i], td[align=right i], th[align=right i] {
-  text-align: right;
+  text-align: -webkit-right;
 }
 
 thead[align=center i], tbody[align=center i], tfoot[align=center i],
-tr[align=center i], td[align=center i], th[align=center i] {
-  text-align: center;
+tr[align=center i], td[align=center i], th[align=center i],
+thead[align=middle i], tbody[align=middle i], tfoot[align=middle i],
+tr[align=middle i], td[align=middle i], th[align=middle i] {
+  text-align: -webkit-center;
 }
 
 /* ------------------------------------------------------------------ */
@@ -709,6 +714,20 @@ marquee {
 
 [align=center i] {
   text-align: center;
+}
+
+/* `div` and `caption` align their block-level descendants as well
+   (HTML §15.3.3). */
+div[align=left i], caption[align=left i] {
+  text-align: -webkit-left;
+}
+
+div[align=right i], caption[align=right i] {
+  text-align: -webkit-right;
+}
+
+div[align=center i], div[align=middle i], caption[align=center i] {
+  text-align: -webkit-center;
 }
 
 [align=justify i] {

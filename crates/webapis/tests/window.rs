@@ -1551,3 +1551,20 @@ fn cancel_animation_frame_prevents_callback() {
     assert_eq!(webapis::run_window_animation_frames(&window).unwrap(), 0);
     assert_eq!(realm.evaluate_script("calls"), Ok(Value::Number(0.0)));
 }
+
+#[test]
+fn navigator_exposes_the_user_language_and_languages() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+
+    assert_eq!(
+        realm.evaluate_script("navigator.language"),
+        Ok(Value::String(common::locale::user_language().to_owned()))
+    );
+    assert_eq!(
+        realm.evaluate_script(
+            "navigator.languages.length >= 1 && navigator.languages[0] === navigator.language"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}

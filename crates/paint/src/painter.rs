@@ -382,6 +382,9 @@ fn shadows(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<Shadow> {
 /// order: a rounded ring when [`rounded_ring`] applies, otherwise the
 /// background followed by square border strips.
 fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem> {
+    if style.native_control_frame {
+        return decorations(rect, &native_frame(style));
+    }
     let mut items = if let Some(ring) = rounded_ring(rect, style) {
         ring
     } else {
@@ -416,6 +419,40 @@ fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem>
         items.extend(borders(outline_rect, &outline));
     }
     items
+}
+
+/// The color of the native form-control frame: Chromium's light-theme
+/// control border, the `#767676` the user-agent style sheet also uses.
+const NATIVE_FRAME_COLOR: css::CssColor = css::CssColor {
+    r: 0x76,
+    g: 0x76,
+    b: 0x76,
+    a: 255,
+};
+
+/// `style` with its border replaced by the native form-control frame (see
+/// [`layout::BoxStyle::native_control_frame`]): every border side at most
+/// 1px of solid `#767676`, with 2px corners unless the author rounded them.
+fn native_frame(style: &layout::BoxStyle) -> layout::BoxStyle {
+    let frame = |width: f32| width.min(1.0);
+    let mut framed = style.clone();
+    framed.native_control_frame = false;
+    framed.border_width = layout::Edges {
+        top: frame(style.border_width.top),
+        right: frame(style.border_width.right),
+        bottom: frame(style.border_width.bottom),
+        left: frame(style.border_width.left),
+    };
+    framed.border_color = layout::Sides::from_array([NATIVE_FRAME_COLOR; 4]);
+    framed.border_style = layout::Sides::from_array(std::array::from_fn(|_| "solid".to_owned()));
+    if framed.border_radius == layout::BorderRadius::default() {
+        let corner = layout::CornerRadius {
+            horizontal: layout::LengthPercentage::Px(2.0),
+            vertical: layout::LengthPercentage::Px(2.0),
+        };
+        framed.border_radius = layout::Corners::from_array([corner; 4]);
+    }
+    framed
 }
 
 /// A rounded border drawn as a ring: the rounded border box filled with the
@@ -814,12 +851,30 @@ mod tests {
         // Only the canvas.
         assert_eq!(list.items.len(), 1);
         let grey = Color::from(css::parse_color("#767676").unwrap());
+        // An unstyled control draws the native frame: a 2px-rounded grey
+        // ring at the outer edge of its border box.
         let list = paint("<body><input></body>", "body { margin: 0 }");
+        assert!(list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRoundedRect { color, rect, .. }
+                if *color == grey && rect.x == 0.0 && rect.y == 0.0
+        )));
+        // A control whose author set its border paints that border instead.
+        let red = Color::from(css::parse_color("red").unwrap());
+        let list = paint(
+            "<body><input></body>",
+            "body { margin: 0 } input { border: 3px solid red }",
+        );
         assert!(
             list.items
                 .iter()
-                .any(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == grey))
+                .any(|item| matches!(item, DisplayItem::FillRect { color, rect }
+                    if *color == red && rect.height == 3.0))
         );
+        assert!(!list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRoundedRect { color, .. } if *color == grey
+        )));
     }
 
     #[test]

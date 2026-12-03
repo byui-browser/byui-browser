@@ -153,6 +153,38 @@ fn parent_text_align(
     crate::style::TextAlign::Start
 }
 
+/// The columns and rows a `td` or `th` element spans, from its `colspan`
+/// (1–1000) and `rowspan` (1–65534) attributes, parsed as non-negative
+/// integers (HTML §4.9.11). Other elements, missing or invalid values, and
+/// `rowspan="0"` span one; a zero row span ("to the end of the row group")
+/// is not supported.
+fn cell_span(document: &HTMLDocument, node: NodeID) -> (u32, u32) {
+    let Some(NodeKind::Element(element)) = document.get_node(node).map(|node| node.get_kind())
+    else {
+        return (1, 1);
+    };
+    if !matches!(element.get_name().as_str(), "td" | "th") {
+        return (1, 1);
+    }
+    let span = |name: &str, max: u32| {
+        element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == name)
+            .and_then(|attribute| {
+                let value = attribute.get_value().trim_start();
+                let value = value.strip_prefix('+').unwrap_or(value);
+                let digits = value
+                    .find(|character: char| !character.is_ascii_digit())
+                    .unwrap_or(value.len());
+                value[..digits].parse::<u32>().ok()
+            })
+            .filter(|span| *span > 0)
+            .map_or(1, |span| span.min(max))
+    };
+    (span("colspan", 1000), span("rowspan", 65534))
+}
+
 /// Fades `color` by `alpha` (0 to 1).
 fn fade(color: css::CssColor, alpha: f32) -> css::CssColor {
     css::CssColor {
@@ -198,7 +230,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
 /// tree, walking from `root` in tree order:
 ///
 /// - inline opacity folding ([`apply_inline_alpha`]);
-/// - whether each element is a flex or grid item, for `z-index`;
+/// - whether each element is a flex or grid item, for `z-index`, and the
+///   blockification of flex and grid items' `display`;
 /// - `overflow` propagation: the root element's, or if that is `visible`,
 ///   `body`'s, applies to the viewport (CSS Overflow 3 §3.3), so that
 ///   element itself does not clip. Viewport clipping needs no work since
@@ -233,8 +266,14 @@ fn apply_tree_context(
         let mut passed = (inherited, flex_parent);
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
-            let alpha = apply_inline_alpha(style, inherited);
             style.flex_item = flex_parent;
+            // Flex and grid items are blockified (CSS Display 3 §2.7): an
+            // inline-block or inline child becomes a block-level item of its
+            // own rather than part of an anonymous inline run.
+            if flex_parent && let Display::Box { .. } = style.display {
+                style.display = style.display.blockified();
+            }
+            let alpha = apply_inline_alpha(style, inherited);
             if !root_clips
                 && is_element(node, "body")
                 && document.get_node(node).and_then(|body| body.get_parent()) == Some(root)
@@ -295,6 +334,7 @@ impl StyleMap {
                 if Some(node) == root {
                     style.display = style.display.blockified();
                 }
+                style.table_span = cell_span(document, node);
                 style.font =
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =

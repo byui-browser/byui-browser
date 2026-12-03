@@ -37,8 +37,20 @@ pub(crate) struct Context<'a> {
 /// baseline/stretch alignment, and anonymous flex items for mixed text are
 /// not implemented.
 /// Grid modes are preserved distinctly in computed display values, but still
-/// use ordinary flow layout. Tables lay out direct children in one row; full
-/// row groups, column sizing, and collapsed borders are not implemented.
+/// use ordinary flow layout.
+/// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
+///   model with the automatic table layout algorithm: anonymous table boxes
+///   for misplaced content, captions, header and footer groups, `colspan`
+///   and `rowspan`, percentage, fixed, and content-sized columns, a
+///   shrink-to-fit `auto` width, `border-spacing`, and cell
+///   `vertical-align`. See the `table` module for its limitations
+///   (collapsed borders are not merged, and `table-layout: fixed` uses the
+///   automatic algorithm).
+/// - The legacy `-webkit-left`, `-webkit-center`, and `-webkit-right` values
+///   of `text-align`, which the user-agent style sheet uses for `<center>`
+///   and `align` attributes, also align block-level children whose
+///   horizontal margins are not `auto`.
+///
 /// Non-replaced boxes support `min-width`, `max-width`, `min-height`,
 /// `max-height`, and `width: min-content`, `max-content`, and `fit-content`;
 /// intrinsic sizing keywords on `height` and replaced boxes

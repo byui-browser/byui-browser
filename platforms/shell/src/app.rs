@@ -147,6 +147,13 @@ pub struct Platform {
     /// one that loads is used; if none loads, pages use the built-in bitmap
     /// font.
     pub page_font_files: fn() -> Vec<PathBuf>,
+    /// Returns the installed faces for the generic families page text can
+    /// name (`sans-serif`, `serif`, `monospace`), each with its candidate
+    /// files. Pages that ask for one of these families, or for a platform
+    /// font name mapped onto one such as Arial or Courier New, draw with
+    /// these faces; other text uses the page font. An empty list leaves every
+    /// family on the page font.
+    pub page_font_faces: fn() -> Vec<crate::PageFontFace>,
     /// Logical width at the tab strip's left reserved for the system's window
     /// buttons when they overlap the window contents, as macOS's traffic
     /// lights do on a transparent titlebar, including the gap before the
@@ -199,6 +206,9 @@ struct App {
     elements_close_pressed: bool,
     auditor: Option<Arc<ShellAuditor>>,
     loader: Option<browser::PageLoader>,
+    /// The color-scheme preference sent to sites as a client hint, and the
+    /// sites' `Accept-CH` opt-ins, shared with the page loader.
+    client_hints: Arc<net::ClientHints>,
     proxy: Option<EventLoopProxy<UserEvent>>,
     /// Set when the last tab is closed; `about_to_wait` then exits the event
     /// loop, which quits the application like closing its window.
@@ -338,9 +348,19 @@ impl App {
         alerts.set_document(id, 0);
         let mut tab = TabState::new(id);
         tab.chrome.dark = appearance.is_dark(None);
-        let loader = browser::PageLoader::with_runtime(&runtime)
-            .map_err(|error| log::error!("page loader initialization failed: {error}"))
-            .ok();
+        // Sites' client-hint opt-ins persist beside the appearance
+        // preference, in the application data directory.
+        let client_hints = Arc::new(
+            match appearance_path.as_deref().and_then(std::path::Path::parent) {
+                Some(root) => net::ClientHints::with_store(root.join("client-hints")),
+                None => net::ClientHints::new(),
+            },
+        );
+        client_hints.set_prefers_dark(tab.chrome.dark);
+        let loader =
+            browser::PageLoader::with_runtime_and_client_hints(&runtime, Arc::clone(&client_hints))
+                .map_err(|error| log::error!("page loader initialization failed: {error}"))
+                .ok();
         Self {
             refresh,
             platform,
@@ -379,6 +399,7 @@ impl App {
             elements_close_pressed: false,
             auditor: None,
             loader,
+            client_hints,
             proxy: None,
             exit_requested: false,
         }
@@ -905,13 +926,21 @@ impl App {
     fn apply_appearance(&mut self) {
         self.update_error_appearance();
         let dark = self.appearance_dark();
+        // Pages follow the browser's appearance: sites that opted in to the
+        // color-scheme client hint get it on their next load, and every
+        // page restyles for `prefers-color-scheme`.
+        self.client_hints.set_prefers_dark(dark);
         if self.tab.chrome.dark != dark {
             self.tab.chrome.dark = dark;
-            self.frame_key = None;
-            if self.tab.find.is_some() {
-                // Find highlights are painted into the page bitmap.
-                self.tab.page = None;
+            // The page restyles, so its layout and bitmap are rebuilt.
+            self.tab.page_layout_stale = true;
+            self.tab.page = None;
+            for tab in self.inactive.values_mut() {
+                tab.chrome.dark = dark;
+                tab.page_layout_stale = true;
+                tab.page = None;
             }
+            self.frame_key = None;
         }
         self.redraw();
     }
@@ -3005,13 +3034,17 @@ impl App {
             // unable to finish. `about_to_wait` starts it after this frame.
             self.tab.page = card.and_then(|card| {
                 let css_size = crate::content::css_viewport(card.width, card.height, page_scale);
+                let media = crate::content::PageMedia {
+                    prefers_dark: self.tab.chrome.dark,
+                    device_pixel_ratio: page_scale as f32,
+                };
                 let layout_changed = self.tab.page_layout_stale
                     || self
                         .tab
                         .page_layout
                         .as_ref()
-                        .map(|layout| layout.css_size())
-                        != Some(css_size);
+                        .map(|layout| (layout.css_size(), layout.media()))
+                        != Some((css_size, media));
                 if layout_changed {
                     self.tab.page_layout_stale = false;
                     let live = self
@@ -3020,11 +3053,11 @@ impl App {
                         .as_ref()
                         .filter(|(document, _)| *document == self.tab.document_id)
                         .map(|(_, dom)| dom);
-                    let mut layout = crate::content::PageLayout::new_with_document_state_at(
+                    let mut layout = crate::content::PageLayout::new_with_media(
                         self.tab.loaded_page.as_ref().expect("page was loaded"),
                         live,
-                        css_size.0,
-                        css_size.1,
+                        css_size,
+                        media,
                         self.tab.selector_state,
                         animation_clock.elapsed(),
                     );
@@ -4208,6 +4241,7 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         std::env::consts::OS
     );
     crate::content::load_page_font((platform.page_font_files)());
+    crate::page_fonts::load_page_font_faces((platform.page_font_faces)());
     log::debug!("creating event loop");
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -4272,6 +4306,7 @@ mod tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -5845,6 +5880,7 @@ mod tab_tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -5979,9 +6015,18 @@ mod tab_tests {
     }
 
     #[test]
-    fn appearance_repaints_find_highlights_and_keeps_the_current_query() {
+    fn appearance_restyles_pages_and_keeps_the_find_query() {
         let mut app = app();
         app.tab.page = Some(((1, 1), Pixmap::new(1, 1).unwrap()));
+        app.set_appearance(Appearance::Dark);
+        // Pages see the appearance as `prefers-color-scheme` and the
+        // color-scheme client hint, so they are restyled and repainted.
+        assert!(app.tab.page.is_none());
+        assert!(app.tab.page_layout_stale);
+        assert!(app.client_hints.prefers_dark());
+        // Choosing the appearance already in effect changes nothing.
+        app.tab.page = Some(((1, 1), Pixmap::new(1, 1).unwrap()));
+        app.tab.page_layout_stale = false;
         app.set_appearance(Appearance::Dark);
         assert!(app.tab.page.is_some());
 

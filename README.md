@@ -45,7 +45,8 @@ downloaded binary; clear that with
 │   ├── security/        # Security & Storage Team
 │   ├── chrome/          # Browser UX Team
 │   ├── devtools/        # Devtools Team
-│   └── browser/         # Page loading and script hosting (library)
+│   ├── browser/         # Page loading and script hosting (library)
+│   └── mcp/             # MCP server so AI assistants can drive the browser
 ├── platforms/           # Thin native shells (macOS, Windows, Linux)
 ├── tests/               # Integration + conformance tests
 └── docs/
@@ -81,6 +82,20 @@ make release linux         # release build of the native shell (macos, linux, or
 Windows shells currently render the startup HTML page, parse its CSS, and
 execute its JavaScript startup script; see [`platforms/`](platforms/README.md)
 for what each shell needs.
+
+## Using the browser from an AI assistant
+
+`crates/mcp` builds `byui-browser-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io)
+server that lets assistants such as Claude Code open pages, read them, click,
+and run JavaScript with this engine:
+
+```bash
+cargo build --release -p mcp
+claude mcp add byui-browser -- "$PWD/target/release/byui-browser-mcp"
+```
+
+See [`crates/mcp/README.md`](crates/mcp/README.md) for other clients and the
+full tool list.
 
 ## Logging
 

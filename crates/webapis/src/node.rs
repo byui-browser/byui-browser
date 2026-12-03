@@ -104,6 +104,18 @@ fn children(document: &Document, id: NodeID) -> Vec<NodeID> {
         .unwrap_or_default()
 }
 
+/// Returns whether a node currently has at least one child.
+///
+/// The DOM `Node.hasChildNodes()` method is evaluated against the node's
+/// current children, so the result reflects mutations made since the wrapper
+/// was created. Missing arena entries are treated as having no children.
+fn has_child_nodes(document: &Document, id: NodeID) -> bool {
+    document
+        .html_document()
+        .and_then(|source| source.get_node(id))
+        .is_some_and(|node| !node.get_children().is_empty())
+}
+
 fn root(source: &HTMLDocument, mut node: NodeID) -> NodeID {
     while let Some(parent) = source.get_node(node).and_then(|node| node.get_parent()) {
         node = parent;
@@ -429,6 +441,12 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
             Arc::new(move || property(&getter_document, id, "nextElementSibling")),
             None,
         );
+        let getter_document = document.clone();
+        object.define_accessor(
+            "previousElementSibling",
+            Arc::new(move || property(&getter_document, id, "previousElementSibling")),
+            None,
+        );
     }
     let list = child_list(document, id);
     object.set_read_only("childNodes", Value::Object(list));
@@ -504,6 +522,9 @@ fn property(document: &SharedDocument, id: NodeID, name: &str) -> JsResult<Value
             "lastElementChild" => last_element_child(source, id),
             "nextElementSibling" => {
                 next_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
+            "previousElementSibling" => {
+                previous_element_sibling(source, siblings.map(Vec::as_slice), position)
             }
             "previousSibling" => previous_sibling(siblings.map(Vec::as_slice), position),
             "nextSibling" => next_sibling(siblings.map(Vec::as_slice), position),
@@ -640,6 +661,29 @@ fn next_element_sibling(
     siblings?
         .get(position?.checked_add(1)?..)?
         .iter()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
+}
+
+/// Returns the first preceding Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.previousElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no preceding Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn previous_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(..position?)?
+        .iter()
+        .rev()
         .copied()
         .find(|child| {
             source
@@ -985,9 +1029,10 @@ fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
         return Err(exception("TypeError", "Missing required argument"));
     }
     match name {
-        "hasChildNodes" => Ok(Value::Boolean(
-            !children(&node.document.lock().unwrap(), node.id).is_empty(),
-        )),
+        "hasChildNodes" => Ok(Value::Boolean(has_child_nodes(
+            &node.document.lock().unwrap(),
+            node.id,
+        ))),
         "getRootNode" => {
             let id = {
                 let locked = node.document.lock().unwrap();
@@ -1210,6 +1255,168 @@ fn append_fragment(parent: &Handle, fragment: &Handle) -> JsResult<Value> {
     Ok(Value::Object(result))
 }
 
+/// Implements `Node.insertBefore(newChild, referenceChild)`.
+///
+/// A `DocumentFragment` contributes its children, is emptied, and remains the
+/// returned object. Nodes already in a tree are moved, and a null reference
+/// appends the inserted node(s). Cross-document adoption is intentionally not
+/// supported by this binding.
+fn insert_before(
+    parent: &Handle,
+    inserted: &Handle,
+    reference: Option<&Handle>,
+) -> JsResult<Value> {
+    let (moved, connected, result) = {
+        let mut locked = parent.document.lock().unwrap();
+        let source = locked.source_document.as_ref().unwrap();
+        let Some(parent_node) = source.get_node(parent.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown parent node"));
+        };
+        let Some(inserted_node) = source.get_node(inserted.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown new child node"));
+        };
+        if !matches!(
+            parent_node.get_kind(),
+            NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment
+        ) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if inserted.id == parent.id {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if contains(source, inserted.id, parent.id) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if let Some(reference) = reference
+            && source
+                .get_node(reference.id)
+                .and_then(|node| node.get_parent())
+                != Some(parent.id)
+        {
+            return Err(exception("NotFoundError", "Not a child of this node"));
+        }
+
+        let fragment = matches!(inserted_node.get_kind(), NodeKind::DocumentFragment);
+        let insertion = if fragment {
+            inserted_node.get_children().clone()
+        } else {
+            vec![inserted.id]
+        };
+        for id in &insertion {
+            let Some(node) = source.get_node(*id) else {
+                return Err(exception("HierarchyRequestError", "Invalid inserted node"));
+            };
+            if contains(source, *id, parent.id) {
+                return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+            }
+            let allowed = match parent_node.get_kind() {
+                NodeKind::Document => matches!(
+                    node.get_kind(),
+                    NodeKind::Element(_) | NodeKind::Doctype(_) | NodeKind::Comment(_)
+                ),
+                NodeKind::Element(_) | NodeKind::DocumentFragment => matches!(
+                    node.get_kind(),
+                    NodeKind::Element(_) | NodeKind::Text(_) | NodeKind::Comment(_)
+                ),
+                _ => false,
+            };
+            if !allowed {
+                return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+            }
+        }
+        if matches!(
+            inserted_node.get_kind(),
+            NodeKind::Document | NodeKind::None
+        ) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if !fragment && reference.is_some_and(|reference| reference.id == inserted.id) {
+            return Ok(Value::Object(inserted.object.clone()));
+        }
+
+        let mut prospective = parent_node.get_children().clone();
+        prospective.retain(|id| *id != inserted.id);
+        let position = reference
+            .and_then(|reference| prospective.iter().position(|id| *id == reference.id))
+            .unwrap_or(prospective.len());
+        prospective.splice(position..position, insertion.iter().copied());
+        if matches!(parent_node.get_kind(), NodeKind::Document) {
+            let mut element = None;
+            let mut doctype = None;
+            for (index, id) in prospective.iter().enumerate() {
+                match source.get_node(*id).unwrap().get_kind() {
+                    NodeKind::Element(_) if element.is_none() => element = Some(index),
+                    NodeKind::Doctype(_) if doctype.is_none() => doctype = Some(index),
+                    NodeKind::Comment(_) => {}
+                    _ => {
+                        return Err(exception(
+                            "HierarchyRequestError",
+                            "Invalid document children",
+                        ));
+                    }
+                }
+            }
+            if element
+                .zip(doctype)
+                .is_some_and(|(element, doctype)| doctype > element)
+            {
+                return Err(exception(
+                    "HierarchyRequestError",
+                    "Doctype must precede document element",
+                ));
+            }
+            if prospective
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        source.get_node(**id).unwrap().get_kind(),
+                        NodeKind::Element(_)
+                    )
+                })
+                .count()
+                > 1
+            {
+                return Err(exception(
+                    "HierarchyRequestError",
+                    "Document has multiple elements",
+                ));
+            }
+        }
+
+        let moved = connected_wrappers(&locked, &insertion);
+        let source = locked.source_document.as_mut().unwrap();
+        source.remove(inserted.id);
+        for id in &insertion {
+            source.remove(*id);
+            source
+                .get_mut_node(*id)
+                .unwrap()
+                .set_parent(Some(parent.id));
+        }
+        source
+            .get_mut_node(parent.id)
+            .unwrap()
+            .set_children(prospective);
+        if fragment {
+            source
+                .get_mut_node(inserted.id)
+                .unwrap()
+                .set_children(Vec::new());
+        }
+        locked.elements = collect_elements(source);
+        let connected = connected_wrappers(&locked, &insertion);
+        (moved, connected, inserted.object.clone())
+    };
+    let evaluator = parent.document.lock().unwrap().event_evaluator.clone();
+    for object in moved {
+        invoke_lifecycle_callback(&object, "disconnectedCallback", evaluator.as_ref());
+    }
+    for object in connected {
+        invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+    }
+    Ok(Value::Object(result))
+}
+
 fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value> {
     let inserted = handle(
         arguments
@@ -1258,6 +1465,9 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
     };
     if method == "replaceChild" {
         return replace_child(parent, &inserted, &reference.unwrap());
+    }
+    if method == "insertBefore" {
+        return insert_before(parent, &inserted, reference.as_ref());
     }
     let (removed, moved, changed, result) = {
         let mut locked = parent.document.lock().unwrap();

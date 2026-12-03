@@ -327,4 +327,13 @@ pub enum Instruction {
         /// Index into the chunk binding-name pool.
         name: u16,
     },
+    /// `typeof` of a name that is not declared in this chunk.
+    ///
+    /// At runtime the VM looks up persistent globals and builtins. A missing
+    /// name yields `"undefined"` instead of a ReferenceError; a declared but
+    /// uninitialized lexical binding still raises a TDZ error.
+    TypeofUnresolved {
+        /// Index into the chunk binding-name pool.
+        name: u16,
+    },
 }

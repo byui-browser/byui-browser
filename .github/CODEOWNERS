@@ -39,6 +39,7 @@
 
 # Devtools Team
 /crates/devtools/                      @byui-browser/byui-browser-scrum-of-scrums @byui-browser/byui-browser-devtools
+/crates/mcp/                           @byui-browser/byui-browser-scrum-of-scrums @byui-browser/byui-browser-devtools
 
 # Top-level binary + workspace config — cross-team review
 /crates/browser/                       @byui-browser/byui-browser-scrum-of-scrums @byui-browser/byui-browser-browser-ux
