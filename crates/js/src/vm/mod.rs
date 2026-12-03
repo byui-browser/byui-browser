@@ -16,6 +16,7 @@ use crate::runtime::{
 use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
 
+mod osr;
 mod resume;
 mod tier;
 
@@ -39,6 +40,10 @@ pub struct Vm {
     persistent_globals: bool,
     /// Tier policy, code cache, and backend; survives across executions.
     jit: Option<crate::jit::JitEngine>,
+    /// Top-level loop accounting for the current execution, present only
+    /// while a profiling engine with loop OSR enabled is attached. Dropped
+    /// with the execution so no chunk outlives it.
+    osr: Option<crate::jit::OsrSession>,
 }
 
 /// An active exception handler registered by [`Instruction::EnterTry`].
@@ -273,9 +278,11 @@ impl Vm {
         self.call_depth_limit = usize::try_from(limits.call_depth_limit).unwrap_or(usize::MAX);
         self.globals = globals;
         self.persistent_globals = self.globals.is_some();
+        self.start_osr_session();
         if let Err(error) = self.prepare_persistent_globals(chunk) {
             self.globals = None;
             self.persistent_globals = false;
+            self.finish_osr_session();
             return Err(error);
         }
         self.run_and_reset(0)
@@ -316,6 +323,7 @@ impl Vm {
         self.frame = Frame::default();
         self.globals = None;
         self.persistent_globals = false;
+        self.finish_osr_session();
         result
     }
 
@@ -419,6 +427,13 @@ impl Vm {
                     validate_jump(target, &chunk, instruction_pointer - 1)?;
                     if target < instruction_pointer {
                         self.next_loop_iteration()?;
+                        if self.osr.is_some() && self.callers.is_empty() {
+                            match self.loop_back_edge(target)? {
+                                osr::OsrStep::Stay => {}
+                                osr::OsrStep::Finished(value) => return Ok(value),
+                                osr::OsrStep::Resume => switched = true,
+                            }
+                        }
                     }
                     instruction_pointer = target;
                 }
