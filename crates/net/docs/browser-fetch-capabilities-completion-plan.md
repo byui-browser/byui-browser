@@ -19,8 +19,9 @@ preflight, or transport; redirects follow the same rule. Streaming SRI now
 buffers a bounded terminal response before exposure and validates supported
 SHA-2 metadata across transport, cache, provider, and service-worker paths.
 Durable network-partition identity is now integrated through a browser/storage
-owned registry. The remaining work is the final integration and documentation
-slice in step 6.
+owned registry. The final integration and documentation slice is complete:
+browser page coverage exercises one shared runtime across a document, script,
+stylesheet, image, and API request.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -238,7 +239,7 @@ registry, or registry error supplies no identity, preserving `net`'s existing
 process-local cache and preflight entries unreachable; the separate durable
 HTTP-cache ownership decision still governs physical cache-record deletion.
 
-## 6. Integrate and document the supported browser slice
+## 6. Integrate and document the supported browser slice — complete
 
 1. Compose the completed capability implementations in browser controller
    construction, while retaining focused builder setters for standalone `net`
@@ -258,3 +259,11 @@ HTTP-cache ownership decision still governs physical cache-record deletion.
 Acceptance: the supported capabilities are documented at their public API
 boundaries, page-level behavior is covered, and intentionally deferred
 features have explicit typed failures rather than permissive fallbacks.
+
+Completed integration: browser controller construction composes the completed
+capabilities while standalone `net` builders retain their focused setters and
+test-double seams. The browser integration suite loads a document that sets a
+cookie and then verifies that the linked stylesheet, script, image, and a
+same-origin API request all receive that shared browser state. The remaining
+items in the Fetch engine plans are intentionally deferred standards and
+transport work, not unfinished browser-capability integration.

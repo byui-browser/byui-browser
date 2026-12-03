@@ -132,6 +132,12 @@ storage on credentials mode and CORS approval. Remaining credential work is
 TLS client-certificate and HTTP-authentication selection, plus integrating a
 durable cookie persistence and a standards-aware durable HTTP cache.
 
+The browser integration suite additionally loads a cookie-setting document and
+proves that its same-origin stylesheet, script, image, and API request share
+the runtime's profile and top-level-site partition. This closes the supported
+browser-capability composition slice; the remaining items above are broader
+credential and durable-cache work.
+
 ### 5. CORS, no-CORS, and response filtering
 
 **Evidence:** [`CorsChecker::response_type`](../src/policy/cors.rs) enforces same-origin and simple CORS checks; [`RequestController::ensure_cors_preflight`](../src/engine/preflight.rs) performs per-hop preflight and caches permissions; [`InternalResponse::expose`](../src/api/response/view.rs) constructs a filtered view before callers see headers or body.

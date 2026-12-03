@@ -133,6 +133,12 @@ work.
   decision, a cache partition, and a response-header observation hook. `Set-Cookie` reaches only
   the trusted cookie capability. Credential mode still decides whether the
   engine invokes it.
+- Browser composition installs all completed browser-owned capabilities for a
+  `BrowserRuntime`. Its page-level regression loads a document that establishes
+  cookie state, then verifies that the linked stylesheet, script, image, and a
+  same-origin API request share that profile and top-level-site context. This
+  is coverage of the composition boundary; standalone `net` consumers may
+  continue to install only the focused capabilities they own.
 - Integrity, navigation fetch, keepalive lifetime, and nondefault priority
   scheduling fail with `UnsupportedFeature`.
   Manual/error redirect modes are handled by the controller. A service-worker

@@ -36,13 +36,17 @@ finalization. Do not reintroduce those steps in per-scheme handlers.
 With the current browser/provider slice complete, the next work should be
 sequenced as follows:
 
-1. Wire browser identity, language, and Fetch Metadata policy into the
-   completed per-hop generated-header and CORS-preflight boundary.
-2. Decide whether `net` or the browser/storage owner should provide a
+1. Decide whether `net` or the browser/storage owner should provide a
    standards-aware, durable HTTP cache, then complete the remaining shared-cache
    policy.
-3. Add transport limits and complete diagnostics for body timing and
+2. Add transport limits and complete diagnostics for body timing and
    cancellation, then expand conformance coverage.
+
+Browser identity, language, Fetch Metadata policy, client-hint opt-ins,
+cookies, service-worker interception, security policy, and durable partition
+identity are composed by the browser. Page-level integration coverage verifies
+that one browser runtime shares this state while loading a document and its
+script, stylesheet, image, and API resources.
 
 The `byui:` and `file:` providers should receive maintenance fixes and
 regression tests during these slices, but they are no longer the critical path.

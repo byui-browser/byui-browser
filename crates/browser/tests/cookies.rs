@@ -1,11 +1,11 @@
 //! End-to-end cookie ownership and network enforcement across controllers.
 use browser::{BrowserRuntime, PageLoader};
-use net::{CredentialsMode, FetchEnvironment, Request, Url};
+use net::{CredentialsMode, FetchEnvironment, Request, RequestDestination, Url};
 use security::{Origin, permissions::PermissionKind};
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -273,6 +273,119 @@ fn same_origin_subresources_use_the_document_cookie_context() {
         .unwrap();
     assert_eq!(page.scripts, ["// sid=one"]);
     server.join().unwrap();
+}
+
+/// Verifies that a real page load composes the browser-owned cookie and
+/// partition capabilities for every same-origin resource class.
+#[test]
+fn page_load_shares_browser_state_with_scripts_styles_images_and_api_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed_requests = Arc::clone(&requests);
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for _ in 0..5 {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "fixture timed out awaiting request"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            let request = String::from_utf8(bytes).unwrap();
+            let path = request
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .to_owned();
+            let cookie = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("cookie")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap_or_default();
+            observed_requests
+                .lock()
+                .unwrap()
+                .push((path.clone(), cookie));
+            let (content_type, body, extra_headers) = match path.as_str() {
+                "/page" => (
+                    "text/html",
+                    "<link rel=stylesheet href=/style.css><script src=/app.js></script><img src=/image.png>",
+                    "Set-Cookie: sid=shared; Path=/\r\n",
+                ),
+                "/style.css" => ("text/css", "body { color: green; }", ""),
+                "/app.js" => ("application/javascript", "window.loaded = true;", ""),
+                "/image.png" => ("image/png", "png", ""),
+                "/api" => ("application/json", "{\"session\":\"shared\"}", ""),
+                unexpected => panic!("unexpected request path {unexpected}"),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: {content_type}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+
+    let runtime = BrowserRuntime::in_memory();
+    grant(&runtime, &base);
+    let controller = runtime.request_controller(None);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    let page = executor
+        .block_on(browser::load_page(
+            &controller,
+            base.join("page").unwrap().as_str(),
+        ))
+        .unwrap();
+    assert_eq!(page.stylesheets, ["body { color: green; }"]);
+    assert_eq!(page.scripts, ["window.loaded = true;"]);
+    assert_eq!(page.resources.images.len(), 1);
+
+    let mut api = Request::get(base.join("api").unwrap().as_str());
+    api.set_destination(RequestDestination::Empty);
+    api.set_environment(FetchEnvironment::from_url(base.clone()).unwrap());
+    let api_response = executor.block_on(controller.fetch(api)).unwrap();
+    assert_eq!(
+        executor.block_on(api_response.body.text()).unwrap(),
+        "{\"session\":\"shared\"}"
+    );
+
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for path in ["/style.css", "/app.js", "/image.png", "/api"] {
+        assert!(
+            requests
+                .iter()
+                .any(|(observed_path, cookie)| observed_path == path && cookie == "sid=shared"),
+            "{path} did not share the document browser state: {requests:?}"
+        );
+    }
 }
 
 #[test]

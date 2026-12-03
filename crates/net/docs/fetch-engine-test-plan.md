@@ -185,7 +185,10 @@ response-policy paths.
 
 Browser composition now has focused coverage for partitioned cookie matching,
 persistent-record restoration, expiry, SameSite/secure behavior, replacement,
-and raw `Set-Cookie` handling. Keep credentials-mode and CORS approval tests
+and raw `Set-Cookie` handling. One end-to-end browser page test loads a
+document which sets a cookie, then verifies that its script, stylesheet, image,
+and a same-origin API request share the resulting browser state. Keep
+credentials-mode and CORS approval tests
 at the `net` service boundary, where selection and storage are gated. Remaining
 cache conformance work is durable storage, complete shared-cache
 admission/freshness policy, range-aware partial-response handling, and a final
