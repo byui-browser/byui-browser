@@ -16,6 +16,14 @@ pub enum IterationKind {
 pub enum Instruction {
     /// Pushes a constant from the chunk's constant pool.
     Constant(u16),
+    /// Creates a fresh regular expression from pattern and flag string
+    /// constants, addressed by their constant-pool indices.
+    NewRegExp {
+        /// Constant-pool index of the pattern string.
+        pattern: u16,
+        /// Constant-pool index of the flags string.
+        flags: u16,
+    },
     /// Discards the value at the top of the stack.
     Pop,
     /// Swaps the two values at the top of the stack.
@@ -188,6 +196,35 @@ pub enum Instruction {
         /// Constant-pool index of the method name string.
         name: u16,
     },
+    /// Adds a method to the class constructor itself.
+    DefineStaticMethod {
+        /// Index of the method template in the function pool.
+        function: u16,
+        /// Constant-pool index of the method name.
+        name: u16,
+    },
+    /// Adds a method whose key is the value on top of the class.
+    DefineComputedMethod {
+        /// Index of the method template in the function pool.
+        function: u16,
+        /// Whether the method is static.
+        is_static: bool,
+    },
+    /// Adds or updates a script getter/setter on the class or prototype.
+    DefineAccessor {
+        /// Index of the method template in the function pool.
+        function: u16,
+        /// Property name constant, or `u16::MAX` for a computed key.
+        name: u16,
+        /// Getter or setter.
+        is_setter: bool,
+        /// Whether the accessor belongs to the constructor.
+        is_static: bool,
+    },
+    /// Defines a named static field on the class constructor.
+    DefineStaticField(u16),
+    /// Defines a static field using the key on top of the class.
+    DefineComputedStaticField,
     /// Throws the value popped from the stack as an exception.
     ///
     /// The VM unwinds to the innermost active handler, which may belong to a
@@ -287,6 +324,15 @@ pub enum Instruction {
     },
     /// Reports an assignment to a name that is not declared in the compiled program.
     StoreUnresolved {
+        /// Index into the chunk binding-name pool.
+        name: u16,
+    },
+    /// `typeof` of a name that is not declared in this chunk.
+    ///
+    /// At runtime the VM looks up persistent globals and builtins. A missing
+    /// name yields `"undefined"` instead of a ReferenceError; a declared but
+    /// uninitialized lexical binding still raises a TDZ error.
+    TypeofUnresolved {
         /// Index into the chunk binding-name pool.
         name: u16,
     },

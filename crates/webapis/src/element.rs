@@ -10,6 +10,7 @@ use crate::node_tree::NodeInput;
 
 // One submodule per Element API; each installs its members on the wrapper.
 mod append;
+mod check_validity;
 mod children;
 mod class_list;
 mod class_name;
@@ -21,16 +22,22 @@ mod contains;
 mod dataset;
 #[cfg(test)]
 mod first_child;
+#[cfg(test)]
+mod first_element_child;
 mod focus;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+#[cfg(test)]
+mod last_element_child;
+mod matches;
 #[cfg(test)]
 mod node_type;
 #[cfg(test)]
 mod parent_element;
 #[cfg(test)]
 mod parent_node;
+mod prepend;
 mod query_selector;
 
 /// Script-visible view of a DOM element.
@@ -190,7 +197,10 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
+    matches::install(&object, &element, &document);
     query_selector::install(&object, &element, &document);
+    prepend::install(&object, &element, &document);
+    check_validity::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
@@ -345,7 +355,8 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
     );
 }
 
-/// Defines `removeChild`, `replaceChild`, `replaceChildren`, and `before`.
+/// Defines `removeChild`, `replaceChild`, `replaceChildren`, `before`, and
+/// `replaceWith`.
 fn define_tree_methods(object: &Object, node: NodeID, document: &Arc<Mutex<Document>>) {
     let replace_children_document = document.clone();
     object.set_method(
@@ -403,6 +414,24 @@ fn define_tree_methods(object: &Object, node: NodeID, document: &Arc<Mutex<Docum
             }
             mutate_tree(&after_document, &inserted, &[], |document| {
                 document.after(node, &inputs)
+            })?;
+            Ok(Value::Undefined)
+        }),
+    );
+
+    let replace_with_document = document.clone();
+    object.set_method(
+        "replaceWith",
+        Arc::new(move |arguments| {
+            let (inputs, inserted) = node_inputs(arguments);
+            let target = replace_with_document
+                .lock()
+                .unwrap()
+                .cached_script_element(node)
+                .into_iter()
+                .collect::<Vec<_>>();
+            mutate_tree(&replace_with_document, &inserted, &target, |document| {
+                document.replace_with(node, &inputs)
             })?;
             Ok(Value::Undefined)
         }),
@@ -1059,6 +1088,65 @@ mod tests {
                 "document.createElement('p').before('ignored'); 'ok'"
             ),
             string("ok")
+        );
+    }
+
+    #[test]
+    fn element_replace_with_replaces_with_nodes_strings_and_fragments() {
+        let mut realm = realm_with("<div id='p'><a id='one'></a><a id='two'></a></div>");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var one = document.getElementById('one'); \
+                 var two = document.getElementById('two'); \
+                 var fragment = document.createDocumentFragment(); \
+                 fragment.appendChild(document.createElement('b')); \
+                 fragment.appendChild(document.createTextNode('fragment text')); \
+                 one.replaceWith('before', two, fragment, 7); \
+                 document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">before<a id=\"two\"></a><b></b>fragment text7</div>")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "two.replaceWith(); document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">before<b></b>fragment text7</div>")
+        );
+    }
+
+    #[test]
+    fn element_replace_with_handles_self_and_detached_targets() {
+        let mut realm = realm_with("<div id='p'><a id='one'></a></div>");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var one = document.getElementById('one'); one.replaceWith('x', one, 'y'); \
+                 document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">xy</div>")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "one.replaceWith('ignored'); document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">xy</div>")
+        );
+    }
+
+    #[test]
+    fn element_replace_with_rejects_invalid_document_content_without_mutation() {
+        let mut realm = realm_with("<div id='p'><span id='target'></span></div>");
+        assert!(realm
+            .evaluate_script(
+                "var target = document.getElementById('target'); target.replaceWith(target.parentNode)"
+            )
+            .is_err());
+        assert_eq!(
+            eval(&mut realm, "target.outerHTML"),
+            string("<span id=\"target\"></span>")
         );
     }
 

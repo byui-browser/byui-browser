@@ -178,6 +178,14 @@ fn runtime_policy_is_shared_by_cloned_handles_and_can_be_revoked() {
     assert!(!denied.can_write_storage());
 
     runtime.revoke_permission(&example, PermissionKind::Storage);
+    assert!(
+        !runtime
+            .security_context_for_url("https://example.com/")
+            .can_read_storage()
+    );
+
+    runtime.reset_permission(&example, PermissionKind::Storage);
+    assert!(denied.can_read_storage());
 
     let restored = runtime.security_context_for_url("https://example.com/other");
     assert!(restored.can_read_storage());
@@ -580,4 +588,162 @@ fn linked_script_finds_page_elements_and_handles_their_clicks() {
         .dispatch_click_at(button)
         .expect("button click should dispatch");
     assert_eq!(alert.messages.lock().unwrap().as_slice(), ["Clicked"]);
+}
+
+#[test]
+fn page_script_initializes_dom_with_declaration_lists_and_hex_numbers() {
+    let controller = Arc::new(
+        net::RequestController::builder(net::Config::default())
+            .build()
+            .expect("network client"),
+    );
+    let session = BrowserRuntime::in_memory()
+        .open_page_session(
+            "<main id='status'></main><script>\
+                var mask = 0xffff, value = 0X2a;\
+                let element = document.getElementById('status'), text = 'Ready';\
+                element.textContent = text + ': ' + (value & mask);\
+             </script>",
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            controller,
+            security_context(),
+        )
+        .expect("page session");
+    assert!(session.initial_script_errors().is_empty());
+    assert_eq!(
+        session
+            .evaluate_script("document.getElementById('status').textContent")
+            .unwrap(),
+        js::Value::String("Ready: 42".into()),
+    );
+}
+
+#[test]
+fn page_scripts_use_regular_expressions_to_build_and_update_the_dom() {
+    let controller = Arc::new(
+        net::RequestController::builder(net::Config::default())
+            .build()
+            .expect("network client"),
+    );
+    let session = BrowserRuntime::in_memory()
+        .open_page_session(
+            r#"<main id="status"></main>
+               <script>
+                 var email = /^\S+@\S+\.\S+$/i;
+                 var label = ' SIGN IN '.replace(/^\s+|\s+$/g, '');
+                 if (email.test('student@example.com')) {
+                   document.getElementById('status').textContent = label;
+                 }
+               </script>
+               <script>
+                 var parts = 'one,two'.split(/\s*,\s*/);
+                 document.getElementById('status').textContent += ': ' + parts[1];
+               </script>"#,
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            controller,
+            security_context(),
+        )
+        .expect("page session");
+    assert!(
+        session.initial_script_errors().is_empty(),
+        "{:?}",
+        session.initial_script_errors()
+    );
+    assert_eq!(
+        session
+            .evaluate_script("document.getElementById('status').textContent")
+            .unwrap(),
+        js::Value::String("SIGN IN: two".into()),
+    );
+}
+
+#[test]
+fn open_page_storage_observes_denial_revocation_and_reset() {
+    let runtime = BrowserRuntime::in_memory();
+    let origin = Origin::new("https", "example.com", None);
+    let page = browser::Page {
+        url: "https://example.com/".into(),
+        html: "<main></main>".into(),
+        scripts: Vec::new(),
+        stylesheets: Vec::new(),
+        resources: Default::default(),
+    };
+    // Even callers supplying a standalone context receive the runtime policy.
+    let session = runtime
+        .open_page(
+            &page,
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            browser::request_controller_with_observer_and_policy(
+                None,
+                None,
+                runtime.permission_policy(),
+            ),
+            security_context(),
+        )
+        .expect("page session");
+    session.evaluate_script("var savedLocal = localStorage; var savedSession = sessionStorage; savedLocal.setItem('key', 'local'); savedSession.setItem('key', 'session')").unwrap();
+
+    runtime
+        .clone()
+        .deny_permission(origin.clone(), PermissionKind::Storage);
+    for source in [
+        "savedLocal.getItem('key')",
+        "savedLocal.setItem('key', 'changed')",
+        "savedLocal.removeItem('key')",
+        "savedLocal.clear()",
+        "savedLocal.key(0)",
+        "savedLocal.length",
+        "savedSession.getItem('key')",
+        "savedSession.setItem('key', 'changed')",
+        "savedSession.removeItem('key')",
+        "savedSession.clear()",
+        "savedSession.key(0)",
+        "savedSession.length",
+    ] {
+        assert!(
+            session.evaluate_script(source).is_err(),
+            "denied operation: {source}"
+        );
+    }
+    runtime.grant_permission(origin.clone(), PermissionKind::Storage);
+    assert_eq!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .unwrap(),
+        js::Value::String("local".into())
+    );
+    assert_eq!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .unwrap(),
+        js::Value::String("session".into())
+    );
+
+    runtime.revoke_permission(&origin, PermissionKind::Storage);
+    assert!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .is_err()
+    );
+    assert!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .is_err()
+    );
+    runtime.reset_permission(&origin, PermissionKind::Storage);
+    assert_eq!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .unwrap(),
+        js::Value::String("local".into())
+    );
+    assert_eq!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .unwrap(),
+        js::Value::String("session".into())
+    );
 }

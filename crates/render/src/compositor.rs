@@ -2,6 +2,7 @@
 
 use crate::{
     BitmapFont, DisplayItem, FontCollection, Frame, ImageStore, OutlineFont, fonts::glyph,
+    gradient::GradientTile,
 };
 
 /// Which fonts [`Compositor::compose_scaled`] draws text with.
@@ -147,6 +148,7 @@ fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
             paint::DisplayItem::EndLayer | paint::DisplayItem::Clip { .. } => None,
             paint::DisplayItem::FillRect { rect, .. }
             | paint::DisplayItem::FillRoundedRect { rect, .. }
+            | paint::DisplayItem::LinearGradient { rect, .. }
             | paint::DisplayItem::Image { rect, .. } => Some(*rect),
             paint::DisplayItem::BoxShadow { rect, blur, .. } => {
                 let reach = 1.5 * blur.max(0.0) + 1.0;
@@ -202,6 +204,10 @@ fn translate_item(item: &paint::DisplayItem, dx: f32, dy: f32) -> paint::Display
         | paint::DisplayItem::FillRoundedRect { rect, .. }
         | paint::DisplayItem::BoxShadow { rect, .. }
         | paint::DisplayItem::Image { rect, .. } => *rect = rect.translate(dx, dy),
+        paint::DisplayItem::LinearGradient { rect, tile, .. } => {
+            *rect = rect.translate(dx, dy);
+            *tile = tile.translate(dx, dy);
+        }
         paint::DisplayItem::Text {
             x, baseline, clip, ..
         } => {
@@ -306,7 +312,7 @@ impl Compositor {
                     &mut frame,
                     [*left, *top, *right, *bottom],
                     *radii,
-                    *rgba,
+                    |_, _| *rgba,
                 ),
                 DisplayItem::Text {
                     x,
@@ -319,6 +325,7 @@ impl Compositor {
                     *x,
                     *baseline,
                     *font_size,
+                    0.0,
                     text,
                     *rgba,
                     None,
@@ -417,14 +424,15 @@ impl Compositor {
     }
 
     /// Fills the rectangle `[left, top, right, bottom]` (device pixels) with
-    /// elliptical corners. Pixels on a curve are blended by the fraction of
-    /// a 4x4 grid of samples that falls inside the shape.
+    /// elliptical corners, coloring each pixel with `color_at`. Pixels on a
+    /// curve are blended by the fraction of a 4x4 grid of samples that falls
+    /// inside the shape.
     fn fill_rounded_rect(
         &self,
         frame: &mut Canvas,
         [left, top, right, bottom]: [f32; 4],
         radii: [[f32; 2]; 4],
-        rgba: [u8; 4],
+        color_at: impl Fn(u32, u32) -> [u8; 4],
     ) {
         log::trace!("fill rounded rect ({left}, {top})-({right}, {bottom}) radii {radii:?}");
         if right <= left || bottom <= top {
@@ -487,6 +495,7 @@ impl Compositor {
                         0.0
                     }
                 };
+                let rgba = color_at(px, py);
                 let alpha = (coverage * f32::from(rgba[3])).round() as u8;
                 if alpha > 0 {
                     self.put_pixel(frame, px, py, [rgba[0], rgba[1], rgba[2], alpha]);
@@ -589,6 +598,7 @@ impl Compositor {
         x: f32,
         baseline: f32,
         font_size: f32,
+        letter_spacing: f32,
         text: &str,
         rgba: [u8; 4],
         clip: Option<PixelBounds>,
@@ -648,7 +658,7 @@ impl Compositor {
             } else {
                 log::trace!("no bitmap glyph for {character:?}; leaving a blank cell");
             }
-            cell_x += BitmapFont::ADVANCE * scale;
+            cell_x += BitmapFont::ADVANCE * scale + letter_spacing;
         }
     }
 
@@ -996,7 +1006,29 @@ impl Compositor {
                     rgba,
                 } = Self::rounded_rect_item(rect, radii, color, scale)
                 {
-                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, rgba);
+                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, |_, _| rgba);
+                }
+            }
+            paint::DisplayItem::LinearGradient {
+                rect,
+                radii,
+                tile,
+                repeat_x,
+                repeat_y,
+                start,
+                end,
+                stops,
+            } => {
+                let edge = |value: f32| (value * scale).round();
+                let (left, top) = (edge(rect.x), edge(rect.y));
+                let (right, bottom) = (edge(rect.right()), edge(rect.bottom()));
+                let radii = Self::device_radii(radii, scale, right - left, bottom - top);
+                if let Some(tile) =
+                    GradientTile::new(tile, [*repeat_x, *repeat_y], *start, *end, stops, scale)
+                {
+                    self.fill_rounded_rect(frame, [left, top, right, bottom], radii, |x, y| {
+                        tile.color_at(x, y)
+                    });
                 }
             }
             paint::DisplayItem::BoxShadow {
@@ -1022,6 +1054,7 @@ impl Compositor {
                 x,
                 baseline,
                 font_size,
+                letter_spacing,
                 font,
                 text,
                 color,
@@ -1053,6 +1086,7 @@ impl Compositor {
                         frame,
                         font,
                         *font_size * scale,
+                        *letter_spacing * scale,
                         *x * scale,
                         (*baseline * scale).round(),
                         text,
@@ -1066,6 +1100,7 @@ impl Compositor {
                         (*x * scale).round(),
                         (*baseline * scale).round(),
                         *font_size * scale,
+                        *letter_spacing * scale,
                         text,
                         rgba,
                         clip,
@@ -1085,8 +1120,8 @@ impl Compositor {
                 *width * scale,
                 [color.r, color.g, color.b, color.a],
             ),
-            paint::DisplayItem::Image { rect, image } => match images {
-                Some(images) => self.draw_image(frame, images, image, rect, scale),
+            paint::DisplayItem::Image { rect, image, fit } => match images {
+                Some(images) => self.draw_image(frame, images, image, (rect, *fit), scale),
                 None => log::trace!("no image store to draw {image:?}"),
             },
             paint::DisplayItem::Clip { .. }
@@ -1142,7 +1177,7 @@ impl Compositor {
         frame: &mut Canvas,
         images: &ImageStore,
         key: &paint::ImageKey,
-        rect: &paint::Rect,
+        (rect, fit): (&paint::Rect, paint::ObjectFit),
         scale: f32,
     ) {
         let edge = |value: f32| (value * scale).round();
@@ -1151,6 +1186,24 @@ impl Compositor {
         if right <= left || bottom <= top {
             return;
         }
+        // `object-fit` places the picture inside the content box; what falls
+        // outside the box is cropped away.
+        let natural = images
+            .natural_size(key)
+            .map_or((0.0, 0.0), |(w, h)| (w * scale, h * scale));
+        let (dx, dy, dw, dh) = fit.destination(natural, right - left, bottom - top);
+        let (pic_left, pic_top) = ((left + dx).round(), (top + dy).round());
+        let (pic_right, pic_bottom) = ((left + dx + dw).round(), (top + dy + dh).round());
+        if pic_right <= pic_left || pic_bottom <= pic_top {
+            return;
+        }
+        // The visible part of the picture, in frame pixels.
+        let (clip_left, clip_top) = (pic_left.max(left), pic_top.max(top));
+        let (clip_right, clip_bottom) = (pic_right.min(right), pic_bottom.min(bottom));
+        if clip_right <= clip_left || clip_bottom <= clip_top {
+            return;
+        }
+        let (left, top, right, bottom) = (pic_left, pic_top, pic_right, pic_bottom);
         // Skip pictures entirely outside the frame before resampling them.
         if right <= 0.0 || bottom <= 0.0 || left >= frame.width as f32 || top >= frame.height as f32
         {
@@ -1160,10 +1213,10 @@ impl Compositor {
         log::trace!("draw image {key:?} {width}x{height} at ({left}, {top})");
         // Blends `sample(x, y)`, in picture pixels, over the visible part.
         let blit = |frame: &mut Canvas, sample: &dyn Fn(u32, u32) -> [u8; 4]| {
-            let columns = left.max(0.0) as u32..(right as u32).min(frame.width);
-            for py in top.max(0.0) as u32..(bottom as u32).min(frame.height) {
+            let columns = clip_left.max(0.0) as u32..(clip_right as u32).min(frame.width);
+            for py in clip_top.max(0.0) as u32..(clip_bottom as u32).min(frame.height) {
                 for px in columns.clone() {
-                    let pixel = sample(px - left as u32, py - top as u32);
+                    let pixel = sample((px as f32 - left) as u32, (py as f32 - top) as u32);
                     if pixel[3] > 0 {
                         self.put_pixel(frame, px, py, pixel);
                     }
@@ -1201,6 +1254,7 @@ impl Compositor {
         frame: &mut Canvas,
         font: &OutlineFont,
         font_size: f32,
+        letter_spacing: f32,
         x: f32,
         baseline: f32,
         text: &str,
@@ -1226,7 +1280,7 @@ impl Compositor {
                 scaled.scale(),
                 ab_glyph::point(if snap_glyphs { caret.round() } else { caret }, baseline),
             );
-            caret += scaled.h_advance(id);
+            caret += scaled.h_advance(id) + letter_spacing;
             let Some(outline) = font.font().outline_glyph(glyph) else {
                 log::trace!("no outline for {character:?}; nothing drawn");
                 continue;
@@ -1468,6 +1522,34 @@ mod tests {
         assert_eq!(dark, 15 * 4);
     }
 
+    #[test]
+    fn paint_letter_spacing_moves_the_next_bitmap_glyph() {
+        let list = paint::DisplayList {
+            items: vec![paint::DisplayItem::Text {
+                snap_glyphs: false,
+                x: 0.0,
+                baseline: 8.0,
+                font_size: BitmapFont::UNITS_PER_EM,
+                letter_spacing: 4.0,
+                font: paint::FontId::DEFAULT,
+                text: "II".into(),
+                color: paint::Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                synthetic_bold: false,
+                synthetic_italic: false,
+                clip: None,
+            }],
+        };
+        let frame = Compositor::new(16, 10).compose_paint(&list);
+
+        assert_eq!(pixel(&frame, 6, 1), Compositor::CLEAR_COLOR);
+        assert_eq!(pixel(&frame, 10, 1), [0, 0, 0, 255]);
+    }
+
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
         let offset = ((y * frame.width + x) * 4) as usize;
         frame.pixels[offset..offset + 4].try_into().unwrap()
@@ -1497,6 +1579,7 @@ mod tests {
             x: 4.0,
             baseline: 30.0,
             font_size: 24.0,
+            letter_spacing: 0.0,
             font: paint::FontId::DEFAULT,
             text: text.into(),
             color: color(0, 0, 0, 255),
@@ -1679,6 +1762,7 @@ mod tests {
                 x: 4.0,
                 baseline: 20.0,
                 font_size: 16.0,
+                letter_spacing: 0.0,
                 font: paint::FontId::DEFAULT,
                 text: "Hi".into(),
                 color: black,
@@ -1933,6 +2017,7 @@ mod image_tests {
                 height,
             },
             image: key(name),
+            fit: paint::ObjectFit::Fill,
         }
     }
 
@@ -1960,6 +2045,50 @@ mod image_tests {
         assert_eq!(red, 4 * 2);
         assert_eq!(pixel(&frame, 2, 2), [255, 0, 0, 255]);
         assert_eq!(pixel(&frame, 1, 1), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn object_fit_cover_crops_and_contain_letterboxes() {
+        let mut images = ImageStore::new();
+        // A 4x2 picture in an 4x4 box.
+        images.insert_encoded(key("wide.png"), &png(4, 2, [0, 255, 0, 255]));
+        let item = |fit| paint::DisplayItem::Image {
+            rect: paint::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            image: key("wide.png"),
+            fit,
+        };
+        let draw = |fit| {
+            let list = paint::DisplayList {
+                items: vec![item(fit)],
+            };
+            Compositor::new(8, 8).compose_page(&list, &FontCollection::default(), &images, 1.0)
+        };
+        let covered = draw(paint::ObjectFit::Cover);
+        assert_eq!(pixel(&covered, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(&covered, 3, 3), [0, 255, 0, 255]);
+        assert_eq!(
+            pixel(&covered, 4, 0),
+            Compositor::CLEAR_COLOR,
+            "clipped to the box"
+        );
+        let contained = draw(paint::ObjectFit::Contain);
+        assert_eq!(
+            pixel(&contained, 0, 0),
+            Compositor::CLEAR_COLOR,
+            "letterbox"
+        );
+        assert_eq!(pixel(&contained, 0, 1), [0, 255, 0, 255]);
+        assert_eq!(pixel(&contained, 3, 2), [0, 255, 0, 255]);
+        assert_eq!(
+            pixel(&contained, 0, 3),
+            Compositor::CLEAR_COLOR,
+            "letterbox"
+        );
     }
 
     #[test]
@@ -2017,6 +2146,7 @@ mod image_tests {
                     x: 1.2,
                     baseline: 9.4,
                     font_size: 10.0,
+                    letter_spacing: 0.0,
                     font: paint::FontId::DEFAULT,
                     text: "HI".into(),
                     color: paint::Color {
@@ -2062,6 +2192,7 @@ mod image_tests {
                     x: 0.0,
                     baseline: 12.0,
                     font_size: 12.0,
+                    letter_spacing: 0.0,
                     font: paint::FontId::DEFAULT,
                     text: "HHHH".into(),
                     color: paint::Color {

@@ -45,6 +45,7 @@ mod global_functions;
 mod object;
 mod operators;
 mod primitives;
+pub(crate) mod regexp;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -522,11 +523,12 @@ impl Function {
         }
     }
 
-    /// Reads an own property of a host or bytecode function.
+    /// Reads an own property of a host or bytecode function, running an own
+    /// host getter when one is defined. A getter error reads as missing.
     pub(crate) fn get_own(&self, key: &str) -> Option<Value> {
         match &*self.0 {
             FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.get_own(key)
+                properties.get_own_or_accessor(key)
             }
             _ => None,
         }
@@ -616,6 +618,39 @@ impl Function {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn define_script_accessor(
+        &self,
+        key: String,
+        getter: Option<Function>,
+        setter: Option<Function>,
+    ) -> bool {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.define_script_accessor(key, getter, setter);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn script_getter(&self, key: &str) -> Option<Function> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.script_getter(key)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn script_setter(&self, key: &str) -> Option<Function> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+                properties.script_setter(key)
+            }
+            _ => None,
         }
     }
 
@@ -831,6 +866,55 @@ impl GlobalState {
         }
     }
 
+    /// Probe-then-apply Global Declaration Instantiation for a bytecode chunk.
+    ///
+    /// Every conflict is checked before any binding is created, so a
+    /// redeclaration error leaves existing Realm globals untouched.
+    pub(crate) fn instantiate_bytecode_bindings(
+        &self,
+        bindings: &[(String, VarKind)],
+    ) -> JsResult<()> {
+        let mut var_names: Vec<&str> = Vec::new();
+        let mut lexical: Vec<(&str, VarKind)> = Vec::new();
+        for (name, kind) in bindings {
+            match kind {
+                VarKind::Var => var_names.push(name.as_str()),
+                VarKind::Let | VarKind::Const => lexical.push((name.as_str(), *kind)),
+            }
+        }
+
+        {
+            let lexical_scope = self.lexical.lock_scope();
+            let object = self.object.lock_scope();
+            for (index, (name, _)) in lexical.iter().enumerate() {
+                let conflicts = lexical[..index].iter().any(|(other, _)| other == name)
+                    || var_names.iter().any(|var| var == name)
+                    || lexical_scope.bindings.contains_key(*name)
+                    || object
+                        .bindings
+                        .get(*name)
+                        .is_some_and(|binding| !binding.host);
+                if conflicts {
+                    return Err(already_declared(name));
+                }
+            }
+            if let Some(name) = var_names
+                .iter()
+                .find(|name| lexical_scope.bindings.contains_key(**name))
+            {
+                return Err(already_declared(name));
+            }
+        }
+
+        for name in &var_names {
+            self.bytecode_declare(name, VarKind::Var)?;
+        }
+        for (name, kind) in lexical {
+            self.bytecode_declare(name, kind)?;
+        }
+        Ok(())
+    }
+
     /// Reads a global binding for bytecode, including host-provided globals.
     pub(crate) fn bytecode_load(&self, name: &str) -> JsResult<Value> {
         if self.lexical.lock_scope().bindings.contains_key(name) {
@@ -948,7 +1032,7 @@ impl GlobalState {
         hoist_var_declarations(&probe, statements)?;
         let mut var_names: Vec<String> = probe.lock_scope().bindings.keys().cloned().collect();
         let mut lexical_names: Vec<&str> = Vec::new();
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::FunctionDeclaration { name, .. } => var_names.push(name.clone()),
                 Statement::VariableDeclaration {
@@ -986,7 +1070,7 @@ impl GlobalState {
         for name in &var_names {
             declare_var(&self.object, name)?;
         }
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::VariableDeclaration {
                     kind: kind @ (VarKind::Let | VarKind::Const),
@@ -1105,7 +1189,7 @@ impl Interpreter {
         statements: &[Statement],
     ) -> JsResult<Completion> {
         let mut value = None;
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match self.execute_statement(scope, statement)? {
                 Completion::Normal(Some(result)) => value = Some(result),
                 Completion::Normal(None) => {}
@@ -1146,6 +1230,9 @@ impl Interpreter {
                     }
                 }
                 Ok(Completion::Normal(None))
+            }
+            Statement::VariableDeclarationList(statements) => {
+                self.execute_statements(scope, statements)
             }
             Statement::Block(statements) => {
                 let block_scope = child_scope(scope);
@@ -1228,7 +1315,10 @@ impl Interpreter {
         update: &Option<Expr>,
         body: &Statement,
     ) -> JsResult<Completion> {
-        let loop_scope = match init.as_deref() {
+        let loop_scope = match init
+            .as_deref()
+            .and_then(|init| init.declaration_entries().first())
+        {
             Some(Statement::VariableDeclaration {
                 kind: VarKind::Let | VarKind::Const,
                 ..
@@ -1331,6 +1421,7 @@ impl Interpreter {
 
     fn evaluate_unguarded(&mut self, expression: &Expr, scope: &ScopeRef) -> JsResult<Value> {
         match expression {
+            Expr::Class(_) => Err(unsupported_here("class expressions")),
             // Methods never receive `this` in this evaluator, so it reads like
             // any other undeclared name.
             Expr::This if self.this_enabled => Ok(self.this_value.clone()),
@@ -1393,6 +1484,7 @@ impl Interpreter {
             }
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::String(text) => Ok(Value::String(text.clone())),
+            Expr::RegExp { pattern, flags } => regexp::create(pattern, flags).map(Value::Object),
             Expr::Boolean(value) => Ok(Value::Boolean(*value)),
             Expr::Null => Ok(Value::Null),
             Expr::Undefined => Ok(Value::Undefined),
@@ -1948,7 +2040,7 @@ pub(crate) fn non_object(value: &Value, action: &str, key: &str, context: &str) 
 /// Declares every `var` in a function or script body, including those nested
 /// in blocks and control flow, but not those inside nested functions.
 fn hoist_var_declarations(scope: &ScopeRef, statements: &[Statement]) -> JsResult<()> {
-    for statement in statements {
+    for statement in statements.iter().flat_map(Statement::declaration_entries) {
         match statement {
             Statement::VariableDeclaration {
                 kind: VarKind::Var,
@@ -2003,7 +2095,7 @@ fn hoist_lexical_declarations(
     statements: &[Statement],
     function_body: bool,
 ) -> JsResult<()> {
-    for statement in statements {
+    for statement in statements.iter().flat_map(Statement::declaration_entries) {
         match statement {
             Statement::VariableDeclaration {
                 kind: kind @ (VarKind::Let | VarKind::Const),

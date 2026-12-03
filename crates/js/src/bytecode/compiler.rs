@@ -3,8 +3,10 @@
 use super::{CallableKind, CaptureSource, Chunk, FunctionTemplate, Instruction};
 use crate::Value;
 use crate::ast::{
-    ArrowBody, ClassDefinition, Expr, MemberProperty, Program, PropertyKey, Statement, VarKind,
+    ArrowBody, ClassDefinition, ClassMember, Expr, MemberProperty, Program, PropertyKey, Statement,
+    VarKind,
 };
+use crate::stack::StackGuard;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -36,9 +38,24 @@ impl CompileError {
         }
     }
 
+    /// Compilation stopped because the native stack budget was exhausted.
+    fn stack_overflow() -> Self {
+        log::warn!("bytecode compiler exhausted the native stack budget");
+        Self {
+            message: "Maximum call stack size exceeded".into(),
+            unsupported: false,
+            location: None,
+        }
+    }
+
     /// Returns whether compilation rejected syntax that has not been lowered.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported
+    }
+
+    /// Returns whether compilation stopped on a native stack limit.
+    pub fn is_limit(&self) -> bool {
+        !self.unsupported && self.message == "Maximum call stack size exceeded"
     }
 
     /// Attaches a source location to this compilation failure.
@@ -91,6 +108,9 @@ pub struct Compiler {
     /// For each optional chain being compiled, the `?.` jumps waiting for the
     /// chain's end, each with the number of extra values it must discard.
     optional_exits: Vec<Vec<(usize, usize)>>,
+    /// Native stack budget shared by this compiler and any nested function
+    /// compilers it creates, so deep trees fail as a limit error.
+    stack: StackGuard,
 }
 
 /// A construct that an abrupt exit may have to leave.
@@ -170,6 +190,16 @@ impl Compiler {
             live: 0,
             control: Vec::new(),
             optional_exits: Vec::new(),
+            stack: StackGuard::new(),
+        }
+    }
+
+    /// Fails when recursive lowering has used up the engine stack budget.
+    fn check_stack(&self) -> Result<(), CompileError> {
+        if self.stack.exhausted() {
+            Err(CompileError::stack_overflow())
+        } else {
+            Ok(())
         }
     }
 
@@ -252,6 +282,9 @@ impl Compiler {
             live: 0,
             control: Vec::new(),
             optional_exits: Vec::new(),
+            // Keep measuring from the outer compile entry so nested functions
+            // share one stack budget instead of resetting it per body.
+            stack: self.stack,
         }
     }
 
@@ -393,7 +426,7 @@ impl Compiler {
     /// Creates the top-level function declarations before the body runs, so
     /// they can be called above their declaration, as in JavaScript.
     fn hoist_functions(&mut self, statements: &[Statement]) -> Result<(), CompileError> {
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             if let Statement::FunctionDeclaration { name, params, body } = statement {
                 let template = self.compile_function(name, CallableKind::Function, params, body)?;
                 let index = self.add_function(template)?;
@@ -445,6 +478,7 @@ impl Compiler {
     }
 
     fn collect_vars(&mut self, statement: &Statement) -> Result<(), CompileError> {
+        self.check_stack()?;
         match statement {
             Statement::VariableDeclaration {
                 kind: VarKind::Var,
@@ -453,8 +487,8 @@ impl Compiler {
             } => {
                 self.add_binding(0, name, VarKind::Var)?;
             }
-            Statement::Block(statements) => {
-                for statement in statements {
+            Statement::Block(statements) | Statement::VariableDeclarationList(statements) => {
+                for statement in statements.iter().flat_map(Statement::declaration_entries) {
                     self.collect_vars(statement)?;
                 }
             }
@@ -581,7 +615,7 @@ impl Compiler {
         scope: usize,
         statements: &[Statement],
     ) -> Result<(), CompileError> {
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             match statement {
                 Statement::VariableDeclaration { kind, name, .. } if *kind != VarKind::Var => {
                     self.add_binding(scope, name, *kind)?;
@@ -644,7 +678,7 @@ impl Compiler {
     ) -> Result<bool, CompileError> {
         let mut has_value = false;
         let base = self.live;
-        for statement in statements {
+        for statement in statements.iter().flat_map(Statement::declaration_entries) {
             self.live = base + usize::from(has_value);
             let produced = self.compile_statement(statement, true)?;
             if produced {
@@ -674,6 +708,7 @@ impl Compiler {
         statement: &Statement,
         is_completion: bool,
     ) -> Result<bool, CompileError> {
+        self.check_stack()?;
         match statement {
             Statement::Empty => {
                 self.constant(Value::Undefined)?;
@@ -688,6 +723,12 @@ impl Compiler {
                     self.chunk.emit(Instruction::Pop);
                 }
                 Ok(is_completion)
+            }
+            Statement::VariableDeclarationList(statements) => {
+                for statement in statements {
+                    self.compile_statement(statement, false)?;
+                }
+                Ok(false)
             }
             Statement::Block(statements) => self.compile_block(statements, is_completion),
             Statement::VariableDeclaration { kind, name, init } => {
@@ -821,6 +862,7 @@ impl Compiler {
     }
 
     fn compile_expression(&mut self, expression: &Expr) -> Result<(), CompileError> {
+        self.check_stack()?;
         match expression {
             Expr::FunctionExpression { name, params, body } => {
                 // The private recursive name lives outside the call's parameter
@@ -861,8 +903,29 @@ impl Compiler {
                 self.chunk.emit(Instruction::MakeFunction(index));
                 Ok(())
             }
+            Expr::Class(class) => self.compile_class_value(class),
             Expr::Number(value) => self.constant(Value::Number(*value)),
             Expr::String(value) => self.constant(Value::String(value.clone())),
+            Expr::RegExp { pattern, flags } => {
+                let pattern = self
+                    .chunk
+                    .add_constant(Value::String(pattern.clone()))
+                    .map_err(|message| CompileError {
+                        message: message.into(),
+                        unsupported: false,
+                        location: None,
+                    })?;
+                let flags = self
+                    .chunk
+                    .add_constant(Value::String(flags.clone()))
+                    .map_err(|message| CompileError {
+                        message: message.into(),
+                        unsupported: false,
+                        location: None,
+                    })?;
+                self.chunk.emit(Instruction::NewRegExp { pattern, flags });
+                Ok(())
+            }
             Expr::Boolean(value) => self.constant(Value::Boolean(*value)),
             Expr::Null => self.constant(Value::Null),
             Expr::Undefined => self.constant(Value::Undefined),
@@ -1029,6 +1092,11 @@ impl Compiler {
     /// Lowers a class declaration: the optional superclass value, the
     /// constructor, each method, then the binding the class is stored in.
     fn compile_class(&mut self, class: &ClassDefinition) -> Result<(), CompileError> {
+        self.compile_class_value(class)?;
+        self.emit_initialize(&class.name)
+    }
+
+    fn compile_class_value(&mut self, class: &ClassDefinition) -> Result<(), CompileError> {
         let has_superclass = class.superclass.is_some();
         if let Some(superclass) = &class.superclass {
             self.compile_expression(superclass)?;
@@ -1047,25 +1115,115 @@ impl Compiler {
             (None, true) => (CallableKind::DefaultDerivedConstructor, &[][..], &[][..]),
             (None, false) => (CallableKind::BaseConstructor, &[][..], &[][..]),
         };
-        let template = self.compile_function(&class.name, kind, params, body)?;
+        let mut constructor_body = body.to_vec();
+        let field_initializers = class
+            .instance_fields
+            .iter()
+            .map(|field| {
+                Ok(Statement::Expression(Expr::MemberAssign {
+                    object: Box::new(Expr::This),
+                    property: match &field.key {
+                        PropertyKey::Named(name) => MemberProperty::Named(name.clone()),
+                        PropertyKey::Computed(key) => MemberProperty::Computed(key.clone()),
+                        PropertyKey::Spread => {
+                            return Err(CompileError::unsupported("spread class member names"));
+                        }
+                    },
+                    value: Box::new(field.initializer.clone().unwrap_or(Expr::Undefined)),
+                }))
+            })
+            .collect::<Result<Vec<_>, CompileError>>()?;
+        if has_superclass {
+            let position = constructor_body
+                .iter()
+                .position(|statement| {
+                    matches!(statement, Statement::Expression(Expr::SuperCall { .. }))
+                })
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            constructor_body.splice(position..position, field_initializers);
+        } else {
+            constructor_body.splice(0..0, field_initializers);
+        }
+        let template = self.compile_function(&class.name, kind, params, &constructor_body)?;
         let function = self.add_function(template)?;
         self.chunk.emit(Instruction::DefineClass {
             function,
             has_superclass,
         });
-        for method in &class.methods {
+        for member in &class.member_order {
+            let ClassMember::Method(method) = member else {
+                if let ClassMember::Field(field) = member
+                    && class
+                        .static_fields
+                        .iter()
+                        .any(|candidate| candidate == field)
+                {
+                    if let PropertyKey::Computed(key) = &field.key {
+                        self.compile_expression(key)?;
+                    }
+                    self.compile_expression(
+                        field.initializer.as_ref().unwrap_or(&Expr::Undefined),
+                    )?;
+                    match &field.key {
+                        PropertyKey::Named(name) => {
+                            let name = self.name_constant(name)?;
+                            self.chunk.emit(Instruction::DefineStaticField(name));
+                        }
+                        PropertyKey::Computed(_) => {
+                            self.chunk.emit(Instruction::DefineComputedStaticField);
+                        }
+                        PropertyKey::Spread => {
+                            return Err(CompileError::unsupported("spread class member names"));
+                        }
+                    }
+                }
+                continue;
+            };
             let template = self.compile_function(
-                &method.name,
+                &Self::method_name(&method.key),
                 CallableKind::Method,
                 &method.params,
                 &method.body,
             )?;
             let function = self.add_function(template)?;
-            let name = self.name_constant(&method.name)?;
-            self.chunk
-                .emit(Instruction::DefineMethod { function, name });
+            let name = match &method.key {
+                PropertyKey::Named(name) => Some(self.name_constant(name)?),
+                PropertyKey::Computed(key) => {
+                    self.compile_expression(key)?;
+                    None
+                }
+                PropertyKey::Spread => {
+                    return Err(CompileError::unsupported("spread class member names"));
+                }
+            };
+            self.chunk.emit(match (method.kind, name) {
+                (crate::ast::MethodKind::Method, Some(name)) if method.is_static => {
+                    Instruction::DefineStaticMethod { function, name }
+                }
+                (crate::ast::MethodKind::Method, Some(name)) => {
+                    Instruction::DefineMethod { function, name }
+                }
+                (crate::ast::MethodKind::Method, None) => Instruction::DefineComputedMethod {
+                    function,
+                    is_static: method.is_static,
+                },
+                (kind, name) => Instruction::DefineAccessor {
+                    function,
+                    name: name.unwrap_or(u16::MAX),
+                    is_setter: kind == crate::ast::MethodKind::Setter,
+                    is_static: method.is_static,
+                },
+            });
         }
-        self.emit_initialize(&class.name)
+        Ok(())
+    }
+
+    fn method_name(key: &PropertyKey) -> String {
+        match key {
+            PropertyKey::Named(name) => name.clone(),
+            _ => "<computed method>".into(),
+        }
     }
 
     /// Adds a property name to the constant pool and returns its index.
@@ -1162,5 +1320,49 @@ impl Compiler {
 impl Default for Compiler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod stack_safety_tests {
+    use super::*;
+    use crate::ast::UnaryOperator;
+    use crate::stack::with_budget;
+
+    #[test]
+    fn exhausted_stack_budget_fails_compilation_with_a_limit_error() {
+        let program = Program {
+            body: vec![Statement::Expression(Expr::Number(1.0))],
+        };
+        // Budget 0 makes the first guarded recursive step report a limit error
+        // instead of continuing to lower the tree.
+        let error = with_budget(0, || {
+            Compiler::new()
+                .compile(&program)
+                .expect_err("a zero stack budget must stop compilation")
+        });
+        assert!(error.is_limit(), "{error}");
+        assert_eq!(error.message, "Maximum call stack size exceeded");
+    }
+
+    #[test]
+    fn nested_expressions_on_the_engine_stack_do_not_abort() {
+        let mut expression = Expr::Number(1.0);
+        for _ in 0..2_000 {
+            expression = Expr::Unary {
+                operator: UnaryOperator::Negate,
+                operand: Box::new(expression),
+            };
+        }
+        let program = Program {
+            body: vec![Statement::Expression(expression)],
+        };
+        // `bytecode::compile` uses the engine thread. The result may be Ok or a
+        // limit error; the process must not abort from a native overflow.
+        let result = crate::bytecode::compile(&program);
+        assert!(
+            result.is_ok() || result.as_ref().is_err_and(CompileError::is_limit),
+            "{result:?}"
+        );
     }
 }

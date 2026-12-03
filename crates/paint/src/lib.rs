@@ -7,15 +7,20 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod background;
 mod control;
 mod display_list;
+mod embed;
 mod painter;
 mod types;
 
 pub use control::{ACCENT, CONTROL_BORDER, DISABLED};
 pub use display_list::{DisplayItem, DisplayList, build_display_list};
 pub use painter::{
-    CANVAS_COLOR, paint_document, paint_document_scrolled,
+    CANVAS_COLOR, paint_document, paint_document_band, paint_document_scrolled,
     paint_document_scrolled_with_text_backgrounds,
 };
-pub use types::{Affine, Color, CornerRadii, CornerRadius, FontId, ImageKey, PaintBox, Rect};
+pub use types::{
+    Affine, Color, CornerRadii, CornerRadius, FontId, GradientStop, ImageKey, ObjectFit, PaintBox,
+    Rect,
+};

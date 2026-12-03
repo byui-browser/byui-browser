@@ -5,6 +5,7 @@
 //! of the caller is saved while a callee runs. Top-level bindings live in the
 //! outermost frame's first scope and are reachable from every frame.
 
+use crate::ast::UnaryOperator;
 use crate::bytecode::{CallableKind, Chunk, FunctionTemplate, Instruction, IterationKind};
 use crate::runtime::{
     BytecodeCapture, ExecutionLimits, array_len, binary, builtins, copy_data_properties,
@@ -14,6 +15,12 @@ use crate::runtime::{
 };
 use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
+
+mod osr;
+mod resume;
+mod tier;
+
+use tier::Profiled;
 
 /// Executes a [`Chunk`] using an owned operand stack.
 #[derive(Default)]
@@ -31,6 +38,12 @@ pub struct Vm {
     call_depth_limit: usize,
     globals: Option<crate::runtime::GlobalState>,
     persistent_globals: bool,
+    /// Tier policy, code cache, and backend; survives across executions.
+    jit: Option<crate::jit::JitEngine>,
+    /// Top-level loop accounting for the current execution, present only
+    /// while a profiling engine with loop OSR enabled is attached. Dropped
+    /// with the execution so no chunk outlives it.
+    osr: Option<crate::jit::OsrSession>,
 }
 
 /// An active exception handler registered by [`Instruction::EnterTry`].
@@ -70,6 +83,9 @@ struct Frame {
     /// receiver in the tree-walk compatibility semantics.
     method_without_receiver: bool,
     mode: ReturnMode,
+    /// Execution counters of the function this frame runs, present only
+    /// while a profiling engine is attached.
+    profile: Option<Arc<crate::jit::FunctionCounters>>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,7 +278,40 @@ impl Vm {
         self.call_depth_limit = usize::try_from(limits.call_depth_limit).unwrap_or(usize::MAX);
         self.globals = globals;
         self.persistent_globals = self.globals.is_some();
-        let result = self.run();
+        self.start_osr_session();
+        if let Err(error) = self.prepare_persistent_globals(chunk) {
+            self.globals = None;
+            self.persistent_globals = false;
+            self.finish_osr_session();
+            return Err(error);
+        }
+        self.run_and_reset(0)
+    }
+
+    /// Atomically declares every `DeclareGlobal` in `chunk` against the
+    /// persistent global state before any instruction runs, matching the
+    /// tree-walk "probe then apply" instantiation pass.
+    fn prepare_persistent_globals(&self, chunk: &Chunk) -> JsResult<()> {
+        let Some(globals) = &self.globals else {
+            return Ok(());
+        };
+        let mut bindings = Vec::new();
+        for instruction in &chunk.code {
+            if let Instruction::DeclareGlobal { kind, name, .. } = instruction {
+                let name = chunk
+                    .names
+                    .get(usize::from(*name))
+                    .ok_or_else(|| JsError::runtime("bytecode binding name is missing"))?;
+                bindings.push((name.clone(), *kind));
+            }
+        }
+        globals.instantiate_bytecode_bindings(&bindings)
+    }
+
+    /// Runs from `start` in the running frame, logs the outcome, and clears
+    /// all execution state so no script value outlives the run.
+    fn run_and_reset(&mut self, start: usize) -> JsResult<Value> {
+        let result = self.run(start);
         match &result {
             Ok(_) => log::debug!("chunk finished with {} steps left", self.steps_remaining),
             Err(error) => log::debug!("chunk failed ({:?}): {}", error.category, error.message),
@@ -274,6 +323,7 @@ impl Vm {
         self.frame = Frame::default();
         self.globals = None;
         self.persistent_globals = false;
+        self.finish_osr_session();
         result
     }
 
@@ -282,8 +332,7 @@ impl Vm {
     /// Exceptions are resolved here, entirely inside the VM: an error raised
     /// by an instruction, a callee, or a host function is delivered to the
     /// innermost active handler, and execution resumes at its target.
-    fn run(&mut self) -> JsResult<Value> {
-        let mut start = 0;
+    fn run(&mut self, mut start: usize) -> JsResult<Value> {
         loop {
             match self.run_from(start) {
                 Ok(value) => return Ok(value),
@@ -340,6 +389,14 @@ impl Vm {
             // Set when the instruction pushed or popped a frame.
             let mut switched = false;
             match instruction {
+                Instruction::NewRegExp { pattern, flags } => {
+                    let pattern = property_name(&chunk, pattern)?;
+                    let flags = property_name(&chunk, flags)?;
+                    self.push(Value::Object(crate::runtime::regexp::create(
+                        &pattern, &flags,
+                    )?));
+                }
+
                 Instruction::Constant(index) => self.push(
                     chunk
                         .constants
@@ -370,6 +427,13 @@ impl Vm {
                     validate_jump(target, &chunk, instruction_pointer - 1)?;
                     if target < instruction_pointer {
                         self.next_loop_iteration()?;
+                        if self.osr.is_some() && self.callers.is_empty() {
+                            match self.loop_back_edge(target)? {
+                                osr::OsrStep::Stay => {}
+                                osr::OsrStep::Finished(value) => return Ok(value),
+                                osr::OsrStep::Resume => switched = true,
+                            }
+                        }
                     }
                     instruction_pointer = target;
                 }
@@ -620,7 +684,21 @@ impl Vm {
                 Instruction::LoadProperty(index) => {
                     let key = property_name(&chunk, index)?;
                     let target = self.pop()?;
-                    self.push(load_property(&target, &key)?);
+                    let getter = match &target {
+                        Value::Object(object) => object.script_getter(&key),
+                        Value::Function(function) => function.script_getter(&key),
+                        _ => None,
+                    };
+                    if let Some(getter) = getter {
+                        switched = self.call(
+                            Value::Function(getter),
+                            target,
+                            Vec::new(),
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        self.push(load_property(&target, &key)?);
+                    }
                 }
                 Instruction::LoadComputedProperty => {
                     let key = to_property_key(&self.pop()?);
@@ -631,8 +709,22 @@ impl Vm {
                     let key = property_name(&chunk, index)?;
                     let value = self.pop()?;
                     let target = self.pop()?;
-                    store_property(&target, key, &value)?;
-                    self.push(value);
+                    let setter = match &target {
+                        Value::Object(object) => object.script_setter(&key),
+                        Value::Function(function) => function.script_setter(&key),
+                        _ => None,
+                    };
+                    if let Some(setter) = setter {
+                        switched = self.call(
+                            Value::Function(setter),
+                            target,
+                            vec![value],
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        store_property(&target, key, &value)?;
+                        self.push(value);
+                    }
                 }
                 Instruction::StoreComputedProperty => {
                     let value = self.pop()?;
@@ -844,11 +936,91 @@ impl Vm {
                     let Some(Value::Function(class)) = self.stack.last() else {
                         return Err(JsError::runtime("method defined without a class"));
                     };
-                    let prototype = prototype_of(class)
+                    let target = prototype_of(class)
                         .ok_or_else(|| JsError::runtime("class has no prototype"))?;
                     let method =
-                        Function::from_template(template, Some(prototype.clone()), None, None);
-                    prototype.set(key, Value::Function(method));
+                        Function::from_template(template, Some(target.clone()), None, None);
+                    target.set(key, Value::Function(method));
+                }
+                Instruction::DefineStaticMethod { function, name } => {
+                    let key = property_name(&chunk, name)?;
+                    let template = function_template(&chunk, function)?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("static method defined without a class"));
+                    };
+                    let method = Function::from_template(template, None, None, None);
+                    class.set_own(&key, Value::Function(method));
+                }
+                Instruction::DefineStaticField(name) => {
+                    let key = property_name(&chunk, name)?;
+                    let value = self.pop()?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("static field defined without a class"));
+                    };
+                    class.set_own(&key, value);
+                }
+                Instruction::DefineComputedStaticField => {
+                    let value = self.pop()?;
+                    let key = to_property_key(&self.pop()?);
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("static field defined without a class"));
+                    };
+                    class.set_own(&key, value);
+                }
+                Instruction::DefineComputedMethod {
+                    function,
+                    is_static,
+                } => {
+                    let key = to_property_key(&self.pop()?);
+                    let template = function_template(&chunk, function)?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("method defined without a class"));
+                    };
+                    if is_static {
+                        let method = Function::from_template(template, None, None, None);
+                        class.set_own(&key, Value::Function(method));
+                    } else {
+                        let prototype = prototype_of(class)
+                            .ok_or_else(|| JsError::runtime("class has no prototype"))?;
+                        let method =
+                            Function::from_template(template, Some(prototype.clone()), None, None);
+                        prototype.set(key, Value::Function(method));
+                    }
+                }
+                Instruction::DefineAccessor {
+                    function,
+                    name,
+                    is_setter,
+                    is_static,
+                } => {
+                    let key = if name == u16::MAX {
+                        to_property_key(&self.pop()?)
+                    } else {
+                        property_name(&chunk, name)?
+                    };
+                    let template = function_template(&chunk, function)?;
+                    let Some(Value::Function(class)) = self.stack.last() else {
+                        return Err(JsError::runtime("accessor defined without a class"));
+                    };
+                    let target = if is_static { None } else { prototype_of(class) };
+                    let accessor = Function::from_template(template, target.clone(), None, None);
+                    if is_setter {
+                        if is_static {
+                            class.define_script_accessor(key, None, Some(accessor));
+                        } else {
+                            target
+                                .unwrap()
+                                .define_script_accessor(key, None, Some(accessor));
+                        }
+                    } else {
+                        if is_static {
+                            class.define_script_accessor(key, Some(accessor), None);
+                        } else {
+                            target
+                                .unwrap()
+                                .define_script_accessor(key, Some(accessor), None);
+                        }
+                    }
                 }
                 Instruction::NewObject => self.push(Value::Object(Object::new())),
                 Instruction::NewArray(count) => {
@@ -887,9 +1059,9 @@ impl Vm {
                         .ok_or_else(|| JsError::runtime("bytecode scope underflow"))?;
                 }
                 Instruction::DeclareGlobal { slot, kind, name } => {
-                    if let Some(globals) = &self.globals {
-                        let name = self.binding_name(name, &chunk)?;
-                        globals.bytecode_declare(name, kind)?;
+                    if self.globals.is_some() {
+                        // Persistent globals were declared atomically in
+                        // `prepare_persistent_globals` before the run started.
                     } else {
                         self.declare(Target::Global, slot, kind, name, &chunk)?;
                     }
@@ -949,6 +1121,21 @@ impl Vm {
                         continue;
                     }
                     return Err(JsError::new(format!("`{name}` is not defined")));
+                }
+                Instruction::TypeofUnresolved { name } => {
+                    let name = self.binding_name(name, &chunk)?;
+                    if let Some(globals) = &self.globals
+                        && globals.bytecode_has(name)
+                    {
+                        let value = globals.bytecode_load(name)?;
+                        self.push(unary(UnaryOperator::Typeof, &value));
+                        continue;
+                    }
+                    if let Some(value) = builtins::value(name) {
+                        self.push(unary(UnaryOperator::Typeof, &value));
+                        continue;
+                    }
+                    self.push(Value::String("undefined".to_owned()));
                 }
                 Instruction::StoreUnresolved { name } => {
                     let name = self.binding_name(name, &chunk)?;
@@ -1076,19 +1263,29 @@ impl Vm {
                 "function call",
             ));
         }
-        let method_without_receiver = template.kind == CallableKind::Function
-            && self
-                .globals
-                .as_ref()
-                .and_then(|globals| globals.host_global_name(&receiver))
-                .is_some_and(|name| name == "object");
-        let call_receiver = if template.kind == CallableKind::Arrow {
-            Some(function.lexical_this().unwrap_or(Value::Undefined))
-        } else if template.kind == CallableKind::Function {
-            (!method_without_receiver).then_some(receiver)
-        } else {
-            Some(receiver)
+        // Hot, capture-free functions may run in the optimized tier; any
+        // decline or absence of an engine leaves the call to the VM.
+        let optimizable = function
+            .captures()
+            .is_none_or(|captures| captures.is_empty());
+        let profile = match self.profile_call(
+            &function,
+            &template,
+            optimizable,
+            &receiver,
+            &arguments,
+            resume,
+        )? {
+            Profiled::Completed(value) => {
+                self.push(value);
+                return Ok(false);
+            }
+            // The optimized call left frames running; switch to them.
+            Profiled::Resumed => return Ok(true),
+            Profiled::Run(profile) => profile,
         };
+        let (call_receiver, method_without_receiver) =
+            self.call_receiver(&function, &template, receiver);
         let captures = function
             .captures()
             .map(|captures| captures.as_ref().clone())
@@ -1102,11 +1299,36 @@ impl Vm {
                 callee: Some(function),
                 captures,
                 mode: ReturnMode::Call,
+                profile,
                 ..Frame::default()
             },
             resume,
         )?;
         Ok(true)
+    }
+
+    /// The `this` value and receiver-less flag the frame of a plain call of
+    /// `function` gets, from the call's `receiver`.
+    fn call_receiver(
+        &self,
+        function: &Function,
+        template: &FunctionTemplate,
+        receiver: Value,
+    ) -> (Option<Value>, bool) {
+        let method_without_receiver = template.kind == CallableKind::Function
+            && self
+                .globals
+                .as_ref()
+                .and_then(|globals| globals.host_global_name(&receiver))
+                .is_some_and(|name| name == "object");
+        let call_receiver = if template.kind == CallableKind::Arrow {
+            Some(function.lexical_this().unwrap_or(Value::Undefined))
+        } else if template.kind == CallableKind::Function {
+            (!method_without_receiver).then_some(receiver)
+        } else {
+            Some(receiver)
+        };
+        (call_receiver, method_without_receiver)
     }
 
     /// Starts constructing with `function`, which is `new_target` for `new`
@@ -1230,6 +1452,9 @@ impl Vm {
     }
 
     fn next_loop_iteration(&mut self) -> JsResult<()> {
+        if let Some(profile) = &self.frame.profile {
+            profile.record_loop_iteration();
+        }
         if self.loop_iterations_remaining == 0 {
             log::warn!("loop iteration limit reached in the bytecode VM");
             return Err(JsError::with_context(

@@ -298,7 +298,7 @@ impl HTMLDocument {
                 return;
             };
             match node.get_kind() {
-                NodeKind::Element(_) => {
+                NodeKind::Element(_) | NodeKind::DocumentFragment => {
                     for child in node.get_children() {
                         descendant_text(document, *child, output);
                     }
@@ -310,7 +310,7 @@ impl HTMLDocument {
 
         let node = self.get_node(id)?;
         match node.get_kind() {
-            NodeKind::Element(_) => {
+            NodeKind::Element(_) | NodeKind::DocumentFragment => {
                 let mut output = String::new();
                 for child in node.get_children() {
                     descendant_text(self, *child, &mut output);
@@ -359,6 +359,11 @@ impl HTMLDocument {
         };
         match node.get_kind() {
             NodeKind::Document => {
+                for child in node.get_children() {
+                    self.serialize_node(*child, output, false);
+                }
+            }
+            NodeKind::DocumentFragment => {
                 for child in node.get_children() {
                     self.serialize_node(*child, output, false);
                 }

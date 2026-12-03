@@ -14,6 +14,16 @@ pub enum Expr {
     Number(f64),
     /// Owned decoded string literal.
     String(String),
+    /// Regular expression literal, creating a fresh object on each evaluation.
+    /// Matching uses Unicode scalar values rather than UTF-16 surrogate
+    /// halves; full ECMAScript Unicode/legacy syntax is not implemented.
+    /// See `docs/js/regular-expressions.md` for supported syntax and limits.
+    RegExp {
+        /// Owned pattern text with escapes preserved.
+        pattern: String,
+        /// Owned flags, validated during parsing.
+        flags: String,
+    },
     /// Boolean literal.
     Boolean(bool),
     /// The null literal.
@@ -46,6 +56,9 @@ pub enum Expr {
         /// Function body; expression bodies return their value implicitly.
         body: ArrowBody,
     },
+    /// A class expression. The optional name is local to the class body and
+    /// does not create a surrounding binding.
+    Class(Box<ClassDefinition>),
     /// Unary operation on one operand.
     Unary {
         /// Operation to apply to the operand.
@@ -313,6 +326,11 @@ pub enum Statement {
         /// Optional initializer; constants require one when parsed.
         init: Option<Expr>,
     },
+    /// Comma-separated variable declarations in source order, sharing the
+    /// surrounding scope. Parser-produced entries are single
+    /// `VariableDeclaration`s with the same keyword; this introduces no block.
+    /// Destructuring declarations are not yet supported.
+    VariableDeclarationList(Vec<Statement>),
     /// Conditional statement with an optional alternative.
     If {
         /// Owned expression tested for truthiness.
@@ -441,9 +459,9 @@ pub struct CatchClause {
 
 /// The parsed body of a class declaration.
 ///
-/// Limitations: only plain methods and one constructor are represented.
-/// Static members, accessors, fields, computed member names, and class
-/// expressions are not supported.
+/// Static methods, fields, computed names, accessors, and class expressions
+/// are represented. Private names remain unsupported because the object model
+/// has no private-name identity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDefinition {
     /// Owned class name, which also names the binding the class is stored in.
@@ -454,17 +472,58 @@ pub struct ClassDefinition {
     pub constructor: Option<MethodDefinition>,
     /// Prototype methods in source order.
     pub methods: Vec<MethodDefinition>,
+    /// Static fields in source order.
+    pub static_fields: Vec<FieldDefinition>,
+    /// Instance fields in source order.
+    pub instance_fields: Vec<FieldDefinition>,
+    /// All non-constructor members in source order, used for definition-time
+    /// computed-name and static-field evaluation.
+    pub member_order: Vec<ClassMember>,
 }
 
 /// A method or constructor inside a class body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDefinition {
-    /// Owned method name.
-    pub name: String,
+    /// Fixed or computed method name.
+    pub key: PropertyKey,
     /// Owned parameter names in argument order.
     pub params: Vec<String>,
     /// Owned body statements in source order.
     pub body: Vec<Statement>,
+    /// Whether this method is installed on the constructor instead of its
+    /// prototype.
+    pub is_static: bool,
+    /// Whether this method is a getter or setter.
+    pub kind: MethodKind,
+}
+
+/// The callable role of a class method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    /// Ordinary method.
+    Method,
+    /// Property getter with no parameters.
+    Getter,
+    /// Property setter with one parameter.
+    Setter,
+}
+
+/// A named class field and its initializer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDefinition {
+    /// Fixed or computed field name.
+    pub key: PropertyKey,
+    /// Initializer evaluated for each instance or once for a static field.
+    pub initializer: Option<Expr>,
+}
+
+/// A class member in source order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClassMember {
+    /// A method or accessor.
+    Method(MethodDefinition),
+    /// A field.
+    Field(FieldDefinition),
 }
 
 /// Keyword used to declare a binding.
@@ -558,4 +617,14 @@ pub enum LogicalOperator {
     /// `??`: evaluate the right operand only if the left is `null` or
     /// `undefined`.
     Nullish,
+}
+
+impl Statement {
+    /// Views a declaration list as its entries without introducing a scope.
+    pub(crate) fn declaration_entries(&self) -> &[Statement] {
+        match self {
+            Self::VariableDeclarationList(entries) => entries,
+            _ => std::slice::from_ref(self),
+        }
+    }
 }

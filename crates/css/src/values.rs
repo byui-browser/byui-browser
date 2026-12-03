@@ -297,12 +297,36 @@ fn compute_font_size_in_context(
     (size >= 0.0).then_some(size)
 }
 
-/// Resolves same-unit CSS length functions into a value the layout crate can
-/// consume directly. Mixed-unit expressions remain unresolved because their
-/// conversion requires layout context.
+/// Resolves CSS length functions into a value the layout crate can consume
+/// directly. Same-unit expressions keep their unit.
+///
+/// Expressions that are not same-unit (`min(1em, 20px)`, `max(1in, 2cm)`,
+/// `calc(10px * 2)`, nested `min()`/`clamp()`) are reduced to CSS pixels when
+/// every unit is absolute or `px`. Relative (`em`, `vw`, ...) units mixed with
+/// other units, and anything involving a percentage, are left for layout,
+/// which knows the context ([`parse_calc_expression`]).
 pub fn resolve_length_function(input: &str) -> Option<String> {
     let input = input.trim();
+    resolve_same_unit_function(input).or_else(|| resolve_absolute_function(input))
+}
 
+fn resolve_absolute_function(input: &str) -> Option<String> {
+    let lower = input.get(..6).unwrap_or(input).to_ascii_lowercase();
+    if !["calc(", "min(", "max(", "clamp("]
+        .iter()
+        .any(|name| lower.starts_with(name))
+    {
+        return None;
+    }
+    let expression = parse_calc(input, None)?;
+    if expression.has_percent() {
+        return None;
+    }
+    let px = expression.resolve(0.0);
+    px.is_finite().then(|| format_px(px))
+}
+
+fn resolve_same_unit_function(input: &str) -> Option<String> {
     for name in ["calc", "min", "max", "clamp"] {
         let Some(inner) = function_inner(input, name) else {
             continue;
@@ -444,4 +468,540 @@ pub fn format_px(value: f32) -> String {
 fn format_number(value: f32) -> String {
     let rounded = (value * 10_000.0).round() / 10_000.0;
     format!("{rounded}")
+}
+
+/// A parsed `calc()`, `min()`, `max()` or `clamp()` length-percentage whose
+/// value may depend on a percentage basis known only at layout time
+/// (CSS Values 4 §10).
+///
+/// All lengths are already converted to CSS pixels. Evaluate with
+/// [`CalcExpr::resolve`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalcExpr {
+    /// `px + percent% of the basis`.
+    Linear {
+        /// The length part, in CSS pixels.
+        px: f32,
+        /// The percentage part, in percent (50.0 means 50%).
+        percent: f32,
+    },
+    /// The sum `left + sign * right`; `sign` is `1.0` or `-1.0`.
+    Sum {
+        /// The left operand.
+        left: Box<CalcExpr>,
+        /// The sign applied to `right`.
+        sign: f32,
+        /// The right operand.
+        right: Box<CalcExpr>,
+    },
+    /// The operand multiplied by a plain number.
+    Scale(Box<CalcExpr>, f32),
+    /// The smallest of the arguments (`min()`); never empty.
+    Min(Vec<CalcExpr>),
+    /// The largest of the arguments (`max()`); never empty.
+    Max(Vec<CalcExpr>),
+    /// `clamp(min, value, max)`: `value` limited to `[min, max]`, with `min`
+    /// winning when the bounds cross.
+    Clamp(Box<[CalcExpr; 3]>),
+}
+
+impl CalcExpr {
+    /// Evaluates the expression in CSS pixels, where `basis` is the length
+    /// that `100%` refers to.
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            Self::Linear { px, percent } => px + basis * percent / 100.0,
+            Self::Sum { left, sign, right } => left.resolve(basis) + sign * right.resolve(basis),
+            Self::Scale(inner, factor) => inner.resolve(basis) * factor,
+            Self::Min(arguments) => arguments
+                .iter()
+                .map(|argument| argument.resolve(basis))
+                .fold(f32::INFINITY, f32::min),
+            Self::Max(arguments) => arguments
+                .iter()
+                .map(|argument| argument.resolve(basis))
+                .fold(f32::NEG_INFINITY, f32::max),
+            Self::Clamp(parts) => {
+                let (lower, value, upper) = (
+                    parts[0].resolve(basis),
+                    parts[1].resolve(basis),
+                    parts[2].resolve(basis),
+                );
+                value.min(upper).max(lower)
+            }
+        }
+    }
+
+    /// Whether any percentage appears in the expression, meaning the value
+    /// depends on the basis.
+    pub fn has_percent(&self) -> bool {
+        match self {
+            Self::Linear { percent, .. } => *percent != 0.0,
+            Self::Sum { left, right, .. } => left.has_percent() || right.has_percent(),
+            Self::Scale(inner, _) => inner.has_percent(),
+            Self::Min(arguments) | Self::Max(arguments) => {
+                arguments.iter().any(CalcExpr::has_percent)
+            }
+            Self::Clamp(parts) => parts.iter().any(CalcExpr::has_percent),
+        }
+    }
+
+    /// The `(px, percent)` pair when the expression is a plain
+    /// `px + percent%` sum.
+    pub fn as_linear(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::Linear { px, percent } => Some((*px, *percent)),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a length-percentage `calc()`, `min()`, `max()` or `clamp()`
+/// expression (or a bare length or percentage) into a [`CalcExpr`].
+///
+/// Supports `+`, `-`, `*`, `/`, parentheses, nested `calc()`, and nested
+/// `min()`/`max()`/`clamp()` whose arguments are arbitrary sums, combining
+/// lengths of any unit, percentages, and numbers. Lengths are converted to CSS
+/// pixels with `context`. Returns `None` for invalid expressions or ones that
+/// do not reduce to a length-percentage (`calc(2px * 3px)`, `min()`,
+/// `clamp(1px, 2px)`, a plain number).
+///
+/// Limitation: `min()`/`max()`/`clamp()` arguments must be all lengths (or
+/// percentages) or all numbers; a bare `0` is not accepted as a length there.
+pub fn parse_calc_expression(input: &str, context: &LengthContext) -> Option<CalcExpr> {
+    parse_calc(input, Some(context))
+}
+
+/// Parses like [`parse_calc_expression`]; with no `context`, only `px` and
+/// absolute units are accepted.
+fn parse_calc(input: &str, context: Option<&LengthContext>) -> Option<CalcExpr> {
+    let mut parser = CalcParser {
+        input: input.trim().as_bytes(),
+        position: 0,
+        context,
+    };
+    let value = parser.sum()?;
+    parser.skip_whitespace();
+    if parser.position != parser.input.len() {
+        return None;
+    }
+    match value {
+        CalcValue::Length(expr) => Some(expr),
+        // `0` alone is a valid length.
+        CalcValue::Number(0.0) => Some(CalcExpr::Linear {
+            px: 0.0,
+            percent: 0.0,
+        }),
+        CalcValue::Number(_) => None,
+    }
+}
+
+/// Parses `calc(...)` (or a bare length or percentage) that reduces to
+/// `px + percent% × basis`, returning `(px, percent)`.
+///
+/// Expressions using `min()`, `max()` or `clamp()` with percentages do not
+/// reduce this way and return `None`; use [`parse_calc_expression`] for them.
+pub fn parse_calc_length_percentage(input: &str, context: &LengthContext) -> Option<(f32, f32)> {
+    parse_calc_expression(input, context)?.as_linear()
+}
+
+/// An intermediate `calc()` result.
+#[derive(Debug, Clone)]
+enum CalcValue {
+    Number(f32),
+    Length(CalcExpr),
+}
+
+impl CalcValue {
+    fn linear(px: f32, percent: f32) -> Self {
+        Self::Length(CalcExpr::Linear { px, percent })
+    }
+}
+
+/// Combines two lengths, folding the pair into `Linear` when both are.
+fn add_lengths(left: CalcExpr, sign: f32, right: CalcExpr) -> CalcExpr {
+    match (&left, &right) {
+        (
+            CalcExpr::Linear { px, percent },
+            CalcExpr::Linear {
+                px: right_px,
+                percent: right_percent,
+            },
+        ) => CalcExpr::Linear {
+            px: px + sign * right_px,
+            percent: percent + sign * right_percent,
+        },
+        _ => CalcExpr::Sum {
+            left: Box::new(left),
+            sign,
+            right: Box::new(right),
+        },
+    }
+}
+
+fn scale_length(expr: CalcExpr, factor: f32) -> CalcExpr {
+    match expr {
+        CalcExpr::Linear { px, percent } => CalcExpr::Linear {
+            px: px * factor,
+            percent: percent * factor,
+        },
+        other => CalcExpr::Scale(Box::new(other), factor),
+    }
+}
+
+struct CalcParser<'a> {
+    input: &'a [u8],
+    position: usize,
+    context: Option<&'a LengthContext>,
+}
+
+impl CalcParser<'_> {
+    fn skip_whitespace(&mut self) {
+        while self
+            .input
+            .get(self.position)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.position += 1;
+        }
+    }
+
+    /// `product (('+' | '-') product)*`
+    fn sum(&mut self) -> Option<CalcValue> {
+        let mut value = self.product()?;
+        loop {
+            self.skip_whitespace();
+            let sign = match self.input.get(self.position) {
+                Some(b'+') => 1.0,
+                Some(b'-') => -1.0,
+                _ => return Some(value),
+            };
+            self.position += 1;
+            let right = self.product()?;
+            value = match (value, right) {
+                (CalcValue::Number(a), CalcValue::Number(b)) => CalcValue::Number(a + sign * b),
+                (CalcValue::Length(a), CalcValue::Length(b)) => {
+                    CalcValue::Length(add_lengths(a, sign, b))
+                }
+                // Numbers and lengths cannot be added (except a literal 0).
+                (CalcValue::Length(a), CalcValue::Number(0.0))
+                | (CalcValue::Number(0.0), CalcValue::Length(a)) => CalcValue::Length(a),
+                _ => return None,
+            };
+        }
+    }
+
+    /// `unit (('*' | '/') unit)*`
+    fn product(&mut self) -> Option<CalcValue> {
+        let mut value = self.unit()?;
+        loop {
+            self.skip_whitespace();
+            let multiply = match self.input.get(self.position) {
+                Some(b'*') => true,
+                Some(b'/') => false,
+                _ => return Some(value),
+            };
+            self.position += 1;
+            let right = self.unit()?;
+            value = match (value, right, multiply) {
+                (CalcValue::Number(a), CalcValue::Number(b), true) => CalcValue::Number(a * b),
+                (CalcValue::Number(a), CalcValue::Number(b), false) if b != 0.0 => {
+                    CalcValue::Number(a / b)
+                }
+                (CalcValue::Length(a), CalcValue::Number(factor), true)
+                | (CalcValue::Number(factor), CalcValue::Length(a), true) => {
+                    CalcValue::Length(scale_length(a, factor))
+                }
+                (CalcValue::Length(a), CalcValue::Number(divisor), false) if divisor != 0.0 => {
+                    CalcValue::Length(scale_length(a, 1.0 / divisor))
+                }
+                _ => return None,
+            };
+        }
+    }
+
+    /// Parses `sum (',' sum)*` after a function's `(`, through the `)`.
+    fn arguments(&mut self) -> Option<Vec<CalcValue>> {
+        let mut arguments = Vec::new();
+        loop {
+            arguments.push(self.sum()?);
+            self.skip_whitespace();
+            let byte = *self.input.get(self.position)?;
+            self.position += 1;
+            match byte {
+                b',' => {}
+                b')' => return Some(arguments),
+                _ => return None,
+            }
+        }
+    }
+
+    /// A number, length, percentage, `( sum )`, nested `calc( sum )`, or a
+    /// `min()`/`max()`/`clamp()` call.
+    fn unit(&mut self) -> Option<CalcValue> {
+        self.skip_whitespace();
+        let rest = &self.input[self.position..];
+        let starts =
+            |name: &[u8]| rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name);
+        if starts(b"min(") || starts(b"max(") || starts(b"clamp(") {
+            let name_length = rest.iter().position(|byte| *byte == b'(')? + 1;
+            let name = rest[..name_length - 1].to_ascii_lowercase();
+            self.position += name_length;
+            let arguments = self.arguments()?;
+            return Self::combine(&name, arguments);
+        }
+        let open = if rest.first() == Some(&b'(') {
+            1
+        } else if starts(b"calc(") {
+            5
+        } else {
+            0
+        };
+        if open > 0 {
+            self.position += open;
+            let value = self.sum()?;
+            self.skip_whitespace();
+            if self.input.get(self.position) != Some(&b')') {
+                return None;
+            }
+            self.position += 1;
+            return Some(value);
+        }
+        // A signed number with an optional fraction and exponent, then an
+        // optional unit or `%`.
+        let start = self.position;
+        let mut end = start;
+        if matches!(self.input.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        let digits_start = end;
+        while self
+            .input
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+        {
+            end += 1;
+        }
+        if end == digits_start {
+            return None;
+        }
+        if matches!(self.input.get(end), Some(b'e' | b'E'))
+            && self
+                .input
+                .get(end + 1)
+                .is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-'))
+        {
+            end += 2;
+            while self.input.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+        }
+        let number_end = end;
+        while self.input.get(end).is_some_and(u8::is_ascii_alphabetic) {
+            end += 1;
+        }
+        let percent = number_end == end && self.input.get(end) == Some(&b'%');
+        if percent {
+            end += 1;
+        }
+        self.position = end;
+        let text = std::str::from_utf8(&self.input[start..end]).ok()?;
+        let number: f32 = std::str::from_utf8(&self.input[start..number_end])
+            .ok()?
+            .parse()
+            .ok()?;
+        if percent {
+            return Some(CalcValue::linear(0.0, number));
+        }
+        if number_end == end {
+            return Some(CalcValue::Number(number));
+        }
+        let length = parse_length(text)?;
+        let px = match self.context {
+            Some(context) => length.to_px(context),
+            // Without a context only absolute units can be resolved.
+            None if matches!(
+                length.unit,
+                LengthUnit::Px
+                    | LengthUnit::In
+                    | LengthUnit::Cm
+                    | LengthUnit::Mm
+                    | LengthUnit::Q
+                    | LengthUnit::Pt
+                    | LengthUnit::Pc
+            ) =>
+            {
+                length.to_px(&LengthContext {
+                    font_size: 0.0,
+                    root_font_size: 0.0,
+                    viewport_width: 0.0,
+                    viewport_height: 0.0,
+                })
+            }
+            None => return None,
+        };
+        Some(CalcValue::linear(px, 0.0))
+    }
+
+    /// Builds `min()`, `max()` or `clamp()` from parsed arguments, which
+    /// must be all numbers or all lengths.
+    fn combine(name: &[u8], arguments: Vec<CalcValue>) -> Option<CalcValue> {
+        if arguments.is_empty() || (name == b"clamp" && arguments.len() != 3) {
+            return None;
+        }
+        if arguments.iter().all(|a| matches!(a, CalcValue::Number(_))) {
+            let numbers: Vec<f32> = arguments
+                .iter()
+                .filter_map(|a| match a {
+                    CalcValue::Number(n) => Some(*n),
+                    CalcValue::Length(_) => None,
+                })
+                .collect();
+            return Some(CalcValue::Number(match name {
+                b"min" => numbers.iter().copied().fold(f32::INFINITY, f32::min),
+                b"max" => numbers.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                _ => numbers[1].min(numbers[2]).max(numbers[0]),
+            }));
+        }
+        let mut lengths: Vec<CalcExpr> = arguments
+            .into_iter()
+            .map(|argument| match argument {
+                CalcValue::Length(expr) => Some(expr),
+                CalcValue::Number(_) => None,
+            })
+            .collect::<Option<_>>()?;
+        let expr = match name {
+            b"min" => CalcExpr::Min(lengths),
+            b"max" => CalcExpr::Max(lengths),
+            _ => {
+                let upper = lengths.pop()?;
+                let value = lengths.pop()?;
+                let lower = lengths.pop()?;
+                CalcExpr::Clamp(Box::new([lower, value, upper]))
+            }
+        };
+        // Without percentages the result is a plain length.
+        Some(if expr.has_percent() {
+            CalcValue::Length(expr)
+        } else {
+            CalcValue::linear(expr.resolve(0.0), 0.0)
+        })
+    }
+}
+
+#[cfg(test)]
+mod calc_tests {
+    use super::*;
+
+    fn context() -> LengthContext {
+        LengthContext {
+            font_size: 20.0,
+            root_font_size: 16.0,
+            viewport_width: 1000.0,
+            viewport_height: 800.0,
+        }
+    }
+
+    fn calc(input: &str) -> Option<(f32, f32)> {
+        parse_calc_length_percentage(input, &context())
+    }
+
+    #[test]
+    fn calc_mixes_lengths_and_percentages() {
+        assert_eq!(calc("calc(100% - 560px)"), Some((-560.0, 100.0)));
+        assert_eq!(
+            calc("calc(1em + 2rem - 10vw)"),
+            Some((20.0 + 32.0 - 100.0, 0.0))
+        );
+        assert_eq!(calc("calc((100% - 20px) / 2)"), Some((-10.0, 50.0)));
+        assert_eq!(calc("calc(2 * (50% + 4px))"), Some((8.0, 100.0)));
+        assert_eq!(calc("calc(calc(10px * 3) + -5px)"), Some((25.0, 0.0)));
+        assert_eq!(calc("calc(1.5e1px)"), Some((15.0, 0.0)));
+        assert_eq!(calc("25%"), Some((0.0, 25.0)));
+        assert_eq!(calc("0"), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn min_max_clamp_mix_units_and_nest() {
+        // viewport 1000 wide, font 20, root 16.
+        assert_eq!(calc("min(68vw, 494px)"), Some((494.0, 0.0)));
+        assert_eq!(calc("max(88px, 0px + 16px)"), Some((88.0, 0.0)));
+        assert_eq!(calc("min(1em, 20px, 2rem)"), Some((20.0, 0.0)));
+        assert_eq!(calc("clamp(10px, 5vw, 1in)"), Some((50.0, 0.0)));
+        assert_eq!(calc("calc(min(10px, 2em) * 2 + 1px)"), Some((21.0, 0.0)));
+        assert_eq!(
+            calc("max(1px, min(5px, clamp(2px, 9px, 4px)))"),
+            Some((4.0, 0.0))
+        );
+        assert_eq!(calc("MIN(3px, 2px)"), Some((2.0, 0.0)));
+        assert_eq!(calc("min(2 * 3, 5) * 1px"), Some((5.0, 0.0)));
+    }
+
+    #[test]
+    fn min_max_clamp_with_percentages_resolve_against_a_basis() {
+        let expr = |input: &str| parse_calc_expression(input, &context()).unwrap();
+        let min = expr("min(50%, 300px)");
+        assert_eq!(min.as_linear(), None);
+        assert!(min.has_percent());
+        assert_eq!(min.resolve(800.0), 300.0);
+        assert_eq!(min.resolve(400.0), 200.0);
+        let clamp = expr("clamp(100px, 50%, 200px)");
+        assert_eq!(clamp.resolve(100.0), 100.0);
+        assert_eq!(clamp.resolve(300.0), 150.0);
+        assert_eq!(clamp.resolve(1000.0), 200.0);
+        let nested = expr("calc(100% - max(10%, 1em + 4px) * 2)");
+        assert_eq!(nested.resolve(100.0), 100.0 - 24.0 * 2.0);
+        assert_eq!(nested.resolve(1000.0), 1000.0 - 100.0 * 2.0);
+        assert_eq!(expr("max(10px, 5%) / 2").resolve(1000.0), 25.0);
+        // Percent-free results fold to a plain length.
+        assert_eq!(expr("max(1px, 2px)").as_linear(), Some((2.0, 0.0)));
+        assert_eq!(calc("min(50%, 300px)"), None);
+    }
+
+    #[test]
+    fn min_max_clamp_reject_invalid_arguments() {
+        for input in [
+            "min()",
+            "max()",
+            "min(1px,)",
+            "clamp(1px, 2px)",
+            "clamp(1px, 2px, 3px, 4px)",
+            "min(1px, 2)",
+            "min(1px * 2px, 3px)",
+            "max(1px 2px)",
+            "min(1px, 2px",
+            "clamp(1px, 2px, 3px) 4px",
+        ] {
+            assert_eq!(calc(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn length_functions_resolve_without_context_when_absolute() {
+        let resolve = resolve_length_function;
+        assert_eq!(resolve("min(1in, 50px)").as_deref(), Some("50px"));
+        assert_eq!(resolve("max(10px, 2 * 8px)").as_deref(), Some("16px"));
+        assert_eq!(resolve("calc(10px * 2)").as_deref(), Some("20px"));
+        assert_eq!(
+            resolve("clamp(1px, min(9px, 5px), 4px)").as_deref(),
+            Some("4px")
+        );
+        // Same-unit results keep their unit; relative or percent mixes wait for layout.
+        assert_eq!(resolve("min(1em, 2em)").as_deref(), Some("1em"));
+        assert_eq!(resolve("min(1em, 20px)"), None);
+        assert_eq!(resolve("min(68vw, 494px)"), None);
+        assert_eq!(resolve("min(50%, 300px)"), None);
+        assert_eq!(resolve("min()"), None);
+    }
+
+    #[test]
+    fn calc_rejects_invalid_and_non_length_results() {
+        assert_eq!(calc("calc(2px * 3px)"), None);
+        assert_eq!(calc("calc(10px / 0)"), None);
+        assert_eq!(calc("calc(1 + 2)"), None);
+        assert_eq!(calc("calc(10px + 2)"), None);
+        assert_eq!(calc("calc(10px"), None);
+        assert_eq!(calc("calc(10px) extra"), None);
+        assert_eq!(calc("auto"), None);
+    }
 }

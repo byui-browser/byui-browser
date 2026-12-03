@@ -44,7 +44,9 @@ pub struct FetchContext {
 /// Controls how a request may cross origins.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum RequestMode {
-    /// Used for document navigation requests.
+    /// Used for provider-authorized local files or browser-authored GET document
+    /// requests with matching destination, initiator, and client metadata.
+    /// Setting mode alone does not authorize an HTTP navigation.
     Navigate,
     #[default]
     /// Apply CORS processing to the request and response.

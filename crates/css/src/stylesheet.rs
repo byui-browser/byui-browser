@@ -26,6 +26,12 @@ pub struct StyleContext {
     pub viewport_height: f32,
     /// Whether the output medium is a screen rather than print.
     pub screen: bool,
+    /// Whether the user prefers a dark color scheme, reported by the
+    /// `prefers-color-scheme` media feature.
+    pub prefers_dark: bool,
+    /// Device pixels per CSS pixel, reported by the `resolution` and
+    /// `-webkit-device-pixel-ratio` media features.
+    pub device_pixel_ratio: f32,
 }
 
 impl Default for StyleContext {
@@ -34,6 +40,8 @@ impl Default for StyleContext {
             viewport_width: 1024.0,
             viewport_height: 768.0,
             screen: true,
+            prefers_dark: false,
+            device_pixel_ratio: 1.0,
         }
     }
 }

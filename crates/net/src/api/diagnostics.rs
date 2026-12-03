@@ -65,6 +65,9 @@ pub struct NetworkEvent {
     pub from_cache: bool,
     /// Redirect hops already followed when the event occurred.
     pub redirect_count: usize,
+    /// For [`NetworkPhase::Redirect`] events, the redacted URL the request is
+    /// being redirected to. `None` for every other phase.
+    pub redirect_target: Option<String>,
 }
 
 impl NetworkEvent {
@@ -86,7 +89,15 @@ impl NetworkEvent {
             status,
             from_cache,
             redirect_count,
+            redirect_target: None,
         }
+    }
+
+    /// Records the redacted URL a [`NetworkPhase::Redirect`] event points to.
+    #[must_use]
+    pub fn with_redirect_target(mut self, target: &str) -> Self {
+        self.redirect_target = Some(crate::log_url::loggable(target).into_owned());
+        self
     }
 }
 

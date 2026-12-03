@@ -109,6 +109,38 @@ fn inherited_properties_reach_descendants() {
 }
 
 #[test]
+fn letter_spacing_resolves_lengths_and_inherits_its_computed_value() {
+    let document = parse_raw_html(
+        "<div id='parent' style='font-size: 20px; letter-spacing: .1em'><p id='child' style='font-size: 10px'>Hello</p><p id='override' style='font-size: 10px; letter-spacing: .3em'>World</p></div>".into(),
+    );
+    let styles = style_document(&document, &[]);
+
+    assert_eq!(
+        value(&styles, &document, "parent", "letter-spacing").as_deref(),
+        Some("2px")
+    );
+    assert_eq!(
+        value(&styles, &document, "child", "letter-spacing").as_deref(),
+        Some("2px")
+    );
+    assert_eq!(
+        value(&styles, &document, "override", "letter-spacing").as_deref(),
+        Some("3px")
+    );
+}
+
+#[test]
+fn normal_letter_spacing_computes_to_zero() {
+    let document = parse_raw_html("<p id='target' style='letter-spacing: normal'>Hello</p>".into());
+    let styles = style_document(&document, &[]);
+
+    assert_eq!(
+        value(&styles, &document, "target", "letter-spacing").as_deref(),
+        Some("0px")
+    );
+}
+
+#[test]
 fn unicode_values_do_not_interrupt_style_computation() {
     let document = parse_raw_html(
         "<div style='font-size: 20px'><p id='target'>Hello</p></div><p id='other'>World</p>",
@@ -196,7 +228,7 @@ fn viewport_context_applies_media_queries_and_viewport_font_sizes() {
         StyleContext {
             viewport_width: 800.0,
             viewport_height: 600.0,
-            screen: true,
+            ..StyleContext::default()
         },
     );
 
@@ -297,4 +329,125 @@ fn invalid_variable_cycles_remove_the_invalid_declaration() {
     let styles = style_document(&document, &[sheet]);
 
     assert_eq!(value(&styles, &document, "target", "width"), None);
+}
+
+#[test]
+fn presentational_hints_beat_the_user_agent_sheet_but_lose_to_author_rules() {
+    let document = parse_raw_html(
+        "<table cellspacing=0 cellpadding=3><tr valign=top>\
+         <td id=plain width=25% bgcolor=#eee>a</td>\
+         <td id=styled class=c width=10 nowrap>b</td></tr></table>"
+            .into(),
+    );
+    let sheet = parse_stylesheet("* { white-space: normal } .c { width: 40px }");
+    let styles = style_document(&document, &[sheet]);
+    let get = |id: &str, property: &str| value(&styles, &document, id, property);
+
+    assert_eq!(get("plain", "width").as_deref(), Some("25%"));
+    assert_eq!(get("plain", "background-color").as_deref(), Some("#eee"));
+    // `cellpadding` overrides the user-agent `td { padding: 1px }`.
+    assert_eq!(get("plain", "padding-left").as_deref(), Some("3px"));
+    // `valign` on the row reaches the cells through `vertical-align: inherit`.
+    assert_eq!(get("plain", "vertical-align").as_deref(), Some("top"));
+    // Any author rule, even the universal selector, wins over a hint.
+    assert_eq!(get("styled", "width").as_deref(), Some("40px"));
+    assert_eq!(get("styled", "white-space").as_deref(), Some("normal"));
+    // `border-spacing` is inherited, so the cells see the table's spacing.
+    assert_eq!(get("plain", "border-spacing").as_deref(), Some("0px"));
+}
+
+#[test]
+fn shorthands_using_var_expand_once_variables_are_known() {
+    let document =
+        parse_raw_html("<div id=outer><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>".into());
+    let sheet = parse_stylesheet(
+        "#outer { --primary: #0b57d0; --box: 3px 4px }\
+         #a { background: red; background: var(--missing, #0b57d0) }\
+         #b { margin: var(--box); padding: 1px var(--box) }\
+         #c { margin-top: 9px; margin: var(--missing); background: var(--primary) }",
+    );
+    let styles = style_document(&document, &[sheet]);
+    let get = |id: &str, property: &str| value(&styles, &document, id, property);
+
+    // The fallback applies, and the later `var()` declaration still wins
+    // the cascade over the earlier literal one.
+    assert_eq!(get("a", "background-color").as_deref(), Some("#0b57d0"));
+    assert_eq!(get("b", "margin-top").as_deref(), Some("3px"));
+    assert_eq!(get("b", "margin-left").as_deref(), Some("4px"));
+    // `1px 3px 4px` after substitution: top, left-right, bottom.
+    assert_eq!(get("b", "padding-top").as_deref(), Some("1px"));
+    assert_eq!(get("b", "padding-right").as_deref(), Some("3px"));
+    assert_eq!(get("b", "padding-bottom").as_deref(), Some("4px"));
+    // An unresolvable reference makes every longhand invalid at
+    // computed-value time, so they fall back to their initial values
+    // instead of the overridden `margin-top: 9px`.
+    assert_ne!(get("c", "margin-top").as_deref(), Some("9px"));
+    assert_eq!(get("c", "background-color").as_deref(), Some("#0b57d0"));
+}
+
+#[test]
+fn author_border_and_background_are_recorded_for_native_appearance() {
+    let document = parse_raw_html(
+        "<input id=plain><input id=bordered><input id=painted style='background: #eee'>\
+         <input id=rounded>"
+            .into(),
+    );
+    let sheet = parse_stylesheet("#bordered { border-color: red } #rounded { border-radius: 4px }");
+    let styles = style_document(&document, &[sheet]);
+    let styled = |id: &str| value(&styles, &document, id, css::AUTHOR_STYLED_PROPERTY);
+    // User-agent borders and backgrounds do not count.
+    assert_eq!(styled("plain"), None);
+    assert_eq!(styled("bordered").as_deref(), Some("border"));
+    assert_eq!(styled("painted").as_deref(), Some("background"));
+    // Rounding alone keeps the native look.
+    assert_eq!(styled("rounded"), None);
+}
+
+#[test]
+fn media_queries_see_the_color_scheme_pixel_ratio_and_input_devices() {
+    let document = parse_raw_html("<p id=t>x</p>".into());
+    let sheet = parse_stylesheet(
+        "p { color: black }\
+         @media (prefers-color-scheme: dark) { p { color: white } }\
+         @media (-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 144dpi) { p { font-size: 20px } }\
+         @media (hover: hover) and (pointer: fine) { p { margin-top: 3px } }\
+         @media (prefers-reduced-motion: reduce) { p { margin-top: 9px } }\
+         @media (orientation: portrait) { p { margin-left: 4px } }",
+    );
+    let light = style_document_with_context(
+        &document,
+        std::slice::from_ref(&sheet),
+        StyleContext::default(),
+    );
+    let dark = style_document_with_context(
+        &document,
+        std::slice::from_ref(&sheet),
+        StyleContext {
+            prefers_dark: true,
+            device_pixel_ratio: 2.0,
+            viewport_width: 400.0,
+            viewport_height: 800.0,
+            ..StyleContext::default()
+        },
+    );
+    let get = |styles: &ComputedStyles, property: &str| value(styles, &document, "t", property);
+    assert_eq!(get(&light, "color").as_deref(), Some("black"));
+    assert_eq!(get(&dark, "color").as_deref(), Some("white"));
+    assert_eq!(get(&light, "font-size").as_deref(), Some("16px"));
+    assert_eq!(get(&dark, "font-size").as_deref(), Some("20px"));
+    assert_eq!(get(&light, "margin-top").as_deref(), Some("3px"));
+    assert_eq!(get(&light, "margin-left"), None);
+    assert_eq!(get(&dark, "margin-left").as_deref(), Some("4px"));
+}
+
+#[test]
+fn svg_paint_properties_inherit_into_inline_svg() {
+    let document =
+        parse_raw_html("<span id=icon><svg id=svg><path id=path></path></svg></span>".into());
+    let sheet = parse_stylesheet("#icon { color: #9aa0a6; fill: currentColor; stroke-width: 2 }");
+    let styles = style_document(&document, &[sheet]);
+    let get = |id: &str, property: &str| value(&styles, &document, id, property);
+    assert_eq!(get("svg", "fill").as_deref(), Some("currentColor"));
+    assert_eq!(get("path", "stroke-width").as_deref(), Some("2"));
+    assert_eq!(get("path", "color").as_deref(), Some("#9aa0a6"));
 }

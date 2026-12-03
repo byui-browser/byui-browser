@@ -9,6 +9,7 @@
 
 pub mod ast;
 pub mod bytecode;
+pub mod jit;
 pub mod lexer;
 pub mod parser;
 pub mod runtime;
@@ -87,6 +88,10 @@ pub enum JsErrorCategory {
     /// A script threw a value that no `catch` clause handled. The value is in
     /// [`JsError::thrown`].
     Thrown,
+    /// The optimized tier broke its contract, for example by returning an
+    /// inconsistent deoptimization state. The VM refused to run the state,
+    /// so no script code ran in it. Scripts cannot catch this error.
+    Jit,
 }
 
 impl JsErrorCategory {
@@ -279,6 +284,7 @@ pub struct Realm {
     globals: runtime::GlobalState,
     vm: Arc<std::sync::Mutex<Vm>>,
     execution_lock: Arc<std::sync::Mutex<()>>,
+    jit: Option<jit::JitEngine>,
 }
 
 /// A cloneable handle that evaluates scripts in the same persistent globals
@@ -314,7 +320,41 @@ impl Realm {
             globals: runtime::GlobalState::new(),
             vm: Arc::new(std::sync::Mutex::new(Vm::new())),
             execution_lock: Arc::new(std::sync::Mutex::new(())),
+            jit: None,
         }
+    }
+
+    /// Attaches (or detaches) the engine that selects execution tiers and
+    /// caches compiled code for this realm's scripts.
+    ///
+    /// The engine is shared with every [`ScriptEvaluator`] of this realm.
+    /// [`Realm::reset_script_state`] retires all of its compiled code, since
+    /// a new document starts from fresh globals.
+    pub fn set_jit_engine(&mut self, engine: Option<jit::JitEngine>) {
+        self.vm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_jit_engine(engine.clone());
+        self.jit = engine;
+    }
+
+    /// Sets the profiling and tier-up thresholds for this realm's scripts.
+    ///
+    /// If an engine is attached, it is replaced by one with `policy`, the
+    /// same backend, and an empty cache (counters restart). Otherwise a
+    /// profiling-only engine with no backend is attached. See
+    /// [`jit::TierPolicy`] for the fields and their defaults.
+    pub fn set_jit_policy(&mut self, policy: jit::TierPolicy) {
+        let engine = match &self.jit {
+            Some(engine) => engine.with_policy(policy),
+            None => jit::JitEngine::new(policy),
+        };
+        self.set_jit_engine(Some(engine));
+    }
+
+    /// The attached engine, if any.
+    pub fn jit_engine(&self) -> Option<&jit::JitEngine> {
+        self.jit.as_ref()
     }
 
     /// Discards every binding scripts have declared or reassigned, so the next
@@ -332,7 +372,12 @@ impl Realm {
             self.values.len()
         );
         self.globals = runtime::GlobalState::new();
-        self.vm = Arc::new(std::sync::Mutex::new(Vm::new()));
+        let mut vm = Vm::new();
+        if let Some(engine) = &self.jit {
+            engine.invalidate_all();
+            vm.set_jit_engine(Some(engine.clone()));
+        }
+        self.vm = Arc::new(std::sync::Mutex::new(vm));
         for (name, function) in &self.functions {
             self.globals.install_host(name, host_value(name, function));
         }
@@ -648,71 +693,41 @@ pub use ast::{Program, Statement};
 /// character column. Locations at end of input point just past the source.
 pub fn parse(source: &str) -> Result<Program, parser::ParseError> {
     log::trace!("parsing {} bytes of source", source.len());
-    let entries = lexer::tokenize_spanned(source);
-    let starts: Vec<_> = entries.iter().map(|entry| entry.start).collect();
-    let line_terminators_before: Vec<_> = entries
-        .iter()
-        .scan(0, |previous_end, entry| {
-            let has_line_terminator = source[*previous_end..entry.start]
-                .chars()
-                .any(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'));
-            *previous_end = entry.end;
-            Some(has_line_terminator)
-        })
-        .collect();
-    let tokens: Vec<_> = entries.into_iter().map(|entry| entry.token).collect();
-    let program = parser::parse_program_with_line_terminators(&tokens, &line_terminators_before)
-        .map_err(|mut error| {
-            let offset = starts
-                .get(error.token_index)
-                .copied()
-                .unwrap_or(source.len());
-            let prefix = &source[..offset];
-            error.offset = Some(offset);
-            error.line = Some(prefix.chars().filter(|ch| *ch == '\n').count() + 1);
-            error.column = Some(prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1);
-            log::debug!(
-                "syntax error at line {}, column {} (offset {offset}): {}",
-                error.line.unwrap_or(0),
-                error.column.unwrap_or(0),
-                error.message
-            );
-            error
-        })?;
+    let program = parser::parse_source(source).map_err(|mut error| {
+        let offset = error.offset.unwrap_or(source.len());
+        let prefix = &source[..offset];
+        error.offset = Some(offset);
+        error.line = Some(prefix.chars().filter(|ch| *ch == '\n').count() + 1);
+        error.column = Some(prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1);
+        log::debug!(
+            "syntax error at line {}, column {} (offset {offset}): {}",
+            error.line.unwrap_or(0),
+            error.column.unwrap_or(0),
+            error.message
+        );
+        error
+    })?;
     log::debug!("parsed {} top-level statements", program.body.len());
     Ok(program)
 }
 
 /// Parses and evaluates source text, returning the completion value.
 ///
-/// Parses and evaluates source through the automatic bytecode execution path.
+/// Parses and evaluates source through the automatic bytecode execution path
+/// for every source length. Compilation itself runs on the engine stack with a
+/// measured budget, so long scripts stay on the VM instead of falling back to
+/// the tree-walk interpreter because of size alone.
 ///
 /// The compiler is invoked once and compiled programs run in [`Vm`]. The
 /// automatic mode retains a compatibility fallback for syntax that has not
 /// been lowered to bytecode yet; VM runtime and limit errors are never retried
 /// in the fallback interpreter.
 pub fn eval(source: &str) -> JsResult<Value> {
-    // Keep deeply nested legacy inputs on the guarded interpreter path until
-    // the compiler's recursive AST lowering is made stack independent.
-    if source.len() > 256 {
-        return parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
-            .and_then(|program| runtime::evaluate_program(&program));
-    }
     eval_with_mode(source, ExecutionMode::Automatic)
 }
 
 /// Parses and evaluates source text using caller-provided execution limits.
 pub fn eval_with_limits(source: &str, limits: runtime::ExecutionLimits) -> JsResult<Value> {
-    if source.len() > 256 {
-        return parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
-            .and_then(|program| runtime::evaluate_program_with_limits(&program, limits));
-    }
     eval_with_mode_and_limits(source, ExecutionMode::Automatic, limits)
 }
 
@@ -732,38 +747,25 @@ fn evaluate_realm_program(
     globals: &runtime::GlobalState,
     vm: &Arc<std::sync::Mutex<Vm>>,
     program: &Program,
-    source: &str,
+    _source: &str,
     limits: runtime::ExecutionLimits,
     this_value: Value,
     this_enabled: bool,
 ) -> JsResult<Value> {
-    // The compiler's slot map is per chunk; top-level lexical declarations
-    // need the realm's global-instantiation pass to preserve TDZ and
-    // redeclaration semantics across scripts. Keep those programs on the
-    // shared interpreter until that compiler metadata is represented in the
-    // chunk.
-    if source.contains("typeof")
-        || program.body.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::VariableDeclaration {
-                    kind: ast::VarKind::Let | ast::VarKind::Const,
-                    ..
-                }
-            )
-        })
-    {
-        return if this_enabled {
-            globals.evaluate_with_this(program, limits, this_value)
-        } else {
-            globals.evaluate(program, limits)
-        };
-    }
+    // Prefer the persistent bytecode VM. `TypeofUnresolved` and atomic
+    // `instantiate_bytecode_bindings` keep typeof / top-level let/const on
+    // this path; the tree-walk remains only for constructs the compiler has
+    // not lowered yet.
     match bytecode::compile(program) {
         Ok(chunk) => vm
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute_with_globals_and_this(&chunk, limits, globals.clone(), this_value),
+        Err(error) if error.is_limit() => Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            error.to_string(),
+            "bytecode compilation",
+        )),
         Err(error) if error.is_unsupported() || error.message.starts_with("redeclaration of") => {
             if this_enabled {
                 globals.evaluate_with_this(program, limits, this_value)
@@ -793,6 +795,11 @@ pub fn eval_with_mode_and_limits(
     }
     match bytecode::compile(&program) {
         Ok(chunk) => Vm::new().execute_with_limits(&chunk, limits),
+        Err(error) if error.is_limit() => Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            error.to_string(),
+            "bytecode compilation",
+        )),
         Err(error) if mode == ExecutionMode::Automatic && error.is_unsupported() => {
             runtime::evaluate_program_with_limits(&program, limits)
         }

@@ -10,9 +10,10 @@ use std::{
 use crate::crypto::register_crypto;
 use crate::custom_elements::CustomElementRegistry;
 use crate::event::{
-    EventTarget, EventTargetRef, add_event_listener_to_target, dispatch_event_target,
-    dispatch_event_target_preserving_target, dispatch_event_target_with_target, event_constructor,
-    event_object, hashchange_event_constructor, remove_event_listener_from_target,
+    EventTarget, EventTargetRef, add_event_listener_to_target, custom_event_constructor,
+    dispatch_event_target, dispatch_event_target_preserving_target,
+    dispatch_event_target_with_target, event_constructor, event_object,
+    hashchange_event_constructor, remove_event_listener_from_target,
 };
 use js::{Function, JsError, JsResult, Object, Realm, Value};
 use net::Url;
@@ -928,9 +929,23 @@ fn register_window_object(
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
+    if let Some(console) = realm.registered_global_value("console") {
+        window.set("console", console);
+    }
     let self_window = window.clone();
     let navigator = Object::new();
-    navigator.set_read_only("userAgent", Value::String("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) byui-browser/0.1".into()));
+    navigator.set_read_only("userAgent", Value::String(common::USER_AGENT.into()));
+    navigator.set_read_only(
+        "language",
+        Value::String(common::locale::user_language().into()),
+    );
+    let languages = Object::new();
+    let user_languages = common::locale::user_languages();
+    for (index, language) in user_languages.iter().enumerate() {
+        languages.set(index.to_string(), Value::String(language.clone()));
+    }
+    languages.set("length", Value::Number(user_languages.len() as f64));
+    navigator.set_read_only("languages", Value::Array(languages));
     let navigator_for_window = navigator.clone();
     let history = Object::new();
     let location = Object::new();
@@ -2333,7 +2348,9 @@ fn register_window_object(
         }),
     );
     window.set_method("HashChangeEvent", Arc::new(hashchange_event_constructor));
+    window.set_method("CustomEvent", Arc::new(custom_event_constructor));
     window.set_method("KeyboardEvent", Arc::new(keyboard_event_constructor));
+    realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
     realm.register_global_function("KeyboardEvent", Arc::new(keyboard_event_constructor))?;
 
     let report_window_event_target = event_target.clone();

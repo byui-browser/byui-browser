@@ -1208,6 +1208,46 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
     // These properties need constraints, overflowing text, or keyframes to
     // demonstrate support. Generic values alone produce false negatives.
     let targeted = match property {
+        // The shorthand currently applies its color component; image, repeat,
+        // position, and sizing components are reported as separate gaps.
+        "background" => Some(differs("#t{background:#ff0000}", "")),
+        // Sizes, positions, and repeats only show on a background image.
+        "background-size" | "-webkit-background-size" => Some(differs(
+            &format!("#t{{background-image:linear-gradient(red,blue);{property}:10px 10px}}"),
+            "#t{background-image:linear-gradient(red,blue)}",
+        )),
+        // `url()` images are reported as a partial-support gap instead.
+        "background-image" => Some(differs(
+            "#t{background-image:linear-gradient(red,blue)}",
+            "",
+        )),
+        "background-position" | "background-repeat" => Some(differs(
+            &format!(
+                "#t{{background-image:linear-gradient(red,blue);background-size:10px 10px;\
+                 {property}:{}}}",
+                if property == "background-repeat" {
+                    "no-repeat"
+                } else {
+                    "5px 5px"
+                }
+            ),
+            "#t{background-image:linear-gradient(red,blue);background-size:10px 10px}",
+        )),
+        "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
+            page.list.items.iter().any(|item| {
+                matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)
+            })
+        })),
+        "-webkit-box-shadow" => Some(same(
+            "#t{-webkit-box-shadow:2px 2px 3px red}",
+            "#t{box-shadow:2px 2px 3px red}",
+        )),
+        "vertical-align" => Some(differs("#s{vertical-align:super}", "")),
+        "font-family" => Some(fixture("#c{font-family:monospace}", |page| {
+            page.list.items.iter().any(|item| {
+                matches!(item, paint::DisplayItem::Text { text, font, .. } if text.contains("child one") && *font == layout::FontId(1))
+            })
+        })),
         "word-break" => Some(differs(
             "#c{width:16px;word-break:break-all}",
             "#c{width:16px;word-break:normal}",
@@ -1307,6 +1347,26 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
     for declaration in declarations {
         let value = declaration.value.trim().to_ascii_lowercase();
         let gap = match declaration.property.as_str() {
+            "background" | "background-image" if calls(&value, "url") => Some((
+                "Background url() images",
+                "Background images from url() are not loaded or painted; the layer keeps its place, so the other layers and the background color still paint.",
+            )),
+            "background" | "background-image"
+                if [
+                    "radial-gradient",
+                    "conic-gradient",
+                    "repeating-linear-gradient",
+                    "image-set",
+                    "cross-fade",
+                ]
+                .iter()
+                .any(|name| calls(&value, name)) =>
+            {
+                Some((
+                    "Non-linear gradients and image functions",
+                    "Only linear-gradient() paints. Radial, conic, and repeating gradients, image-set(), and cross-fade() are dropped, leaving the earlier background-image in effect.",
+                ))
+            }
             "cursor" if calls(&value, "url") => Some((
                 "Image cursors",
                 "Custom cursor images and hotspots are not implemented; the native cursor uses the keyword fallback.",

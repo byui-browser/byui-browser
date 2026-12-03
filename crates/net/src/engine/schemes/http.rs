@@ -60,6 +60,7 @@ impl RequestController {
         let (response, request_headers) = loop {
             let mut transport_headers = self.validate_http_hop(&mut request, &url).await?;
             self.select_cookies(&request, &url, &mut transport_headers)?;
+            self.select_client_hints(&url, &mut transport_headers)?;
             let (revalidation, stale_if_error) =
                 match self.lookup_http_cache(&request, &url, &transport_headers)? {
                     CacheDecision::Hit(response) => return Ok(response),
@@ -498,7 +499,7 @@ impl RequestController {
             crate::log_url::loggable(next_url.as_str()),
             request.redirect_count() + 1
         );
-        self.observe(request, NetworkPhase::Redirect, url, Some(status), false);
+        self.observe_redirect(request, url, status, &next_url);
         request.transition_to_redirect(next_url.clone(), &response.headers, rewrite_to_get)?;
         self.inner
             .policy
@@ -667,6 +668,20 @@ impl RequestController {
         if urls_are_same_origin(url, &target) {
             self.inner.cache.invalidate(request, &target);
         }
+    }
+
+    /// Adds the client hints `url`'s origin opted in to.
+    fn select_client_hints(
+        &self,
+        url: &reqwest::Url,
+        transport_headers: &mut crate::Headers,
+    ) -> Result<(), RequestError> {
+        if let Some(client_hints) = &self.inner.client_hints {
+            for (name, value) in client_hints.request_headers(url) {
+                transport_headers.insert_internal_header(name, value)?;
+            }
+        }
+        Ok(())
     }
 
     /// Adds the browser-selected cookie to a cache-miss transport attempt.

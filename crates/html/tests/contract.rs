@@ -1,5 +1,6 @@
 use html::{
-    Attribute, Doctype, ElementData, HTMLDocument, Namespace, NodeKind, Query, parse_raw_html,
+    Attribute, Doctype, ElementData, HTMLDocument, Namespace, NodeID, NodeKind, Query,
+    parse_raw_html,
 };
 
 const SIMPLE_HTML: &str = include_str!("../../../tests/html/simple.html");
@@ -155,6 +156,117 @@ fn builds_legacy_tree_without_pushing_void_elements() {
             .filter(|node| matches!(node.get_kind(), NodeKind::Text(_)))
             .count(),
         3
+    );
+}
+
+/// The id of the first `name` element in `document`'s arena.
+fn first_element(document: &HTMLDocument, name: &str) -> Option<NodeID> {
+    document
+        .get_nodes()
+        .iter()
+        .position(|node| {
+            matches!(node.get_kind(), NodeKind::Element(element) if element.get_name() == name)
+        })
+        .map(NodeID::new)
+}
+
+/// The text content of the first `name` element in `document`.
+fn first_text(document: &HTMLDocument, name: &str) -> Option<String> {
+    document.text_content(first_element(document, name)?)
+}
+
+#[test]
+fn script_and_style_contents_are_raw_text() {
+    let source = "<script>for(;b<d;){x=a&amp;&&b>c}</script>\
+                  <style>a>b{content:\"</p>\"}</style>\
+                  <p>after</p>";
+    let document = parse_raw_html(source);
+    assert_eq!(
+        first_text(&document, "script").as_deref(),
+        Some("for(;b<d;){x=a&amp;&&b>c}")
+    );
+    assert_eq!(
+        first_text(&document, "style").as_deref(),
+        Some("a>b{content:\"</p>\"}")
+    );
+    // Nothing inside the script became an element, and the paragraph after
+    // it is a sibling rather than a child of the script.
+    assert!(document.query("d").is_empty());
+    let paragraph = first_element(&document, "p").unwrap();
+    let script = first_element(&document, "script").unwrap();
+    assert_eq!(
+        document.get_node(paragraph).unwrap().get_parent(),
+        document.get_node(script).unwrap().get_parent()
+    );
+}
+
+#[test]
+fn raw_text_end_tags_match_case_insensitively_and_need_a_delimiter() {
+    let document = parse_raw_html("<SCRIPT>a='</scripts>'</ScRiPt ><b>x</b>");
+    assert_eq!(
+        first_text(&document, "script").as_deref(),
+        Some("a='</scripts>'")
+    );
+    assert_eq!(first_text(&document, "b").as_deref(), Some("x"));
+    // Without an end tag the text runs to the end of the input.
+    let unterminated = parse_raw_html("<script>if (a<b) {");
+    assert_eq!(
+        first_text(&unterminated, "script").as_deref(),
+        Some("if (a<b) {")
+    );
+}
+
+#[test]
+fn title_and_textarea_decode_character_references_but_hold_no_markup() {
+    let document = parse_raw_html("<title>A &amp; <b>B</b></title><textarea>1 &lt; 2</textarea>");
+    assert_eq!(
+        first_text(&document, "title").as_deref(),
+        Some("A & <b>B</b>")
+    );
+    assert_eq!(first_text(&document, "textarea").as_deref(), Some("1 < 2"));
+    assert!(document.query("b").is_empty());
+}
+
+#[test]
+fn comments_end_at_the_first_double_dash_close() {
+    let document = parse_raw_html("<!-- a > b --><p>c</p>");
+    assert!(
+        document
+            .get_nodes()
+            .iter()
+            .any(|node| matches!(node.get_kind(), NodeKind::Comment(text) if text == " a > b "))
+    );
+    assert_eq!(first_text(&document, "p").as_deref(), Some("c"));
+}
+
+#[test]
+fn quoted_attribute_values_may_contain_greater_than_signs() {
+    let document = parse_raw_html("<a title=\"x > y\" href='/?a>b'>link</a>");
+    let link = first_element(&document, "a").unwrap();
+    let NodeKind::Element(element) = document.get_node(link).unwrap().get_kind() else {
+        panic!("link is an element");
+    };
+    let value = |name: &str| {
+        element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == name)
+            .map(|attribute| attribute.get_value().clone())
+    };
+    assert_eq!(value("title").as_deref(), Some("x > y"));
+    assert_eq!(value("href").as_deref(), Some("/?a>b"));
+    assert_eq!(first_text(&document, "a").as_deref(), Some("link"));
+}
+
+#[test]
+fn less_than_signs_that_cannot_start_a_tag_are_text() {
+    let document = parse_raw_html("<p>a<3 and b < c</p>");
+    assert_eq!(first_text(&document, "p").as_deref(), Some("a<3 and b < c"));
+    let paragraph = first_element(&document, "p").unwrap();
+    assert_eq!(
+        document.get_node(paragraph).unwrap().get_children().len(),
+        1,
+        "the literal `<` joins the surrounding text node"
     );
 }
 
@@ -526,4 +638,88 @@ fn outer_html_serializes_one_subtree_including_the_node() {
         )
     );
     assert_eq!(document.outer_html(html::NodeID::new(10_000)), None);
+}
+
+/// The tree under `id` as nested tag names, with text as `"#text"`, for
+/// comparing tree shapes.
+fn shape(document: &HTMLDocument, id: NodeID) -> String {
+    let node = document.get_node(id).unwrap();
+    match node.get_kind() {
+        NodeKind::Element(element) => {
+            let children: Vec<String> = node
+                .get_children()
+                .iter()
+                .map(|child| shape(document, *child))
+                .collect();
+            if children.is_empty() {
+                element.get_name().to_owned()
+            } else {
+                format!("{}({})", element.get_name(), children.join(" "))
+            }
+        }
+        NodeKind::Text(_) => "#text".to_owned(),
+        _ => "#other".to_owned(),
+    }
+}
+
+#[test]
+fn table_rows_and_cells_get_implied_row_groups_and_rows() {
+    let document = parse_raw_html("<table><tr><td>a<td>b<tr><th>c</table>");
+    let table = first_element(&document, "table").unwrap();
+    assert_eq!(
+        shape(&document, table),
+        "table(tbody(tr(td(#text) td(#text)) tr(th(#text))))"
+    );
+    // A cell directly in a table gets both a row group and a row.
+    let document = parse_raw_html("<table><td>x</td></table>");
+    let table = first_element(&document, "table").unwrap();
+    assert_eq!(shape(&document, table), "table(tbody(tr(td(#text))))");
+}
+
+#[test]
+fn row_groups_close_the_previous_group_but_nested_tables_stay_separate() {
+    let document = parse_raw_html(
+        "<table><thead><tr><td>h<tbody><tr><td><table><tr><td>in</table>out</table>",
+    );
+    let table = first_element(&document, "table").unwrap();
+    assert_eq!(
+        shape(&document, table),
+        "table(thead(tr(td(#text))) tbody(tr(td(table(tbody(tr(td(#text)))) #text))))"
+    );
+}
+
+#[test]
+fn block_starts_close_an_open_paragraph_and_list_items_close_siblings() {
+    let document = parse_raw_html("<p>one<div>two</div><p>three<p>four");
+    let root = *document.get_root();
+    let paragraphs: Vec<_> = document
+        .get_nodes()
+        .iter()
+        .filter(|node| matches!(node.get_kind(), NodeKind::Element(e) if e.get_name() == "p"))
+        .collect();
+    assert_eq!(paragraphs.len(), 3);
+    assert!(paragraphs.iter().all(|p| p.get_parent() == Some(root)));
+
+    let document = parse_raw_html("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>");
+    let list = first_element(&document, "ul").unwrap();
+    assert_eq!(
+        shape(&document, list),
+        "ul(li(#text) li(#text ul(li(#text))) li(#text))"
+    );
+    let document = parse_raw_html("<dl><dt>t<dd>d<dt>u</dl>");
+    let list = first_element(&document, "dl").unwrap();
+    assert_eq!(shape(&document, list), "dl(dt(#text) dd(#text) dt(#text))");
+    let document = parse_raw_html("<select><option>a<option>b</select>");
+    let select = first_element(&document, "select").unwrap();
+    assert_eq!(
+        shape(&document, select),
+        "select(option(#text) option(#text))"
+    );
+}
+
+#[test]
+fn a_paragraph_inside_a_button_or_cell_is_not_closed_from_outside_it() {
+    let document = parse_raw_html("<p><button><div>x</div></button></p>");
+    let paragraph = first_element(&document, "p").unwrap();
+    assert_eq!(shape(&document, paragraph), "p(button(div(#text)))");
 }

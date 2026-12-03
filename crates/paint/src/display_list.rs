@@ -1,6 +1,8 @@
 //! Display-list commands.
 
-use crate::{Affine, Color, CornerRadii, FontId, ImageKey, PaintBox, Rect};
+use crate::{
+    Affine, Color, CornerRadii, FontId, GradientStop, ImageKey, ObjectFit, PaintBox, Rect,
+};
 
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +24,31 @@ pub enum DisplayItem {
         radii: CornerRadii,
         /// Opaque or translucent fill color.
         color: Color,
+    },
+    /// Fills a rectangle, optionally rounded, with linear gradient tiles.
+    ///
+    /// Painted for each `linear-gradient()` background layer. Colors are
+    /// interpolated with premultiplied alpha, and the first and last stops'
+    /// colors extend past the ends of the line.
+    LinearGradient {
+        /// Rectangle to fill.
+        rect: Rect,
+        /// Corner radii in CSS pixels, already fit to `rect`; all zero for
+        /// square corners.
+        radii: CornerRadii,
+        /// The first tile. Nothing paints where no tile reaches.
+        tile: Rect,
+        /// Whether tiles repeat horizontally to cover `rect`.
+        repeat_x: bool,
+        /// Whether tiles repeat vertically to cover `rect`.
+        repeat_y: bool,
+        /// The gradient line's start `(x, y)`, relative to the tile's
+        /// top-left corner.
+        start: (f32, f32),
+        /// The gradient line's end, relative to the tile's top-left corner.
+        end: (f32, f32),
+        /// At least two stops whose offsets never decrease.
+        stops: Vec<GradientStop>,
     },
     /// Fills a blurred, optionally rounded rectangle: one outer `box-shadow`.
     ///
@@ -52,6 +79,8 @@ pub enum DisplayItem {
         baseline: f32,
         /// Font size; the renderer scales its glyphs to it.
         font_size: f32,
+        /// Extra advance after each character, in CSS pixels.
+        letter_spacing: f32,
         /// The face layout measured the run with
         /// ([`layout::TextFragment::font`]); [`FontId::DEFAULT`] for the
         /// renderer's default font.
@@ -88,7 +117,8 @@ pub enum DisplayItem {
     /// Draws a picture (a decoded bitmap or an SVG document) stretched to
     /// fill `rect`.
     ///
-    /// Painted for replaced elements such as `<img>` and inline `<svg>`. The
+    /// Painted for replaced elements such as `<img>`, a `<video>` poster, and
+    /// inline `<svg>`. The
     /// renderer looks `image` up in its image store and draws nothing when
     /// it has no picture for it.
     Image {
@@ -96,6 +126,9 @@ pub enum DisplayItem {
         rect: Rect,
         /// Which picture to draw.
         image: ImageKey,
+        /// How the picture is fitted into `rect` (`object-fit`). The renderer
+        /// scales and centers it, and clips what overflows `rect`.
+        fit: ObjectFit,
     },
     /// Clips the items that follow, up to the next `Clip` or the end of the
     /// current layer, to `rect`; `None` removes the clip.

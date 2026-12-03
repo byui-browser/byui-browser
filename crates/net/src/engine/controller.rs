@@ -46,6 +46,7 @@ pub struct RequestControllerBuilder {
     cookies: Option<Arc<dyn CookieService>>,
     service_workers: Option<Arc<dyn ServiceWorkerService>>,
     cache_partitions: Option<Arc<dyn CachePartitionService>>,
+    client_hints: Option<Arc<crate::ClientHints>>,
     providers: SchemeProviders,
     observer: SharedNetworkObserver,
 }
@@ -72,6 +73,8 @@ pub(crate) struct ControllerInner {
     pub(crate) service_workers: Option<Arc<dyn ServiceWorkerService>>,
     /// Browser-owned HTTP cache partition selection.
     pub(crate) cache_partitions: Option<Arc<dyn CachePartitionService>>,
+    /// Client-hint preferences and per-origin `Accept-CH` opt-ins.
+    pub(crate) client_hints: Option<Arc<crate::ClientHints>>,
     /// Browser-owned scheme providers selected by the dispatcher.
     pub(crate) providers: SchemeProviders,
     /// Cross-origin response validation boundary.
@@ -101,6 +104,7 @@ impl RequestController {
             cookies: None,
             service_workers: None,
             cache_partitions: None,
+            client_hints: None,
             providers: SchemeProviders::default(),
             observer: None,
         }
@@ -138,6 +142,14 @@ impl RequestControllerBuilder {
     /// Installs browser-owned response authorization and diagnostics.
     pub fn with_response_policy(mut self, policy: Arc<dyn ResponsePolicyService>) -> Self {
         self.response_policy = Some(policy);
+        self
+    }
+
+    /// Installs client hints: HTTP requests to origins that opted in with
+    /// `Accept-CH` carry the hints, and document responses update the
+    /// opt-ins. See [`crate::ClientHints`].
+    pub fn with_client_hints(mut self, client_hints: Arc<crate::ClientHints>) -> Self {
+        self.client_hints = Some(client_hints);
         self
     }
 
@@ -193,6 +205,7 @@ impl RequestControllerBuilder {
             cookies,
             service_workers,
             cache_partitions,
+            client_hints,
             providers,
             observer,
         } = self;
@@ -232,6 +245,7 @@ impl RequestControllerBuilder {
                 cookies,
                 service_workers,
                 cache_partitions,
+                client_hints,
                 providers,
                 cors: CorsChecker,
                 policy: RequestPolicy,
@@ -260,6 +274,29 @@ impl RequestController {
             from_cache,
             request.redirect_count(),
         );
+    }
+
+    /// Emits a [`NetworkPhase::Redirect`] event for `url` being redirected to `target`.
+    pub(crate) fn observe_redirect(
+        &self,
+        request: &crate::Request,
+        url: &reqwest::Url,
+        status: u16,
+        target: &reqwest::Url,
+    ) {
+        if let Some(observer) = &self.inner.observer {
+            observer.observe(
+                NetworkEvent::now(
+                    request.id(),
+                    NetworkPhase::Redirect,
+                    url.as_str(),
+                    Some(status),
+                    false,
+                    request.redirect_count(),
+                )
+                .with_redirect_target(target.as_str()),
+            );
+        }
     }
 
     /// Emits an event after ownership of the request has moved into a scheme handler.

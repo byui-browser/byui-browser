@@ -10,9 +10,9 @@ use std::sync::{
 use common::{TestServer, collect_body, runtime};
 use net::{
     Body, CachePartitionService, Config, CookieService, CredentialsMode, FetchEnvironment,
-    HeaderName, HeaderValue, RedirectMode, Request, RequestController, RequestError,
-    RequestPolicyService, ResponseInfo, ResponsePolicyService, ResponseType, ServiceWorkerDecision,
-    ServiceWorkerService,
+    HeaderName, HeaderValue, NetworkEvent, NetworkObserver, NetworkPhase, RedirectMode, Request,
+    RequestController, RequestError, RequestPolicyService, ResponseInfo, ResponsePolicyService,
+    ResponseType, ServiceWorkerDecision, ServiceWorkerService,
 };
 
 #[derive(Default)]
@@ -111,6 +111,57 @@ fn follow_mode_follows_redirect_and_exposes_final_response() {
     assert_eq!(response.status, 200);
     assert!(response.redirected);
     assert_eq!(runtime().block_on(collect_body(response)).unwrap(), b"ok");
+}
+
+#[derive(Default)]
+struct RedirectTargets(Mutex<Vec<(NetworkPhase, Option<String>)>>);
+
+impl NetworkObserver for RedirectTargets {
+    fn observe(&self, event: NetworkEvent) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((event.phase, event.redirect_target));
+    }
+}
+
+#[test]
+fn observers_see_every_redirect_target_in_order() {
+    let server = TestServer::start(3, |request| {
+        if request.starts_with("GET /a HTTP") {
+            b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        } else if request.starts_with("GET /b HTTP") {
+            b"HTTP/1.1 301 Moved\r\nLocation: /c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        }
+    });
+    let observer = Arc::new(RedirectTargets::default());
+    let controller = RequestController::builder(Config::default())
+        .with_network_observer(observer.clone())
+        .build()
+        .unwrap();
+
+    runtime()
+        .block_on(controller.fetch(Request::get(format!("{}/a", server.url()))))
+        .unwrap();
+
+    let base = server.url();
+    server.join();
+    let targets: Vec<_> = observer
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(phase, _)| *phase == NetworkPhase::Redirect)
+        .map(|(_, target)| target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        [Some(format!("{base}/b")), Some(format!("{base}/c"))]
+    );
 }
 
 #[test]
