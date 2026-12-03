@@ -38,12 +38,10 @@ sequenced as follows:
 
 1. Wire browser identity, language, and Fetch Metadata policy into the
    completed per-hop generated-header and CORS-preflight boundary.
-2. Replace the remaining browser capability defaults with security-policy
-   checks and durable cache partition state.
-3. Decide whether `net` or the browser/storage owner should provide a
+2. Decide whether `net` or the browser/storage owner should provide a
    standards-aware, durable HTTP cache, then complete the remaining shared-cache
    policy.
-4. Add transport limits and complete diagnostics for body timing and
+3. Add transport limits and complete diagnostics for body timing and
    cancellation, then expand conformance coverage.
 
 The `byui:` and `file:` providers should receive maintenance fixes and
@@ -91,8 +89,9 @@ persistent records, and exposes persistent records for the profile/storage
 owner to restore before controller construction. It also owns a session
 service-worker registration store that matches an initial request by scope and
 top-level-site partition, returning a response, network decision, or stable
-refusal. It still uses a process-local cache partition. Replace the remaining
-defaults with browser-owned implementations for:
+refusal. A browser/storage-owned registry now restores opaque HTTP response
+and CORS-preflight cache partition identities across controller recreation.
+Replace the remaining defaults with browser-owned implementations for:
 
 - TLS client certificates and HTTP authentication;
 - response-delivered policy installation; CSP, mixed-content, and bounded
@@ -142,8 +141,7 @@ decisions as network responses.
 Remaining cache work is to decide whether `net` or the browser/storage owner
 will provide a durable standards-aware backend, then complete shared-cache
 admission and freshness policy, complete HTTP admission and invalidation rules,
-durable partition and persistence state, and browser cookie/authorization
-integration.
+durable HTTP cache persistence, and browser cookie/authorization integration.
 
 ### 5. Harden redirects and transport
 

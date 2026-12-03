@@ -18,7 +18,9 @@ upgrade to HTTPS before request authorization, cache lookup, cookies,
 preflight, or transport; redirects follow the same rule. Streaming SRI now
 buffers a bounded terminal response before exposure and validates supported
 SHA-2 metadata across transport, cache, provider, and service-worker paths.
-The remaining work is durable network-partition identity.
+Durable network-partition identity is now integrated through a browser/storage
+owned registry. The remaining work is the final integration and documentation
+slice in step 6.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -224,6 +226,17 @@ Tests:
 
 Acceptance: browser-owned network state has stable, isolated partition
 identity without making `net` responsible for persistence.
+
+Implemented boundary: `storage::NetworkPartitionStore` records a versioned
+profile namespace/top-level-site association and returns an opaque `np-*`
+identity. Persistent browser runtimes restore this mapping from their
+browser-owned data directory; standalone controllers use an explicit
+in-memory store. `BrowserFetchCapabilities` supplies the same identity to the
+HTTP response and CORS-preflight cache paths. A missing key, unavailable
+registry, or registry error supplies no identity, preserving `net`'s existing
+`no-store` behavior. Clearing one registry mapping makes only that partition's
+process-local cache and preflight entries unreachable; the separate durable
+HTTP-cache ownership decision still governs physical cache-record deletion.
 
 ## 6. Integrate and document the supported browser slice
 

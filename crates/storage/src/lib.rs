@@ -27,6 +27,10 @@ use std::sync::{Arc, Mutex};
 
 use security::{StorageKey, TrustedStorageKey};
 
+pub mod network_partition;
+
+pub use network_partition::{NetworkPartitionRecord, NetworkPartitionStore};
+
 const FILE_MAGIC: &[u8] = b"BYUI-LS\0";
 const FILE_VERSION: u8 = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;

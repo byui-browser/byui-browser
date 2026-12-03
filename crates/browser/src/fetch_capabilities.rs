@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::SystemTime,
 };
+use storage::NetworkPartitionStore;
 
 /// A browser-owned active worker capable of answering one intercepted Fetch.
 ///
@@ -228,12 +229,14 @@ impl Default for BrowserFetchProfile {
 /// active mixed content before the engine begins browser capability work.
 /// Cookies are validated by security using browser-owned request context and
 /// the current permission policy. Service workers use the session-owned
-/// registration store when a matching active worker exists. HTTP cache partitions combine a
-/// process-local namespace with the request's network partition key; they are
-/// not durable cache identities.
+/// registration store when a matching active worker exists. HTTP cache partitions use
+/// durable opaque browser/storage identities selected from the request's
+/// network partition key. Storage failures withhold the identity, keeping the
+/// Fetch engine on its existing `no-store` path.
 #[derive(Clone, Debug)]
 pub struct BrowserFetchCapabilities {
-    cache_partition_namespace: String,
+    profile_namespace: String,
+    network_partitions: Option<NetworkPartitionStore>,
     profile: BrowserFetchProfile,
     cookies: Arc<Mutex<CookieJar>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
@@ -242,13 +245,16 @@ pub struct BrowserFetchCapabilities {
 }
 
 impl BrowserFetchCapabilities {
-    /// Creates browser services using `cache_partition_namespace` to scope
-    /// network-key-derived HTTP response and CORS-preflight cache partitions.
-    pub fn new(cache_partition_namespace: impl Into<String>) -> Self {
-        let cache_partition_namespace = cache_partition_namespace.into();
+    /// Creates browser services for one profile namespace.
+    ///
+    /// This standalone constructor uses an in-memory partition store. Browser
+    /// runtimes install a persistent store with [`Self::with_network_partition_store`].
+    pub fn new(profile_namespace: impl Into<String>) -> Self {
+        let profile_namespace = profile_namespace.into();
         Self {
-            service_workers: BrowserServiceWorkerStore::new(cache_partition_namespace.clone()),
-            cache_partition_namespace,
+            service_workers: BrowserServiceWorkerStore::new(profile_namespace.clone()),
+            profile_namespace,
+            network_partitions: Some(NetworkPartitionStore::in_memory()),
             profile: BrowserFetchProfile::default(),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
@@ -300,19 +306,41 @@ impl BrowserFetchCapabilities {
         self
     }
 
+    /// Replaces the browser/storage-owned durable partition store.
+    ///
+    /// The store supplies opaque identities to HTTP response and CORS-preflight
+    /// caches. Omit it with [`Self::without_network_partition_store`] when
+    /// storage is unavailable; affected requests then use Fetch `no-store` behavior.
+    #[must_use]
+    pub fn with_network_partition_store(mut self, store: NetworkPartitionStore) -> Self {
+        self.network_partitions = Some(store);
+        self
+    }
+
+    /// Disables cache partition selection when durable storage is unavailable.
+    ///
+    /// This fails closed for browser cache state: the engine receives no
+    /// partition and changes eligible HTTP requests to `no-store`.
+    #[must_use]
+    pub fn without_network_partition_store(mut self) -> Self {
+        self.network_partitions = None;
+        self
+    }
+
     /// Shares the browser session's cookie jar across independent controllers.
     ///
     /// Use the same jar and policy for loading documents and executing scripts.
     /// Standalone constructors intentionally create isolated jars.
     pub fn with_cookie_jar(
-        cache_partition_namespace: impl Into<String>,
+        profile_namespace: impl Into<String>,
         permission_policy: Arc<RwLock<PermissionPolicy>>,
         cookies: Arc<Mutex<CookieJar>>,
     ) -> Self {
-        let cache_partition_namespace = cache_partition_namespace.into();
+        let profile_namespace = profile_namespace.into();
         Self {
-            service_workers: BrowserServiceWorkerStore::new(cache_partition_namespace.clone()),
-            cache_partition_namespace,
+            service_workers: BrowserServiceWorkerStore::new(profile_namespace.clone()),
+            profile_namespace,
+            network_partitions: Some(NetworkPartitionStore::in_memory()),
             profile: BrowserFetchProfile::default(),
             permission_policy,
             request_security_policy: Arc::new(RwLock::new(ContentSecurityPolicy::default())),
@@ -389,7 +417,7 @@ impl BrowserFetchCapabilities {
 }
 
 impl Default for BrowserFetchCapabilities {
-    /// Creates services for the browser's default process-local partition.
+    /// Creates services for the browser's default in-memory profile.
     fn default() -> Self {
         Self::new("browser-default")
     }
@@ -590,18 +618,19 @@ impl ServiceWorkerService for BrowserFetchCapabilities {
 
 impl CachePartitionService for BrowserFetchCapabilities {
     fn cache_partition(&self, request: &Request) -> Result<String, RequestError> {
-        Ok(request
-            .environment()
-            .network_partition_key
-            .as_ref()
-            .map(|key| {
-                format!(
-                    "{}|{}",
-                    self.cache_partition_namespace,
-                    key.top_level_origin.as_str()
-                )
-            })
-            .unwrap_or_default())
+        let Some(store) = &self.network_partitions else {
+            return Ok(String::new());
+        };
+        let Some(key) = request.environment().network_partition_key.as_ref() else {
+            return Ok(String::new());
+        };
+        match store.partition_id(&self.profile_namespace, &key.top_level_origin.as_str()) {
+            Ok(partition) => Ok(partition),
+            Err(error) => {
+                log::warn!("network partition storage unavailable: {error}");
+                Ok(String::new())
+            }
+        }
     }
 }
 
@@ -692,7 +721,9 @@ mod tests {
 
     #[test]
     fn cache_partitions_follow_the_network_partition_key() {
-        let capabilities = BrowserFetchCapabilities::default();
+        let store = NetworkPartitionStore::in_memory();
+        let capabilities =
+            BrowserFetchCapabilities::new("profile-a").with_network_partition_store(store.clone());
         let mut first = Request::get("https://resource.test/data");
         first.set_environment(
             FetchEnvironment::from_url(Url::parse("https://first.test/page").unwrap()).unwrap(),
@@ -706,6 +737,19 @@ mod tests {
             capabilities.cache_partition(&first).unwrap(),
             capabilities.cache_partition(&second).unwrap()
         );
+
+        let recreated =
+            BrowserFetchCapabilities::new("profile-a").with_network_partition_store(store.clone());
+        assert_eq!(
+            capabilities.cache_partition(&first).unwrap(),
+            recreated.cache_partition(&first).unwrap()
+        );
+        let other_profile =
+            BrowserFetchCapabilities::new("profile-b").with_network_partition_store(store);
+        assert_ne!(
+            capabilities.cache_partition(&first).unwrap(),
+            other_profile.cache_partition(&first).unwrap()
+        );
     }
 
     #[test]
@@ -718,6 +762,17 @@ mod tests {
                 .unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn unavailable_partition_storage_disables_the_http_cache() {
+        let capabilities = BrowserFetchCapabilities::default().without_network_partition_store();
+        let mut request = Request::get("https://resource.test/data");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://shell.test/page").unwrap()).unwrap(),
+        );
+
+        assert_eq!(capabilities.cache_partition(&request).unwrap(), "");
     }
 
     #[test]

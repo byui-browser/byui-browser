@@ -119,7 +119,7 @@ add aggregate keepalive quotas when keepalive lifetime support is integrated.
 
 ### 4. Credentials, cookies, and authentication
 
-**Evidence:** [`CookieService`](../src/api/services.rs) supplies cookie selection and storage decisions for browser-context requests. The controller calls those methods only when the credentials mode permits credentials. The engine itself has no durable cookie store. `FetchEnvironment` carries an optional `NetworkPartitionKey`, while `CachePartitionService` supplies the process-local cache partition key.
+**Evidence:** [`CookieService`](../src/api/services.rs) supplies cookie selection and storage decisions for browser-context requests. The controller calls those methods only when the credentials mode permits credentials. The engine itself has no durable cookie store. `FetchEnvironment` carries an optional `NetworkPartitionKey`, while `CachePartitionService` receives an opaque browser/storage-owned cache partition identity.
 
 Fetch credentials include cookies, TLS client certificates, and HTTP authentication entries. The engine delegates cookie matching, persistence, and policy to its provider; it does not implement those rules. TLS client certificate selection and HTTP authentication entries are still absent. `omit`, `same-origin`, and `include` now determine whether provider credential methods are invoked.
 
@@ -130,7 +130,7 @@ expired records, and provides profile-owned persistent records while retaining
 session-only records in memory. `net` continues to gate both selection and
 storage on credentials mode and CORS approval. Remaining credential work is
 TLS client-certificate and HTTP-authentication selection, plus integrating a
-durable partition-identity owner across cookies and both cache types.
+durable cookie persistence and a standards-aware durable HTTP cache.
 
 ### 5. CORS, no-CORS, and response filtering
 
@@ -209,7 +209,7 @@ The Fetch Standard coordinates with other web-platform policies. Remaining integ
 - durable service-worker installation, lifecycle, and worker-runtime behavior;
 - Fetch Metadata request headers and navigation/client context;
 - `keepalive` lifetime/quota enforcement and deferred fetch;
-- durable network partition state and standards-aware HTTP cache partitions;
+- a standards-aware durable HTTP cache;
 - offline/network-state integration;
 - TLS client certificates and HTTP authentication entries;
 - timing information for Resource Timing/Navigation Timing and server timing;
@@ -308,7 +308,7 @@ currently composed `byui:` and `file:` providers, while retaining the generic
 1. Expand `data:`, `byui:`, `file:`, and `about:blank` edge-case and provider-isolation coverage.
 2. Implement credentials/cookie policy and strict same-origin/CORS/no-CORS response filtering across HTTP and local schemes.
 3. Complete per-hop redirect CORS/security and credential policy.
-4. Complete durable partitioning and shared-cache policy if a standards-aware cache is added or a cache backend is adopted.
+4. Complete shared-cache policy if a standards-aware durable cache backend is added or adopted.
 5. Complete JavaScript body conversion semantics on top of the explicit Rust fork/tee API.
 6. Resume browser-owned `blob:` lifecycle integration when its registry owner is scheduled.
 7. Add streaming integrity, keepalive, durable service-worker, response-delivered policy, and timing hooks as the surrounding browser subsystems become available.

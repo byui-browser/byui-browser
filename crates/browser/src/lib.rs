@@ -18,7 +18,8 @@ use security::{
     permissions::{PermissionKind, PermissionPolicy},
 };
 use storage::{
-    OriginStorage, PersistentOriginStorage, SharedStorage, StorageError, shared_storage,
+    NetworkPartitionStore, OriginStorage, PersistentOriginStorage, SharedStorage, StorageError,
+    shared_storage,
 };
 use webapis::local_storage::register_local_storage_with_url;
 use webapis::session_storage::register_session_storage;
@@ -258,6 +259,7 @@ pub fn request_controller_with_observer_and_policy(
         permission_policy,
         Arc::new(Mutex::new(CookieJar::new())),
         fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+        NetworkPartitionStore::in_memory(),
         None,
     )
 }
@@ -270,6 +272,7 @@ fn request_controller_with_cookie_jar(
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
     service_workers: fetch_capabilities::BrowserServiceWorkerStore,
+    network_partitions: NetworkPartitionStore,
     client_hints: Option<Arc<net::ClientHints>>,
 ) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
@@ -296,7 +299,8 @@ fn request_controller_with_cookie_jar(
             permission_policy,
             cookies,
         )
-        .with_service_worker_store(service_workers),
+        .with_service_worker_store(service_workers)
+        .with_network_partition_store(network_partitions),
     );
     let builder = RequestController::builder(net::Config::default())
         .with_browser_capabilities(capabilities)
@@ -510,6 +514,7 @@ pub struct BrowserRuntime {
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
     service_workers: fetch_capabilities::BrowserServiceWorkerStore,
+    network_partitions: NetworkPartitionStore,
 }
 
 impl BrowserRuntime {
@@ -526,12 +531,20 @@ impl BrowserRuntime {
                 root.display()
             );
         })?;
+        let network_partitions = NetworkPartitionStore::open(root.join("network-partitions"))
+            .inspect_err(|error| {
+                log::error!(
+                    "network partition storage initialization failed in {}: {error}",
+                    root.display()
+                );
+            })?;
         log::info!("runtime opened: data directory {}", root.display());
         Ok(Self {
             storage: shared_storage(storage),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             service_workers: fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+            network_partitions,
         })
     }
 
@@ -544,6 +557,7 @@ impl BrowserRuntime {
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
             service_workers: fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+            network_partitions: NetworkPartitionStore::in_memory(),
         }
     }
 
@@ -571,6 +585,7 @@ impl BrowserRuntime {
             self.permission_policy(),
             Arc::clone(&self.cookies),
             self.service_workers(),
+            self.network_partitions.clone(),
             None,
         )
     }
@@ -588,6 +603,7 @@ impl BrowserRuntime {
             self.permission_policy(),
             Arc::clone(&self.cookies),
             self.service_workers(),
+            self.network_partitions.clone(),
             client_hints,
         )
     }
