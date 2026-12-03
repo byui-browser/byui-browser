@@ -2,6 +2,7 @@
 
 mod common;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{TestServer, runtime};
 use net::{
     AbortController, Body, CacheMode, CachePartitionService, Config, CookieService,
@@ -9,6 +10,7 @@ use net::{
     ResponseInfo, ResponsePolicyService, SchemeProviders, ServiceWorkerDecision,
     ServiceWorkerRefusal, ServiceWorkerResponse, ServiceWorkerService, ServiceWorkersMode,
 };
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -819,9 +821,6 @@ fn rejected_http_response_does_not_store_cookies_or_enter_cache() {
 
 #[test]
 fn unsupported_request_features_fail_before_browser_service_or_network_side_effects() {
-    let mut integrity = Request::get("http://127.0.0.1:0/");
-    integrity.set_integrity(Some("sha256-example".into()));
-
     let mut priority = Request::get("http://127.0.0.1:0/");
     priority.set_priority(net::RequestPriority::High);
 
@@ -832,7 +831,6 @@ fn unsupported_request_features_fail_before_browser_service_or_network_side_effe
     navigation.set_mode(net::RequestMode::Navigate).unwrap();
 
     for (request, feature) in [
-        (integrity, "subresource integrity"),
         (priority, "priority scheduling"),
         (keepalive, "keepalive lifetime"),
         (navigation, "navigation fetch"),
@@ -852,6 +850,64 @@ fn unsupported_request_features_fail_before_browser_service_or_network_side_effe
             "{feature} must fail before services"
         );
     }
+}
+
+#[test]
+fn integrity_verifies_before_exposure_and_rejects_mismatches_without_cache_storage() {
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified".to_vec()
+    });
+    let controller = RequestController::builder(Config::default())
+        .build()
+        .unwrap();
+    let integrity = format!("sha256-{}", STANDARD.encode(Sha256::digest(b"verified")));
+    let mut request = Request::get(server.url());
+    request.set_integrity(Some(integrity));
+    let response = runtime().block_on(controller.fetch(request)).unwrap();
+    assert_eq!(
+        runtime().block_on(response.body.bytes()).unwrap(),
+        b"verified"
+    );
+    server.join();
+
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified".to_vec()
+    });
+    let mut request = Request::get(server.url());
+    request.set_integrity(Some(format!(
+        "sha256-{}",
+        STANDARD.encode(Sha256::digest(b"different"))
+    )));
+    let error = runtime().block_on(controller.fetch(request.try_clone().unwrap()));
+    assert!(matches!(error, Err(RequestError::IntegrityMismatch)));
+
+    request.set_cache_mode(CacheMode::OnlyIfCached);
+    let error = runtime().block_on(controller.fetch(request));
+    assert!(matches!(error, Err(RequestError::NetworkError)));
+    server.join();
+}
+
+#[test]
+fn integrity_body_limit_rejects_before_exposure() {
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified".to_vec()
+    });
+    let config = Config {
+        max_integrity_body_size: 7,
+        ..Config::default()
+    };
+    let controller = RequestController::builder(config).build().unwrap();
+    let mut request = Request::get(server.url());
+    request.set_integrity(Some(format!(
+        "sha256-{}",
+        STANDARD.encode(Sha256::digest(b"verified"))
+    )));
+    let error = runtime().block_on(controller.fetch(request));
+    server.join();
+    assert!(matches!(
+        error,
+        Err(RequestError::IntegrityBodyTooLarge { limit: 7 })
+    ));
 }
 
 #[test]

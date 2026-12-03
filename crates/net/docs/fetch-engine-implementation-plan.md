@@ -95,7 +95,8 @@ refusal. It still uses a process-local cache partition. Replace the remaining
 defaults with browser-owned implementations for:
 
 - TLS client certificates and HTTP authentication;
-- CSP, mixed-content, streaming SRI, and response-delivered policy installation;
+- response-delivered policy installation; CSP, mixed-content, and bounded
+  streaming SRI verification are implemented;
 - durable service-worker registration, installation, and lifecycle scheduling;
 - keepalive quotas and lifetime handling;
 - offline/network state, complete timing coverage, and browser integrations for

@@ -45,8 +45,8 @@ impl RequestPolicy {
         {
             return Err(RequestError::UnsupportedFeature("client origin"));
         }
-        if request.integrity().is_some() {
-            return Err(RequestError::UnsupportedFeature("subresource integrity"));
+        if let Some(integrity) = request.integrity() {
+            crate::engine::integrity::parse_integrity(integrity)?;
         }
         if request.priority() != RequestPriority::Auto {
             return Err(RequestError::UnsupportedFeature("priority scheduling"));

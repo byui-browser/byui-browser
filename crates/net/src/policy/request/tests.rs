@@ -133,17 +133,14 @@ fn navigation_mode_is_available_only_to_file_providers() {
 }
 
 #[test]
-/// Verifies unsupported integrity metadata fails before transport.
-fn unsupported_integrity_is_rejected_before_transport() {
+/// Verifies malformed integrity metadata fails before transport.
+fn malformed_integrity_is_rejected_before_transport() {
     let mut request = Request::get("https://example.test/data");
     request.set_integrity(Some("sha256-example".into()));
     let error = RequestPolicy
         .validate_request(&request, 65_536)
         .unwrap_err();
-    assert!(matches!(
-        error,
-        RequestError::UnsupportedFeature("subresource integrity")
-    ));
+    assert!(matches!(error, RequestError::IntegrityMetadata));
 }
 
 #[test]

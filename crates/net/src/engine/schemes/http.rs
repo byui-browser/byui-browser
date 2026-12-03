@@ -61,34 +61,37 @@ impl RequestController {
             let mut transport_headers = self.validate_http_hop(&mut request, &url).await?;
             self.select_cookies(&request, &url, &mut transport_headers)?;
             self.select_client_hints(&url, &mut transport_headers)?;
-            let (revalidation, stale_if_error) =
-                match self.lookup_http_cache(&request, &url, &transport_headers)? {
-                    CacheDecision::Hit(response) => return Ok(response),
-                    CacheDecision::Redirect(cached) => {
-                        let response = self.response_from_cached_hit(&request, &url, cached);
-                        match self.process_http_result(
-                            &mut request,
-                            &url,
-                            response,
-                            &transport_headers,
-                            false,
-                        )? {
-                            HopResult::Complete(response) => {
-                                return self
-                                    .finalize_cached_http_response(&request, &url, *response);
-                            }
-                            HopResult::Follow(next_url) => {
-                                url = next_url;
-                                continue;
-                            }
-                            HopResult::Expose(response) => return Ok(response),
+            let (revalidation, stale_if_error) = match self
+                .lookup_http_cache(&request, &url, &transport_headers)
+                .await?
+            {
+                CacheDecision::Hit(response) => return Ok(response),
+                CacheDecision::Redirect(cached) => {
+                    let response = self.response_from_cached_hit(&request, &url, cached);
+                    match self.process_http_result(
+                        &mut request,
+                        &url,
+                        response,
+                        &transport_headers,
+                        false,
+                    )? {
+                        HopResult::Complete(response) => {
+                            return self
+                                .finalize_cached_http_response(&request, &url, *response)
+                                .await;
                         }
+                        HopResult::Follow(next_url) => {
+                            url = next_url;
+                            continue;
+                        }
+                        HopResult::Expose(response) => return Ok(response),
                     }
-                    CacheDecision::Miss {
-                        revalidation,
-                        stale_if_error,
-                    } => (revalidation, stale_if_error),
-                };
+                }
+                CacheDecision::Miss {
+                    revalidation,
+                    stale_if_error,
+                } => (revalidation, stale_if_error),
+            };
 
             let had_nonreplayable_body = request
                 .body()
@@ -105,7 +108,7 @@ impl RequestController {
                             "serving stale response after transport failure for {}",
                             crate::log_url::loggable(url.as_str())
                         );
-                        return self.serve_cached_response(&request, &url, cached);
+                        return self.serve_cached_response(&request, &url, cached).await;
                     }
                     return Err(error);
                 }
@@ -118,7 +121,7 @@ impl RequestController {
                     candidate.status,
                     crate::log_url::loggable(url.as_str())
                 );
-                return self.serve_cached_response(&request, &url, cached);
+                return self.serve_cached_response(&request, &url, cached).await;
             }
             match self.process_http_result(
                 &mut request,
@@ -137,10 +140,11 @@ impl RequestController {
         };
 
         self.finalize_and_cache_http_response(&request, &request_headers, url, response)
+            .await
     }
 
     /// Looks up the current hop and selects an optional validator for transport.
-    fn lookup_http_cache(
+    async fn lookup_http_cache(
         &self,
         request: &Request,
         url: &reqwest::Url,
@@ -223,6 +227,7 @@ impl RequestController {
             }
             return self
                 .serve_cached_response(request, url, cached)
+                .await
                 .map(CacheDecision::Hit);
         }
         if cache_lookup {
@@ -285,7 +290,7 @@ impl RequestController {
     }
 
     /// Finalizes and exposes a terminal cached representation without selecting cookies.
-    fn serve_cached_response(
+    async fn serve_cached_response(
         &self,
         request: &Request,
         url: &reqwest::Url,
@@ -293,10 +298,11 @@ impl RequestController {
     ) -> Result<Response, RequestError> {
         let response = self.response_from_cached_hit(request, url, cached);
         self.finalize_cached_http_response(request, url, response)
+            .await
     }
 
     /// Applies terminal-response policy and exposes a cached representation.
-    fn finalize_cached_http_response(
+    async fn finalize_cached_http_response(
         &self,
         request: &Request,
         url: &reqwest::Url,
@@ -304,6 +310,8 @@ impl RequestController {
     ) -> Result<Response, RequestError> {
         self.finalize_response(request, &mut response, ResponseFinalization::Standard)
             .inspect_err(|_| self.clear_preflight_cache_after_failure(request, url))?;
+        self.verify_response_integrity(request, &mut response)
+            .await?;
         self.observe(
             request,
             NetworkPhase::ResponseFinalized,
@@ -548,15 +556,23 @@ impl RequestController {
     }
 
     /// Finalizes a terminal response and arranges cache storage when allowed.
-    fn finalize_and_cache_http_response(
+    async fn finalize_and_cache_http_response(
         &self,
         request: &Request,
         request_headers: &crate::Headers,
         url: reqwest::Url,
         mut response: InternalResponse,
     ) -> Result<Response, RequestError> {
-        self.finalize_http_response(request, &url, &mut response, ResponseFinalization::Standard)
+        self.finalize_response(request, &mut response, ResponseFinalization::Standard)
             .inspect_err(|_| self.clear_preflight_cache_after_failure(request, &url))?;
+        self.verify_response_integrity(request, &mut response)
+            .await?;
+        if request.destination() == crate::RequestDestination::Document
+            && let Some(client_hints) = &self.inner.client_hints
+        {
+            client_hints.record_accept_ch(&url, response.headers.get_all("accept-ch").iter());
+        }
+        self.process_response_cookies(request, &url, &mut response)?;
         self.observe(
             request,
             NetworkPhase::ResponseFinalized,

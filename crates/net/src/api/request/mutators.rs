@@ -121,7 +121,12 @@ impl Request {
     pub fn set_initiator(&mut self, initiator: InitiatorType) {
         self.initiator = initiator;
     }
-    /// Sets optional subresource integrity metadata.
+    /// Sets optional Subresource Integrity metadata.
+    ///
+    /// The supported slice accepts whitespace-separated `sha256`, `sha384`,
+    /// and `sha512` digests encoded with standard base64. A request with this
+    /// metadata buffers and verifies its complete response body before
+    /// exposure, subject to [`crate::Config::max_integrity_body_size`].
     pub fn set_integrity(&mut self, integrity: Option<String>) {
         self.integrity = integrity;
     }

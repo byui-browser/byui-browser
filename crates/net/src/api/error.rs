@@ -68,6 +68,15 @@ pub enum RequestError {
     CrossOriginResourcePolicyDenied,
     /// `X-Content-Type-Options: nosniff` rejected the response MIME type.
     MimeTypeBlocked,
+    /// Subresource Integrity metadata is malformed or uses no supported digest.
+    IntegrityMetadata,
+    /// No supported Subresource Integrity digest matched the complete response body.
+    IntegrityMismatch,
+    /// The response body exceeded the configured Subresource Integrity buffer limit.
+    IntegrityBodyTooLarge {
+        /// Maximum verified body size, in bytes.
+        limit: usize,
+    },
     /// A redirect could not be processed under the selected redirect mode.
     RedirectFailure,
     /// A request selected a capability without an installed provider.
@@ -157,6 +166,14 @@ impl std::fmt::Display for RequestError {
             }
             Self::MimeTypeBlocked => {
                 f.write_str("X-Content-Type-Options blocked the response MIME type")
+            }
+            Self::IntegrityMetadata => f.write_str("Subresource Integrity metadata is invalid"),
+            Self::IntegrityMismatch => f.write_str("Subresource Integrity digest did not match"),
+            Self::IntegrityBodyTooLarge { limit } => {
+                write!(
+                    f,
+                    "Response body exceeds Subresource Integrity limit of {limit} bytes"
+                )
             }
             Self::RedirectFailure => f.write_str("Redirect could not be processed"),
             Self::UnsupportedFeature(feature) => write!(f, "Unsupported Fetch feature: {feature}"),

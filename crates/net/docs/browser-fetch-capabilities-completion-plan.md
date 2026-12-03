@@ -15,8 +15,10 @@ content before browser capability work. Response policy rejects a malformed or
 disallowed CORP field and `nosniff` script, worker, or stylesheet MIME mismatch
 before response exposure. Secure-client HTTP subresources now
 upgrade to HTTPS before request authorization, cache lookup, cookies,
-preflight, or transport; redirects follow the same rule. The remaining work is
-streaming SRI and durable network-partition identity.
+preflight, or transport; redirects follow the same rule. Streaming SRI now
+buffers a bounded terminal response before exposure and validates supported
+SHA-2 metadata across transport, cache, provider, and service-worker paths.
+The remaining work is durable network-partition identity.
 
 `net` remains the reusable Fetch algorithm owner. The browser, security, and
 storage crates own persistent state and policy decisions. New browser behavior
@@ -171,9 +173,13 @@ installation remain intentionally outside this partial slice.
    subset. The browser applies this check through `ResponsePolicyService`
    before public exposure for transport, cached, revalidated, and service-worker
    responses.
-3. Design streaming SRI verification so a failed digest cannot expose a
-   successful response body. If body buffering is required, document the size
-   and lifecycle limits; otherwise leave SRI unsupported and fail closed.
+3. Implemented streaming SRI verification: `sha256`, `sha384`, and `sha512`
+   metadata is parsed before network work. A terminal response with integrity
+   metadata is buffered up to `Config::max_integrity_body_size` before any
+   body, cookie, client-hint, or cache side effect is exposed. A malformed
+   digest, body error or abort, size-limit overflow, or mismatch fails closed.
+   This supported slice deliberately trades streaming for bounded, verified
+   delivery; unrecognized algorithms and metadata options remain unsupported.
 4. Ensure response-policy checks apply consistently to transport responses,
    cache hits, revalidated responses, provider responses where applicable,
    and service-worker responses.

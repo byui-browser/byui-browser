@@ -193,8 +193,8 @@ audit of complete HTTP admission and invalidation rules.
 
 ### 6. Policy, transport, and scheduling
 
-The current tests prove integrity, cache-revalidation, priority, keepalive,
-navigation requests fail before browser-service or network
+The current tests prove malformed integrity metadata, priority, keepalive,
+and navigation requests fail before browser-service or network
 side effects. They also prove service-worker refusals fail before cache,
 cookie, response, or transport work; worker responses pass response policy and
 filtering without HTTP cookie/cache side effects; and network redirects bypass
@@ -210,7 +210,7 @@ proving that their scheduler permit is released and their response is not
 cached; cloned-response failure and abort paths have the same coverage.
 
 Add tests for keepalive quotas, durable service-worker installation/lifecycle,
-response-delivered policy, streaming SRI, offline behavior, timing hooks,
+response-delivered policy, offline behavior, timing hooks,
 decompression limits and failures, range requests, explicit
 `Accept-Encoding`, per-origin scheduling, and connection failures.
 

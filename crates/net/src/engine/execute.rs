@@ -46,6 +46,7 @@ impl RequestController {
         let result = match worker_response {
             Some(worker_response) => {
                 self.finalize_service_worker_response(&request.request, *worker_response)
+                    .await
             }
             None => self.fetch_scheme(request, scheme).await,
         };
