@@ -1,4 +1,4 @@
-//! `HTMLFormElement.checkValidity()`, `reportValidity()`, and the constraint
+//! `HTMLFormElement` validity and submission methods, plus the constraint
 //! checks represented by the current DOM model.
 
 use std::sync::{Arc, Mutex};
@@ -10,15 +10,19 @@ use crate::document::Document;
 use crate::element::{Element, element_object};
 use crate::event::{dispatch_event_at, event_object};
 
-/// Installs `HTMLFormElement.checkValidity()` and `reportValidity()` on form
-/// elements.
+/// Installs `HTMLFormElement.checkValidity()`, `reportValidity()`, and
+/// `submit()` on form elements.
 ///
 /// Both methods validate the associated controls, dispatching a non-bubbling
 /// `invalid` event at every invalid control before returning the aggregate
 /// result. `reportValidity()` has the same observable behavior as
 /// `checkValidity()` in this engine because it does not yet have a browser UI
-/// validity bubble to display. Other element types do not expose these
-/// form-only methods.
+/// validity bubble to display. `submit()` returns `undefined` without
+/// dispatching a `submit` event or performing constraint validation. Form
+/// navigation is not yet connected to the document's page-loader callback, so
+/// this implementation records the method's script-visible behavior without
+/// starting a navigation. Other element types do not expose these form-only
+/// methods.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     if element.local_name != "form" {
         return;
@@ -29,6 +33,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         let document = Arc::clone(document);
         object.set_method(method, Arc::new(move |_| validate_form(&document, form)));
     }
+    object.set_method("submit", Arc::new(|_| Ok(Value::Undefined)));
 }
 
 fn validate_form(document: &Arc<Mutex<Document>>, form: NodeID) -> js::JsResult<Value> {
@@ -386,6 +391,19 @@ mod tests {
                 "var input = document.getElementById('input'); input.addEventListener('invalid', function(event) { event.preventDefault(); }); document.getElementById('form').reportValidity()",
             ),
             Ok(Value::Boolean(false))
+        );
+    }
+
+    #[test]
+    fn submit_returns_undefined_without_validation_or_submit_event() {
+        let realm = realm_with(
+            "<form id='form'><input id='input' required><button type='submit'>Send</button></form>",
+        );
+        assert_eq!(
+            realm.evaluate_script(
+                "var invalid = 0; var submitted = 0; var input = document.getElementById('input'); var form = document.getElementById('form'); input.addEventListener('invalid', function() { invalid++; }); form.addEventListener('submit', function() { submitted++; }); var result = form.submit(); result === undefined && invalid === 0 && submitted === 0",
+            ),
+            Ok(Value::Boolean(true))
         );
     }
 }
