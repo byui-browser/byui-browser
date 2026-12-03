@@ -248,7 +248,7 @@ where
     })?;
     log::trace!("parsing document {}: {} bytes", main.url, main.body.len());
     let (document, parse) = TimelineEvent::measure(EventCategory::Parse, "Parse HTML", || {
-        html::parse_raw_html(main.body.clone())
+        html::parse_raw_html(&main.body)
     });
     push_event(timeline, parse);
 

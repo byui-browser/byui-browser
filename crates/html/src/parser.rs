@@ -5,11 +5,13 @@ use crate::{
 
 struct OpenElement {
     id: NodeID,
+    name: String,
     is_svg: bool,
 }
 
-/// Parses raw HTML into an arena-backed document tree.
-pub fn parse_raw_html(raw: String) -> HTMLDocument {
+/// Parses raw HTML into an arena-backed document tree without requiring ownership of the source.
+pub fn parse_raw_html(raw: impl AsRef<str>) -> HTMLDocument {
+    let raw = raw.as_ref();
     log::debug!("parsing html document: {} bytes", raw.len());
     let mut document = HTMLDocument::new();
     let root = *document.get_root();
@@ -17,13 +19,13 @@ pub fn parse_raw_html(raw: String) -> HTMLDocument {
     let mut svg_depth = 0;
     let mut cursor = 0;
 
-    while let Some(relative_open) = find_next_open(&raw, cursor) {
+    while let Some(relative_open) = find_next_open(raw, cursor) {
         let open = cursor + relative_open;
         let parent = current_parent(&stack, root);
 
         append_text(&mut document, parent, &raw[cursor..open], cursor, open);
 
-        let Some(relative_close) = find_tag_close(&raw, open) else {
+        let Some(relative_close) = find_tag_close(raw, open) else {
             log::debug!("unterminated tag at byte {open}; treating rest as text");
             append_text(&mut document, parent, &raw[open..], open, raw.len());
             cursor = raw.len();
@@ -39,17 +41,23 @@ pub fn parse_raw_html(raw: String) -> HTMLDocument {
             append_text(&mut document, parent, &raw[open..cursor], open, cursor);
             continue;
         }
-        if append_start_element(&mut document, &mut stack, &mut svg_depth, parent, tag, open) {
-            continue;
-        }
-        if close_element(&document, &mut stack, &mut svg_depth, tag, open) {
-            continue;
-        }
-        if append_comment(&mut document, parent, tag, open) {
-            continue;
-        }
-        if append_doctype(&mut document, root, tag, open) {
-            continue;
+        match tag.as_bytes().first().copied() {
+            Some(b'/') => {
+                // Closes element at top of stack.
+                close_element(&mut stack, &mut svg_depth, tag, open);
+            }
+            Some(b'!') => {
+                // Attempts to parse comment, attempts to parse doctype otherwise.
+                if !append_comment(&mut document, parent, tag, open) {
+                    // Attemts to parse doctype.
+                    append_doctype(&mut document, root, tag, open);
+                }
+            }
+            Some(b'?') => {}
+            _ => {
+                // Attempts to parse element and add it to top of stack.
+                append_start_element(&mut document, &mut stack, &mut svg_depth, parent, tag, open);
+            }
         }
     }
 
@@ -116,16 +124,12 @@ fn append_start_element(
     parent: NodeID,
     tag: &str,
     open: usize,
-) -> bool {
-    if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
-        return false;
-    }
-
+) {
     let self_closing = tag.ends_with('/');
     let (name, attributes) = parse_start_tag(tag.trim_end_matches('/').trim());
     if name.is_empty() {
         log::debug!("ignoring tag with empty name at byte {open}");
-        return true;
+        return;
     }
     let namespace = element_namespace(*svg_depth, &name);
     log::trace!(
@@ -143,7 +147,6 @@ fn append_start_element(
     ) {
         *svg_depth += 1;
     }
-    true
 }
 
 /// Checks whether an opening delimiter is followed by whitespace.
@@ -183,7 +186,6 @@ fn append_doctype(document: &mut HTMLDocument, root: NodeID, tag: &str, open: us
 
 /// Closes the matching open element and reports whether the token was closing markup.
 fn close_element(
-    document: &HTMLDocument,
     stack: &mut Vec<OpenElement>,
     svg_depth: &mut usize,
     tag: &str,
@@ -197,10 +199,7 @@ fn close_element(
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if let Some(position) = stack
-        .iter()
-        .rposition(|element| element_name(document, element.id) == Some(name.as_str()))
-    {
+    if let Some(position) = stack.iter().rposition(|element| element.name == name) {
         log::trace!("end tag </{name}> closes element at depth {position}");
         *svg_depth -= stack[position..]
             .iter()
@@ -267,7 +266,7 @@ fn element_namespace(svg_depth: usize, name: &str) -> Namespace {
     }
 }
 
-/// Creates, attaches, and optionally opens an element node.
+/// Creates and attaches an element, returning whether it opened an SVG context.
 fn append_element(
     document: &mut HTMLDocument,
     stack: &mut Vec<OpenElement>,
@@ -285,18 +284,10 @@ fn append_element(
     document.append_child(parent, id);
     if !self_closing && !is_void_element(&name) {
         let is_svg = namespace == Namespace::Svg;
-        stack.push(OpenElement { id, is_svg });
+        stack.push(OpenElement { id, name, is_svg });
         return is_svg;
     }
     false
-}
-
-/// Returns the element name for a node ID when the node is an element.
-fn element_name(document: &HTMLDocument, id: NodeID) -> Option<&str> {
-    match document.get_node(id)?.get_kind() {
-        NodeKind::Element(element) => Some(element.get_name()),
-        _ => None,
-    }
 }
 
 /// Checks whether an element cannot have child nodes.

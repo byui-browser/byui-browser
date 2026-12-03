@@ -411,7 +411,7 @@ impl PageLayout {
             None => {
                 let (document, event) =
                     TimelineEvent::measure(EventCategory::Parse, "Parse HTML", || {
-                        html::parse_raw_html(page.html.to_owned())
+                        html::parse_raw_html(&page.html)
                     });
                 timeline.push(event);
                 document
@@ -1251,7 +1251,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             .initial_script_errors()
                             .first()
                             .map(ToString::to_string);
-                        shown = Some(html::parse_raw_html(page.html.clone()));
+                        shown = Some(html::parse_raw_html(&page.html));
                         report_dom_change(&loaded, &mut shown, watcher.as_ref());
                         session = Some(loaded);
                         set_script_error(script_error, error);
@@ -1604,7 +1604,7 @@ mod tests {
             "/System/Library/Fonts/Helvetica.ttc",
         ])
         .expect("macOS page font");
-        let doc = html::parse_raw_html("<body><p>WiWi</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p></body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -1690,7 +1690,7 @@ mod tests {
                 }
             }
         }
-        let doc = html::parse_raw_html("<body>WiWi</body>".into());
+        let doc = html::parse_raw_html("<body>WiWi</body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -2100,7 +2100,7 @@ mod tests {
         let page = browser::welcome_page();
         let (width, height) = (1280, 800);
         let layout = PageLayout::new(&page, width, height);
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let blue = parsed
             .get_element_by_id("pick-blue")
             .expect("welcome page has #pick-blue");
@@ -2343,7 +2343,7 @@ mod tests {
         let scrolled = render_page(&layout, 160, 120, 1.0, 400.0).unwrap();
         assert_eq!(pixel(&scrolled, 10, 60), [0, 0, 255, 255]);
 
-        let document = html::parse_raw_html(page.html.clone());
+        let document = html::parse_raw_html(&page.html);
         let bottom = document.get_element_by_id("bottom").unwrap();
         let top_node = document.get_element_by_id("top").unwrap();
         assert_eq!(layout.hit_test(10.0, 60.0, 0.0), Some(top_node));
@@ -2748,7 +2748,7 @@ mod tests {
             "loading without script changes reports nothing"
         );
 
-        let target = html::parse_raw_html(page.html.clone())
+        let target = html::parse_raw_html(&page.html)
             .get_element_by_id("box")
             .expect("#box");
         events.click(Some(target));
@@ -2766,7 +2766,7 @@ mod tests {
     #[test]
     fn layout_uses_the_live_document_when_given() {
         let page = toggling_page();
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let target = parsed.get_element_by_id("box").expect("#box");
         let state = css::SelectorState::default();
         let original =

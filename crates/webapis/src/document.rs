@@ -1357,8 +1357,7 @@ mod tests {
 
     #[test]
     fn get_computed_style_rejects_invalid_elements_and_pseudo_elements() {
-        let document =
-            Document::from_html_document(&parse_raw_html("<div id='target'></div>".into()));
+        let document = Document::from_html_document(&parse_raw_html("<div id='target'></div>"));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
 
@@ -1492,7 +1491,7 @@ mod tests {
     #[test]
     fn created_elements_preserve_parsed_nodes_and_stay_out_of_queries() {
         let mut document =
-            Document::from_html_document(&parse_raw_html("<div id='existing'></div>".into()));
+            Document::from_html_document(&parse_raw_html("<div id='existing'></div>"));
         let first = document.create_element("DIV").unwrap();
         let second = document.create_element("span").unwrap();
         assert_eq!(first.node, NodeID::new(2));
@@ -1564,7 +1563,7 @@ mod tests {
 
     #[test]
     fn document_query_selector_all_rejects_invalid_selectors() {
-        let document = Document::from_html_document(&parse_raw_html("<div></div>".into()));
+        let document = Document::from_html_document(&parse_raw_html("<div></div>"));
 
         assert!(document.query_selector_all("").is_err());
         assert!(document.query_selector_all("div,").is_err());

@@ -1070,7 +1070,7 @@ mod text_background_tests {
         }
     }
     fn tree() -> LayoutTree {
-        let doc = html::parse_raw_html("<body><p>WiWi</p><p>lower</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p><p>lower</p></body>");
         let styles = css::style_document(&doc, &[]);
         layout_document(
             &doc,
@@ -1188,7 +1188,7 @@ mod image_tests {
     #[test]
     fn replaced_boxes_paint_their_picture_in_the_content_box_after_the_background() {
         let document = html::parse_raw_html(
-            "<body><img src=a.png><div style=height:300px></div><img src=b.png></body>".into(),
+            "<body><img src=a.png><div style=height:300px></div><img src=b.png></body>",
         );
         let styles = css::style_document(
             &document,
