@@ -1260,6 +1260,16 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             "#t{border:4px solid;border-left-color:#ff0000}",
             "#t{border:4px solid}",
         )),
+        // Width has no visible effect while the corresponding border style
+        // is `none` (the default), so give the left edge a visible border.
+        "border-left-width" => Some(differs(
+            "#t{border-left-style:solid;border-left-width:10px}",
+            "#t{border-left-style:solid;border-left-width:1px}",
+        )),
+        "border-right-width" => Some(differs(
+            "#t{border-right-style:solid;border-right-width:10px}",
+            "#t{border-right-style:solid;border-right-width:1px}",
+        )),
         "clear" => Some(differs(
             "#c{float:left;width:50px;height:40px}#d{clear:left}",
             "#c{float:left;width:50px;height:40px}",
@@ -1672,6 +1682,16 @@ mod tests {
     #[test]
     fn text_decoration_skip_ink_changes_underlined_descenders() {
         assert!(property_has_effect("text-decoration-skip-ink", &[]));
+    }
+
+    #[test]
+    fn border_left_width_probe_uses_visible_border_style() {
+        assert!(property_has_effect("border-left-width", &[]));
+    }
+
+    #[test]
+    fn border_right_width_probe_uses_visible_border_style() {
+        assert!(property_has_effect("border-right-width", &[]));
     }
 
     #[test]

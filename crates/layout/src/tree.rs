@@ -60,6 +60,9 @@ pub struct BoxStyle {
     /// opacity. Always 1 on inline box fragments, whose opacity layout folds
     /// into their colors and their text's colors.
     pub opacity: f32,
+    /// Backdrop blur radius in CSS pixels from `backdrop-filter: blur(...)`;
+    /// zero means no backdrop effect. Other filter functions are unsupported.
+    pub backdrop_blur: f32,
     /// The `transform` and `transform-origin`; `None` for `none` and on
     /// inline box fragments, which transforms do not apply to. Resolve it
     /// with [`LayoutBox::transform_matrix`].
@@ -109,6 +112,7 @@ impl Default for BoxStyle {
             outline_style: "none".to_owned(),
             box_shadow: Arc::from(Vec::new()),
             opacity: 1.0,
+            backdrop_blur: 0.0,
             transform: None,
             z_index: None,
             clip_x: false,

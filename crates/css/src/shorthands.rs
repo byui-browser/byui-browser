@@ -240,7 +240,15 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     }
     if matches!(
         declaration.property.as_str(),
-        "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+        "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-block-start"
+            | "border-block-end"
     ) {
         return expand_border(declaration);
     }
@@ -946,6 +954,26 @@ mod tests {
             ]
         );
         assert_eq!(expanded("margin-inline", "1px 2px 3px"), []);
+    }
+
+    #[test]
+    fn logical_border_shorthand_expands_to_logical_longhands() {
+        assert_eq!(
+            expanded("border-inline-end", "2px solid red"),
+            [
+                ("border-inline-end-width".into(), "2px".into()),
+                ("border-inline-end-style".into(), "solid".into()),
+                ("border-inline-end-color".into(), "red".into()),
+            ]
+        );
+        assert_eq!(
+            expanded("border-inline-end", "none"),
+            [
+                ("border-inline-end-width".into(), "medium".into()),
+                ("border-inline-end-style".into(), "none".into()),
+                ("border-inline-end-color".into(), "currentcolor".into()),
+            ]
+        );
     }
 
     #[test]

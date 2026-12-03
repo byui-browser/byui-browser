@@ -362,6 +362,18 @@ fn transform_moves_scales_and_rotates_without_affecting_layout() {
 }
 
 #[test]
+fn individual_rotate_renders_like_transform_rotation() {
+    let html = "<div id=t></div>";
+    let base = "#t { width: 20px; height: 20px; background-color: red;";
+    let individual = render(html, &format!("{base} rotate: 45deg }}"));
+    let transform = render(html, &format!("{base} transform: rotate(45deg) }}"));
+    assert_eq!(individual, transform);
+
+    let none = render(html, &format!("{base} rotate: none }}"));
+    assert_pixel(&none, 1, 1, RED);
+}
+
+#[test]
 fn prefixed_transforms_render_like_transform() {
     let html = "<div id=t></div>";
     let base = "#t { width: 20px; height: 20px; background-color: red; ";
