@@ -175,6 +175,29 @@ fn shorthands_validate_their_longhands() {
 }
 
 #[test]
+fn invalid_backgrounds_keep_the_earlier_declaration() {
+    let css = "div { background: red; background: url(x) bogus }";
+    assert_eq!(sheet(css, "background-color").as_deref(), Some("red"));
+    assert_eq!(sheet(css, "background-image").as_deref(), Some("none"));
+    for (property, good, bad) in [
+        (
+            "background-image",
+            "linear-gradient(red, blue)",
+            "radial-gradient(red, blue)",
+        ),
+        ("background-position", "right 5px top", "top 5px"),
+        ("background-size", "calc(50% - 2px)", "-1px"),
+        ("background-repeat", "space", "repeat-x repeat"),
+    ] {
+        let css = format!("div {{ {property}: {good}; {property}: {bad} }}");
+        assert_eq!(sheet(&css, property).as_deref(), Some(good), "{bad}");
+    }
+    // An image layout cannot draw drops only that longhand of the shorthand.
+    let css = "div { background: blue; background: radial-gradient(red, blue) lime }";
+    assert_eq!(sheet(css, "background-color").as_deref(), Some("lime"));
+}
+
+#[test]
 fn misc_keyword_properties_drop_invalid_values() {
     for (property, good, bad) in [
         ("float", "left", "middle"),

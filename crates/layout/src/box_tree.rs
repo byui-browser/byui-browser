@@ -212,6 +212,11 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
     if alpha < 1.0 {
         style.color = fade(style.color, alpha);
         style.background_color = style.background_color.map(|color| fade(color, alpha));
+        style.background_layers = style
+            .background_layers
+            .iter()
+            .map(|layer| layer.map_colors(|color| fade(color, alpha)))
+            .collect();
         style.outline_color = fade(style.outline_color, alpha);
         style.borders.border_color = style.borders.border_color.map(|color| fade(color, alpha));
         style.box_shadow = style

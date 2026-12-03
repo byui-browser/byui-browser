@@ -1575,6 +1575,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         cursor: style.cursor.clone(),
         user_select: style.user_select.clone(),
         background_color: style.background_color,
+        background_layers: Arc::clone(&style.background_layers),
         text_color: style.color,
         border_width: style.borders.border_width,
         border_color: style.borders.border_color,

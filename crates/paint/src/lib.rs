@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod background;
 mod control;
 mod display_list;
 mod embed;
@@ -20,5 +21,6 @@ pub use painter::{
     paint_document_scrolled_with_text_backgrounds,
 };
 pub use types::{
-    Affine, Color, CornerRadii, CornerRadius, FontId, ImageKey, ObjectFit, PaintBox, Rect,
+    Affine, Color, CornerRadii, CornerRadius, FontId, GradientStop, ImageKey, ObjectFit, PaintBox,
+    Rect,
 };
