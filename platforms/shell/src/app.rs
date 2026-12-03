@@ -3985,7 +3985,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if let Some(panel) = &mut self.tab.elements
                     && panel.contains(self.cursor)
                 {
-                    panel.scroll(rows);
+                    panel.scroll_at(rows, self.cursor);
                     self.redraw();
                 } else if self
                     .cursor
