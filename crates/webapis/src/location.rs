@@ -422,6 +422,47 @@ mod tests {
     }
 
     #[test]
+    fn location_exposes_all_url_components() {
+        let mut realm = Realm::new();
+        register_location(
+            &mut realm,
+            Url::parse("https://example.test:8443/a/b?q=one#part").unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            realm.evaluate_script(
+                "location.href + '|' + location.protocol + '|' + location.host + '|' + \
+                 location.hostname + '|' + location.port + '|' + location.pathname + '|' + \
+                 location.search + '|' + location.hash + '|' + location.origin",
+            ),
+            Ok(Value::String(
+                "https://example.test:8443/a/b?q=one#part|https:|example.test:8443|example.test|8443|/a/b|?q=one|#part|https://example.test:8443".into(),
+            ))
+        );
+    }
+
+    #[test]
+    fn location_components_follow_url_serialization_edge_cases() {
+        let mut realm = Realm::new();
+        register_location(
+            &mut realm,
+            Url::parse("https://[2001:db8::1]:443/path").unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            realm.evaluate_script(
+                "location.href + '|' + location.host + '|' + location.hostname + '|' + \
+                 location.port + '|' + location.search + '|' + location.hash + '|' + location.origin",
+            ),
+            Ok(Value::String(
+                "https://[2001:db8::1]/path|[2001:db8::1]|[2001:db8::1]||||https://[2001:db8::1]".into(),
+            ))
+        );
+    }
+
+    #[test]
     fn location_navigation_methods_preserve_history_behavior() {
         let navigations = Arc::new(Mutex::new(Vec::new()));
         let received = Arc::clone(&navigations);

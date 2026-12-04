@@ -303,6 +303,7 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "<div>example</div>",
         &[
             "div { animation: grow 1s linear; min-height:40px; min-width:100px; text-overflow:ellipsis; visibility:hidden } @keyframes grow { from { height:10px } to { height:40px } }",
+            "p { background-image: url(a.png); background-position: center; background-repeat: no-repeat; background-size: contain }",
         ],
         &[],
         None,
@@ -313,6 +314,10 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "min-width",
         "text-overflow",
         "visibility",
+        "background-image",
+        "background-position",
+        "background-repeat",
+        "background-size",
     ] {
         assert!(
             !has(&report, Area::CssProperty, property),
@@ -320,6 +325,7 @@ fn supported_css_properties_are_not_reported_as_missing() {
             report.findings
         );
     }
+    assert!(has(&report, Area::CssValue, "Background url() images"));
     assert!(has(
         &report,
         Area::CssValue,

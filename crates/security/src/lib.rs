@@ -18,6 +18,7 @@ use std::{
 };
 
 use common::ipc::{StorageError as IpcStorageError, StorageRequest};
+use url::Url;
 
 use permissions::{PermissionKind, PermissionPolicy, PermissionState};
 
@@ -109,18 +110,33 @@ impl Origin {
         Self::new("https", "placeholder.invalid", None)
     }
 
-    /// Extracts the origin from an absolute URL.
+    /// Extracts a tuple origin from an absolute HTTP(S) URL.
     ///
-    /// Currently only rejects the empty string.
-    // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team.
-    // TODO(integration): Replace this stub with the shared URL parser once the
-    // Networking team provides scheme, host, and port extraction.
-    pub fn parse(url: &str) -> Result<Self, SecurityError> {
-        if url.is_empty() {
-            log::debug!("rejected empty url while parsing origin");
-            return Err(SecurityError::InvalidOrigin(String::new()));
+    /// URL paths, queries, fragments, and credentials do not participate in
+    /// origin identity. Unsupported, malformed, and hostless URLs are
+    /// rejected so callers can fail closed; the browser maps those inputs to
+    /// an explicit opaque origin when that is the appropriate policy.
+    pub fn parse(serialized_url: &str) -> Result<Self, SecurityError> {
+        let url = Url::parse(serialized_url).map_err(|_| {
+            log::debug!("rejected malformed URL while parsing origin: {serialized_url:?}");
+            SecurityError::InvalidOrigin(serialized_url.to_owned())
+        })?;
+
+        if !matches!(url.scheme(), "http" | "https") {
+            log::debug!("rejected unsupported URL scheme while parsing origin: {serialized_url:?}");
+            return Err(SecurityError::InvalidOrigin(serialized_url.to_owned()));
         }
-        todo!("TODO(security): extract origin from: {url:?}")
+
+        let host = url.host_str().ok_or_else(|| {
+            log::debug!("rejected hostless URL while parsing origin: {serialized_url:?}");
+            SecurityError::InvalidOrigin(serialized_url.to_owned())
+        })?;
+        let port = url.port_or_known_default().ok_or_else(|| {
+            log::debug!("rejected URL without an effective port: {serialized_url:?}");
+            SecurityError::InvalidOrigin(serialized_url.to_owned())
+        })?;
+
+        Ok(Self::with_port(url.scheme(), host, port))
     }
 }
 

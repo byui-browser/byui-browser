@@ -1,10 +1,20 @@
 //! Display-list commands.
 
-use crate::{Affine, Color, CornerRadii, FontId, ImageKey, ObjectFit, PaintBox, Rect};
+use crate::{
+    Affine, Color, CornerRadii, FontId, GradientStop, ImageKey, ObjectFit, PaintBox, Rect,
+};
 
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayItem {
+    /// Blurs already-painted pixels inside a box, implementing the CSS
+    /// `backdrop-filter: blur(<px>)` subset.
+    BackdropBlur {
+        /// Region whose existing backdrop is blurred.
+        rect: Rect,
+        /// Blur radius in CSS pixels.
+        blur: f32,
+    },
     /// Fills a rectangle with an RGBA color.
     FillRect {
         /// Rectangle to fill.
@@ -22,6 +32,31 @@ pub enum DisplayItem {
         radii: CornerRadii,
         /// Opaque or translucent fill color.
         color: Color,
+    },
+    /// Fills a rectangle, optionally rounded, with linear gradient tiles.
+    ///
+    /// Painted for each `linear-gradient()` background layer. Colors are
+    /// interpolated with premultiplied alpha, and the first and last stops'
+    /// colors extend past the ends of the line.
+    LinearGradient {
+        /// Rectangle to fill.
+        rect: Rect,
+        /// Corner radii in CSS pixels, already fit to `rect`; all zero for
+        /// square corners.
+        radii: CornerRadii,
+        /// The first tile. Nothing paints where no tile reaches.
+        tile: Rect,
+        /// Whether tiles repeat horizontally to cover `rect`.
+        repeat_x: bool,
+        /// Whether tiles repeat vertically to cover `rect`.
+        repeat_y: bool,
+        /// The gradient line's start `(x, y)`, relative to the tile's
+        /// top-left corner.
+        start: (f32, f32),
+        /// The gradient line's end, relative to the tile's top-left corner.
+        end: (f32, f32),
+        /// At least two stops whose offsets never decrease.
+        stops: Vec<GradientStop>,
     },
     /// Fills a blurred, optionally rounded rectangle: one outer `box-shadow`.
     ///
@@ -99,9 +134,11 @@ pub enum DisplayItem {
         rect: Rect,
         /// Which picture to draw.
         image: ImageKey,
-        /// How the picture is fitted into `rect` (`object-fit`). The renderer
-        /// scales and centers it, and clips what overflows `rect`.
+        /// How the picture is fitted into `rect` (`object-fit`).
         fit: ObjectFit,
+        /// Horizontal and vertical alignment within the remaining free space
+        /// (`object-position`); percentages resolve against that free space.
+        position: (layout::LengthPercentage, layout::LengthPercentage),
     },
     /// Clips the items that follow, up to the next `Clip` or the end of the
     /// current layer, to `rect`; `None` removes the clip.

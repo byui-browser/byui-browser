@@ -41,7 +41,8 @@ pub use element::{Element, get_attribute};
 pub use event::{
     abort_controller_constructor, add_event_listener, custom_event_constructor, dispatch_click,
     dispatch_click_at, dispatch_click_at_live, dispatch_event, event_constructor,
-    hashchange_event_constructor, remove_event_listener, report_window_error,
+    hashchange_event_constructor, input_event_constructor, remove_event_listener,
+    report_window_error,
 };
 pub use fetch::{
     FetchObserver, FetchRecord, fetch, register_fetch, register_fetch_with_url,

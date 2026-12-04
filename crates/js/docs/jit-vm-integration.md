@@ -75,6 +75,61 @@ the realm must invalidate it when that state changes.
   the normal limit error, so limits cannot be bypassed.
 - The call-depth limit is checked by the VM first; at the limit the VM runs the
   call itself and raises its usual error.
+- Deoptimizing mid-call is allowed after observable effects, by returning
+  `BackendOutcome::Deoptimized(DeoptExit)`. The exit carries a `SafePoint`
+  (artifact `CodeKey` plus bytecode offset) and a `DeoptState` that describes
+  only the frames the optimized call created: operands, lexical slots,
+  handlers, and the budget left. See "Deoptimizing mid-call" below.
+- Never turn a thrown value, host error, or limit error into a deoptimization.
+  Those are `Completed` results (or are raised by the VM after resuming).
+
+## Deoptimizing mid-call
+
+When the backend returns `Deoptimized`, the VM (`Vm::resume_exit`, in
+`vm/tier.rs`):
+
+1. **Validates everything before touching its state.** `DeoptExit::validate_entry`
+   runs `DeoptState::validate` and checks that the safe point's key is the
+   artifact's, that its site exists, that the first frame runs the artifact's
+   chunk in `Call` mode, that the first frame's scope shape and operand count
+   match the site, and that its resume offset is the safe point (one frame) or
+   the instruction after the call (several frames). The budget may not exceed
+   what the VM offered and its call-depth limit must equal the VM's.
+2. **Fails closed.** Any failure returns a `JsErrorCategory::Jit` error
+   ("invalid deoptimization exit: ..."). That category is not catchable by
+   scripts, no frame from the exit is ever entered, and the VM is unchanged.
+   `JitStats::rejected_exits` counts these.
+3. **Owns the call's identity.** The first frame's `this`, receiver-less flag,
+   arguments, callee, and `new_target` are overwritten with the values of the
+   call the VM actually made, so the backend cannot misreport them.
+4. **Splices.** The running frame is suspended after the call, and the exit's
+   frames, operands, and handlers are placed on top of it (stack bases and
+   handler depths are rebased). Budgets become the exit's remainder. The run
+   loop then continues at the innermost frame's resume offset, so the guarded
+   instruction runs in the VM and completed work is not repeated.
+5. **Checks depth.** If the exit's frames would exceed the call-depth limit,
+   the VM raises its usual "Maximum call stack size exceeded" limit error.
+
+### What a backend must do
+
+- Report a safe point that precedes every effect the VM will still perform and
+  follows every effect already performed (including calls it made itself).
+- Materialize every operand, lexical slot (with uninitialized bindings), and
+  handler. Handler `frame_depth` and `stack_height` are relative to the exit's
+  own frames and stack.
+- Report the remaining budget exactly: the offered steps minus one per bytecode
+  instruction already executed (including the call instruction of any callee it
+  entered), the loop iterations left, and the VM's call-depth limit
+  (`CallRequest::call_depth_limit`). If it cannot afford the work it already
+  did, it must decline before any effect instead.
+- Not rely on the exit being resumed: a rejected exit ends the call with a
+  `Jit` error, and effects the backend performed stay performed.
+
+## Top-level loops
+
+Hot loops at the top level of a script enter the backend through
+`OptimizedBackend::enter_loop` (on-stack replacement). The policy, entry
+contract, rejections, and invalidation are in [jit-osr.md](jit-osr.md).
 
 ## Current limitations
 
@@ -83,6 +138,10 @@ the realm must invalidate it when that state changes.
   compile but always run baseline.
 - Lowering rejects most functions today (globals, properties, closures), so
   they are cached as `Rejected` and run in the VM.
-- Guard-failure deoptimization from a running backend into `Vm::resume` is not
-  yet wired into `Vm::call`; backends currently decline instead of resuming
-  mid-call.
+- Mid-call deoptimization is wired for plain bytecode calls
+  (`Instruction::Call` and its method forms). Constructor calls (`new`,
+  `super(...)`) are not offered to the backend. The wiring is proven with a
+  test-only backend (`tests/jit_deopt_resume.rs`); no production native backend
+  uses it yet.
+- Iterators cannot be represented in an exit, so a safe point may not be inside
+  an iteration.

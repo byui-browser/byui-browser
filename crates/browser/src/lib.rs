@@ -35,6 +35,12 @@ pub mod fetch_capabilities;
 pub mod file_provider;
 mod load;
 pub mod refresh;
+mod storage_bridge;
+
+pub use storage_bridge::{
+    StorageAction, StorageAvailability, StorageBridgeError, StorageEntry, StorageKind,
+    StorageSnapshot,
+};
 
 pub use load::{
     LoadError, Navigation, PageLoader, error_page, error_page_stylesheet, load_page,
@@ -992,7 +998,7 @@ impl BrowserRuntime {
             security_context.clone(),
             initial_url,
         )?;
-        register_session_storage(&mut realm, security_context)?;
+        register_session_storage(&mut realm, security_context.clone())?;
 
         // Without caller-supplied sources only inline script text is available.
         let sources = match input.scripts {
@@ -1032,6 +1038,11 @@ impl BrowserRuntime {
                 document,
                 source_url: initial_url.to_owned(),
                 initial_script_errors,
+                storage_context: storage_bridge::PageStorageContext::new(
+                    security_context,
+                    Arc::clone(&self.cookies),
+                    Arc::clone(&self.permission_policy),
+                ),
             },
             results,
         })
@@ -1052,6 +1063,7 @@ pub struct PageSession {
     document: Arc<Mutex<Document>>,
     source_url: String,
     initial_script_errors: Vec<js::JsError>,
+    storage_context: storage_bridge::PageStorageContext,
 }
 
 impl PageSession {

@@ -9,9 +9,11 @@
 //! See `docs/jit-vm-integration.md` for the policy table and the rules a
 //! backend must follow.
 
+use super::deopt::DeoptExit;
 use super::guard::CodeValidity;
 use super::ir::IrFunction;
 use super::lower::{LowerError, lower_function};
+use super::osr::{LoopKey, LoopRecord, OsrArtifact, OsrEntry, OsrOutcome, OsrRejection};
 use super::profile::{FunctionCounters, ProfileSnapshot, RequestSink, TierUpRequest};
 use crate::bytecode::{Chunk, FunctionTemplate};
 use crate::{JsResult, Value};
@@ -91,6 +93,8 @@ pub struct TierDecision {
 /// | `promote_after_loop_iterations`| `1000`  | hot after 1000 backward jumps        |
 /// | `max_tracked_functions`        | `4096`  | bound on counted/cached functions    |
 /// | `max_pending_requests`         | `64`    | bound on undrained tier-up requests  |
+/// | `promote_after_toplevel_loop_iterations` | `1000` | OSR attempt after 1000 backward jumps of one top-level loop |
+/// | `max_tracked_loops`            | `256`   | bound on counted/recorded top-level loops |
 ///
 /// With `profiling` off the engine records nothing and never compiles; use
 /// [`TierPolicy::disabled`]. Not attaching an engine to the VM at all costs
@@ -113,6 +117,16 @@ pub struct TierPolicy {
     /// Most tier-up requests kept until [`JitEngine::take_tier_up_requests`]
     /// drains them. Later requests are dropped and counted.
     pub max_pending_requests: usize,
+    /// Backward jumps of one top-level script loop, within one execution,
+    /// after which the VM tries to enter optimized code at that loop (on-stack
+    /// replacement, see [`OsrEntry`]). The count is per loop header and per
+    /// execution, stops at this value, and so triggers at most one attempt
+    /// per loop per execution. `0` disables top-level loop OSR.
+    pub promote_after_toplevel_loop_iterations: u64,
+    /// Most distinct top-level loops counted in one execution, and most
+    /// [`LoopRecord`]s the engine keeps. Loops beyond the bound are never
+    /// promoted, which bounds memory.
+    pub max_tracked_loops: usize,
 }
 
 impl Default for TierPolicy {
@@ -123,6 +137,8 @@ impl Default for TierPolicy {
             promote_after_loop_iterations: 1000,
             max_tracked_functions: 4096,
             max_pending_requests: 64,
+            promote_after_toplevel_loop_iterations: 1000,
+            max_tracked_loops: 256,
         }
     }
 }
@@ -206,6 +222,10 @@ pub struct CallRequest<'a> {
     pub steps_available: u64,
     /// Backward jumps still available. A backend must not charge more.
     pub loop_iterations_available: u64,
+    /// The VM's call-depth limit, to copy into
+    /// [`RemainingBudget::call_depth_limit`](super::RemainingBudget::call_depth_limit)
+    /// when deoptimizing.
+    pub call_depth_limit: u64,
 }
 
 /// What a backend did with a call.
@@ -222,6 +242,11 @@ pub enum BackendOutcome {
         /// Loop iterations the VM would have charged.
         loop_iterations: u64,
     },
+    /// Left optimized code part-way through the call, for example because a
+    /// guard failed. The VM continues the call from the described safe point
+    /// (see [`DeoptExit`]); nothing the backend did before the safe point is
+    /// repeated.
+    Deoptimized(Box<DeoptExit>),
 }
 
 /// Executes [`CompiledArtifact`]s.
@@ -238,11 +263,38 @@ pub enum BackendOutcome {
 /// - **Charge exactly what the VM would.** `steps` and `loop_iterations`
 ///   must equal the VM's accounting. A backend that cannot guarantee that
 ///   within the available budget must decline.
+/// - **Deoptimizing is final too.** [`BackendOutcome::Deoptimized`] may be
+///   returned after observable effects, but only with a [`DeoptExit`] whose
+///   safe point precedes every effect the VM would still perform and
+///   follows every effect already performed. The backend must have
+///   materialized every operand, local, and frame the VM needs, and must
+///   report the budget left after the work it already did (steps and loop
+///   iterations never more than [`CallRequest`] offered). An exit that fails
+///   validation ends the call with a [`JsErrorCategory::Jit`](crate::JsErrorCategory::Jit)
+///   error and is never resumed.
+/// - **Do not convert errors into deoptimization.** Thrown values, host
+///   errors, and limit errors are `Completed` results (or are raised by the
+///   VM after resuming); only a guard failure or an unsupported operation is
+///   a reason to deoptimize.
 /// - **Check validity.** Do not run an artifact whose
 ///   [`CompiledArtifact::validity`] is invalid.
 pub trait OptimizedBackend: Send + Sync {
     /// Runs one call, or declines it.
     fn run(&self, artifact: &CompiledArtifact, request: &CallRequest<'_>) -> BackendOutcome;
+
+    /// Takes over a hot top-level loop at its safe point (on-stack
+    /// replacement), or declines.
+    ///
+    /// The contract is on [`OsrEntry`] and [`OsrOutcome`]: declining is free,
+    /// charges must equal the VM's, and a backend that leaves optimized code
+    /// does so through [`OsrOutcome::Deopt`] at a safe point. Do not run an
+    /// artifact whose [`OsrArtifact::validity`] is invalid.
+    ///
+    /// The default declines, so existing backends are unaffected.
+    fn enter_loop(&self, artifact: &OsrArtifact, entry: &OsrEntry) -> OsrOutcome {
+        let _ = (artifact, entry);
+        OsrOutcome::Declined
+    }
 }
 
 /// Counters describing engine activity, for tests and diagnostics.
@@ -260,10 +312,25 @@ pub struct JitStats {
     pub optimized_calls: u64,
     /// Calls a backend declined.
     pub declined_calls: u64,
+    /// Calls a backend deoptimized and the VM resumed.
+    pub deoptimized_calls: u64,
+    /// Deoptimization exits refused because they failed validation.
+    pub rejected_exits: u64,
     /// Tier-up requests generated (including any dropped).
     pub tier_up_requests: u64,
     /// Tier-up requests dropped because the pending queue was full.
     pub dropped_requests: u64,
+    /// Top-level loops a backend took over (on-stack replacement).
+    pub osr_entries: u64,
+    /// OSR runs that finished the script in optimized code.
+    pub osr_completed: u64,
+    /// OSR runs that came back to the VM.
+    pub osr_deopts: u64,
+    /// Loops recorded as not enterable.
+    pub osr_rejections: u64,
+    /// Backward jumps of top-level loops that were not counted because the
+    /// per-execution loop bound was reached.
+    pub osr_untracked_back_edges: u64,
 }
 
 enum EntryState {
@@ -281,6 +348,8 @@ struct Entry {
 
 struct State {
     entries: HashMap<usize, Entry>,
+    loops: HashMap<LoopKey, LoopRecord>,
+    osr_validity: CodeValidity,
     generation: u64,
     stats: JitStats,
 }
@@ -336,6 +405,8 @@ impl JitEngine {
             backend,
             state: Mutex::new(State {
                 entries: HashMap::new(),
+                loops: HashMap::new(),
+                osr_validity: CodeValidity::new(),
                 generation: 0,
                 stats: JitStats::default(),
             }),
@@ -579,8 +650,15 @@ impl JitEngine {
 
     /// Retires every artifact and starts a new generation. Call this when
     /// realm state changes in a way compiled code could have depended on.
+    ///
+    /// It also forgets every recorded top-level loop (including rejections)
+    /// and invalidates the [`OsrArtifact`]s of executions in flight, so a
+    /// backend refuses to start or continue optimized loop code.
     pub fn invalidate_all(&self) {
         let mut state = self.state();
+        state.loops.clear();
+        let retired = std::mem::take(&mut state.osr_validity);
+        retired.invalidate();
         let entries = std::mem::take(&mut state.entries);
         for entry in entries.into_values() {
             if let EntryState::Compiled(artifact) = entry.state {
@@ -595,7 +673,94 @@ impl JitEngine {
         self.state().stats.optimized_calls += 1;
     }
 
+    pub(crate) fn note_deoptimized(&self) {
+        self.state().stats.deoptimized_calls += 1;
+    }
+
+    pub(crate) fn note_rejected_exit(&self) {
+        self.state().stats.rejected_exits += 1;
+    }
+
     pub(crate) fn note_declined(&self) {
         self.state().stats.declined_calls += 1;
+    }
+
+    // ---- top-level loop OSR bookkeeping (see the `osr` module) ----
+
+    /// The record for a top-level loop, if the engine has one.
+    pub fn loop_record(&self, key: &LoopKey) -> Option<LoopRecord> {
+        self.state().loops.get(key).cloned()
+    }
+
+    /// Every recorded top-level loop, ordered by key so the result is
+    /// deterministic.
+    pub fn loop_records(&self) -> Vec<LoopRecord> {
+        let mut records: Vec<_> = self.state().loops.values().cloned().collect();
+        records.sort_by_key(|record| record.key);
+        records
+    }
+
+    /// Why a top-level loop is not entered in optimized code, if known.
+    pub fn osr_rejection(&self, key: &LoopKey) -> Option<OsrRejection> {
+        self.state().loops.get(key)?.rejection.clone()
+    }
+
+    /// Number of top-level loops the engine records.
+    pub fn tracked_loops(&self) -> usize {
+        self.state().loops.len()
+    }
+
+    /// The validity flag shared by this generation's OSR artifacts.
+    pub(crate) fn osr_validity(&self) -> CodeValidity {
+        self.state().osr_validity.clone()
+    }
+
+    /// Whether the VM should count top-level loops for OSR.
+    pub(crate) fn osr_enabled(&self) -> bool {
+        self.0.policy.profiling && self.0.policy.promote_after_toplevel_loop_iterations > 0
+    }
+
+    fn loop_slot(state: &mut State, key: LoopKey, max: usize) -> Option<&mut LoopRecord> {
+        if !state.loops.contains_key(&key) && state.loops.len() >= max {
+            return None;
+        }
+        Some(state.loops.entry(key).or_insert(LoopRecord {
+            key,
+            entries: 0,
+            deopts: 0,
+            rejection: None,
+        }))
+    }
+
+    pub(crate) fn osr_record_rejection(&self, key: LoopKey, rejection: OsrRejection) {
+        let max = self.0.policy.max_tracked_loops;
+        let mut state = self.state();
+        if let Some(record) = Self::loop_slot(&mut state, key, max)
+            && record.rejection.is_none()
+        {
+            record.rejection = Some(rejection);
+            state.stats.osr_rejections += 1;
+        }
+    }
+
+    pub(crate) fn osr_record_entry(&self, key: LoopKey, completed: bool) {
+        let max = self.0.policy.max_tracked_loops;
+        let mut state = self.state();
+        state.stats.osr_entries += 1;
+        if completed {
+            state.stats.osr_completed += 1;
+        } else {
+            state.stats.osr_deopts += 1;
+        }
+        if let Some(record) = Self::loop_slot(&mut state, key, max) {
+            record.entries += 1;
+            if !completed {
+                record.deopts += 1;
+            }
+        }
+    }
+
+    pub(crate) fn osr_note_untracked(&self, back_edges: u64) {
+        self.state().stats.osr_untracked_back_edges += back_edges;
     }
 }

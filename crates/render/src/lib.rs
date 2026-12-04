@@ -14,6 +14,7 @@ mod compositor;
 mod display_item;
 mod fonts;
 mod frame;
+mod gradient;
 mod images;
 
 pub use compositor::Compositor;

@@ -31,30 +31,54 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 /// JSON-RPC error code: the parameters were invalid, such as an unknown tool.
 pub const INVALID_PARAMS: i64 = -32602;
 
-/// Guidance sent to the client in the `initialize` result, which many clients
-/// add to the model's context.
-const INSTRUCTIONS: &str = "\
-This server controls the BYUI Browser engine without a window. Start with `navigate` \
-to open a page; it returns the title and the beginning of the page text. Read more with \
-`get_page_text`, list links with `get_links`, and locate elements with `find_elements`. \
-Elements are reported as [node N]; pass N as `node_id` to `click` or `get_html`. \
-Node ids change after every navigation. Use `evaluate_js` to run JavaScript in the page \
-and `get_console` to read its console output. The engine is built from scratch and is \
-still incomplete, so some pages may render or behave differently from other browsers.";
+/// The text of [`TOOL_GUIDE`], as a macro so constants can `concat!` it.
+macro_rules! tool_guide {
+    () => {
+        "Start with `navigate` to open a page; it returns the title and the beginning of the \
+         page text. Read more with `get_page_text`, list links with `get_links`, and locate \
+         elements with `find_elements`. Elements are reported as [node N]; pass N as \
+         `node_id` to `click` or `get_html`. Node ids change after every navigation. Use \
+         `evaluate_js` to run JavaScript in the page and `get_console` to read its console \
+         output. The engine is built from scratch and is still incomplete, so some pages may \
+         render or behave differently from other browsers."
+    };
+}
+
+/// How to use the tools, shared by every backend's instructions.
+pub const TOOL_GUIDE: &str = tool_guide!();
+
+/// Instructions for the headless browser, the default for [`McpServer::new`].
+pub const HEADLESS_INSTRUCTIONS: &str = concat!(
+    "This server controls the BYUI Browser engine without a window, with its own private \
+     storage. ",
+    tool_guide!()
+);
 
 /// An MCP server that exposes a [`BrowserBackend`] as tools.
 pub struct McpServer<B> {
     backend: B,
     protocol_version: Option<String>,
+    instructions: String,
 }
 
 impl<B: BrowserBackend> McpServer<B> {
-    /// Creates a server that runs tool calls against `backend`.
+    /// Creates a server that runs tool calls against `backend`, with
+    /// [`HEADLESS_INSTRUCTIONS`] as its instructions.
     pub fn new(backend: B) -> Self {
         Self {
             backend,
             protocol_version: None,
+            instructions: HEADLESS_INSTRUCTIONS.to_owned(),
         }
+    }
+
+    /// Replaces the guidance sent to the client in the `initialize` result,
+    /// which many clients add to the model's context. Describe how the
+    /// backend differs (for example, that it drives a visible window) and
+    /// include [`TOOL_GUIDE`].
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = instructions.into();
+        self
     }
 
     /// The backend tool calls run against.
@@ -171,7 +195,7 @@ impl<B: BrowserBackend> McpServer<B> {
                 "title": "BYUI Browser",
                 "version": crate::SERVER_VERSION,
             },
-            "instructions": INSTRUCTIONS,
+            "instructions": self.instructions,
         })
     }
 

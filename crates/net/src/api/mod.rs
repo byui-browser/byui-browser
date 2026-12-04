@@ -7,6 +7,7 @@ pub(crate) mod client_hints;
 mod client_hints_coverage_tests;
 pub(crate) mod config;
 pub(crate) mod diagnostics;
+pub(crate) mod diagnostics_redaction;
 pub(crate) mod error;
 pub(crate) mod headers;
 pub(crate) mod media_type;

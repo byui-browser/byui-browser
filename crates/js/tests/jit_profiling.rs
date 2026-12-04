@@ -52,6 +52,8 @@ fn documented_defaults() {
     assert_eq!(policy.promote_after_loop_iterations, 1000);
     assert_eq!(policy.max_tracked_functions, 4096);
     assert_eq!(policy.max_pending_requests, 64);
+    assert_eq!(policy.promote_after_toplevel_loop_iterations, 1000);
+    assert_eq!(policy.max_tracked_loops, 256);
     assert!(!TierPolicy::disabled().profiling);
 }
 

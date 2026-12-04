@@ -191,8 +191,9 @@ impl RequestControllerBuilder {
 
     /// Installs a non-failing observer for request lifecycle diagnostics.
     ///
-    /// The observer is shared by controller clones. It receives no bodies,
-    /// headers, credentials, or error strings.
+    /// The observer is shared by controller clones. It receives no bodies or
+    /// error strings. Request and response headers are provided with values
+    /// redacted for authorization, cookies, and API keys.
     pub fn with_network_observer(mut self, observer: Arc<dyn crate::NetworkObserver>) -> Self {
         self.observer = Some(observer);
         self
@@ -270,14 +271,19 @@ impl RequestController {
         status: Option<u16>,
         from_cache: bool,
     ) {
-        self.observe_parts(
-            request.id(),
-            phase,
-            url.as_str(),
-            status,
-            from_cache,
-            request.redirect_count(),
-        );
+        if let Some(observer) = &self.inner.observer {
+            observer.observe(
+                NetworkEvent::now(
+                    request.id(),
+                    phase,
+                    url.as_str(),
+                    status,
+                    from_cache,
+                    request.redirect_count(),
+                )
+                .with_request(request),
+            );
+        }
     }
 
     /// Emits a [`NetworkPhase::Redirect`] event for `url` being redirected to `target`.
