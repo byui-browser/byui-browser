@@ -461,6 +461,11 @@ impl RequestController {
             );
             RequestError::RedirectFailure
         })?;
+        let next_url = request
+            .environment()
+            .document_policy
+            .as_ref()
+            .map_or(next_url.clone(), |policy| policy.upgrade_url(next_url));
         self.finalize_http_response(request, url, &mut response, ResponseFinalization::Standard)
             .inspect_err(|_| self.clear_preflight_cache_after_failure(request, url))?;
         self.inner

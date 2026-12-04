@@ -39,7 +39,7 @@ cancellation branch does not emit that phase.
 | CORS and response tainting  | Simple and preflighted CORS checks, URL-list-derived redirect taint, a partitioned preflight cache, and filtered views exist on every HTTP redirect hop; browser-generated headers participate in the same per-hop preflight decision, while browser policy values remain partial | High         |
 | Redirects                   | Controller follows validated HTTP(S) redirects with per-hop policy, credentials, origin/referrer transitions, cache lookup, and `follow`, `error`, and `manual` modes; broader browser subsystems remain partial                                  | Medium       |
 | HTTP cache                  | Process-local bounded cache with network-key-derived partitions, `Vary` variants, validators, revalidation, stale extensions, cache modes, and invalidation; durable persistence and complete shared HTTP admission/freshness policy remain absent | High |
-| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; CSP, mixed content, CORP, SRI, and worker interception remain provider/later-step work                                                                                                         | Critical     |
+| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; Browser document policies enforce a conservative CSP subset, mixed content, CORP and MIME/nosniff; CSP nonce/hash authentication, SRI and worker interception remain incomplete                                                                                                         | Critical     |
 | Cancellation and lifecycle  | Basic abort signal and broad best-effort lifecycle observer events work, but Fetch controller state, abort reasons, body timing, and abort-event reporting are absent                                                               | Medium       |
 | Fetch API surface           | Rust `Request`, filtered `Response`, guarded `Headers`, shared `Body`, response cloning, and body helpers exist; complete JavaScript bindings remain                                                                                             | High         |
 | Scheduling and transport    | HTTP/2, compression, pooling, priority mapping, and lifecycle diagnostics are available; scheduler ordering, body timing, and HTTP/3 are absent                                                                                          | Low/Medium   |
@@ -196,13 +196,23 @@ The referrer-policy enum and explicit/client referrer reduction logic are presen
 
 **Evidence:** Browser-context requests require [`RequestPolicyService`](../src/api/services.rs), while response authorization and service-worker decisions use their own focused capabilities. Integrity, navigation fetch, and keepalive lifetime are rejected before transport. A provider may authorize destination/initiator context and return a service-worker network decision; an interception decision fails closed until worker responses are supported.
 
-The Fetch Standard coordinates with other web-platform policies. Remaining integrations include:
+The browser now supplies document-owned CSP source-list checks, HTTPS mixed-content
+blocking, CORP and script/style MIME/nosniff checks through those services. The
+network layer retains `FetchEnvironment.document_policy` across clones and redirects,
+and applies `upgrade-insecure-requests` before validating initial and redirect
+URLs. Browser composition propagates the final document policy to subresources
+and script fetches; web-authored request options cannot override it. Script
+Location requests apply the inherited URL upgrade before browser navigation.
+Full inherited navigation-policy lifecycle across browser UI navigation remains
+outside this subset. See the
+[supported browser policy subset](../../browser/src/document_policy.rs), including
+conservative denial for unsupported enforcement directives and nonce/hash-based
+inline authentication. Full CSP semantics, report delivery, body sniffing and
+Cross-Origin-Embedder-Policy remain incomplete.
 
-- Content Security Policy and mixed-content checks;
-- Upgrade Insecure Requests;
+The Fetch Standard coordinates with other web-platform policies. Remaining integrations include:
 - service-worker interception and bypass behavior;
 - Fetch Metadata request headers and navigation/client context;
-- Cross-Origin-Resource-Policy and MIME/nosniff blocking;
 - Subresource Integrity verification of the response body;
 - `keepalive` lifetime/quota enforcement and deferred fetch;
 - durable network partition state and standards-aware HTTP cache partitions;

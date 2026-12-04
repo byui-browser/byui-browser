@@ -2,8 +2,9 @@
 //!
 //! **Owning team**: Security & Storage Team
 //!
-//! Renderer processes are heavily sandboxed. Any new capability (file access,
-//! device APIs, etc.) must be reviewed by this team.
+//! The current browser runs renderers in process. These capability and policy
+//! checks do not provide native OS sandboxing or process isolation. Any new
+//! capability (file access, device APIs, etc.) must be reviewed by this team.
 
 #![forbid(unsafe_code)]
 
@@ -13,7 +14,10 @@ pub mod permissions;
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use common::ipc::{StorageError as IpcStorageError, StorageRequest};
@@ -26,15 +30,17 @@ fn origin_label(origin: &Origin) -> String {
     format!("{}://{}:{}", origin.scheme(), origin.host(), origin.port())
 }
 
-/// A web origin: scheme, host, port. Two documents may touch each other's
-/// state only when their origins are equal.
-// NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
-// types, names, and module layout however your crate's public API needs.
+/// A normalized web origin or a unique opaque document identity.
+///
+/// Tuple origins compare their scheme, host, and effective port. Opaque origins
+/// compare equal only to clones of themselves; their identity is process-local
+/// and must not be reconstructed from their `null` serialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Origin {
     scheme: String,
     host: String,
-    port: u16,
+    port: Option<u16>,
+    opaque_id: Option<u64>,
 }
 
 impl Origin {
@@ -48,8 +54,19 @@ impl Origin {
         &self.host
     }
 
-    /// Returns the effective port.
+    /// Returns the effective port, or zero for opaque origins and schemes
+    /// without a default when no port was supplied.
+    /// Use [`Self::effective_port`] to distinguish an absent port from port zero.
     pub fn port(&self) -> u16 {
+        self.port.unwrap_or(0)
+    }
+
+    /// Returns the effective port, preserving explicit port zero.
+    ///
+    /// Returns `None` for opaque origins and for tuple origins whose scheme
+    /// has no default port when no port was supplied.
+    #[must_use]
+    pub fn effective_port(&self) -> Option<u16> {
         self.port
     }
 
@@ -59,42 +76,77 @@ impl Origin {
     /// caller supplies an otherwise allowing permission.
     #[must_use]
     pub fn is_opaque(&self) -> bool {
-        self.scheme == "opaque"
+        self.opaque_id.is_some()
     }
 
     /// Returns the origin serialization exposed to web content.
     ///
     /// Opaque origins serialize as `null`. Tuple origins omit the default port
-    /// for HTTP and HTTPS, while non-default ports remain part of the result.
+    /// for HTTP, HTTPS, WS, WSS, and FTP, while non-default ports remain part
+    /// of the result. Internal `byui` origins omit an unspecified port.
     pub fn ascii_serialization(&self) -> String {
-        if self.scheme == "opaque" {
+        if self.is_opaque() {
             return "null".to_owned();
         }
 
-        let default_port = match self.scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
-            _ => 0,
-        };
-        let port = if self.port != 0 && self.port != default_port {
-            format!(":{}", self.port)
+        let port = if let Some(port) = self
+            .port
+            .filter(|port| Some(*port) != default_port(&self.scheme))
+        {
+            format!(":{port}")
         } else {
             String::new()
         };
         format!("{}://{}{}", self.scheme, self.host, port)
     }
 
-    /// Creates an origin, using the scheme's default port when omitted.
+    /// Creates a trusted tuple origin, using the scheme's default port when omitted.
+    ///
+    /// Schemes and domain names are normalized, including international domain
+    /// names and IPv6 literals. This infallible constructor retains invalid host
+    /// text in lowercase for compatibility; use [`Self::parse`] for untrusted
+    /// URLs. Passing the reserved scheme `opaque` creates a fresh opaque identity.
     pub fn new(scheme: impl Into<String>, host: impl Into<String>, port: Option<u16>) -> Self {
         let scheme = scheme.into().to_ascii_lowercase();
-        let host = host.into().to_ascii_lowercase();
-        let port = port.unwrap_or(match scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
-            _ => 0,
-        });
+        if scheme == "opaque" {
+            return Self::opaque();
+        }
+        let host = host.into();
+        let host = normalize_host(&host);
+        let port = port.or_else(|| default_port(&scheme));
 
-        Self { scheme, host, port }
+        Self {
+            scheme,
+            host,
+            port,
+            opaque_id: None,
+        }
+    }
+
+    /// Creates a fresh opaque origin with no origin-scoped storage access.
+    ///
+    /// Separate calls never compare equal. Clone this value to retain the same
+    /// document identity. The nonce is only meaningful within this process;
+    /// every opaque origin serializes as `null` for web content.
+    #[must_use]
+    pub fn opaque() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let mut id = NEXT_ID.load(Ordering::Relaxed);
+        loop {
+            let next = id
+                .checked_add(1)
+                .expect("opaque origin identity space exhausted");
+            match NEXT_ID.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => id = current,
+            }
+        }
+        Self {
+            scheme: "opaque".to_owned(),
+            host: String::new(),
+            port: None,
+            opaque_id: Some(id),
+        }
     }
 
     /// Creates an origin with an explicitly specified port.
@@ -103,40 +155,54 @@ impl Origin {
     }
 
     /// Creates a clearly identifiable origin for tests and early integration work.
-    // TODO(integration): Replace this fixture with the origin supplied by the
-    // Networking/HTML URL implementation once those teams expose it.
     pub fn placeholder() -> Self {
         Self::new("https", "placeholder.invalid", None)
     }
 
-    /// Extracts a tuple origin from an absolute HTTP(S) URL.
+    /// Extracts a normalized tuple or unique opaque origin from an absolute URL.
     ///
-    /// URL paths, queries, fragments, and credentials do not participate in
-    /// origin identity. Unsupported, malformed, and hostless URLs are
-    /// rejected so callers can fail closed; the browser maps those inputs to
-    /// an explicit opaque origin when that is the appropriate policy.
-    pub fn parse(serialized_url: &str) -> Result<Self, SecurityError> {
-        let url = Url::parse(serialized_url).map_err(|_| {
-            log::debug!("rejected malformed URL while parsing origin: {serialized_url:?}");
-            SecurityError::InvalidOrigin(serialized_url.to_owned())
-        })?;
-
-        if !matches!(url.scheme(), "http" | "https") {
-            log::debug!("rejected unsupported URL scheme while parsing origin: {serialized_url:?}");
-            return Err(SecurityError::InvalidOrigin(serialized_url.to_owned()));
+    /// Uses the URL parser's normalization and origin rules, including default
+    /// ports, IPv6, and tuple origins inherited by `blob:` URLs. Hostful `byui:`
+    /// URLs also receive tuple origins for internal browser documents. Other
+    /// valid URLs, including `file:`, `data:`, and `about:`, receive a fresh
+    /// opaque origin on every call; a caller handling inherited document
+    /// origins must instead clone the creator's existing origin.
+    ///
+    /// Returns [`SecurityError::InvalidOrigin`] for malformed or relative URLs.
+    pub fn parse(input: &str) -> Result<Self, SecurityError> {
+        let url = Url::parse(input).map_err(|_| SecurityError::InvalidOrigin(input.to_owned()))?;
+        if url.scheme() == "byui"
+            && let Some(host) = url.host_str().filter(|host| !host.is_empty())
+        {
+            return Ok(Self::new(url.scheme(), host, url.port()));
         }
-
-        let host = url.host_str().ok_or_else(|| {
-            log::debug!("rejected hostless URL while parsing origin: {serialized_url:?}");
-            SecurityError::InvalidOrigin(serialized_url.to_owned())
-        })?;
-        let port = url.port_or_known_default().ok_or_else(|| {
-            log::debug!("rejected URL without an effective port: {serialized_url:?}");
-            SecurityError::InvalidOrigin(serialized_url.to_owned())
-        })?;
-
-        Ok(Self::with_port(url.scheme(), host, port))
+        Ok(match url.origin() {
+            url::Origin::Tuple(scheme, host, port) => {
+                Self::new(scheme, host.to_string(), Some(port))
+            }
+            url::Origin::Opaque(_) => Self::opaque(),
+        })
     }
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    // Host::parse expects brackets around IPv6 URL hosts. Accept bare literals
+    // in the trusted constructor as well, and always serialize with brackets.
+    if let Ok(address) = host.parse::<std::net::Ipv6Addr>() {
+        return format!("[{address}]");
+    }
+    url::Host::parse(host)
+        .map(|host| host.to_string())
+        .unwrap_or_else(|_| host.to_ascii_lowercase())
 }
 
 /// The key used to associate browser storage with an origin.
@@ -509,8 +575,10 @@ impl RendererSecurityContext {
     }
 }
 
-/// Same-origin policy check.
-// NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team.
+/// Returns whether two origins have the same tuple or opaque identity.
+///
+/// Two distinct opaque origins are cross-origin even though both serialize as
+/// `null`; clones of one opaque origin retain the same identity.
 pub fn same_origin(a: &Origin, b: &Origin) -> bool {
     a == b
 }
@@ -521,9 +589,9 @@ pub mod cookies;
 pub use cookies::{Cookie, CookieAccess, CookieError, CookieJar, CookieRequest, SameSite};
 
 /// Security policy failure.
-// NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecurityError {
+    /// An absolute URL could not be parsed; contains the original input.
     InvalidOrigin(String),
 }
 
@@ -542,7 +610,6 @@ mod tests {
     use super::*;
 
     fn origin(scheme: &str, host: &str, port: u16) -> Origin {
-        // Once we get a URL parser, we can use it here to test the parse() function. For now, just construct the origin directly.
         Origin::with_port(scheme, host, port)
     }
 

@@ -3083,6 +3083,7 @@ mod tests {
             stylesheets: vec!["body { margin: 0 } img, svg { display: block }".into()],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 images: vec![
                     browser::ImageResource {
                         src: "square.svg".into(),
@@ -3148,6 +3149,7 @@ mod tests {
             ],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![font("Web", &data), font("Bad", b"not a font")].into(),
                 ..Default::default()
             },
@@ -3500,6 +3502,7 @@ mod tests {
             stylesheets: vec!["body, p { margin: 0 } .web { font-family: Web } @keyframes grow { from { height: 0px } to { height: 40px } } #spacer { animation: grow 1s linear forwards }".into()],
             scripts: vec![],
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![browser::FontResource { family: "Web".into(), weight: (400,400), italic: false,
                     url: "https://font.test/web.ttf".into(), bytes: bytes.into() }].into(),
                 ..Default::default()
