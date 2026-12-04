@@ -311,7 +311,8 @@ impl RequestController {
         self.finalize_response(request, &mut response, ResponseFinalization::Standard)
             .inspect_err(|_| self.clear_preflight_cache_after_failure(request, url))?;
         self.verify_response_integrity(request, &mut response)
-            .await?;
+            .await
+            .inspect_err(|_| self.clear_preflight_cache_after_failure(request, url))?;
         self.observe(
             request,
             NetworkPhase::ResponseFinalized,
@@ -563,16 +564,16 @@ impl RequestController {
         url: reqwest::Url,
         mut response: InternalResponse,
     ) -> Result<Response, RequestError> {
-        self.finalize_response(request, &mut response, ResponseFinalization::Standard)
+        // HTTP side effects belong to an approved response, not to a
+        // successful integrity check. An SRI mismatch must not suppress
+        // Set-Cookie processing or a document's Accept-CH opt-in. Cache
+        // insertion stays below the integrity boundary so an unverified
+        // representation is never retained.
+        self.finalize_http_response(request, &url, &mut response, ResponseFinalization::Standard)
             .inspect_err(|_| self.clear_preflight_cache_after_failure(request, &url))?;
         self.verify_response_integrity(request, &mut response)
-            .await?;
-        if request.destination() == crate::RequestDestination::Document
-            && let Some(client_hints) = &self.inner.client_hints
-        {
-            client_hints.record_accept_ch(&url, response.headers.get_all("accept-ch").iter());
-        }
-        self.process_response_cookies(request, &url, &mut response)?;
+            .await
+            .inspect_err(|_| self.clear_preflight_cache_after_failure(request, &url))?;
         self.observe(
             request,
             NetworkPhase::ResponseFinalized,

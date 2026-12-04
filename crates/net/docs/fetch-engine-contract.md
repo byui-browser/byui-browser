@@ -18,8 +18,9 @@ shared by controller clones, receives best-effort non-failing events, and must
 be quick, non-blocking, and panic-free. The feed reports request preparation,
 cache and preflight decisions, queue start and admission, transport start and
 response headers, redirects, response finalization, and completion or failure
-for the relevant execution paths. The abort phase is reserved in the public
-enum but is not currently emitted by the controller's cancellation branch.
+for the relevant execution paths. The controller emits the abort phase when
+an abort occurs after preparation; requests already aborted before preparation
+fail before an event can be associated with a prepared request.
 Events contain request IDs, active URLs, timestamps, status when known, cache
 provenance, and redirect counts, but never bodies, credentials, or error
 strings.

@@ -731,6 +731,44 @@ fn failed_actual_cors_response_clears_only_its_preflight_permissions() {
 }
 
 #[test]
+fn integrity_failure_preserves_approved_cookies_and_clears_preflight_permissions() {
+    let preflights = Arc::new(AtomicUsize::new(0));
+    let observed_preflights = Arc::clone(&preflights);
+    let server = TestServer::start(4, move |request| {
+        if request.starts_with("OPTIONS ") {
+            observed_preflights.fetch_add(1, Ordering::SeqCst);
+            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: https://client.test\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: content-type, x-example\r\nAccess-Control-Max-Age: 60\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://client.test\r\nAccess-Control-Allow-Credentials: true\r\nSet-Cookie: sri=observed\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        }
+    });
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let services = Arc::new(RecordingCookieServices {
+        reads,
+        writes: Arc::clone(&writes),
+    });
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services)
+        .build()
+        .unwrap();
+
+    for _ in 0..2 {
+        let mut request = request(server.url());
+        request.set_credentials_mode(CredentialsMode::Include);
+        request.set_integrity(Some(
+            "sha256-LPJNul+wow4m6Dsqxbning3tHc8V3qzMe4GiBfG2ZK4=".into(),
+        ));
+        let error = runtime().block_on(controller.fetch(request)).unwrap_err();
+        assert!(matches!(error, RequestError::IntegrityMismatch));
+    }
+
+    server.join();
+    assert_eq!(writes.load(Ordering::SeqCst), 2);
+    assert_eq!(preflights.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn configured_max_age_cap_forces_expired_permissions_to_preflight_again() {
     let preflights = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&preflights);
