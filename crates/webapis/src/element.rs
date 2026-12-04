@@ -10,6 +10,7 @@ use crate::node_tree::NodeInput;
 
 // One submodule per Element API; each installs its members on the wrapper.
 mod append;
+mod check_validity;
 mod children;
 mod class_list;
 mod class_name;
@@ -24,6 +25,7 @@ mod first_child;
 #[cfg(test)]
 mod first_element_child;
 mod focus;
+mod form_action;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
@@ -193,12 +195,14 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     closest::install(&object, &element, &document);
     dataset::install(&object, &element, &document);
     focus::install(&object, &element, &document);
+    form_action::install(&object, &element, &document);
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
     matches::install(&object, &element, &document);
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
+    check_validity::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }

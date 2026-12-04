@@ -21,6 +21,7 @@ use std::{
 };
 
 use common::ipc::{StorageError as IpcStorageError, StorageRequest};
+use url::Url;
 
 use permissions::{PermissionKind, PermissionPolicy, PermissionState};
 
@@ -158,7 +159,7 @@ impl Origin {
         Self::new("https", "placeholder.invalid", None)
     }
 
-    /// Extracts the origin from an absolute URL.
+    /// Extracts a normalized tuple or unique opaque origin from an absolute URL.
     ///
     /// Uses the URL parser's normalization and origin rules, including default
     /// ports, IPv6, and tuple origins inherited by `blob:` URLs. Hostful `byui:`
@@ -169,8 +170,7 @@ impl Origin {
     ///
     /// Returns [`SecurityError::InvalidOrigin`] for malformed or relative URLs.
     pub fn parse(input: &str) -> Result<Self, SecurityError> {
-        let url =
-            url::Url::parse(input).map_err(|_| SecurityError::InvalidOrigin(input.to_owned()))?;
+        let url = Url::parse(input).map_err(|_| SecurityError::InvalidOrigin(input.to_owned()))?;
         if url.scheme() == "byui"
             && let Some(host) = url.host_str().filter(|host| !host.is_empty())
         {

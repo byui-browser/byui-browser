@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ab_glyph::FontVec;
@@ -32,11 +33,27 @@ use crate::elements_panel::{DockTab, ElementsPanel};
 use crate::find_in_page::{Action as FindAction, FindInPage};
 use crate::page_source::PageSource;
 use crate::site_info;
+use crate::storage_panel::{StorageActionIntent, StorageClick, StorageKeyResult, StorageSnapshot};
+use crate::storage_source::StorageEdit;
 use crate::theme_preference;
 use crate::toolbar::{self, Control};
 use devtools::performance::{EventCategory, PerformanceLog, TimelineEvent};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// Farthest, in logical pixels, a second click may land from the first and
+/// still count as a double-click in the Storage table.
+const DOUBLE_CLICK_SLOP: f64 = 4.0;
+
+/// Which DevTools view an input event belongs to: the dock inside the
+/// browser window or the separate DevTools window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DevtoolsView {
+    /// `TabState::elements`, docked in the browser window.
+    Dock,
+    /// `TabState::devtools_panel`, shown in the DevTools window.
+    Window,
+}
 
 /// CSS pixels the page scrolls per arrow-key press.
 const ARROW_SCROLL: f32 = 40.0;
@@ -190,6 +207,10 @@ struct App {
     frame: Vec<u32>,
     frame_key: Option<(u32, u32, u64, bool)>,
     last_toolbar_click: Option<Instant>,
+    /// Time and position of the last Storage-tab click, to recognize a
+    /// double-click that edits a row.
+    last_storage_click: Option<(Instant, (f64, f64))>,
+    last_elements_click: Option<(Instant, html::NodeID)>,
     runtime: browser::BrowserRuntime,
     alerts: Arc<PageAlerts>,
     page_press: bool,
@@ -213,6 +234,9 @@ struct App {
     /// Set when the last tab is closed; `about_to_wait` then exits the event
     /// loop, which quits the application like closing its window.
     exit_requested: bool,
+    /// MCP clients waiting for the active tab to become idle; answered by
+    /// [`App::answer_mcp_waiters`] after each turn of the event loop.
+    mcp_waiters: Vec<std::sync::mpsc::Sender<crate::mcp_bridge::ActivePage>>,
 }
 
 /// Messages that background threads post to the UI thread's event loop.
@@ -255,6 +279,12 @@ pub(crate) enum UserEvent {
         document: u64,
         record: webapis::FetchRecord,
     },
+    /// A JavaScript command finished in the tab's live page realm.
+    ConsoleCommandCompleted {
+        tab: TabId,
+        document: u64,
+        result: Result<String, String>,
+    },
     /// A page script changed its document's DOM; the tab lays out `dom`.
     DomChanged {
         tab: TabId,
@@ -262,6 +292,8 @@ pub(crate) enum UserEvent {
         document: u64,
         dom: Box<html::HTMLDocument>,
     },
+    /// An MCP client (`--mcp`) asked the window to do something.
+    Mcp(crate::mcp_bridge::McpRequest),
     /// A background compatibility audit finished.
     AuditFinished {
         tab: TabId,
@@ -383,6 +415,8 @@ impl App {
             frame: Vec::new(),
             frame_key: None,
             last_toolbar_click: None,
+            last_storage_click: None,
+            last_elements_click: None,
             runtime,
             alerts,
             page_press: false,
@@ -402,6 +436,7 @@ impl App {
             client_hints,
             proxy: None,
             exit_requested: false,
+            mcp_waiters: Vec::new(),
         }
     }
 
@@ -478,6 +513,7 @@ impl App {
     }
 
     fn reset_tab_interaction(&mut self) {
+        self.tab.console_input.focused = false;
         self.dismiss_context_menu();
         self.dismiss_site_info();
         self.find_pressed = None;
@@ -491,6 +527,7 @@ impl App {
         self.tab.chrome.hovered = None;
         self.tab.chrome.pressed = None;
         self.last_toolbar_click = None;
+        self.last_elements_click = None;
         self.address_press = None;
         self.devtools_cursor = None;
         self.sync_navigation_controls();
@@ -674,6 +711,40 @@ impl App {
                     }
                 }
             }
+            UserEvent::ConsoleCommandCompleted {
+                tab,
+                document,
+                result,
+            } => {
+                let active = self.tab.id == tab;
+                self.with_tab(tab, |app| {
+                    if app.tab.document_id != document {
+                        return;
+                    }
+                    if let Ok(mut console) = app.tab.console.lock() {
+                        match result {
+                            Ok(value) if !value.is_empty() => {
+                                console.log(devtools::Level::Log, &value)
+                            }
+                            Ok(_) => {}
+                            Err(error) => console.log(devtools::Level::Error, &error),
+                        }
+                    }
+                    if let Some(panel) = &mut app.tab.elements {
+                        sync_devtools_panel(
+                            panel,
+                            &app.tab.network_log,
+                            &app.tab.console,
+                            &app.tab.performance,
+                        );
+                    }
+                    // The command may have changed cookies or web storage.
+                    app.refresh_storage();
+                });
+                if active {
+                    self.redraw();
+                }
+            }
             UserEvent::DomChanged { tab, document, dom } => {
                 let active = self.tab.id == tab;
                 self.with_tab(tab, |app| {
@@ -695,6 +766,73 @@ impl App {
             UserEvent::AuditFinished { tab, id, report } => {
                 self.with_tab(tab, |app| app.audit_finished(id, *report))
             }
+            UserEvent::Mcp(request) => self.handle_mcp(request),
+        }
+    }
+
+    /// Carries out a request from the MCP thread on the active tab, the same
+    /// way the matching toolbar action would.
+    fn handle_mcp(&mut self, request: crate::mcp_bridge::McpRequest) {
+        use crate::mcp_bridge::McpRequest;
+        match request {
+            McpRequest::WhenIdle(reply) => {
+                self.mcp_waiters.push(reply);
+                // A frame must be presented before page scripts start.
+                self.redraw();
+            }
+            McpRequest::Navigate(address) => {
+                log::info!("MCP navigation to {address}");
+                self.tab.suggestion_selected = None;
+                self.tab.address = address;
+                self.submit_address();
+            }
+            McpRequest::Back(reply) => {
+                let possible = self.tab.error_document || self.tab.browser_state.can_go_back();
+                if possible {
+                    self.activate(Control::Back);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Forward(reply) => {
+                let possible = self.tab.browser_state.can_go_forward();
+                if possible {
+                    self.activate(Control::Forward);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Reload => self.activate(Control::Reload),
+            McpRequest::Closed => self.exit_requested = true,
+        }
+    }
+
+    /// Whether the active tab has nothing left to do for an MCP client: no
+    /// load or reload is in flight and the shown document's scripts have
+    /// been handed to its page session.
+    fn mcp_tab_idle(&self) -> bool {
+        !self.tab.chrome.loading
+            && self.tab.reload_completion.is_none()
+            && (self.tab.scripts_evaluated || self.tab.loaded_page.is_none())
+    }
+
+    /// Answers every waiting MCP client once the active tab is idle.
+    fn answer_mcp_waiters(&mut self) {
+        if self.mcp_waiters.is_empty() || !self.mcp_tab_idle() {
+            return;
+        }
+        let url = match (&self.tab.failed_address, &self.tab.loaded_page) {
+            (Some(failed), _) if self.tab.error_document => failed.clone(),
+            (_, Some(page)) if !page.url.is_empty() => page.url.clone(),
+            _ => self.tab.address.clone(),
+        };
+        for waiter in self.mcp_waiters.drain(..) {
+            let _ = waiter.send(crate::mcp_bridge::ActivePage {
+                tab: self.tab.id,
+                document_id: self.tab.document_id,
+                url: url.clone(),
+                failed: self.tab.error_document,
+                page: self.tab.page_events.handle(),
+                console: Arc::clone(&self.tab.console),
+            });
         }
     }
 
@@ -763,6 +901,9 @@ impl App {
         self.dismiss_site_info();
         self.close_page_source();
         self.tab.chrome.address_focused = false;
+        if let Some(panel) = &mut self.tab.elements {
+            panel.storage.blur();
+        }
         let find = self.tab.find.get_or_insert_with(FindInPage::default);
         find.focus();
         self.tab.chrome.find_open = true;
@@ -959,6 +1100,9 @@ impl App {
         if self.tab.devtools_panel.is_none() {
             let html = self.tab.loaded_page.as_ref().map(|page| page.html.as_str());
             self.tab.devtools_panel = Some(ElementsPanel::new(html));
+        }
+        if let Some(panel) = &mut self.tab.devtools_panel {
+            panel.set_console_prompt(self.tab.console_input.text().to_owned());
         }
     }
 
@@ -1224,6 +1368,7 @@ impl App {
         if let Ok(mut console) = self.tab.console.lock() {
             console.clear();
         }
+        self.tab.console_input.reset();
         self.clear_performance();
         self.tab
             .network_log
@@ -1285,6 +1430,9 @@ impl App {
             transport_started: Option<Instant>,
             headers_ms: Option<u64>,
             status: Option<u16>,
+            method: String,
+            request_headers: Vec<(String, String)>,
+            response_headers: Vec<(String, String)>,
         }
 
         let mut requests: HashMap<u64, RequestTiming> = HashMap::new();
@@ -1293,6 +1441,15 @@ impl App {
             let request = requests.entry(event.request_id).or_default();
             request.url = event.url.clone();
             request.status = event.status.or(request.status);
+            if let Some(method) = &event.method {
+                request.method = method.clone();
+            }
+            if !event.request_headers.is_empty() {
+                request.request_headers = event.request_headers.clone();
+            }
+            if !event.response_headers.is_empty() {
+                request.response_headers = event.response_headers.clone();
+            }
             match event.phase {
                 NetworkPhase::Started => request.started = Some(event.at),
                 NetworkPhase::QueueStarted => request.queue_started = Some(event.at),
@@ -1338,7 +1495,17 @@ impl App {
                     resource_type,
                     duration_ms,
                 )
-                .with_network_timing(request.queue_ms, request.headers_ms),
+                .with_network_timing(request.queue_ms, request.headers_ms)
+                .with_details(devtools::network::RequestDetails {
+                    method: if request.method.is_empty() {
+                        "GET".to_owned()
+                    } else {
+                        request.method
+                    },
+                    request_headers: request.request_headers,
+                    response_headers: request.response_headers,
+                    ..Default::default()
+                }),
             );
         }
     }
@@ -1346,6 +1513,9 @@ impl App {
     fn begin_address_edit(&mut self) {
         if let Some(find) = &mut self.tab.find {
             find.focused = false;
+        }
+        if let Some(panel) = &mut self.tab.elements {
+            panel.storage.blur();
         }
         self.tab.address_before_edit = self.tab.address.clone();
         self.select_all_address();
@@ -1597,6 +1767,48 @@ impl App {
 
     fn key_input(&mut self, event: KeyEvent) {
         if event.state == ElementState::Pressed {
+            if self.tab.console_input.focused {
+                if let Some(source) = self.tab.console_input.key(&event.logical_key.as_ref()) {
+                    if let Ok(mut console) = self.tab.console.lock() {
+                        console.log(devtools::Level::Log, &format!("> {source}"));
+                    }
+                    match self.tab.page_events.evaluate_console(source) {
+                        Ok(receiver) => {
+                            let proxy = self.proxy.clone();
+                            let tab = self.tab.id;
+                            let document = self.tab.document_id;
+                            thread::spawn(move || {
+                                let result = receiver
+                                    .recv_timeout(Duration::from_secs(10))
+                                    .unwrap_or_else(|_| {
+                                        Err("page session did not respond".to_owned())
+                                    });
+                                if let Some(proxy) = proxy {
+                                    let _ = proxy.send_event(UserEvent::ConsoleCommandCompleted {
+                                        tab,
+                                        document,
+                                        result,
+                                    });
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            if let Ok(mut console) = self.tab.console.lock() {
+                                console.log(devtools::Level::Error, &error);
+                            }
+                        }
+                    }
+                }
+                let prompt = self.tab.console_input.text().to_owned();
+                if let Some(panel) = &mut self.tab.elements {
+                    panel.set_console_prompt(prompt.clone());
+                }
+                if let Some(panel) = &mut self.tab.devtools_panel {
+                    panel.set_console_prompt(prompt);
+                }
+                self.redraw();
+                return;
+            }
             self.key_down(event.logical_key.as_ref());
         }
     }
@@ -2240,6 +2452,7 @@ impl App {
             .or_else(|| self.tab.loaded_page.as_ref().map(|page| page.html.as_str()));
         self.tab.elements = Some(ElementsPanel::new(html));
         if let Some(panel) = &mut self.tab.elements {
+            panel.set_console_prompt(self.tab.console_input.text().to_owned());
             sync_devtools_panel(
                 panel,
                 &self.tab.network_log,
@@ -2271,7 +2484,140 @@ impl App {
         if tab == DockTab::Compatibility && *panel.compat.state() == CompatState::Idle {
             self.start_audit();
         }
+        // Choosing Storage (again) reloads it from the live page.
+        if tab == DockTab::Storage {
+            self.refresh_storage();
+        }
         self.redraw();
+    }
+
+    /// The DevTools panel of the active tab shown by `view`.
+    fn devtools_view(&mut self, view: DevtoolsView) -> Option<&mut ElementsPanel> {
+        match view {
+            DevtoolsView::Dock => self.tab.elements.as_mut(),
+            DevtoolsView::Window => self.tab.devtools_panel.as_mut(),
+        }
+    }
+
+    /// Reloads the Storage tab of every open DevTools view of the active
+    /// tab that is showing it. Without a live page session the panel shows
+    /// its default snapshot: every category, no origins.
+    fn refresh_storage(&mut self) {
+        let showing = [&self.tab.elements, &self.tab.devtools_panel]
+            .into_iter()
+            .flatten()
+            .any(|panel| panel.tab() == DockTab::Storage);
+        if !showing {
+            return;
+        }
+        let snapshot = self.tab.page_events.storage_snapshot().unwrap_or_default();
+        for panel in [&mut self.tab.elements, &mut self.tab.devtools_panel]
+            .into_iter()
+            .flatten()
+            .filter(|panel| panel.tab() == DockTab::Storage)
+        {
+            panel.storage.set_snapshot(snapshot.clone());
+        }
+        self.redraw();
+    }
+
+    /// Performs a Storage-tab intent against the live page, with the key and
+    /// value collected by the panel's editor for Add and Edit, and shows the
+    /// resulting snapshot in both DevTools views.
+    fn perform_storage_intent(&mut self, intent: StorageActionIntent, edit: Option<StorageEdit>) {
+        log::debug!("storage intent: {intent:?}");
+        let snapshot = self
+            .tab
+            .page_events
+            .apply_storage_intent(intent, edit)
+            .unwrap_or_default();
+        for panel in [&mut self.tab.elements, &mut self.tab.devtools_panel]
+            .into_iter()
+            .flatten()
+        {
+            panel.storage.set_snapshot(snapshot.clone());
+        }
+        self.redraw();
+    }
+
+    /// Routes a primary click at `cursor` to the Storage tab of `view`,
+    /// recognizing double-clicks, and performs any intent it returns.
+    /// Returns whether the click changed the panel.
+    fn storage_click(&mut self, view: DevtoolsView, cursor: Option<(f64, f64)>) -> bool {
+        let now = Instant::now();
+        let double = cursor.is_some_and(|(x, y)| {
+            self.last_storage_click
+                .is_some_and(|(at, (last_x, last_y))| {
+                    now.duration_since(at) < DOUBLE_CLICK
+                        && (x - last_x).abs() <= DOUBLE_CLICK_SLOP
+                        && (y - last_y).abs() <= DOUBLE_CLICK_SLOP
+                })
+        });
+        self.last_storage_click = if double {
+            None
+        } else {
+            cursor.map(|cursor| (now, cursor))
+        };
+        let Some(panel) = self.devtools_view(view) else {
+            return false;
+        };
+        match panel.storage.click(cursor, double) {
+            StorageClick::Action(intent) => {
+                self.perform_storage_intent(intent, None);
+                true
+            }
+            StorageClick::Changed | StorageClick::FocusFilter => true,
+            StorageClick::Ignored => false,
+        }
+    }
+
+    /// Offers a pressed key to the Storage tab of `view` when it has
+    /// keyboard focus. While its filter or editor is focused every key is
+    /// consumed, so typing never reaches the page or the Console prompt;
+    /// the focused table consumes only the keys it uses. Shortcut chords
+    /// (Control, or Command on macOS) are left to the browser. Returns
+    /// whether the key was consumed.
+    fn storage_key(&mut self, view: DevtoolsView, key: &Key<&str>) -> bool {
+        let modifiers = self.modifiers;
+        if modifiers.control_key() || (cfg!(target_os = "macos") && modifiers.super_key()) {
+            return false;
+        }
+        if view == DevtoolsView::Dock && self.browser_text_focused() {
+            return false;
+        }
+        let Some(panel) = self.devtools_view(view) else {
+            return false;
+        };
+        if panel.tab() != DockTab::Storage {
+            return false;
+        }
+        match panel.storage.key(key) {
+            StorageKeyResult::Ignored => return false,
+            StorageKeyResult::Handled => {}
+            StorageKeyResult::Action(intent, edit) => self.perform_storage_intent(intent, edit),
+        }
+        self.redraw();
+        true
+    }
+
+    /// Whether the address field or the find bar of the browser window has
+    /// keyboard focus; they take precedence over the docked Storage tab.
+    fn browser_text_focused(&self) -> bool {
+        self.tab.chrome.address_focused || self.tab.find.as_ref().is_some_and(|find| find.focused)
+    }
+
+    /// Whether the Storage tab of `view` would consume `key`, so its
+    /// release is kept from the page as well.
+    fn storage_captures_key(&self, view: DevtoolsView, key: &Key<&str>) -> bool {
+        if view == DevtoolsView::Dock && self.browser_text_focused() {
+            return false;
+        }
+        let panel = match view {
+            DevtoolsView::Dock => self.tab.elements.as_ref(),
+            DevtoolsView::Window => self.tab.devtools_panel.as_ref(),
+        };
+        panel
+            .is_some_and(|panel| panel.tab() == DockTab::Storage && panel.storage.captures_key(key))
     }
 
     /// Audits the loaded page off the UI thread; the result arrives as
@@ -2357,6 +2703,9 @@ impl App {
             .flatten()
         {
             panel.load_document(html);
+            // The old page session is unloaded; until the new one runs (see
+            // `about_to_wait`) Storage shows no origins.
+            panel.storage.set_snapshot(StorageSnapshot::default());
         }
         self.frame_key = None;
         self.redraw();
@@ -2620,6 +2969,16 @@ impl App {
     }
 
     fn left_mouse_input(&mut self, state: ElementState) {
+        // A press anywhere outside the dock takes keyboard focus from the
+        // Storage tab's filter, editor, or table.
+        if state == ElementState::Pressed
+            && let Some(panel) = &mut self.tab.elements
+            && !panel.contains(self.cursor)
+            && panel.storage.has_focus()
+        {
+            panel.storage.blur();
+            self.redraw();
+        }
         if self.tab.chrome.address_focused
             && let Some(window) = &self.window
             && let Some(index) = toolbar::suggestion_at(
@@ -2809,12 +3168,36 @@ impl App {
                         self.page_press = false;
                         self.tab.chrome.address_focused = false;
                         if let Some(tab) = tab {
+                            self.last_elements_click = None;
                             self.select_dock_tab(tab);
-                        } else if let Some(panel) = &mut self.tab.elements
-                            && panel.click(self.cursor)
-                        {
-                            self.redraw();
+                        } else if panel.tab() == DockTab::Storage {
+                            if self.storage_click(DevtoolsView::Dock, self.cursor) {
+                                self.redraw();
+                            }
+                        } else if let Some(panel) = &mut self.tab.elements {
+                            let node = panel.tree_row_node_at(self.cursor);
+                            let now = Instant::now();
+                            let double = node.is_some_and(|node| {
+                                self.last_elements_click.is_some_and(|(last, last_node)| {
+                                    last_node == node && now.duration_since(last) < DOUBLE_CLICK
+                                })
+                            });
+                            self.last_elements_click = node.map(|node| (now, node));
+                            let changed = if double {
+                                self.last_elements_click = None;
+                                panel.double_click(self.cursor)
+                            } else {
+                                panel.click(self.cursor)
+                            };
+                            if changed {
+                                self.redraw();
+                            }
                         }
+                        self.tab.console_input.focused = self
+                            .tab
+                            .elements
+                            .as_ref()
+                            .is_some_and(|panel| panel.tab() == DockTab::Console);
                     }
                     ElementState::Released => {
                         if self.elements_close_pressed && close {
@@ -2828,7 +3211,10 @@ impl App {
             }
         }
         match state {
-            ElementState::Pressed => self.pressed(),
+            ElementState::Pressed => {
+                self.tab.console_input.focused = false;
+                self.pressed();
+            }
             ElementState::Released => {
                 let page_press = self.page_press;
                 self.page_press = false;
@@ -2858,7 +3244,7 @@ impl App {
                     if let Some(panel) = &mut self.tab.elements
                         && panel.inspect_enabled()
                     {
-                        panel.select_element(page_target);
+                        panel.select_inspected_element(page_target);
                         self.redraw();
                     } else if self.is_error_retry(page_target) {
                         if retry_pressed {
@@ -3168,7 +3554,11 @@ impl App {
             if let Some(layout) = &self.tab.page_layout {
                 let selected = panel.selected_element();
                 panel.set_element_details(selected.and_then(|node| layout.element_details(node)));
-                panel.set_box_model(selected.and_then(|node| layout.element_box_model(node)));
+                let selected_box = selected.and_then(|node| layout.element_box_model(node));
+                let selected_position = selected
+                    .and_then(|node| layout.node_rect(node))
+                    .map(|rect| [rect.x, rect.y]);
+                panel.set_layout_info(selected_box, selected_position);
                 if let (Some(node), Some(card)) = (panel.highlighted_element(), card)
                     && let Some(rect) = layout.node_rect(node)
                 {
@@ -3602,6 +3992,13 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
+                    if self.tab.console_input.focused {
+                        self.key_input(event);
+                        return;
+                    }
+                    if self.storage_key(DevtoolsView::Window, &event.logical_key.as_ref()) {
+                        return;
+                    }
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             if let Some(panel) = &mut self.tab.devtools_panel
@@ -3617,6 +4014,17 @@ impl ApplicationHandler<UserEvent> for App {
                         Key::Named(NamedKey::Delete) => {
                             let tab = self.tab.devtools_panel.as_ref().map(ElementsPanel::tab);
                             match tab {
+                                // Clear: the selected row, else the selected
+                                // origin or category.
+                                Some(DockTab::Storage) => {
+                                    if let Some(intent) =
+                                        self.tab.devtools_panel.as_ref().and_then(|panel| {
+                                            panel.storage.clear_or_delete_intent()
+                                        })
+                                    {
+                                        self.perform_storage_intent(intent, None);
+                                    }
+                                }
                                 Some(DockTab::Network) => self.tab.network_log.clear(),
                                 Some(DockTab::Performance) => self.clear_performance(),
                                 Some(DockTab::Console) => {
@@ -3667,11 +4075,37 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         let changed = match panel.tab_at(Some(cursor)) {
                             Some(tab) => {
+                                self.last_elements_click = None;
                                 panel.set_tab(tab);
+                                if tab == DockTab::Storage {
+                                    self.refresh_storage();
+                                }
                                 true
                             }
-                            None => panel.click(Some(cursor)),
+                            None if panel.tab() == DockTab::Storage => {
+                                self.storage_click(DevtoolsView::Window, Some(cursor))
+                            }
+                            None => {
+                                let node = panel.tree_row_node_at(Some(cursor));
+                                let now = Instant::now();
+                                let double = node.is_some_and(|node| {
+                                    self.last_elements_click.is_some_and(|(last, last_node)| {
+                                        last_node == node && now.duration_since(last) < DOUBLE_CLICK
+                                    })
+                                });
+                                self.last_elements_click = node.map(|node| (now, node));
+                                if double {
+                                    self.last_elements_click = None;
+                                    panel.double_click(Some(cursor))
+                                } else {
+                                    panel.click(Some(cursor))
+                                }
+                            }
                         };
+                        if let Some(panel) = &mut self.tab.devtools_panel {
+                            self.tab.console_input.focused = panel.tab() == DockTab::Console;
+                            panel.set_console_prompt(self.tab.console_input.text().to_owned());
+                        }
                         if changed && let Some(window) = &self.devtools_window {
                             window.request_redraw();
                         }
@@ -3704,7 +4138,7 @@ impl ApplicationHandler<UserEvent> for App {
                         (&mut self.tab.devtools_panel, self.devtools_cursor)
                         && panel.contains(Some(cursor))
                     {
-                        panel.scroll(rows);
+                        panel.wheel(Some(cursor), rows);
                         if let Some(window) = &self.devtools_window {
                             window.request_redraw();
                         }
@@ -3736,6 +4170,24 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 log::trace!("key event: {:?}", event.state);
+                if self.tab.console_input.focused && event.state == ElementState::Pressed {
+                    self.key_input(event);
+                    return;
+                }
+                // The docked Storage tab's filter, editor, or focused table
+                // keeps the keys it uses from the page and the browser.
+                let key = event.logical_key.as_ref();
+                match event.state {
+                    ElementState::Pressed if self.storage_key(DevtoolsView::Dock, &key) => {
+                        return;
+                    }
+                    ElementState::Released
+                        if self.storage_captures_key(DevtoolsView::Dock, &key) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
                 if event.state == ElementState::Released {
                     let modifiers = self.modifiers;
                     let page_has_focus = !self.tab.chrome.address_focused
@@ -3902,7 +4354,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if let Some(panel) = &mut self.tab.elements
                     && panel.contains(self.cursor)
                 {
-                    panel.scroll(rows);
+                    panel.wheel(self.cursor, rows);
                     self.redraw();
                 } else if self
                     .cursor
@@ -3957,6 +4409,15 @@ impl ApplicationHandler<UserEvent> for App {
             },
         );
 
+        self.evaluate_pending_scripts();
+        self.answer_mcp_waiters();
+    }
+}
+
+impl App {
+    /// Hands the shown document to its page session once a frame is on
+    /// screen, so its scripts run.
+    fn evaluate_pending_scripts(&mut self) {
         // `frame_key` is set only after a frame has been presented, so the
         // window is on screen before the page script can request an alert.
         if self.tab.scripts_evaluated || self.frame_key.is_none() {
@@ -4027,6 +4488,9 @@ impl ApplicationHandler<UserEvent> for App {
             Some(Arc::clone(&self.tab.performance)),
             fetch_observer,
         );
+        // Storage left open across navigation reads the new page's session,
+        // whose scripts are queued ahead of the read.
+        self.refresh_storage();
         // A dock left on Compatibility across navigation audits the new
         // page now that its scripts are queued ahead of the audit.
         if self.tab.elements.as_ref().is_some_and(|panel| {
@@ -4225,15 +4689,21 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         common::logging::init_from_command_line_with_default_file(default_log.clone());
     if command_line.help_requested {
         println!(
-            "Usage: {} [options]\n\n{}\n\n{}",
+            "Usage: {} [options]\n\n{}\n\n{}\n\n{}",
             env!("CARGO_PKG_NAME"),
+            crate::mcp_bridge::USAGE,
             common::logging::USAGE,
             browser::log_file_help(default_log.as_deref())
         );
         return Ok(());
     }
+    let mut mcp = false;
     for argument in &command_line.remaining {
-        log::warn!("ignoring unrecognized argument `{argument}`");
+        if argument == crate::mcp_bridge::FLAG {
+            mcp = true;
+        } else {
+            log::warn!("ignoring unrecognized argument `{argument}`");
+        }
     }
     log::info!(
         "starting BYUI Browser {} on {}",
@@ -4248,6 +4718,9 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
     let mut app = App::new(platform);
     app.alerts.set_proxy(event_loop.create_proxy());
     app.proxy = Some(event_loop.create_proxy());
+    if mcp {
+        crate::mcp_bridge::spawn(event_loop.create_proxy());
+    }
     let result = event_loop.run_app(&mut app);
     log::info!("event loop exited");
     result
@@ -4269,6 +4742,9 @@ mod tests {
             from_cache: false,
             redirect_count: 0,
             redirect_target: None,
+            method: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
         };
         let timeline = network_phase_timeline(&[
             event(NetworkPhase::Started, 0),
@@ -5094,6 +5570,60 @@ mod tests {
         assert!(app.tab.loaded_page.is_some());
         assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
         assert_eq!(app.tab.browser_state.visited_urls(), &["byui://welcome"]);
+    }
+
+    #[test]
+    fn mcp_waiters_are_answered_once_the_tab_is_idle() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::WhenIdle(sender)));
+
+        // No frame has been presented, so the page's scripts have not started.
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err());
+        app.tab.scripts_evaluated = true;
+        app.tab.chrome.loading = true;
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err(), "a load is still in flight");
+
+        app.tab.chrome.loading = false;
+        app.answer_mcp_waiters();
+        let active = receiver.try_recv().expect("an idle tab answers");
+        assert_eq!(active.tab, app.tab.id);
+        assert_eq!(active.document_id, app.tab.document_id);
+        assert_eq!(active.url, app.tab.loaded_page.as_ref().unwrap().url);
+        assert!(!active.failed);
+        assert!(app.mcp_waiters.is_empty());
+    }
+
+    #[test]
+    fn mcp_requests_act_like_the_toolbar() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Back(sender)));
+        assert!(!receiver.recv().unwrap(), "no earlier page");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Forward(sender)));
+        assert!(!receiver.recv().unwrap(), "no later page");
+
+        app.tab.address = "typed text".into();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Navigate(
+            "byui://welcome".into(),
+        )));
+        assert_eq!(app.tab.address, "byui://welcome");
+        assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
+
+        assert!(!app.exit_requested);
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Closed));
+        assert!(
+            app.exit_requested,
+            "the client that started the browser left"
+        );
     }
 
     #[test]
@@ -6908,6 +7438,102 @@ mod tab_tests {
         assert!(panel.shows_element("article"));
         assert_eq!(panel.tab(), DockTab::Network);
     }
+
+    #[test]
+    fn storage_tab_loads_on_selection_routes_focus_and_survives_navigation() {
+        use crate::storage_panel::{
+            StorageCategory, StorageCategorySnapshot, StorageOriginSnapshot, StorageRow,
+            StorageState,
+        };
+        let mut app = app();
+        let first = fixture_page("https://first.test/", "first");
+        app.page_loaded(&first.url, first.clone());
+        app.show_elements();
+        app.select_dock_tab(DockTab::Storage);
+        let panel = app.tab.elements.as_mut().unwrap();
+        assert_eq!(panel.tab(), DockTab::Storage);
+        // No page session ran, so Storage shows every category, no origins.
+        assert_eq!(*panel.storage.snapshot(), StorageSnapshot::default());
+        let mut pixmap = Pixmap::new(1000, 700).unwrap();
+        panel.draw(&mut pixmap, 1.0, false, None, None, None);
+
+        // Clicking the filter focuses it; typing never reaches the Console
+        // prompt or the page, and Escape blurs it without closing the dock.
+        app.cursor = app.tab.elements.as_ref().unwrap().storage.filter_center();
+        app.left_mouse_input(ElementState::Pressed);
+        app.left_mouse_input(ElementState::Released);
+        assert!(!app.tab.console_input.focused);
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Character("ab")));
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Named(NamedKey::Backspace)));
+        assert!(app.storage_captures_key(DevtoolsView::Dock, &Key::Character("c")));
+        let storage = &app.tab.elements.as_ref().unwrap().storage;
+        assert_eq!(storage.filter(), "a");
+        assert_eq!(app.tab.console_input.text(), "");
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Named(NamedKey::Escape)));
+        assert!(app.tab.elements.is_some());
+        assert!(!app.storage_key(DevtoolsView::Dock, &Key::Character("c")));
+
+        // The address field outranks a focused filter.
+        app.tab.elements.as_mut().unwrap().storage.focus_filter();
+        app.begin_address_edit();
+        assert!(!app.storage_key(DevtoolsView::Dock, &Key::Character("c")));
+        app.cancel_address_edit();
+
+        // A double-click edits a row; saving performs the intent, and with
+        // no live page the panel falls back to the default snapshot.
+        let snapshot = StorageSnapshot {
+            categories: vec![StorageCategorySnapshot {
+                category: StorageCategory::LocalStorage,
+                state: StorageState::Available,
+                origins: vec![StorageOriginSnapshot {
+                    origin: "https://first.test".into(),
+                    state: StorageState::Available,
+                    rows: vec![StorageRow::new("theme", "dark")],
+                }],
+            }],
+        };
+        let storage = &mut app.tab.elements.as_mut().unwrap().storage;
+        storage.set_snapshot(snapshot);
+        storage.select(StorageCategory::LocalStorage, Some("https://first.test"));
+        let row = storage.row_center(0);
+        assert!(app.storage_click(DevtoolsView::Dock, row));
+        assert!(app.storage_click(DevtoolsView::Dock, row));
+        assert!(app.tab.elements.as_ref().unwrap().storage.editing());
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Character("!")));
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Named(NamedKey::Enter)));
+        let storage = &app.tab.elements.as_ref().unwrap().storage;
+        assert!(!storage.editing());
+        assert_eq!(*storage.snapshot(), StorageSnapshot::default());
+
+        // A click on the page takes focus back from the Storage tab.
+        app.tab.elements.as_mut().unwrap().storage.focus_filter();
+        app.cursor = Some((20.0, toolbar::PAGE_TOP + 20.0));
+        app.left_mouse_input(ElementState::Pressed);
+        app.left_mouse_input(ElementState::Released);
+        assert!(!app.tab.elements.as_ref().unwrap().storage.has_focus());
+
+        // The DevTools window keeps its own Storage tab across navigation.
+        app.ensure_devtools_panel();
+        app.tab
+            .devtools_panel
+            .as_mut()
+            .unwrap()
+            .set_tab(DockTab::Storage);
+        app.refresh_storage();
+        let second = fixture_page("https://second.test/", "second");
+        app.page_loaded(&second.url, second.clone());
+        for panel in [&app.tab.elements, &app.tab.devtools_panel] {
+            let panel = panel.as_ref().unwrap();
+            assert_eq!(panel.tab(), DockTab::Storage);
+            assert_eq!(*panel.storage.snapshot(), StorageSnapshot::default());
+        }
+        // Leaving the tab drops Storage focus so keys reach other tabs.
+        let panel = app.tab.elements.as_mut().unwrap();
+        panel.storage.focus_filter();
+        panel.set_tab(DockTab::Network);
+        assert!(!panel.storage.has_focus());
+        assert!(!app.storage_key(DevtoolsView::Dock, &Key::Character("c")));
+    }
     #[test]
     fn completed_network_diagnostics_update_only_the_background_owner() {
         let mut app = app();
@@ -6930,6 +7556,9 @@ mod tab_tests {
                 from_cache: false,
                 redirect_count: 0,
                 redirect_target: None,
+                method: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
             },
             NetworkEvent {
                 request_id: 1,
@@ -6940,6 +7569,9 @@ mod tab_tests {
                 from_cache: false,
                 redirect_count: 0,
                 redirect_target: None,
+                method: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
             },
         ];
         app.handle_user_event(UserEvent::Navigated {

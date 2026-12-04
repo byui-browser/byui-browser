@@ -369,16 +369,10 @@ impl HeadlessBrowser {
     }
 }
 
-/// Whether `next` differs from `current` only in its fragment, which scrolls
-/// within the document instead of loading a new one.
+/// Whether `next` differs from `current` only in its fragment; see
+/// [`crate::dom::same_document`].
 fn same_document(current: &str, next: &Url) -> bool {
-    let Ok(mut current) = Url::parse(current) else {
-        return false;
-    };
-    let mut next = next.clone();
-    current.set_fragment(None);
-    next.set_fragment(None);
-    current == next
+    crate::dom::same_document(current, next.as_str())
 }
 
 impl BrowserBackend for HeadlessBrowser {

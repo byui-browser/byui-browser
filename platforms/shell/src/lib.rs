@@ -18,6 +18,8 @@
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod compat_panel;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+mod console_input;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod content;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod context_menu;
@@ -32,10 +34,16 @@ mod page_source;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod site_info;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+mod storage_panel;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+mod storage_source;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 mod toolbar;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod app;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod mcp_bridge;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod tab_alerts;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]

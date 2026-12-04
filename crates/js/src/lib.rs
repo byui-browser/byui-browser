@@ -88,6 +88,10 @@ pub enum JsErrorCategory {
     /// A script threw a value that no `catch` clause handled. The value is in
     /// [`JsError::thrown`].
     Thrown,
+    /// The optimized tier broke its contract, for example by returning an
+    /// inconsistent deoptimization state. The VM refused to run the state,
+    /// so no script code ran in it. Scripts cannot catch this error.
+    Jit,
 }
 
 impl JsErrorCategory {

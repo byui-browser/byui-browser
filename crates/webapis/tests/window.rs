@@ -161,6 +161,39 @@ fn keyboard_event_constructor_exposes_ui_events_defaults_and_modifier_state() {
 }
 
 #[test]
+fn input_event_constructor_exposes_input_events_defaults_and_dispatches_on_nodes() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+    register_document(
+        &mut realm,
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+    )
+    .unwrap();
+    assert_eq!(
+        realm.evaluate_script(
+            "var target = document.getElementById('target'); var seen = null;
+             target.addEventListener('input', function(event) {
+               seen = [event.type, event.data, event.inputType, event.isComposing,
+                       event.dataTransfer, event.bubbles, event.cancelable,
+                       event.target === target];
+             });
+             var defaults = InputEvent('input');
+             var payload = {answer: 42};
+             var event = InputEvent('input', {bubbles: true, cancelable: true,
+                 data: 'x', inputType: 'insertText', isComposing: true,
+                 dataTransfer: payload});
+             target.dispatchEvent(event);
+             defaults.data === null && defaults.inputType === '' &&
+             !defaults.isComposing && defaults.dataTransfer === null &&
+             seen !== null && seen[0] === 'input' && seen[1] === 'x' &&
+             seen[2] === 'insertText' && seen[3] && seen[4] === payload &&
+             seen[5] && seen[6] && seen[7]"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
 fn custom_event_preserves_detail_and_dispatches_like_an_event() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();
