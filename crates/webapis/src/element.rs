@@ -26,6 +26,7 @@ mod first_child;
 mod first_element_child;
 mod focus;
 mod form_action;
+mod form_elements;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
@@ -203,6 +204,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
     check_validity::install(&object, &element, &document);
+    form_elements::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
