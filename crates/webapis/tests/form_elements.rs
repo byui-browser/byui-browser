@@ -35,7 +35,7 @@ fn elements_excludes_non_listed_and_unowned_nodes() {
 }
 
 #[test]
-fn elements_is_a_snapshot_and_named_item_uses_id_or_name() {
+fn elements_is_live_and_named_item_uses_id_or_name() {
     let realm = realm("<form id='f'><input id='by-id'><input id='by-name' name='by-name'></form>");
 
     assert_eq!(
@@ -44,7 +44,7 @@ fn elements_is_a_snapshot_and_named_item_uses_id_or_name() {
                 "const form = document.getElementById('f');\
                  const old = form.elements;\
                  form.appendChild(document.createElement('input'));\
-                 old.length === 2 && form.elements.length === 3 &&\
+                 old === form.elements && old.length === 3 && old[2] !== null &&\
                  old.namedItem('by-id') === document.getElementById('by-id') &&\
                  old.namedItem('by-name') === document.getElementById('by-name')"
             )

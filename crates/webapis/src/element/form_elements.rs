@@ -1,49 +1,104 @@
 //! `HTMLFormElement.elements` on script-visible form wrappers.
+//!
+//! The collection is live: every read of `length`, an index, `item()`, or
+//! `namedItem()` derives its result from the current document tree. It is a
+//! plain host object rather than an `HTMLFormControlsCollection` interface
+//! object, matching the collection limitations of this repository.
 
 use std::sync::{Arc, Mutex};
 
 use html::{HTMLDocument, NodeID, NodeKind};
-use js::{Object, Value};
+use js::{JsResult, Object, Value};
 
 use crate::document::Document;
-use crate::element::get_elements_by_tag_name::{ItemNames, collection};
+use crate::element::get_elements_by_tag_name::ItemNames;
 use crate::element::{Element, wrap_element};
 
 /// Installs the `HTMLFormElement.elements` getter on a form wrapper.
 ///
 /// The returned collection contains listed form-associated elements whose form
-/// owner is this form, in document tree order. The collection uses the
-/// codebase's snapshot `HTMLCollection` representation; callers can query the
-/// property again after DOM mutations to obtain updated membership.
+/// owner is this form, in document tree order. Its indexed properties and
+/// methods are live and reflect later DOM mutations.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     if element.local_name != "form" {
         return;
     }
 
     let form = element.node;
-    let document = document.clone();
-    object.define_accessor(
+    object.set_read_only(
         "elements",
-        Arc::new(move || {
-            let ids = {
-                let document = document.lock().unwrap();
-                document
-                    .html_document()
-                    .map(|source| associated_controls(source, form))
-                    .unwrap_or_default()
-            };
-            let mut entries = Vec::with_capacity(ids.len());
-            for (id, names) in ids {
-                entries.push((wrap_element(&document, id)?, names));
-            }
-            Ok(Value::Array(collection(entries)))
-        }),
-        None,
+        Value::Object(elements_collection(form, document)),
     );
 }
 
+/// Builds the live `HTMLFormControlsCollection`-like object for `form`.
+fn elements_collection(form: NodeID, document: &Arc<Mutex<Document>>) -> Object {
+    let collection = Object::new();
+
+    let length_document = document.clone();
+    collection.define_accessor(
+        "length",
+        Arc::new(move || {
+            Ok(Value::Number(
+                associated_controls(&length_document, form).len() as f64,
+            ))
+        }),
+        None,
+    );
+
+    let item_document = document.clone();
+    collection.set_method(
+        "item",
+        Arc::new(move |arguments| {
+            let index = unsigned_long(arguments.first().unwrap_or(&Value::Undefined));
+            control_at(&item_document, form, index)
+        }),
+    );
+
+    let named_document = document.clone();
+    collection.set_method(
+        "namedItem",
+        Arc::new(move |arguments| {
+            let name = arguments
+                .first()
+                .map_or_else(|| "undefined".to_owned(), ToString::to_string);
+            let Some(node) = named_control(&named_document, form, &name) else {
+                return Ok(Value::Null);
+            };
+            wrap_element(&named_document, node)
+        }),
+    );
+
+    let get_document = document.clone();
+    let keys_document = document.clone();
+    collection.set_property_hooks(
+        Arc::new(move |property| match array_index(property) {
+            Some(index) => {
+                let controls = associated_controls(&get_document, form);
+                let Some(&(node, _)) = controls.get(index) else {
+                    return Ok(None);
+                };
+                wrap_element(&get_document, node).map(Some)
+            }
+            None => Ok(None),
+        }),
+        Arc::new(|property, _value| Ok(array_index(property).is_some())),
+        Arc::new(move || {
+            Ok((0..associated_controls(&keys_document, form).len())
+                .map(|index| index.to_string())
+                .collect())
+        }),
+    );
+
+    collection
+}
+
 /// Returns the listed elements whose form owner is `form`, in tree order.
-fn associated_controls(source: &HTMLDocument, form: NodeID) -> Vec<(NodeID, ItemNames)> {
+fn associated_controls(document: &Arc<Mutex<Document>>, form: NodeID) -> Vec<(NodeID, ItemNames)> {
+    let document = document.lock().unwrap();
+    let Some(source) = document.html_document() else {
+        return Vec::new();
+    };
     let mut controls = Vec::new();
     let root = *source.get_root();
     let mut stack: Vec<NodeID> = source
@@ -68,6 +123,59 @@ fn associated_controls(source: &HTMLDocument, form: NodeID) -> Vec<(NodeID, Item
     }
 
     controls
+}
+
+fn control_at(document: &Arc<Mutex<Document>>, form: NodeID, index: usize) -> JsResult<Value> {
+    match associated_controls(document, form).get(index) {
+        Some(&(node, _)) => wrap_element(document, node),
+        None => Ok(Value::Null),
+    }
+}
+
+fn named_control(document: &Arc<Mutex<Document>>, form: NodeID, name: &str) -> Option<NodeID> {
+    if name.is_empty() {
+        return None;
+    }
+    associated_controls(document, form)
+        .into_iter()
+        .find(|(_, (id, control_name))| {
+            id.as_deref() == Some(name) || control_name.as_deref() == Some(name)
+        })
+        .map(|(node, _)| node)
+}
+
+fn array_index(property: &str) -> Option<usize> {
+    if property.is_empty() || (property.len() > 1 && property.starts_with('0')) {
+        return None;
+    }
+    if !property.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    property.parse().ok()
+}
+
+fn unsigned_long(value: &Value) -> usize {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::Boolean(flag) => f64::from(u8::from(*flag)),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                0.0
+            } else {
+                text.parse().unwrap_or(f64::NAN)
+            }
+        }
+        Value::Null => 0.0,
+        _ => f64::NAN,
+    };
+    if !number.is_finite() || number <= 0.0 {
+        0
+    } else if number >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        number.trunc() as usize
+    }
 }
 
 fn is_listed_element(name: &str) -> bool {
