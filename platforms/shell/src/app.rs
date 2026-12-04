@@ -3,7 +3,7 @@
 //! `softbuffer`.
 
 use crate::tab_alerts::PageAlerts;
-use crate::tab_strip::{Action as TabAction, Strip};
+use crate::tab_strip::{Action as TabAction, Drag as TabDrag, Motion as TabMotion, Strip};
 use crate::tabs::TabState;
 use chrome::{TabId, TabManager};
 use std::collections::HashMap;
@@ -193,6 +193,10 @@ struct App {
     tabs: TabManager,
     inactive: HashMap<TabId, TabState>,
     tab_pressed: Option<TabAction>,
+    tab_drag: Option<TabDrag>,
+    tab_motion: Option<TabMotion>,
+    reduced_tab_motion: bool,
+    next_tab_frame: Option<Instant>,
     /// Tab under the middle button when it was pressed; released over the
     /// same tab, that tab closes.
     middle_tab_pressed: Option<TabId>,
@@ -350,6 +354,7 @@ impl App {
         let runtime =
             browser::BrowserRuntime::open(&root).expect("browser storage should initialize");
         let mut app = Self::with_runtime(platform, runtime, Some(root.join("appearance")));
+        app.reduced_tab_motion = crate::tab_strip::reduced_motion();
         app.address_history =
             crate::address_history::AddressHistory::open(root.join("address-history"));
         app
@@ -407,6 +412,10 @@ impl App {
             tabs,
             inactive: HashMap::new(),
             tab_pressed: None,
+            tab_drag: None,
+            tab_motion: None,
+            reduced_tab_motion: false,
+            next_tab_frame: None,
             middle_tab_pressed: None,
             strip_offset: 0,
             modifiers: ModifiersState::default(),
@@ -479,7 +488,7 @@ impl App {
             .collect()
     }
 
-    fn strip(&self) -> Strip {
+    fn base_strip(&self) -> Strip {
         let width = self
             .window
             .as_ref()
@@ -492,6 +501,19 @@ impl App {
             self.platform.window_controls_inset,
         );
         strip.hovered = strip.action_at(self.cursor);
+        strip
+    }
+
+    fn strip(&self) -> Strip {
+        let mut strip =
+            self.base_strip()
+                .visual(self.tab_motion.as_ref(), self.tab_drag, Instant::now());
+        strip.hovered = if self.tab_drag.is_some_and(|drag| drag.moving) {
+            None
+        } else {
+            strip.action_at(self.cursor)
+        };
+        strip.pressed = self.tab_pressed;
         strip
     }
 
@@ -513,6 +535,7 @@ impl App {
     }
 
     fn reset_tab_interaction(&mut self) {
+        self.cancel_tab_drag();
         self.tab.console_input.focused = false;
         self.dismiss_context_menu();
         self.dismiss_site_info();
@@ -583,6 +606,7 @@ impl App {
     /// Closes tab `id`. Closing the only remaining tab quits the application
     /// instead: the tab is left in place and [`App::exit_requested`] is set.
     fn close_tab(&mut self, id: TabId) {
+        self.cancel_tab_drag();
         if self.tab_state(id).is_none() {
             return;
         }
@@ -2968,7 +2992,100 @@ impl App {
         }
     }
 
+    fn tab_drag_escape(&mut self, key: &Key) -> bool {
+        if *key == Key::Named(NamedKey::Escape) && self.tab_drag.is_some() {
+            self.cancel_tab_drag();
+            return true;
+        }
+        false
+    }
+
+    fn cancel_tab_drag(&mut self) {
+        let had_feedback = self.tab_drag.take().is_some()
+            || self.tab_motion.is_some()
+            || self.tab_pressed.is_some();
+        self.tab_motion = None;
+        self.next_tab_frame = None;
+        if had_feedback {
+            self.tab_pressed = None;
+            self.redraw();
+        }
+    }
+
+    /// Runs before page hover and DevTools resizing while a tab is held.
+    fn move_tab_pointer(&mut self, cursor: Option<(f64, f64)>) -> bool {
+        let now = Instant::now();
+        let from = self.strip();
+        let Some(mut drag) = self.tab_drag.take() else {
+            return false;
+        };
+        let base = self.base_strip();
+        drag.update(&base, cursor);
+        if drag.moving {
+            let target = base.preview(drag);
+            if self.reduced_tab_motion {
+                self.tab_motion = Some(TabMotion::new(&target, &target, now));
+            } else if self
+                .tab_motion
+                .as_ref()
+                .is_none_or(|motion| !motion.matches(&target, drag.id))
+            {
+                self.tab_motion = Some(TabMotion::new(&from, &target, now));
+            }
+        }
+        self.tab_drag = Some(drag);
+        self.cursor = cursor;
+        self.redraw();
+        true
+    }
+
+    fn finish_tab_drag(&mut self) -> bool {
+        let from = self.strip();
+        let Some(mut drag) = self.tab_drag.take() else {
+            return false;
+        };
+        drag.update(&self.base_strip(), self.cursor);
+        if !drag.moving {
+            return false;
+        }
+        self.tab_pressed = None;
+        if let Some((position, _)) = drag.target {
+            self.tabs.move_tab(drag.id, position);
+        }
+        self.tab_motion = if self.reduced_tab_motion {
+            None
+        } else {
+            Some(TabMotion::new(&from, &self.base_strip(), Instant::now()))
+        };
+        self.next_tab_frame = None;
+        self.redraw();
+        true
+    }
+
+    fn pump_tab_motion_at(&mut self, now: Instant) -> Option<Instant> {
+        let running = self
+            .tab_motion
+            .as_ref()
+            .is_some_and(|motion| motion.running(now));
+        if !running {
+            self.next_tab_frame = None;
+            if self.tab_drag.is_none() && self.tab_motion.take().is_some() {
+                self.redraw();
+            }
+            return None;
+        }
+        let due = *self.next_tab_frame.get_or_insert(now);
+        if now >= due {
+            self.redraw();
+            self.next_tab_frame = Some(now + Duration::from_millis(16));
+        }
+        self.next_tab_frame
+    }
+
     fn left_mouse_input(&mut self, state: ElementState) {
+        if state == ElementState::Released && self.finish_tab_drag() {
+            return;
+        }
         // A press anywhere outside the dock takes keyboard focus from the
         // Storage tab's filter, editor, or table.
         if state == ElementState::Pressed
@@ -3062,6 +3179,12 @@ impl App {
             match state {
                 ElementState::Pressed => {
                     self.tab_pressed = action;
+                    let base = self.base_strip();
+                    let visual = self.strip();
+                    self.tab_drag = TabDrag::new(action, self.cursor);
+                    if let Some(drag) = &mut self.tab_drag {
+                        drag.anchor(&base, &visual);
+                    }
                     self.page_press = false;
                     if action.is_none() {
                         self.set_hovered(None);
@@ -3092,6 +3215,7 @@ impl App {
                     }
                 }
             }
+            self.redraw();
             return;
         }
         if self.tab.page_source.is_some() {
@@ -3536,6 +3660,7 @@ impl App {
             &strip_entries,
             self.font.as_ref(),
         );
+        strip.draw_drag(&mut composed, scale, dark, self.tab_drag);
         if let Some(find) = &self.tab.find {
             find.draw(
                 &mut composed,
@@ -3651,6 +3776,9 @@ impl App {
     }
 
     fn cursor_moved(&mut self, x: f64, y: f64) {
+        if self.move_tab_pointer(Some((x, y))) {
+            return;
+        }
         let Some(window) = &self.window else {
             return;
         };
@@ -4170,6 +4298,10 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 log::trace!("key event: {:?}", event.state);
+                if event.state == ElementState::Pressed && self.tab_drag_escape(&event.logical_key)
+                {
+                    return;
+                }
                 if self.tab.console_input.focused && event.state == ElementState::Pressed {
                     self.key_input(event);
                     return;
@@ -4249,6 +4381,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ThemeChanged(theme) => self.set_system_appearance(Some(theme)),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.cancel_tab_drag();
                 self.sync_platform_window();
                 if log::log_enabled!(log::Level::Debug) {
                     match &event {
@@ -4285,6 +4418,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor_moved(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.cancel_tab_drag();
                 self.cursor = None;
                 self.redraw();
                 self.page_press = false;
@@ -4326,6 +4460,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.cancel_tab_drag();
                 if let Some(panel) = &mut self.tab.elements {
                     panel.dock_mouse(None, false);
                 }
@@ -4397,11 +4532,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.settle_scroll_hover(Instant::now());
         let animation_frame = self.pump_animations();
         let loading_frame = self.pump_loading_bar_at(Instant::now());
+        let tab_frame = self.pump_tab_motion_at(Instant::now());
         event_loop.set_control_flow(
             match self
                 .wakeup_deadline(Instant::now(), animation_frame)
                 .into_iter()
                 .chain(loading_frame)
+                .chain(tab_frame)
                 .min()
             {
                 Some(deadline) => ControlFlow::WaitUntil(deadline),
@@ -6426,6 +6563,283 @@ mod tab_tests {
             scripts: vec![],
             resources: Default::default(),
         }
+    }
+
+    fn tab_body(app: &App, id: TabId) -> (f64, f64) {
+        let strip = app.strip();
+        let (_, rect) = strip
+            .regions
+            .iter()
+            .find(|(action, _)| *action == TabAction::Select(id))
+            .unwrap();
+        (f64::from(rect.x() + 10.0), f64::from(rect.y() + 12.0))
+    }
+
+    fn drag_tab_to(app: &mut App, id: TabId, destination: (f64, f64)) {
+        app.reduced_tab_motion = true;
+        app.tab_motion = None;
+        app.cursor = Some(tab_body(app, id));
+        app.left_mouse_input(ElementState::Pressed);
+        app.cursor_moved(destination.0, destination.1);
+        assert!(app.tab_drag.as_ref().unwrap().moving);
+        app.left_mouse_input(ElementState::Released);
+    }
+
+    #[test]
+    fn close_press_feedback_never_starts_drag_and_only_closes_its_own_tab() {
+        let mut app = app();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        let strip = app.strip();
+        let target = strip
+            .regions
+            .iter()
+            .find(|(a, _)| *a == TabAction::Close(first))
+            .unwrap()
+            .1;
+        let cursor = (f64::from(target.x() + 10.0), f64::from(target.y() + 10.0));
+        app.cursor = Some(cursor);
+        app.left_mouse_input(ElementState::Pressed);
+        assert!(app.tab_drag.is_none());
+        assert_eq!(app.strip().pressed, Some(TabAction::Close(first)));
+        assert_eq!(app.strip().hovered, Some(TabAction::Close(first)));
+        app.cursor = Some((cursor.0, 100.0));
+        assert!(app.strip().hovered.is_none());
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs.tab_count(), 2);
+
+        app.cursor = Some(cursor);
+        app.left_mouse_input(ElementState::Pressed);
+        app.cancel_tab_drag();
+        assert!(app.tab_pressed.is_none());
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs.tab_count(), 2);
+
+        app.left_mouse_input(ElementState::Pressed);
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs.tab_count(), 1);
+        assert_eq!(app.tabs.active(), Some(second));
+        assert_eq!(app.tab.id, second);
+    }
+
+    #[test]
+    fn animated_drag_commits_only_on_drop_and_stops_scheduling_after_settling() {
+        let mut app = app();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        let order = app.tabs.clone();
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        let end = tab_body(&app, second);
+        app.cursor_moved(end.0 + 35.0, end.1);
+        assert_eq!(app.tabs, order);
+        assert!(app.tab_motion.is_some());
+        let now = Instant::now();
+        assert!(app.pump_tab_motion_at(now).is_some());
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert_eq!(app.tabs.active(), Some(second));
+        assert!(app.tab_motion.is_some());
+        assert_eq!(
+            app.pump_tab_motion_at(now + Duration::from_millis(250)),
+            None
+        );
+        assert!(app.tab_motion.is_none());
+        assert_eq!(
+            app.pump_tab_motion_at(now + Duration::from_millis(500)),
+            None
+        );
+
+        let order = app.tabs.clone();
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        let end = tab_body(&app, second);
+        app.cursor_moved(end.0, end.1);
+        assert!(app.tab_drag_escape(&Key::Named(NamedKey::Escape)));
+        assert!(app.tab_motion.is_none());
+        assert_eq!(app.tabs, order);
+    }
+
+    #[test]
+    fn reduced_motion_keeps_pointer_tracking_and_snaps_neighbors_without_frame_loops() {
+        let mut app = app();
+        app.reduced_tab_motion = true;
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        let end = tab_body(&app, second);
+        app.cursor_moved(end.0 + 20.0, end.1);
+        assert_eq!(app.pump_tab_motion_at(Instant::now()), None);
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert!(app.tab_motion.is_none());
+    }
+
+    #[test]
+    fn native_drag_coordinates_reorder_neighbors_and_feed_the_next_strip_frame() {
+        for scale in [1.0, 2.0] {
+            let mut app = app();
+            app.reduced_tab_motion = true;
+            app.platform.window_controls_inset = 88.0;
+            let first = app.tab.id;
+            app.new_tab();
+            let second = app.tab.id;
+            let active = app.tab.id;
+            for (start, end, expected) in [
+                ((351.0, 20.0), (227.82, 19.64), vec![second, first]),
+                ((187.85, 22.51), (359.88, 26.51), vec![first, second]),
+            ] {
+                // winit supplies physical positions; the event handler converts
+                // them exactly once before calling cursor_moved.
+                let to_logical = |point: (f64, f64)| {
+                    let physical =
+                        winit::dpi::PhysicalPosition::new(point.0 * scale, point.1 * scale);
+                    physical.to_logical::<f64>(scale)
+                };
+                let start = to_logical(start);
+                app.cursor = Some((start.x, start.y));
+                app.left_mouse_input(ElementState::Pressed);
+                let end = to_logical(end);
+                app.cursor_moved(end.x, end.y);
+                let drag = app.tab_drag.unwrap();
+                assert!(drag.moving);
+                assert!(drag.target.is_some());
+                let mut preview = Pixmap::new(1120, 100).unwrap();
+                app.strip().draw_drag(&mut preview, 1.0, false, Some(drag));
+                assert!(preview.pixels().iter().any(|pixel| pixel.alpha() > 0));
+                app.left_mouse_input(ElementState::Released);
+                assert_eq!(
+                    app.tab_entries()
+                        .iter()
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                let next_frame = app.strip();
+                assert_eq!(next_frame.tab_at(Some((110.0, 20.0))), Some(expected[0]));
+                assert_eq!(app.tabs.active(), Some(active));
+                assert!(app.tab_drag.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn tab_drag_moves_both_directions_without_switching_or_reloading() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        app.new_tab();
+        let active = app.tab.id;
+        app.tab.page_zoom = 1.5;
+        app.tab.scroll_y = 30.0;
+        let mut find = FindInPage::default();
+        find.insert("welcome");
+        app.tab.find = Some(find);
+        let title = app.tab.title.clone();
+        let address = app.tab.address.clone();
+        let background = app.inactive.get(&first).unwrap().loaded_page.clone();
+        let page = app.tab.loaded_page.clone();
+        let history = app.tab.browser_state.clone();
+        let document = app.tab.document_id;
+        let navigation = app.tab.navigation_id;
+        let left = tab_body(&app, first);
+        drag_tab_to(&mut app, active, left);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [active, first, second]
+        );
+        let right = {
+            let strip = app.strip();
+            let (_, rect) = strip
+                .regions
+                .iter()
+                .find(|(a, _)| *a == TabAction::Select(second))
+                .unwrap();
+            (f64::from(rect.right() - 1.0), 20.0)
+        };
+        drag_tab_to(&mut app, active, right);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [first, second, active]
+        );
+        // Moving a background tab must keep the current tab active too.
+        let left = tab_body(&app, first);
+        drag_tab_to(&mut app, second, left);
+        assert_eq!(app.tab.id, active);
+        assert_eq!(app.tabs.active(), Some(active));
+        assert_eq!(app.tab.loaded_page, page);
+        assert_eq!(app.tab.browser_state, history);
+        assert_eq!(app.tab.document_id, document);
+        assert_eq!(app.tab.navigation_id, navigation);
+        assert_eq!(app.tab.page_zoom, 1.5);
+        assert_eq!(app.tab.scroll_y, 30.0);
+        assert_eq!(app.tab.title, title);
+        assert_eq!(app.tab.address, address);
+        assert_eq!(app.tab.find.as_ref().unwrap().query, "welcome");
+        assert_eq!(app.inactive.get(&first).unwrap().loaded_page, background);
+    }
+
+    #[test]
+    fn tab_switch_and_close_cancel_a_pending_drag() {
+        let mut app = app();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((200.0, 20.0)));
+        app.switch_tab(first);
+        assert!(app.tab_drag.is_none());
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((200.0, 20.0)));
+        app.close_tab(second);
+        assert!(app.tab_drag.is_none());
+        assert_eq!(app.tab.id, first);
+    }
+
+    #[test]
+    fn small_tab_movements_remain_clicks_and_escape_or_outside_cancel() {
+        let mut app = app();
+        app.new_tab();
+        let first = app.tabs.tabs()[0].id;
+        let start = tab_body(&app, first);
+        app.cursor = Some(start);
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((start.0 + 3.0, start.1)));
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tab.id, first);
+        let order = app.tabs.clone();
+
+        app.cursor = Some(start);
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((start.0 + 100.0, start.1)));
+        assert!(app.tab_drag_escape(&Key::Named(NamedKey::Escape)));
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs, order);
+
+        drag_tab_to(&mut app, first, (0.0, 200.0));
+        assert_eq!(app.tabs, order);
+        app.cursor = Some(start);
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((start.0 + 100.0, start.1)));
+        // Focus loss, cursor exit and resize share this cancellation path.
+        app.cancel_tab_drag();
+        assert!(app.tab_drag.is_none());
+        assert!(app.tab_pressed.is_none());
+        assert_eq!(app.tabs, order);
     }
 
     #[test]
