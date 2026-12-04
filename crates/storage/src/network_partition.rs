@@ -52,24 +52,35 @@ impl NetworkPartitionRecord {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct State {
     next_id: u64,
+    generation: u64,
     records: Vec<NetworkPartitionRecord>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            generation: 0,
+            records: Vec::new(),
+        }
+    }
 }
 
 /// Browser-owned storage for opaque network-partition identities.
 ///
 /// [`Self::in_memory`] is appropriate for ephemeral browser sessions and
 /// tests. [`Self::open`] restores mappings from a browser-owned directory.
-/// Every mutation publishes a complete replacement record before it becomes
+/// Every mutation publishes a complete immutable snapshot before it becomes
 /// visible to later callers. This store deliberately persists partition
 /// metadata only; HTTP response and preflight cache entries remain owned by
 /// their respective cache implementations.
 #[derive(Clone, Debug)]
 pub struct NetworkPartitionStore {
     state: Arc<Mutex<State>>,
-    path: Option<Arc<PathBuf>>,
+    root: Option<Arc<PathBuf>>,
 }
 
 impl NetworkPartitionStore {
@@ -77,11 +88,8 @@ impl NetworkPartitionStore {
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
-            state: Arc::new(Mutex::new(State {
-                next_id: 1,
-                records: Vec::new(),
-            })),
-            path: None,
+            state: Arc::new(Mutex::new(State::default())),
+            root: None,
         }
     }
 
@@ -92,18 +100,19 @@ impl NetworkPartitionStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StorageError> {
         let root = root.as_ref();
         fs::create_dir_all(root)?;
-        let path = root.join(FILE_NAME);
-        let state = if path.exists() {
-            decode(&fs::read(&path)?)?
+        let (mut state, generation) = if let Some((path, generation)) = latest_snapshot(root)? {
+            (decode(&fs::read(path)?)?, generation)
+        } else if root.join(FILE_NAME).exists() {
+            // Accept the one-file format written by earlier builds, then
+            // publish all subsequent mutations as uniquely named snapshots.
+            (decode(&fs::read(root.join(FILE_NAME))?)?, 0)
         } else {
-            State {
-                next_id: 1,
-                records: Vec::new(),
-            }
+            (State::default(), 0)
         };
+        state.generation = generation;
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
-            path: Some(Arc::new(path)),
+            root: Some(Arc::new(root.to_owned())),
         })
     }
 
@@ -132,6 +141,7 @@ impl NetworkPartitionStore {
             return Ok(record.id.clone());
         }
         let previous = state.clone();
+        let generation = next_generation(&state)?;
         let id = format!("np-{}", state.next_id);
         state.next_id = state.next_id.checked_add(1).ok_or_else(|| {
             StorageError::CorruptRecord("network partition identifier overflow".into())
@@ -141,6 +151,7 @@ impl NetworkPartitionStore {
             profile_namespace: profile_namespace.into(),
             top_level_site: top_level_site.into(),
         });
+        state.generation = generation;
         if let Err(error) = self.persist(&state) {
             *state = previous;
             return Err(error);
@@ -169,6 +180,7 @@ impl NetworkPartitionStore {
         if before == state.records.len() {
             return Ok(false);
         }
+        state.generation = next_generation(&state)?;
         if let Err(error) = self.persist(&state) {
             *state = previous;
             return Err(error);
@@ -194,6 +206,7 @@ impl NetworkPartitionStore {
         if removed == 0 {
             return Ok(0);
         }
+        state.generation = next_generation(&state)?;
         if let Err(error) = self.persist(&state) {
             *state = previous;
             return Err(error);
@@ -215,16 +228,20 @@ impl NetworkPartitionStore {
     }
 
     fn persist(&self, state: &State) -> Result<(), StorageError> {
-        let Some(path) = &self.path else {
+        let Some(root) = &self.root else {
             return Ok(());
         };
-        let temporary = path.with_extension("v1.tmp");
+        let path = snapshot_path(root, state.generation);
+        let temporary = root.join(format!("{FILE_NAME}.{}.tmp", state.generation));
         let bytes = encode(state);
         let result = (|| -> Result<(), StorageError> {
             let mut file = File::create(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&temporary, path.as_ref())?;
+            // Each committed generation has a unique name, so this never has
+            // to replace an existing destination. Unlike rename-overwrite,
+            // this is supported by Windows as well as Unix.
+            fs::rename(&temporary, &path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -258,6 +275,7 @@ fn decode(bytes: &[u8]) -> Result<State, StorageError> {
     }
     let mut state = State {
         next_id: 1,
+        generation: 0,
         records: Vec::new(),
     };
     for line in lines {
@@ -288,6 +306,10 @@ fn decode(bytes: &[u8]) -> Result<State, StorageError> {
                 existing.profile_namespace == record.profile_namespace
                     && existing.top_level_site == record.top_level_site
             })
+            || state
+                .records
+                .iter()
+                .any(|existing| existing.id == record.id)
         {
             return Err(StorageError::CorruptRecord(
                 "invalid network partition association".into(),
@@ -299,6 +321,44 @@ fn decode(bytes: &[u8]) -> Result<State, StorageError> {
         state.records.push(record);
     }
     Ok(state)
+}
+
+/// Returns the next immutable snapshot generation before mutating `state`.
+fn next_generation(state: &State) -> Result<u64, StorageError> {
+    state
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| StorageError::CorruptRecord("network partition generation overflow".into()))
+}
+
+/// Builds the unique committed snapshot path for `generation`.
+fn snapshot_path(root: &Path, generation: u64) -> PathBuf {
+    root.join(format!("{FILE_NAME}.{generation}"))
+}
+
+/// Finds the newest completed immutable snapshot below `root`.
+fn latest_snapshot(root: &Path) -> Result<Option<(PathBuf, u64)>, StorageError> {
+    let prefix = format!("{FILE_NAME}.");
+    let mut latest = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(generation) = name
+            .strip_prefix(&prefix)
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if latest
+            .as_ref()
+            .is_none_or(|(_, current)| generation > *current)
+        {
+            latest = Some((entry.path(), generation));
+        }
+    }
+    Ok(latest)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -364,6 +424,47 @@ mod tests {
             id
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistent_mutations_publish_new_snapshots_and_survive_reopen() {
+        let root = test_directory("mutations");
+        let store = NetworkPartitionStore::open(&root).unwrap();
+        let first = store.partition_id("profile", "https://first.test").unwrap();
+        let second = store
+            .partition_id("profile", "https://second.test")
+            .unwrap();
+        assert_ne!(first, second);
+        assert!(
+            store
+                .clear_partition("profile", "https://first.test")
+                .unwrap()
+        );
+        drop(store);
+
+        let reopened = NetworkPartitionStore::open(&root).unwrap();
+        assert_eq!(
+            reopened
+                .partition_id("profile", "https://second.test")
+                .unwrap(),
+            second
+        );
+        assert_ne!(
+            reopened
+                .partition_id("profile", "https://first.test")
+                .unwrap(),
+            first
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_persisted_ids_are_rejected() {
+        let record = b"BYUI-NP\t1\nnp-1\t61\t68747470733a2f2f66697273742e74657374\nnp-1\t62\t68747470733a2f2f7365636f6e642e74657374\n";
+        assert!(matches!(
+            decode(record),
+            Err(StorageError::CorruptRecord(_))
+        ));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Conservative browser-owned services used by the Fetch controller.
 
 use net::{
-    CachePartitionService, CookieService, Request, RequestDestination, RequestError, RequestMode,
-    RequestPolicyService, ResponseInfo, ResponsePolicyService, ServiceWorkerDecision,
+    CachePartitionService, CookieService, InitiatorType, Request, RequestDestination, RequestError,
+    RequestMode, RequestPolicyService, ResponseInfo, ResponsePolicyService, ServiceWorkerDecision,
     ServiceWorkerRefusal, ServiceWorkerResponse, ServiceWorkerService, Url,
 };
 use security::{
@@ -460,7 +460,12 @@ impl RequestPolicyService for BrowserFetchCapabilities {
             .request_security_policy
             .read()
             .map_err(|_| RequestError::ContentSecurityPolicyDenied)?;
-        if !policy.allows_connect(client.as_ref(), &target) {
+        // CSP `connect-src` governs script-initiated connection fetches, not
+        // document navigation or declarative subresource loading. Those use
+        // their respective CSP directives, which are outside this slice.
+        if request.initiator() == InitiatorType::Fetch
+            && !policy.allows_connect(client.as_ref(), &target)
+        {
             return Err(RequestError::ContentSecurityPolicyDenied);
         }
         if blocks_active_mixed_content(
@@ -1021,6 +1026,7 @@ mod tests {
         denied.set_environment(
             FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
         );
+        denied.set_initiator(InitiatorType::Fetch);
 
         assert!(matches!(
             capabilities.check_request(&denied),
@@ -1032,6 +1038,33 @@ mod tests {
             FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
         );
         assert!(capabilities.check_request(&allowed).is_ok());
+    }
+
+    #[test]
+    fn connect_src_does_not_block_navigation_or_declarative_subresources() {
+        let policy = Arc::new(RwLock::new(
+            ContentSecurityPolicy::with_connect_sources([ConnectSource::Self_]).unwrap(),
+        ));
+        let capabilities =
+            BrowserFetchCapabilities::new("test").with_request_security_policy(policy);
+
+        for (destination, initiator) in [
+            (RequestDestination::Document, InitiatorType::Document),
+            (RequestDestination::Script, InitiatorType::Script),
+            (RequestDestination::Style, InitiatorType::Css),
+            (RequestDestination::Image, InitiatorType::Image),
+        ] {
+            let mut request = Request::get("https://cdn.test/resource");
+            request.set_environment(
+                FetchEnvironment::from_url(Url::parse("https://app.test/page").unwrap()).unwrap(),
+            );
+            request.set_destination(destination);
+            request.set_initiator(initiator);
+            assert!(
+                capabilities.check_request(&request).is_ok(),
+                "{destination:?} must not be governed by connect-src"
+            );
+        }
     }
 
     #[test]
