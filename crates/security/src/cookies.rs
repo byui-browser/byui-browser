@@ -126,6 +126,15 @@ impl Cookie {
     fn expired(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|expiry| expiry <= now)
     }
+    /// Whether this cookie would apply to `host`, ignoring path, Secure,
+    /// HttpOnly, and SameSite. Used by inspection tools only.
+    fn applies_to_host(&self, host: &str) -> bool {
+        if self.host_only {
+            host == self.domain
+        } else {
+            domain_matches(host, &self.domain) && !public_suffix(&self.domain)
+        }
+    }
     fn same_key(&self, other: &Self) -> bool {
         self.name == other.name
             && self.domain == other.domain
@@ -294,6 +303,85 @@ impl CookieJar {
             .collect::<Vec<_>>()
             .join("; ");
         (!header.is_empty()).then_some(header)
+    }
+
+    /// Lists every live cookie that applies to `host`, for trusted browser
+    /// inspection tools such as the DevTools Storage panel.
+    ///
+    /// Unlike [`Self::cookies_for_request`], this ignores path, Secure,
+    /// HttpOnly, and SameSite, because an inspector shows the host's whole
+    /// jar. Host-only cookies match `host` exactly; domain cookies match
+    /// `host` and its subdomains. Never build a request header from it. The
+    /// caller must authorize the cookie permission first.
+    pub fn cookies_for_host(&self, host: &str, now: SystemTime) -> Vec<&Cookie> {
+        self.cookies
+            .iter()
+            .filter(|cookie| !cookie.expired(now) && cookie.applies_to_host(host))
+            .collect()
+    }
+
+    /// Sets cookie `name` to `value` for `url`'s host from a trusted browser
+    /// inspection tool.
+    ///
+    /// Live cookies named `name` that apply to the host keep their
+    /// attributes and only change value. Otherwise a new host-only session
+    /// cookie with path `/` is stored, Secure on HTTPS. A name or value that
+    /// a Set-Cookie header could not carry, or a non-HTTP(S) URL, returns
+    /// [`CookieError::Invalid`]. The caller must authorize the cookie
+    /// permission first.
+    pub fn set_value_for_url(
+        &mut self,
+        url: &Url,
+        name: &str,
+        value: &str,
+        now: SystemTime,
+    ) -> Result<(), CookieError> {
+        if !valid_name(name) || !valid_value(value) {
+            return Err(CookieError::Invalid);
+        }
+        let host = url.host_str().ok_or(CookieError::Invalid)?;
+        let mut changed = false;
+        for cookie in &mut self.cookies {
+            if cookie.name == name && !cookie.expired(now) && cookie.applies_to_host(host) {
+                cookie.value = value.to_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            return Ok(());
+        }
+        let secure = if url.scheme() == "https" {
+            "; Secure"
+        } else {
+            ""
+        };
+        let request = CookieRequest {
+            url,
+            site_for_cookies: Some(url),
+            redirect_chain: &[],
+            top_level_navigation: true,
+            safe_method: true,
+            access: CookieAccess::Http,
+        };
+        self.store_set_cookie(&request, &format!("{name}={value}; Path=/{secure}"), now)
+    }
+
+    /// Removes every cookie named `name` that applies to `host`, for trusted
+    /// browser inspection tools. Returns whether any cookie was removed.
+    pub fn remove_for_host(&mut self, host: &str, name: &str) -> bool {
+        let before = self.cookies.len();
+        self.cookies
+            .retain(|cookie| cookie.name != name || !cookie.applies_to_host(host));
+        self.cookies.len() != before
+    }
+
+    /// Removes every cookie that applies to `host`, including domain cookies
+    /// shared with its parent domain, for trusted browser inspection tools.
+    /// Returns how many cookies were removed.
+    pub fn clear_for_host(&mut self, host: &str) -> usize {
+        let before = self.cookies.len();
+        self.cookies.retain(|cookie| !cookie.applies_to_host(host));
+        before - self.cookies.len()
     }
 
     fn evict(&mut self, site: Option<&str>) {
@@ -508,4 +596,79 @@ fn parse_cookie(
         return Err(CookieError::Prefix);
     }
     Ok(cookie)
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    fn request(url: &Url) -> CookieRequest<'_> {
+        CookieRequest {
+            url,
+            site_for_cookies: Some(url),
+            redirect_chain: &[],
+            top_level_navigation: true,
+            safe_method: true,
+            access: CookieAccess::Http,
+        }
+    }
+
+    #[test]
+    fn host_listing_includes_every_path_and_http_only_cookie() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let url = Url::parse("https://shop.example/cart/view").unwrap();
+        let mut jar = CookieJar::new();
+        jar.store_set_cookie(&request(&url), "sid=1; Path=/; HttpOnly", now)
+            .unwrap();
+        jar.store_set_cookie(&request(&url), "cart=2; Path=/cart", now)
+            .unwrap();
+        jar.store_set_cookie(&request(&url), "site=3; Domain=shop.example", now)
+            .unwrap();
+
+        let names: Vec<_> = jar
+            .cookies_for_host("shop.example", now)
+            .iter()
+            .map(|cookie| cookie.name())
+            .collect();
+        assert_eq!(names, ["sid", "cart", "site"]);
+        assert!(jar.cookies_for_host("other.example", now).is_empty());
+        assert_eq!(jar.cookies_for_host("www.shop.example", now).len(), 1);
+    }
+
+    #[test]
+    fn inspection_edits_keep_attributes_and_validate_input() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let url = Url::parse("https://shop.example/").unwrap();
+        let mut jar = CookieJar::new();
+        jar.store_set_cookie(&request(&url), "sid=1; Path=/app; HttpOnly", now)
+            .unwrap();
+
+        jar.set_value_for_url(&url, "sid", "2", now).unwrap();
+        let sid = jar.cookies_for_host("shop.example", now)[0].clone();
+        assert_eq!(
+            (sid.value(), sid.path(), sid.http_only()),
+            ("2", "/app", true)
+        );
+
+        jar.set_value_for_url(&url, "lang", "en", now).unwrap();
+        let lang = jar.cookies_for_host("shop.example", now)[1].clone();
+        assert_eq!(
+            (lang.path(), lang.secure(), lang.host_only()),
+            ("/", true, true)
+        );
+
+        assert_eq!(
+            jar.set_value_for_url(&url, "bad name", "x", now),
+            Err(CookieError::Invalid)
+        );
+        assert_eq!(
+            jar.set_value_for_url(&url, "x", "a;Domain=evil.example", now),
+            Err(CookieError::Invalid)
+        );
+
+        assert!(jar.remove_for_host("shop.example", "sid"));
+        assert!(!jar.remove_for_host("shop.example", "sid"));
+        assert_eq!(jar.clear_for_host("shop.example"), 1);
+        assert!(jar.cookies_for_host("shop.example", now).is_empty());
+    }
 }

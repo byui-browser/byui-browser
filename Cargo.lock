@@ -294,6 +294,7 @@ dependencies = [
  "css",
  "devtools",
  "html",
+ "httpdate",
  "js",
  "layout",
  "log",
