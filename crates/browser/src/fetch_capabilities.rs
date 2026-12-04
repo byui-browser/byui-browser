@@ -5,18 +5,21 @@ use net::{
     ResponseInfo, ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerService,
 };
 use security::{
-    CookieJar, Origin,
+    CookieAccess, CookieJar, CookieRequest, Origin,
     permissions::{PermissionKind, PermissionPolicy},
 };
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    sync::{Arc, Mutex, RwLock},
+    time::SystemTime,
+};
 
 /// Browser-owned Fetch policy defaults for the current composition slice.
 ///
 /// The service permits requests and responses after the engine's own Fetch
-/// validation. Cookies use the shared permission policy and a basic in-memory
-/// jar; service workers always continue on the network path. HTTP cache
-/// partitions combine a process-local namespace with the request's network
-/// partition key; they are
+/// validation. Cookies are validated by security using browser-owned request
+/// context and the current permission policy. Service workers continue on the
+/// network path. HTTP cache partitions combine a
+/// process-local namespace with the request's network partition key; they are
 /// not durable cache identities.
 #[derive(Clone, Debug)]
 pub struct BrowserFetchCapabilities {
@@ -50,104 +53,87 @@ impl BrowserFetchCapabilities {
         }
     }
 
-    pub(crate) fn cookies_for_devtools(
-        &self,
-        origin: &Origin,
-    ) -> Result<Vec<security::Cookie>, crate::storage_bridge::StorageBridgeError> {
-        self.authorize_devtools_cookie_access(origin)?;
-        Ok(self
-            .cookies
-            .lock()
-            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
-            .cookies_for(origin)
-            .into_iter()
-            .cloned()
-            .collect())
-    }
-
-    pub(crate) fn set_cookie_from_devtools(
-        &self,
-        origin: &Origin,
-        name: &str,
-        value: &str,
-    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
-        self.authorize_devtools_cookie_access(origin)?;
-        if name.trim().is_empty() {
-            return Err(crate::storage_bridge::StorageBridgeError::InvalidEntry);
-        }
-        let domain = origin.host().to_owned();
-        self.cookies
-            .lock()
-            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
-            .store(
-                origin,
-                security::Cookie {
-                    name: name.to_owned(),
-                    value: value.to_owned(),
-                    domain,
-                    secure: origin.scheme() == "https",
-                },
-            );
-        Ok(())
-    }
-
-    pub(crate) fn remove_cookie_from_devtools(
-        &self,
-        origin: &Origin,
-        name: &str,
-    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
-        self.authorize_devtools_cookie_access(origin)?;
-        self.cookies
-            .lock()
-            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
-            .remove_for_origin(origin, name);
-        Ok(())
-    }
-
-    pub(crate) fn clear_cookies_from_devtools(
-        &self,
-        origin: &Origin,
-    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
-        self.authorize_devtools_cookie_access(origin)?;
-        self.cookies
-            .lock()
-            .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
-            .clear_for_origin(origin);
-        Ok(())
-    }
-
-    fn authorize_devtools_cookie_access(
-        &self,
-        origin: &Origin,
-    ) -> Result<(), crate::storage_bridge::StorageBridgeError> {
-        let granted = !origin.is_opaque()
-            && self
-                .permission_policy
-                .read()
-                .map_err(|_| crate::storage_bridge::StorageBridgeError::BackendUnavailable)?
-                .check(origin, PermissionKind::Cookies)
-                == security::permissions::PermissionState::Granted;
-        if granted {
-            Ok(())
-        } else {
-            Err(crate::storage_bridge::StorageBridgeError::AccessDenied)
+    /// Shares the browser session's cookie jar across independent controllers.
+    ///
+    /// Use the same jar and policy for loading documents and executing scripts.
+    /// Standalone constructors intentionally create isolated jars.
+    pub fn with_cookie_jar(
+        cache_partition_namespace: impl Into<String>,
+        permission_policy: Arc<RwLock<PermissionPolicy>>,
+        cookies: Arc<Mutex<CookieJar>>,
+    ) -> Self {
+        Self {
+            cache_partition_namespace: cache_partition_namespace.into(),
+            permission_policy,
+            cookies,
         }
     }
 
-    fn request_origin(&self, request: &Request) -> Option<Origin> {
-        let url = request.environment().base_url.as_ref()?;
-        let host = url.host_str()?;
-        Some(Origin::new(url.scheme(), host, url.port()))
-    }
-
-    fn cookies_allowed(&self, request: &Request) -> bool {
-        self.request_origin(request).is_some_and(|origin| {
-            self.permission_policy.read().is_ok_and(|policy| {
-                !origin.is_opaque()
-                    && policy.check(&origin, PermissionKind::Cookies)
-                        == security::permissions::PermissionState::Granted
-            })
-        })
+    fn with_cookie_request<T>(
+        &self,
+        request: &Request,
+        action: impl FnOnce(&CookieRequest<'_>) -> T,
+    ) -> Option<T> {
+        let url = net::Url::parse(request.active_url()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let environment = request.environment();
+        let origin = environment.origin.as_ref()?;
+        let client = net::Url::parse(&origin.as_str()).ok()?;
+        // Do not infer authority from a mutable base URL or an opaque origin.
+        if !environment.base_url.as_ref().is_some_and(|base| {
+            net::Origin::from_url(base).is_ok_and(|base_origin| base_origin.is_same_origin(origin))
+        }) {
+            return None;
+        }
+        let same_origin =
+            net::Origin::from_url(&url).is_ok_and(|target| target.is_same_origin(origin));
+        match request.credentials_mode() {
+            net::CredentialsMode::Omit => return None,
+            net::CredentialsMode::SameOrigin
+                if !same_origin
+                    || request.url_list().iter().any(|hop| {
+                        !net::Origin::from_url(hop).is_ok_and(|hop| hop.is_same_origin(origin))
+                    }) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let target = Origin::new(url.scheme(), url.host_str()?, url.port());
+        let initiator = Origin::new(client.scheme(), client.host_str()?, client.port());
+        let policy = self.permission_policy.read().ok()?;
+        let granted = |origin: &Origin| {
+            policy.check(origin, PermissionKind::Cookies)
+                == security::permissions::PermissionState::Granted
+        };
+        // Navigation is authorized by the destination's preference. Embedded
+        // requests also need the initiating document's permission.
+        let navigation = request.is_document_navigation();
+        if !granted(&target) || (!navigation && !granted(&initiator)) {
+            return None;
+        }
+        let top_level = environment
+            .network_partition_key
+            .as_ref()
+            .and_then(|key| net::Url::parse(&key.top_level_origin.as_str()).ok());
+        let site = top_level
+            .as_ref()
+            .filter(|top| security::cookies::same_site(top, &client))
+            .map(|_| &client);
+        let context = CookieRequest {
+            url: &url,
+            site_for_cookies: site,
+            redirect_chain: request.url_list(),
+            top_level_navigation: navigation,
+            safe_method: matches!(
+                request.method().as_str(),
+                "GET" | "HEAD" | "OPTIONS" | "TRACE"
+            ),
+            access: CookieAccess::Http,
+        };
+        Some(action(&context))
     }
 }
 
@@ -172,21 +158,14 @@ impl ResponsePolicyService for BrowserFetchCapabilities {
 
 impl CookieService for BrowserFetchCapabilities {
     fn cookie_header(&self, request: &Request) -> Result<Option<String>, RequestError> {
-        if !self.cookies_allowed(request) {
-            return Ok(None);
-        }
-        let Some(url) = net::Url::parse(request.active_url()).ok() else {
-            return Ok(None);
-        };
-        let Some(host) = url.host_str() else {
-            return Ok(None);
-        };
-        let origin = Origin::new(url.scheme(), host, url.port());
         Ok(self
-            .cookies
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .header_for(&origin))
+            .with_cookie_request(request, |context| {
+                self.cookies
+                    .lock()
+                    .ok()?
+                    .header_for_request(context, SystemTime::now())
+            })
+            .flatten())
     }
 
     fn store_set_cookie(
@@ -194,54 +173,19 @@ impl CookieService for BrowserFetchCapabilities {
         request: &Request,
         values: &[net::HeaderValue],
     ) -> Result<(), RequestError> {
-        if !self.cookies_allowed(request) {
-            return Ok(());
-        }
-        let Some(url) = net::Url::parse(request.active_url()).ok() else {
-            return Ok(());
-        };
-        let Some(host) = url.host_str() else {
-            return Ok(());
-        };
-        let origin = Origin::new(url.scheme(), host, url.port());
-        let mut jar = self
-            .cookies
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for value in values {
-            let Ok(value) = value.to_str() else { continue };
-            let mut parts = value.split(';').map(str::trim);
-            let Some((name, cookie_value)) = parts.next().and_then(|part| part.split_once('='))
-            else {
-                continue;
+        self.with_cookie_request(request, |context| {
+            let Ok(mut jar) = self.cookies.lock() else {
+                return;
             };
-            if name.is_empty() {
-                continue;
-            }
-            let mut domain = host.to_ascii_lowercase();
-            let mut secure = false;
-            for attribute in parts {
-                if attribute.eq_ignore_ascii_case("secure") {
-                    secure = true;
-                } else if let Some((key, value)) = attribute.split_once('=')
-                    && key.trim().eq_ignore_ascii_case("domain")
-                {
-                    domain = value.trim().trim_start_matches('.').to_ascii_lowercase();
+            let now = SystemTime::now();
+            for value in values {
+                if let Ok(value) = value.to_str() {
+                    // An invalid cookie is ignored independently; it must not
+                    // fail the page or prevent other Set-Cookie values.
+                    let _ = jar.store_set_cookie(context, value, now);
                 }
             }
-            if domain != host {
-                continue;
-            }
-            jar.store(
-                &origin,
-                security::Cookie {
-                    name: name.trim().to_owned(),
-                    value: cookie_value.trim().to_owned(),
-                    domain,
-                    secure,
-                },
-            );
-        }
+        });
         Ok(())
     }
 }
@@ -303,6 +247,112 @@ mod tests {
                 .unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn cross_site_credentials_respect_samesite_top_level_context_and_both_permissions() {
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let capabilities = BrowserFetchCapabilities::with_permission_policy("test", policy.clone());
+        let site = Origin::new("https", "site.test", None);
+        let external = Origin::new("https", "external.test", None);
+        policy
+            .write()
+            .unwrap()
+            .grant(site.clone(), PermissionKind::Cookies);
+        policy
+            .write()
+            .unwrap()
+            .grant(external.clone(), PermissionKind::Cookies);
+        let mut first_party = Request::get("https://site.test/");
+        first_party.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
+        );
+        capabilities
+            .store_set_cookie(
+                &first_party,
+                &[
+                    net::HeaderValue::from_static("strict=one; SameSite=Strict"),
+                    net::HeaderValue::from_static("lax=two"),
+                    net::HeaderValue::from_static("third=three; SameSite=None; Secure"),
+                    net::HeaderValue::from_static("injected=bad; Domain=external.test"),
+                ],
+            )
+            .unwrap();
+        let mut embedded = Request::get("https://site.test/");
+        embedded.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://external.test/").unwrap()).unwrap(),
+        );
+        embedded.set_credentials_mode(net::CredentialsMode::Include);
+        assert_eq!(
+            capabilities.cookie_header(&embedded).unwrap().as_deref(),
+            Some("third=three")
+        );
+        capabilities
+            .store_set_cookie(
+                &embedded,
+                &[net::HeaderValue::from_static(
+                    "strict=changed; SameSite=Strict",
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            capabilities.cookie_header(&first_party).unwrap().as_deref(),
+            Some("strict=one; lax=two; third=three")
+        );
+        policy
+            .write()
+            .unwrap()
+            .deny(site.clone(), PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&embedded).unwrap(), None);
+        policy.write().unwrap().grant(site, PermissionKind::Cookies);
+        policy
+            .write()
+            .unwrap()
+            .deny(external, PermissionKind::Cookies);
+        assert_eq!(capabilities.cookie_header(&embedded).unwrap(), None);
+
+        // A same-origin request inside a cross-site top-level context still
+        // cannot send Strict or Lax cookies.
+        let mut environment = first_party.environment().clone();
+        environment.network_partition_key = Some(net::NetworkPartitionKey::new(
+            net::Origin::parse("https://external.test").unwrap(),
+        ));
+        first_party.set_environment(environment);
+        assert_eq!(
+            capabilities.cookie_header(&first_party).unwrap().as_deref(),
+            Some("third=three")
+        );
+    }
+
+    #[test]
+    fn missing_or_inconsistent_identity_and_omitted_credentials_fail_closed() {
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        policy.write().unwrap().grant(
+            Origin::new("https", "site.test", None),
+            PermissionKind::Cookies,
+        );
+        let capabilities = BrowserFetchCapabilities::with_permission_policy("test", policy);
+        let mut request = Request::get("https://site.test/");
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=blocked")])
+            .unwrap();
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
+        );
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        request.set_credentials_mode(net::CredentialsMode::Omit);
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=blocked")])
+            .unwrap();
+        request.set_credentials_mode(net::CredentialsMode::SameOrigin);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=one")])
+            .unwrap();
+        let mut inconsistent = request.environment().clone();
+        inconsistent.origin = Some(net::Origin::opaque());
+        request.set_environment(inconsistent);
+        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
     }
 
     #[test]

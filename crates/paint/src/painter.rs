@@ -2,7 +2,7 @@
 
 use layout::{BoxKind, LayoutTree, PaintItem};
 
-use crate::{Color, DisplayItem, DisplayList, PaintBox};
+use crate::{Color, CornerRadii, DisplayItem, DisplayList, PaintBox};
 
 /// The user agent's default canvas color: the `Canvas` system color in a light
 /// color scheme. It is used when neither the root element nor `body` has a
@@ -30,6 +30,11 @@ pub const CANVAS_COLOR: Color = Color {
 /// background, and inset shadows are not painted yet. An inline box split across
 /// lines rounds every fragment's corners, as if each fragment were a whole
 /// box.
+///
+/// Each `linear-gradient()` layer produces a [`DisplayItem::LinearGradient`]
+/// above the background color, bottom layer first, placed by its size,
+/// position, and repeat. Other images do not paint;
+/// see [`layout::BackgroundLayer`].
 ///
 /// Borders are painted after the background as one strip per visible side.
 /// `inset` and `groove` darken the top and left sides, `outset` and `ridge`
@@ -164,13 +169,27 @@ fn paint(
             }
             PaintItem::BoxDecorations(layout_box) => match layout_box.kind {
                 // The canvas is infinite, so it is never rounded.
-                BoxKind::Viewport => items.push(DisplayItem::FillRect {
-                    rect: viewport,
-                    color: layout_box
-                        .style
-                        .background_color
-                        .map_or(CANVAS_COLOR, Color::from),
-                }),
+                BoxKind::Viewport => {
+                    items.push(DisplayItem::FillRect {
+                        rect: viewport,
+                        color: layout_box
+                            .style
+                            .background_color
+                            .map_or(CANVAS_COLOR, Color::from),
+                    });
+                    // Layers are positioned against the root element's box
+                    // (CSS Backgrounds 3 §2.11.2), so they scroll with it.
+                    let area = layout_box
+                        .children
+                        .first()
+                        .map_or(viewport, |root| root.style.background_area(root.rect));
+                    items.extend(crate::background::layers(
+                        &layout_box.style.background_layers,
+                        viewport,
+                        CornerRadii::default(),
+                        scrolled(area),
+                    ));
+                }
                 _ => {
                     for shadow in shadows(layout_box.rect, &layout_box.style) {
                         if visible(&shadow.bounds()) {
@@ -243,12 +262,39 @@ fn paint(
                                 "line-through" => text.baseline - text.font_size * 0.3 - scroll_y,
                                 _ => text.baseline + text.font_size * 0.08 - scroll_y,
                             };
-                            items.push(DisplayItem::StrokeLine {
-                                from: (text.rect.x, y),
-                                to: (text.rect.right(), y),
-                                width: 1.0,
-                                color: text.color.into(),
-                            });
+                            if decoration == "underline" && text.text_decoration_skip_ink {
+                                let chars: Vec<char> = text.text.chars().collect();
+                                let advance = text.rect.width / chars.len().max(1) as f32;
+                                let mut run_start = 0;
+                                for (index, ch) in chars.iter().enumerate() {
+                                    if matches!(ch, 'g' | 'j' | 'p' | 'q' | 'y') {
+                                        if run_start < index {
+                                            items.push(decoration_line(
+                                                text.rect.x + run_start as f32 * advance,
+                                                text.rect.x + index as f32 * advance,
+                                                y,
+                                                text.color.into(),
+                                            ));
+                                        }
+                                        run_start = index + 1;
+                                    }
+                                }
+                                if run_start < chars.len() {
+                                    items.push(decoration_line(
+                                        text.rect.x + run_start as f32 * advance,
+                                        text.rect.right(),
+                                        y,
+                                        text.color.into(),
+                                    ));
+                                }
+                            } else {
+                                items.push(decoration_line(
+                                    text.rect.x,
+                                    text.rect.right(),
+                                    y,
+                                    text.color.into(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -272,6 +318,7 @@ fn paint(
                         rect: scrolled(rect),
                         image: image.clone(),
                         fit: layout_box.style.object_fit,
+                        position: layout_box.style.object_position,
                     });
                 }
                 if let Some(control) = layout_box.control
@@ -298,6 +345,15 @@ fn paint(
         }
     }
     DisplayList { items }
+}
+
+fn decoration_line(x1: f32, x2: f32, y: f32, color: Color) -> DisplayItem {
+    DisplayItem::StrokeLine {
+        from: (x1, y),
+        to: (x2, y),
+        width: 1.0,
+        color,
+    }
 }
 
 /// One outer shadow's shape, before scrolling.
@@ -380,8 +436,11 @@ fn shadows(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<Shadow> {
 
 /// The background and borders of a box with border box `rect`, in paint
 /// order: a rounded ring when [`rounded_ring`] applies, otherwise the
-/// background followed by square border strips.
+/// background color and layers followed by square border strips.
 fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem> {
+    if style.native_control_frame {
+        return decorations(rect, &native_frame(style));
+    }
     let mut items = if let Some(ring) = rounded_ring(rect, style) {
         ring
     } else {
@@ -389,6 +448,12 @@ fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem>
         if let Some(color) = style.background_color {
             items.push(background(rect, style, color.into()));
         }
+        items.extend(crate::background::layers(
+            &style.background_layers,
+            rect,
+            style.border_radius.resolve(rect),
+            style.background_area(rect),
+        ));
         items.extend(borders(rect, style));
         items
     };
@@ -418,15 +483,55 @@ fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem>
     items
 }
 
+/// The color of the native form-control frame: Chromium's light-theme
+/// control border, the `#767676` the user-agent style sheet also uses.
+const NATIVE_FRAME_COLOR: css::CssColor = css::CssColor {
+    r: 0x76,
+    g: 0x76,
+    b: 0x76,
+    a: 255,
+};
+
+/// `style` with its border replaced by the native form-control frame (see
+/// [`layout::BoxStyle::native_control_frame`]): every border side at most
+/// 1px of solid `#767676`, with 2px corners unless the author rounded them.
+fn native_frame(style: &layout::BoxStyle) -> layout::BoxStyle {
+    let frame = |width: f32| width.min(1.0);
+    let mut framed = style.clone();
+    framed.native_control_frame = false;
+    framed.border_width = layout::Edges {
+        top: frame(style.border_width.top),
+        right: frame(style.border_width.right),
+        bottom: frame(style.border_width.bottom),
+        left: frame(style.border_width.left),
+    };
+    framed.border_color = layout::Sides::from_array([NATIVE_FRAME_COLOR; 4]);
+    framed.border_style = layout::Sides::from_array(std::array::from_fn(|_| "solid".to_owned()));
+    if framed.border_radius == layout::BorderRadius::default() {
+        let corner = layout::CornerRadius {
+            horizontal: layout::LengthPercentage::Px(2.0),
+            vertical: layout::LengthPercentage::Px(2.0),
+        };
+        framed.border_radius = layout::Corners::from_array([corner; 4]);
+    }
+    framed
+}
+
 /// A rounded border drawn as a ring: the rounded border box filled with the
-/// border color, then the rounded padding box filled with the background.
+/// border color, then the rounded padding box filled with the background
+/// color and layers.
 ///
 /// Only applies when the box has a non-zero `border-radius`, an opaque
-/// background, and the same opaque `solid` border on every side; other
+/// background color or gradient, and the same opaque `solid` border on every side; other
 /// rounded borders return `None` and keep square strips.
 fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<DisplayItem>> {
     let radii = style.border_radius.resolve(rect);
-    let background = style.background_color.filter(|color| color.a == 255)?;
+    let background = style.background_color.filter(|color| color.a > 0);
+    if background.is_none_or(|color| color.a != 255)
+        && !crate::background::is_opaque(&style.background_layers, style.background_area(rect))
+    {
+        return None;
+    }
     let border = style.border_width;
     let color = style.border_color.top;
     let uniform = [
@@ -452,12 +557,7 @@ fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<Disp
     if radii.is_zero() || !uniform || color.a != 255 {
         return None;
     }
-    let inner = layout::Rect {
-        x: rect.x + border.left,
-        y: rect.y + border.top,
-        width: (rect.width - border.horizontal()).max(0.0),
-        height: (rect.height - border.vertical()).max(0.0),
-    };
+    let inner = style.background_area(rect);
     let shrink =
         |radius: layout::CornerRadius<f32>, horizontal: f32, vertical: f32| layout::CornerRadius {
             horizontal: (radius.horizontal - horizontal).max(0.0),
@@ -469,14 +569,13 @@ fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<Disp
         bottom_right: shrink(radii.bottom_right, border.right, border.bottom),
         bottom_left: shrink(radii.bottom_left, border.left, border.bottom),
     };
-    let fill = background.into();
-    Some(vec![
-        DisplayItem::FillRoundedRect {
-            rect,
-            radii,
-            color: color.into(),
-        },
-        if inner_radii.is_zero() {
+    let mut items = vec![DisplayItem::FillRoundedRect {
+        rect,
+        radii,
+        color: color.into(),
+    }];
+    if let Some(fill) = background.map(Color::from) {
+        items.push(if inner_radii.is_zero() {
             DisplayItem::FillRect {
                 rect: inner,
                 color: fill,
@@ -487,8 +586,15 @@ fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<Disp
                 radii: inner_radii,
                 color: fill,
             }
-        },
-    ])
+        });
+    }
+    items.extend(crate::background::layers(
+        &style.background_layers,
+        inner,
+        inner_radii,
+        inner,
+    ));
+    Some(items)
 }
 
 /// Whether a side in border style `line` is drawn in the darker shade:
@@ -814,12 +920,30 @@ mod tests {
         // Only the canvas.
         assert_eq!(list.items.len(), 1);
         let grey = Color::from(css::parse_color("#767676").unwrap());
+        // An unstyled control draws the native frame: a 2px-rounded grey
+        // ring at the outer edge of its border box.
         let list = paint("<body><input></body>", "body { margin: 0 }");
+        assert!(list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRoundedRect { color, rect, .. }
+                if *color == grey && rect.x == 0.0 && rect.y == 0.0
+        )));
+        // A control whose author set its border paints that border instead.
+        let red = Color::from(css::parse_color("red").unwrap());
+        let list = paint(
+            "<body><input></body>",
+            "body { margin: 0 } input { border: 3px solid red }",
+        );
         assert!(
             list.items
                 .iter()
-                .any(|item| matches!(item, DisplayItem::FillRect { color, .. } if *color == grey))
+                .any(|item| matches!(item, DisplayItem::FillRect { color, rect }
+                    if *color == red && rect.height == 3.0))
         );
+        assert!(!list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::FillRoundedRect { color, .. } if *color == grey
+        )));
     }
 
     #[test]
@@ -1020,6 +1144,7 @@ mod tests {
                 DisplayItem::Text { text, baseline, .. } => format!("text {text} {baseline:.1}"),
                 DisplayItem::Image { .. } => "image".to_owned(),
                 DisplayItem::BoxShadow { .. } => "shadow".to_owned(),
+                DisplayItem::LinearGradient { .. } => "gradient".to_owned(),
                 DisplayItem::StrokeLine { .. } => "line".to_owned(),
                 DisplayItem::Clip { .. } => "clip".to_owned(),
                 DisplayItem::BeginLayer { .. } => "layer".to_owned(),
@@ -1313,6 +1438,10 @@ mod image_tests {
                 },
                 image: ImageKey::Src("a.png".into()),
                 fit: layout::ObjectFit::Fill,
+                position: (
+                    layout::LengthPercentage::Percent(50.0),
+                    layout::LengthPercentage::Percent(50.0),
+                ),
             }
         );
         // The second image is far below the viewport and culled.

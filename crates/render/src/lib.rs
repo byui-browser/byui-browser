@@ -14,10 +14,11 @@ mod compositor;
 mod display_item;
 mod fonts;
 mod frame;
+mod gradient;
 mod images;
 
 pub use compositor::Compositor;
 pub use display_item::DisplayItem;
-pub use fonts::{BitmapFont, FontCollection, OutlineFont};
+pub use fonts::{BitmapFont, FontCollection, OutlineFont, generic_family_for};
 pub use frame::Frame;
 pub use images::ImageStore;

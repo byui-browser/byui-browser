@@ -13,7 +13,7 @@ use std::{
 use js::{JsResult, Realm, Value};
 use net::{Request, RequestController, SchemeProviders};
 use security::{
-    Origin, RendererSecurityContext,
+    CookieJar, Origin, RendererSecurityContext,
     file_access::{FileAccessCapability, FileAccessError, TrustedDirectorySelection},
     permissions::{PermissionKind, PermissionPolicy},
 };
@@ -228,7 +228,9 @@ impl FileAccessConfiguration {
 /// must be created through [`FileAccessConfiguration::navigation_request`],
 /// not by setting [`net::RequestMode::Navigate`] on an ordinary request.
 /// Browser services use a conservative no-cookie, no-worker default and
-/// permit requests carrying browser client context.
+/// permit requests carrying browser client context. This standalone constructor
+/// owns an isolated cookie jar; use [`BrowserRuntime::request_controller`] for
+/// controllers that must share a browser session's cookies across navigations.
 pub fn request_controller(file_access: Option<FileAccessConfiguration>) -> Arc<RequestController> {
     request_controller_with_observer(file_access, None)
 }
@@ -255,19 +257,23 @@ pub fn request_controller_with_observer_and_policy(
     observer: Option<Arc<dyn net::NetworkObserver>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
 ) -> Arc<RequestController> {
-    let capabilities = Arc::new(
-        fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
-            "browser-default",
-            permission_policy,
-        ),
-    );
-    request_controller_with_capabilities(file_access, observer, capabilities)
+    request_controller_with_cookie_jar(
+        file_access,
+        observer,
+        permission_policy,
+        Arc::new(Mutex::new(CookieJar::new())),
+        None,
+    )
 }
 
-fn request_controller_with_capabilities(
+/// Builds a request controller whose cookies live in `cookies`, sending the
+/// client hints origins opted in to from `client_hints` when given.
+fn request_controller_with_cookie_jar(
     file_access: Option<FileAccessConfiguration>,
     observer: Option<Arc<dyn net::NetworkObserver>>,
-    capabilities: Arc<fetch_capabilities::BrowserFetchCapabilities>,
+    permission_policy: Arc<RwLock<PermissionPolicy>>,
+    cookies: Arc<Mutex<CookieJar>>,
+    client_hints: Option<Arc<net::ClientHints>>,
 ) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
     log::debug!(
@@ -287,11 +293,22 @@ fn request_controller_with_capabilities(
             file_access.content_policy,
         ));
     }
+    let capabilities = Arc::new(
+        fetch_capabilities::BrowserFetchCapabilities::with_cookie_jar(
+            "browser-default",
+            permission_policy,
+            cookies,
+        ),
+    );
     let builder = RequestController::builder(net::Config::default())
         .with_browser_capabilities(capabilities)
         .with_scheme_providers(providers);
     let builder = match observer {
         Some(observer) => builder.with_network_observer(observer),
+        None => builder,
+    };
+    let builder = match client_hints {
+        Some(client_hints) => builder.with_client_hints(client_hints),
         None => builder,
     };
     Arc::new(
@@ -493,7 +510,7 @@ fn home_directory() -> io::Result<PathBuf> {
 pub struct BrowserRuntime {
     storage: SharedStorage,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
-    fetch_capabilities: Arc<fetch_capabilities::BrowserFetchCapabilities>,
+    cookies: Arc<Mutex<CookieJar>>,
 }
 
 impl BrowserRuntime {
@@ -511,17 +528,10 @@ impl BrowserRuntime {
             );
         })?;
         log::info!("runtime opened: data directory {}", root.display());
-        let permission_policy = Arc::new(RwLock::new(PermissionPolicy::new()));
-        let fetch_capabilities = Arc::new(
-            fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
-                "browser-default",
-                Arc::clone(&permission_policy),
-            ),
-        );
         Ok(Self {
             storage: shared_storage(storage),
-            permission_policy,
-            fetch_capabilities,
+            permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
+            cookies: Arc::new(Mutex::new(CookieJar::new())),
         })
     }
 
@@ -529,18 +539,54 @@ impl BrowserRuntime {
     #[must_use]
     pub fn in_memory() -> Self {
         log::debug!("runtime opened with in-memory storage");
-        let permission_policy = Arc::new(RwLock::new(PermissionPolicy::new()));
-        let fetch_capabilities = Arc::new(
-            fetch_capabilities::BrowserFetchCapabilities::with_permission_policy(
-                "browser-default",
-                Arc::clone(&permission_policy),
-            ),
-        );
         Self {
             storage: shared_storage(OriginStorage::new()),
-            permission_policy,
-            fetch_capabilities,
+            permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
+            cookies: Arc::new(Mutex::new(CookieJar::new())),
         }
+    }
+
+    /// Builds a controller sharing this session's cookies and permission policy.
+    ///
+    /// Retain the runtime across navigations and tabs. Clones share cookie state;
+    /// separate runtimes are isolated. Cookies are never persisted to disk.
+    pub fn request_controller(
+        &self,
+        file_access: Option<FileAccessConfiguration>,
+    ) -> Arc<RequestController> {
+        self.request_controller_with_observer(file_access, None)
+    }
+
+    /// Builds a session-sharing controller with optional redacted diagnostics.
+    /// The observer does not receive cookie values or response bodies.
+    pub fn request_controller_with_observer(
+        &self,
+        file_access: Option<FileAccessConfiguration>,
+        observer: Option<Arc<dyn net::NetworkObserver>>,
+    ) -> Arc<RequestController> {
+        request_controller_with_cookie_jar(
+            file_access,
+            observer,
+            self.permission_policy(),
+            Arc::clone(&self.cookies),
+            None,
+        )
+    }
+
+    /// Builds a session-sharing controller without local-file access that
+    /// also sends the client hints origins opted in to from `client_hints`.
+    pub(crate) fn request_controller_with_client_hints(
+        &self,
+        observer: Option<Arc<dyn net::NetworkObserver>>,
+        client_hints: Option<Arc<net::ClientHints>>,
+    ) -> Arc<RequestController> {
+        request_controller_with_cookie_jar(
+            None,
+            observer,
+            self.permission_policy(),
+            Arc::clone(&self.cookies),
+            client_hints,
+        )
     }
 
     /// Grants `permission` to `origin` for the lifetime of this browser
@@ -591,20 +637,6 @@ impl BrowserRuntime {
     #[must_use]
     pub fn permission_policy(&self) -> Arc<RwLock<PermissionPolicy>> {
         Arc::clone(&self.permission_policy)
-    }
-
-    /// Builds a request controller sharing this runtime's cookie jar and
-    /// permission policy with active page sessions.
-    pub fn request_controller_with_observer(
-        &self,
-        file_access: Option<FileAccessConfiguration>,
-        observer: Option<Arc<dyn net::NetworkObserver>>,
-    ) -> Arc<RequestController> {
-        request_controller_with_capabilities(
-            file_access,
-            observer,
-            Arc::clone(&self.fetch_capabilities),
-        )
     }
 
     /// Creates a renderer security context using this runtime's shared
@@ -973,7 +1005,8 @@ impl BrowserRuntime {
                 initial_script_errors,
                 storage_context: storage_bridge::PageStorageContext::new(
                     security_context,
-                    Arc::clone(&self.fetch_capabilities),
+                    Arc::clone(&self.cookies),
+                    Arc::clone(&self.permission_policy),
                 ),
             },
             results,

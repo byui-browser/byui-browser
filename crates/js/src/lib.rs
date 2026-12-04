@@ -88,6 +88,10 @@ pub enum JsErrorCategory {
     /// A script threw a value that no `catch` clause handled. The value is in
     /// [`JsError::thrown`].
     Thrown,
+    /// The optimized tier broke its contract, for example by returning an
+    /// inconsistent deoptimization state. The VM refused to run the state,
+    /// so no script code ran in it. Scripts cannot catch this error.
+    Jit,
 }
 
 impl JsErrorCategory {
@@ -709,34 +713,21 @@ pub fn parse(source: &str) -> Result<Program, parser::ParseError> {
 
 /// Parses and evaluates source text, returning the completion value.
 ///
-/// Parses and evaluates source through the automatic bytecode execution path.
+/// Parses and evaluates source through the automatic bytecode execution path
+/// for every source length. Compilation itself runs on the engine stack with a
+/// measured budget, so long scripts stay on the VM instead of falling back to
+/// the tree-walk interpreter because of size alone.
 ///
 /// The compiler is invoked once and compiled programs run in [`Vm`]. The
 /// automatic mode retains a compatibility fallback for syntax that has not
 /// been lowered to bytecode yet; VM runtime and limit errors are never retried
 /// in the fallback interpreter.
 pub fn eval(source: &str) -> JsResult<Value> {
-    // Keep deeply nested legacy inputs on the guarded interpreter path until
-    // the compiler's recursive AST lowering is made stack independent.
-    if source.len() > 256 {
-        return parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
-            .and_then(|program| runtime::evaluate_program(&program));
-    }
     eval_with_mode(source, ExecutionMode::Automatic)
 }
 
 /// Parses and evaluates source text using caller-provided execution limits.
 pub fn eval_with_limits(source: &str, limits: runtime::ExecutionLimits) -> JsResult<Value> {
-    if source.len() > 256 {
-        return parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
-            .and_then(|program| runtime::evaluate_program_with_limits(&program, limits));
-    }
     eval_with_mode_and_limits(source, ExecutionMode::Automatic, limits)
 }
 
@@ -756,42 +747,25 @@ fn evaluate_realm_program(
     globals: &runtime::GlobalState,
     vm: &Arc<std::sync::Mutex<Vm>>,
     program: &Program,
-    source: &str,
+    _source: &str,
     limits: runtime::ExecutionLimits,
     this_value: Value,
     this_enabled: bool,
 ) -> JsResult<Value> {
-    // The compiler's slot map is per chunk; top-level lexical declarations
-    // need the realm's global-instantiation pass to preserve TDZ and
-    // redeclaration semantics across scripts. Keep those programs on the
-    // shared interpreter until that compiler metadata is represented in the
-    // chunk.
-    if source.contains("typeof")
-        || program
-            .body
-            .iter()
-            .flat_map(Statement::declaration_entries)
-            .any(|statement| {
-                matches!(
-                    statement,
-                    Statement::VariableDeclaration {
-                        kind: ast::VarKind::Let | ast::VarKind::Const,
-                        ..
-                    }
-                )
-            })
-    {
-        return if this_enabled {
-            globals.evaluate_with_this(program, limits, this_value)
-        } else {
-            globals.evaluate(program, limits)
-        };
-    }
+    // Prefer the persistent bytecode VM. `TypeofUnresolved` and atomic
+    // `instantiate_bytecode_bindings` keep typeof / top-level let/const on
+    // this path; the tree-walk remains only for constructs the compiler has
+    // not lowered yet.
     match bytecode::compile(program) {
         Ok(chunk) => vm
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute_with_globals_and_this(&chunk, limits, globals.clone(), this_value),
+        Err(error) if error.is_limit() => Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            error.to_string(),
+            "bytecode compilation",
+        )),
         Err(error) if error.is_unsupported() || error.message.starts_with("redeclaration of") => {
             if this_enabled {
                 globals.evaluate_with_this(program, limits, this_value)
@@ -821,6 +795,11 @@ pub fn eval_with_mode_and_limits(
     }
     match bytecode::compile(&program) {
         Ok(chunk) => Vm::new().execute_with_limits(&chunk, limits),
+        Err(error) if error.is_limit() => Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            error.to_string(),
+            "bytecode compilation",
+        )),
         Err(error) if mode == ExecutionMode::Automatic && error.is_unsupported() => {
             runtime::evaluate_program_with_limits(&program, limits)
         }

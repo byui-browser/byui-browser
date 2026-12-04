@@ -1,5 +1,7 @@
 //! The layout entry point.
 
+use std::sync::Arc;
+
 use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::box_tree::{StyleMap, build_initial_containing_block, root_element};
@@ -37,15 +39,27 @@ pub(crate) struct Context<'a> {
 /// baseline/stretch alignment, and anonymous flex items for mixed text are
 /// not implemented.
 /// Grid modes are preserved distinctly in computed display values, but still
-/// use ordinary flow layout. Tables lay out direct children in one row; full
-/// row groups, column sizing, and collapsed borders are not implemented.
+/// use ordinary flow layout.
+/// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
+///   model with the automatic table layout algorithm: anonymous table boxes
+///   for misplaced content, captions, header and footer groups, `colspan`
+///   and `rowspan`, percentage, fixed, and content-sized columns, a
+///   shrink-to-fit `auto` width, `border-spacing`, and cell
+///   `vertical-align`. See the `table` module for its limitations
+///   (collapsed borders are not merged, and `table-layout: fixed` uses the
+///   automatic algorithm).
+/// - The legacy `-webkit-left`, `-webkit-center`, and `-webkit-right` values
+///   of `text-align`, which the user-agent style sheet uses for `<center>`
+///   and `align` attributes, also align block-level children whose
+///   horizontal margins are not `auto`.
+///
 /// Non-replaced boxes support `min-width`, `max-width`, `min-height`,
 /// `max-height`, and `width: min-content`, `max-content`, and `fit-content`;
 /// intrinsic sizing keywords on `height` and replaced boxes
 /// are not implemented. Other supported properties are margins, padding,
 /// `min-width`, `width`, `height`, `font-size`, `font-family`, `font-weight`,
-/// `font-style`, `color`, `background-color`, and the color component of the
-/// `background` shorthand, and the `font` shorthand. `text-decoration`
+/// `font-style`, `color`, `background-color`, the color and
+/// gradient layers of `background`, and the `font` shorthand. `text-decoration`
 /// paints simple text lines, `outline` paints a square outline without
 /// changing layout, and `vertical-align` applies an approximate baseline
 /// shift to inline boxes; unsupported properties use their initial values.
@@ -76,7 +90,10 @@ pub(crate) struct Context<'a> {
 /// replaced elements, ordinary blocks, and flex items on their main axis;
 /// cross-axis flex item minimums and other `min-*`/`max-*` constraints are
 /// incomplete.
-/// Background images and full background layers and standards-complete
+/// `background-image` paints `linear-gradient()` layers, placed by
+/// `background-size`, `background-position`, and `background-repeat`; see
+/// [`BackgroundLayer`](crate::BackgroundLayer). `url()` and other images, the
+/// remaining background layer properties, and standards-complete
 /// `vertical-align` are not implemented.
 /// Content may overflow the viewport; the root box's rect stays viewport-sized.
 ///
@@ -105,9 +122,9 @@ pub fn layout_document(
 /// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
 /// size is laid out as that text.
 ///
-/// Limitations: `object-position` is not supported (pictures are centered
-/// by `object-fit`), `srcset`/`<picture>` are
-/// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
+/// Limitations: `srcset`/`<picture>` are ignored, edge-offset three- and
+/// four-component `object-position` values are unsupported, and `min-*`/`max-*`
+/// sizes apply only to replaced elements.
 pub fn layout_document_with_images(
     document: &HTMLDocument,
     styles: &css::ComputedStyles,
@@ -160,7 +177,7 @@ fn content_height(layout_box: &LayoutBox) -> f32 {
     lines.chain(children).fold(layout_box.rect.height, f32::max)
 }
 
-/// Moves the root element's background to the canvas, or for HTML documents
+/// Moves the root element's background color and layers to the canvas, or for HTML documents
 /// `body`'s background when the root's is transparent. The element whose
 /// background propagates no longer paints it itself.
 fn propagate_canvas_background(
@@ -172,14 +189,19 @@ fn propagate_canvas_background(
     let Some(root) = root else {
         return;
     };
-    let background = |node: NodeID| styles.get(node).and_then(|style| style.background_color);
+    let has_background = |node: NodeID| {
+        styles.get(node).is_some_and(|style| {
+            style.background_color.is_some()
+                || crate::background::has_image(&style.background_layers)
+        })
+    };
     let is_element = |node: NodeID, name: &str| {
         matches!(
             document.get_node(node).map(|node| node.get_kind()),
             Some(NodeKind::Element(element)) if element.get_name() == name
         )
     };
-    let source = if background(root).is_some() {
+    let source = if has_background(root) {
         Some(root)
     } else if is_element(root, "html") {
         document
@@ -187,7 +209,7 @@ fn propagate_canvas_background(
             .into_iter()
             .flat_map(|node| node.get_children().iter().copied())
             .find(|child| is_element(*child, "body"))
-            .filter(|body| background(*body).is_some())
+            .filter(|body| has_background(*body))
     } else {
         None
     };
@@ -195,9 +217,13 @@ fn propagate_canvas_background(
         return;
     };
     log::trace!("canvas background propagated from node {source:?}");
-    tree.root.style.background_color = background(source);
+    if let Some(style) = styles.get(source) {
+        tree.root.style.background_color = style.background_color;
+        tree.root.style.background_layers = Arc::clone(&style.background_layers);
+    }
     if let Some(layout_box) = find_box_mut(&mut tree.root, source) {
         layout_box.style.background_color = None;
+        layout_box.style.background_layers = Arc::from(Vec::new());
     }
 }
 

@@ -39,27 +39,27 @@ fn has(report: &AuditReport, area: Area, feature: &str) -> bool {
 
 #[test]
 fn reports_unsupported_javascript_syntax_with_locations() {
-    let script = "var total = 0;\nfor (var i = 0; i < 3; i++) { total += i; }\nvar kind = /x/.test('x');\nvar add = (a) => a + 1;";
+    let script = "var total = 0;\nfunction* count() { yield total; }\nfor (var i = 0; i < 3; i++) { total += i; }\nvar kind = /x/.test('x');\nvar add = (a) => a + 1;";
     let report = audit("<script>x</script>", &[], &[script], None);
-    let for_loop = report
+    let generator = report
         .in_area(Area::JavaScriptSyntax)
-        .find(|finding| finding.feature == "for (;;) loops")
-        .expect("for loops are not implemented by the engine");
-    assert_eq!(for_loop.location.as_deref(), Some("inline script #1:2"));
-    assert_eq!(for_loop.evidence, Evidence::Probed);
-    assert!(!has(
-        &report,
-        Area::JavaScriptSyntax,
-        "Regular expression literals"
-    ));
-    // Supported syntax is checked but not reported.
-    assert!(!has(
-        &report,
-        Area::JavaScriptSyntax,
-        "Arrow functions (=>)"
-    ));
-    // Regex literals are accepted by the parser; the remaining for-loop gap
-    // is reported by the syntax probe above.
+        .find(|finding| finding.feature == "Generators (function*, yield)")
+        .expect("generators are not implemented by the engine");
+    assert_eq!(generator.location.as_deref(), Some("inline script #1:2"));
+    assert_eq!(generator.evidence, Evidence::Probed);
+    // Supported syntax is checked but not reported. The `for` probe holds
+    // `i < 3`, which must stay script text inside the probe page's
+    // `<script>` element for the probe to run.
+    for supported in [
+        "for (;;) loops",
+        "Regular expression literals",
+        "Arrow functions (=>)",
+    ] {
+        assert!(
+            !has(&report, Area::JavaScriptSyntax, supported),
+            "{supported} is supported"
+        );
+    }
 }
 
 #[test]
@@ -240,18 +240,18 @@ fn parse_failures_carry_a_preview_of_the_failing_line() {
 
 #[test]
 fn located_findings_get_previews_and_unlocated_ones_do_not() {
-    let script = "var total = 0;\nfor (var i = 0; i < 3; i++) { total += i; }";
+    let script = "var total = 0;\nfunction* count() { yield total; }";
     let css = ".a { color: red; }\n.box { text-shadow: 1px 1px #000; }";
     let report = audit("<div class=\"box\"></div>", &[css], &[script], None);
-    let for_loop = report
+    let generator = report
         .findings
         .iter()
-        .find(|finding| finding.feature == "for (;;) loops")
+        .find(|finding| finding.feature == "Generators (function*, yield)")
         .unwrap();
-    let preview = for_loop.preview.as_ref().expect("script line is known");
+    let preview = generator.preview.as_ref().expect("script line is known");
     assert_eq!(preview.line, 2);
     assert_eq!(preview.column, None);
-    assert!(preview.focus().starts_with("for (var i"));
+    assert!(preview.focus().starts_with("function* count"));
     let shadow = report
         .findings
         .iter()
@@ -303,6 +303,7 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "<div>example</div>",
         &[
             "div { animation: grow 1s linear; min-height:40px; min-width:100px; text-overflow:ellipsis; visibility:hidden } @keyframes grow { from { height:10px } to { height:40px } }",
+            "p { background-image: url(a.png); background-position: center; background-repeat: no-repeat; background-size: contain }",
         ],
         &[],
         None,
@@ -313,6 +314,10 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "min-width",
         "text-overflow",
         "visibility",
+        "background-image",
+        "background-position",
+        "background-repeat",
+        "background-size",
     ] {
         assert!(
             !has(&report, Area::CssProperty, property),
@@ -320,6 +325,7 @@ fn supported_css_properties_are_not_reported_as_missing() {
             report.findings
         );
     }
+    assert!(has(&report, Area::CssValue, "Background url() images"));
     assert!(has(
         &report,
         Area::CssValue,

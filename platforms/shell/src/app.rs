@@ -164,6 +164,13 @@ pub struct Platform {
     /// one that loads is used; if none loads, pages use the built-in bitmap
     /// font.
     pub page_font_files: fn() -> Vec<PathBuf>,
+    /// Returns the installed faces for the generic families page text can
+    /// name (`sans-serif`, `serif`, `monospace`), each with its candidate
+    /// files. Pages that ask for one of these families, or for a platform
+    /// font name mapped onto one such as Arial or Courier New, draw with
+    /// these faces; other text uses the page font. An empty list leaves every
+    /// family on the page font.
+    pub page_font_faces: fn() -> Vec<crate::PageFontFace>,
     /// Logical width at the tab strip's left reserved for the system's window
     /// buttons when they overlap the window contents, as macOS's traffic
     /// lights do on a transparent titlebar, including the gap before the
@@ -220,10 +227,16 @@ struct App {
     elements_close_pressed: bool,
     auditor: Option<Arc<ShellAuditor>>,
     loader: Option<browser::PageLoader>,
+    /// The color-scheme preference sent to sites as a client hint, and the
+    /// sites' `Accept-CH` opt-ins, shared with the page loader.
+    client_hints: Arc<net::ClientHints>,
     proxy: Option<EventLoopProxy<UserEvent>>,
     /// Set when the last tab is closed; `about_to_wait` then exits the event
     /// loop, which quits the application like closing its window.
     exit_requested: bool,
+    /// MCP clients waiting for the active tab to become idle; answered by
+    /// [`App::answer_mcp_waiters`] after each turn of the event loop.
+    mcp_waiters: Vec<std::sync::mpsc::Sender<crate::mcp_bridge::ActivePage>>,
 }
 
 /// Messages that background threads post to the UI thread's event loop.
@@ -279,6 +292,8 @@ pub(crate) enum UserEvent {
         document: u64,
         dom: Box<html::HTMLDocument>,
     },
+    /// An MCP client (`--mcp`) asked the window to do something.
+    Mcp(crate::mcp_bridge::McpRequest),
     /// A background compatibility audit finished.
     AuditFinished {
         tab: TabId,
@@ -365,9 +380,19 @@ impl App {
         alerts.set_document(id, 0);
         let mut tab = TabState::new(id);
         tab.chrome.dark = appearance.is_dark(None);
-        let loader = browser::PageLoader::with_permission_policy(runtime.permission_policy())
-            .map_err(|error| log::error!("page loader initialization failed: {error}"))
-            .ok();
+        // Sites' client-hint opt-ins persist beside the appearance
+        // preference, in the application data directory.
+        let client_hints = Arc::new(
+            match appearance_path.as_deref().and_then(std::path::Path::parent) {
+                Some(root) => net::ClientHints::with_store(root.join("client-hints")),
+                None => net::ClientHints::new(),
+            },
+        );
+        client_hints.set_prefers_dark(tab.chrome.dark);
+        let loader =
+            browser::PageLoader::with_runtime_and_client_hints(&runtime, Arc::clone(&client_hints))
+                .map_err(|error| log::error!("page loader initialization failed: {error}"))
+                .ok();
         Self {
             refresh,
             platform,
@@ -408,8 +433,10 @@ impl App {
             elements_close_pressed: false,
             auditor: None,
             loader,
+            client_hints,
             proxy: None,
             exit_requested: false,
+            mcp_waiters: Vec::new(),
         }
     }
 
@@ -739,6 +766,73 @@ impl App {
             UserEvent::AuditFinished { tab, id, report } => {
                 self.with_tab(tab, |app| app.audit_finished(id, *report))
             }
+            UserEvent::Mcp(request) => self.handle_mcp(request),
+        }
+    }
+
+    /// Carries out a request from the MCP thread on the active tab, the same
+    /// way the matching toolbar action would.
+    fn handle_mcp(&mut self, request: crate::mcp_bridge::McpRequest) {
+        use crate::mcp_bridge::McpRequest;
+        match request {
+            McpRequest::WhenIdle(reply) => {
+                self.mcp_waiters.push(reply);
+                // A frame must be presented before page scripts start.
+                self.redraw();
+            }
+            McpRequest::Navigate(address) => {
+                log::info!("MCP navigation to {address}");
+                self.tab.suggestion_selected = None;
+                self.tab.address = address;
+                self.submit_address();
+            }
+            McpRequest::Back(reply) => {
+                let possible = self.tab.error_document || self.tab.browser_state.can_go_back();
+                if possible {
+                    self.activate(Control::Back);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Forward(reply) => {
+                let possible = self.tab.browser_state.can_go_forward();
+                if possible {
+                    self.activate(Control::Forward);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Reload => self.activate(Control::Reload),
+            McpRequest::Closed => self.exit_requested = true,
+        }
+    }
+
+    /// Whether the active tab has nothing left to do for an MCP client: no
+    /// load or reload is in flight and the shown document's scripts have
+    /// been handed to its page session.
+    fn mcp_tab_idle(&self) -> bool {
+        !self.tab.chrome.loading
+            && self.tab.reload_completion.is_none()
+            && (self.tab.scripts_evaluated || self.tab.loaded_page.is_none())
+    }
+
+    /// Answers every waiting MCP client once the active tab is idle.
+    fn answer_mcp_waiters(&mut self) {
+        if self.mcp_waiters.is_empty() || !self.mcp_tab_idle() {
+            return;
+        }
+        let url = match (&self.tab.failed_address, &self.tab.loaded_page) {
+            (Some(failed), _) if self.tab.error_document => failed.clone(),
+            (_, Some(page)) if !page.url.is_empty() => page.url.clone(),
+            _ => self.tab.address.clone(),
+        };
+        for waiter in self.mcp_waiters.drain(..) {
+            let _ = waiter.send(crate::mcp_bridge::ActivePage {
+                tab: self.tab.id,
+                document_id: self.tab.document_id,
+                url: url.clone(),
+                failed: self.tab.error_document,
+                page: self.tab.page_events.handle(),
+                console: Arc::clone(&self.tab.console),
+            });
         }
     }
 
@@ -973,13 +1067,21 @@ impl App {
     fn apply_appearance(&mut self) {
         self.update_error_appearance();
         let dark = self.appearance_dark();
+        // Pages follow the browser's appearance: sites that opted in to the
+        // color-scheme client hint get it on their next load, and every
+        // page restyles for `prefers-color-scheme`.
+        self.client_hints.set_prefers_dark(dark);
         if self.tab.chrome.dark != dark {
             self.tab.chrome.dark = dark;
-            self.frame_key = None;
-            if self.tab.find.is_some() {
-                // Find highlights are painted into the page bitmap.
-                self.tab.page = None;
+            // The page restyles, so its layout and bitmap are rebuilt.
+            self.tab.page_layout_stale = true;
+            self.tab.page = None;
+            for tab in self.inactive.values_mut() {
+                tab.chrome.dark = dark;
+                tab.page_layout_stale = true;
+                tab.page = None;
             }
+            self.frame_key = None;
         }
         self.redraw();
     }
@@ -1471,10 +1573,24 @@ impl App {
     /// [`UserEvent::Navigated`]; the UI keeps showing the current page until
     /// then.
     fn start_navigation(&mut self, address: &str) {
-        self.start_navigation_with_behavior(address, NavigationBehavior::Auto);
+        self.start_navigation_from(address, NavigationBehavior::Auto, None);
     }
 
     fn start_navigation_with_behavior(&mut self, address: &str, behavior: NavigationBehavior) {
+        let initiating_document = self
+            .tab
+            .loaded_page
+            .as_ref()
+            .and_then(|page| net::Url::parse(&page.url).ok());
+        self.start_navigation_from(address, behavior, initiating_document);
+    }
+
+    fn start_navigation_from(
+        &mut self,
+        address: &str,
+        behavior: NavigationBehavior,
+        initiating_document: Option<net::Url>,
+    ) {
         if behavior != NavigationBehavior::History
             && let Some(previous) = self.tab.history_rollback.take()
         {
@@ -1498,8 +1614,9 @@ impl App {
         log::debug!("navigating to {address}");
         let tab = self.tab.id;
         let redirect_proxy = proxy.clone();
-        loader.load_with_redirects(
+        loader.load_with_redirects_from(
             address,
+            initiating_document,
             move |url| {
                 let _ = redirect_proxy.send_event(UserEvent::Redirected { tab, id, url });
             },
@@ -3303,13 +3420,17 @@ impl App {
             // unable to finish. `about_to_wait` starts it after this frame.
             self.tab.page = card.and_then(|card| {
                 let css_size = crate::content::css_viewport(card.width, card.height, page_scale);
+                let media = crate::content::PageMedia {
+                    prefers_dark: self.tab.chrome.dark,
+                    device_pixel_ratio: page_scale as f32,
+                };
                 let layout_changed = self.tab.page_layout_stale
                     || self
                         .tab
                         .page_layout
                         .as_ref()
-                        .map(|layout| layout.css_size())
-                        != Some(css_size);
+                        .map(|layout| (layout.css_size(), layout.media()))
+                        != Some((css_size, media));
                 if layout_changed {
                     self.tab.page_layout_stale = false;
                     let live = self
@@ -3318,11 +3439,11 @@ impl App {
                         .as_ref()
                         .filter(|(document, _)| *document == self.tab.document_id)
                         .map(|(_, dom)| dom);
-                    let mut layout = crate::content::PageLayout::new_with_document_state_at(
+                    let mut layout = crate::content::PageLayout::new_with_media(
                         self.tab.loaded_page.as_ref().expect("page was loaded"),
                         live,
-                        css_size.0,
-                        css_size.1,
+                        css_size,
+                        media,
                         self.tab.selector_state,
                         animation_clock.elapsed(),
                     );
@@ -4288,6 +4409,15 @@ impl ApplicationHandler<UserEvent> for App {
             },
         );
 
+        self.evaluate_pending_scripts();
+        self.answer_mcp_waiters();
+    }
+}
+
+impl App {
+    /// Hands the shown document to its page session once a frame is on
+    /// screen, so its scripts run.
+    fn evaluate_pending_scripts(&mut self) {
         // `frame_key` is set only after a frame has been presented, so the
         // window is on screen before the page script can request an alert.
         if self.tab.scripts_evaluated || self.frame_key.is_none() {
@@ -4559,15 +4689,21 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         common::logging::init_from_command_line_with_default_file(default_log.clone());
     if command_line.help_requested {
         println!(
-            "Usage: {} [options]\n\n{}\n\n{}",
+            "Usage: {} [options]\n\n{}\n\n{}\n\n{}",
             env!("CARGO_PKG_NAME"),
+            crate::mcp_bridge::USAGE,
             common::logging::USAGE,
             browser::log_file_help(default_log.as_deref())
         );
         return Ok(());
     }
+    let mut mcp = false;
     for argument in &command_line.remaining {
-        log::warn!("ignoring unrecognized argument `{argument}`");
+        if argument == crate::mcp_bridge::FLAG {
+            mcp = true;
+        } else {
+            log::warn!("ignoring unrecognized argument `{argument}`");
+        }
     }
     log::info!(
         "starting BYUI Browser {} on {}",
@@ -4575,12 +4711,16 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         std::env::consts::OS
     );
     crate::content::load_page_font((platform.page_font_files)());
+    crate::page_fonts::load_page_font_faces((platform.page_font_faces)());
     log::debug!("creating event loop");
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(platform);
     app.alerts.set_proxy(event_loop.create_proxy());
     app.proxy = Some(event_loop.create_proxy());
+    if mcp {
+        crate::mcp_bridge::spawn(event_loop.create_proxy());
+    }
     let result = event_loop.run_app(&mut app);
     log::info!("event loop exited");
     result
@@ -4642,6 +4782,7 @@ mod tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -5432,6 +5573,60 @@ mod tests {
     }
 
     #[test]
+    fn mcp_waiters_are_answered_once_the_tab_is_idle() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::WhenIdle(sender)));
+
+        // No frame has been presented, so the page's scripts have not started.
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err());
+        app.tab.scripts_evaluated = true;
+        app.tab.chrome.loading = true;
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err(), "a load is still in flight");
+
+        app.tab.chrome.loading = false;
+        app.answer_mcp_waiters();
+        let active = receiver.try_recv().expect("an idle tab answers");
+        assert_eq!(active.tab, app.tab.id);
+        assert_eq!(active.document_id, app.tab.document_id);
+        assert_eq!(active.url, app.tab.loaded_page.as_ref().unwrap().url);
+        assert!(!active.failed);
+        assert!(app.mcp_waiters.is_empty());
+    }
+
+    #[test]
+    fn mcp_requests_act_like_the_toolbar() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Back(sender)));
+        assert!(!receiver.recv().unwrap(), "no earlier page");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Forward(sender)));
+        assert!(!receiver.recv().unwrap(), "no later page");
+
+        app.tab.address = "typed text".into();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Navigate(
+            "byui://welcome".into(),
+        )));
+        assert_eq!(app.tab.address, "byui://welcome");
+        assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
+
+        assert!(!app.exit_requested);
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Closed));
+        assert!(
+            app.exit_requested,
+            "the client that started the browser left"
+        );
+    }
+
+    #[test]
     fn repaint_resize_and_reload_do_not_record_visits() {
         let mut app = app();
         app.ensure_welcome_loaded();
@@ -6215,6 +6410,7 @@ mod tab_tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -6349,9 +6545,18 @@ mod tab_tests {
     }
 
     #[test]
-    fn appearance_repaints_find_highlights_and_keeps_the_current_query() {
+    fn appearance_restyles_pages_and_keeps_the_find_query() {
         let mut app = app();
         app.tab.page = Some(((1, 1), Pixmap::new(1, 1).unwrap()));
+        app.set_appearance(Appearance::Dark);
+        // Pages see the appearance as `prefers-color-scheme` and the
+        // color-scheme client hint, so they are restyled and repainted.
+        assert!(app.tab.page.is_none());
+        assert!(app.tab.page_layout_stale);
+        assert!(app.client_hints.prefers_dark());
+        // Choosing the appearance already in effect changes nothing.
+        app.tab.page = Some(((1, 1), Pixmap::new(1, 1).unwrap()));
+        app.tab.page_layout_stale = false;
         app.set_appearance(Appearance::Dark);
         assert!(app.tab.page.is_some());
 

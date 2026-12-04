@@ -318,6 +318,24 @@ impl Object {
         }
     }
 
+    /// Reads an own property, running an own host getter when one is
+    /// defined. Unlike [`Object::get_property`], the prototype chain is not
+    /// consulted. A getter error reads as missing.
+    pub(crate) fn get_own_or_accessor(&self, key: &str) -> Option<Value> {
+        let getter = self
+            .0
+            .accessors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(name, _, _)| name == key)
+            .map(|(_, getter, _)| Arc::clone(getter));
+        match getter {
+            Some(getter) => getter().ok(),
+            None => self.get_own(key),
+        }
+    }
+
     /// Assigns a property, invoking a host setter when defined.
     pub fn set_property(&self, key: impl Into<String>, value: Value) -> JsResult<()> {
         let key = key.into();

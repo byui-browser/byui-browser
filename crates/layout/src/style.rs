@@ -5,7 +5,7 @@
 //! colors, `text-align`, `line-height`, `border-*-radius`, `box-shadow`,
 //! `position`, `float`, the inset properties (`top`, `right`, `bottom`,
 //! `left`), and the flex subset (`flex-direction`, `flex-grow`, `flex-shrink`,
-//! `flex-basis`, and `gap`). Other properties use their initial values. A
+//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). Other properties use their initial values. A
 //! missing or unparsable value falls back to the initial value. Lengths are
 //! resolved to CSS pixels here; percentages are kept because they resolve
 //! against the containing block during layout.
@@ -16,8 +16,11 @@ use std::sync::Arc;
 use css::values::{LengthContext, parse_length, parse_percentage};
 use css::{CssColor, Declaration};
 
+use crate::background::{build_layers, parse_background_image};
 use crate::shadow::parse_box_shadow;
-use crate::{BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides};
+use crate::{
+    BackgroundLayer, BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides,
+};
 
 /// The outer display type: how a box participates in its parent's formatting
 /// context (CSS Display 3 §2.1).
@@ -111,8 +114,9 @@ impl Display {
     /// Parses `display`, including the multi-keyword syntax.
     ///
     /// `list-item` is accepted as a block box; list markers are not generated
-    /// yet. Internal table values are laid out as independent blocks and ruby
-    /// values as inlines.
+    /// yet. Internal table values generate block containers whose
+    /// [`TableRole`] the table layout reads; ruby values are laid out as
+    /// inlines.
     fn parse(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
         let block = |inside| Self::Box {
@@ -133,9 +137,8 @@ impl Display {
             | "ruby-text"
             | "ruby-base-container"
             | "ruby-text-container" => Some(inline(DisplayInside::Flow)),
-            "inline-block" | "inline-table" | "inline-grid" => {
-                Some(inline(DisplayInside::FlowRoot))
-            }
+            "inline-block" | "inline-grid" => Some(inline(DisplayInside::FlowRoot)),
+            "inline-table" => Some(inline(DisplayInside::Table)),
             "inline-flex" => Some(inline(DisplayInside::Flex)),
             "flex" => Some(block(DisplayInside::Flex)),
             "grid" => Some(block(DisplayInside::Grid)),
@@ -146,10 +149,7 @@ impl Display {
             _ => None,
         };
         if single.is_some() {
-            if matches!(
-                value.as_str(),
-                "table" | "inline-table" | "flex" | "inline-flex" | "grid" | "inline-grid"
-            ) {
+            if matches!(value.as_str(), "grid" | "inline-grid") {
                 log::trace!("display: {value} is not implemented; laying out as flow-root");
             }
             return single;
@@ -190,6 +190,107 @@ impl Display {
             },
         }
     }
+}
+
+/// The role a box plays inside a table (CSS 2.2 §17.2), from the internal
+/// table `display` values. Boxes outside tables have [`TableRole::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TableRole {
+    /// Not a table-internal box.
+    #[default]
+    None,
+    /// `table-row-group`.
+    RowGroup,
+    /// `table-header-group`: laid out before the other row groups.
+    HeaderGroup,
+    /// `table-footer-group`: laid out after the other row groups.
+    FooterGroup,
+    /// `table-row`.
+    Row,
+    /// `table-cell`.
+    Cell,
+    /// `table-caption`.
+    Caption,
+    /// `table-column`; generates no box of its own.
+    Column,
+    /// `table-column-group`; generates no box of its own.
+    ColumnGroup,
+}
+
+impl TableRole {
+    /// The role an internal table `display` value gives a box.
+    fn parse(display: &str) -> Self {
+        match display.trim().to_ascii_lowercase().as_str() {
+            "table-row-group" => Self::RowGroup,
+            "table-header-group" => Self::HeaderGroup,
+            "table-footer-group" => Self::FooterGroup,
+            "table-row" => Self::Row,
+            "table-cell" => Self::Cell,
+            "table-caption" => Self::Caption,
+            "table-column" => Self::Column,
+            "table-column-group" => Self::ColumnGroup,
+            _ => Self::None,
+        }
+    }
+
+    /// Whether the role is one of the three row group roles.
+    pub(crate) fn is_row_group(self) -> bool {
+        matches!(self, Self::RowGroup | Self::HeaderGroup | Self::FooterGroup)
+    }
+}
+
+/// How a block container places block-level children narrower than itself,
+/// from the legacy `-webkit-left`, `-webkit-center`, and `-webkit-right`
+/// values of `text-align`. The HTML rendering rules use them for `<center>`
+/// and the `align` attribute, which align block-level descendants as well as
+/// text (HTML §15.3.3). With [`BlockAlign::Auto`], margins alone decide
+/// (CSS 2.2 §10.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BlockAlign {
+    /// Ordinary placement by margins.
+    #[default]
+    Auto,
+    /// Against the left edge.
+    Left,
+    /// Centered in the leftover space.
+    Center,
+    /// Against the right edge.
+    Right,
+}
+
+impl BlockAlign {
+    /// The block alignment a computed `text-align` value implies.
+    fn parse(text_align: Option<&str>) -> Self {
+        match text_align.map(str::to_ascii_lowercase).as_deref() {
+            Some("-webkit-left" | "-moz-left") => Self::Left,
+            Some("-webkit-center" | "-moz-center") => Self::Center,
+            Some("-webkit-right" | "-moz-right") => Self::Right,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// The keyword of a computed `vertical-align` (CSS 2.2 §10.8.1). Table cells
+/// use it to place their content (§17.5.3), treating `text-top` and
+/// `text-bottom` as `baseline`; atomic inline-level boxes use it to sit in
+/// their line. Baseline shifts (`sub`, `super`, lengths, percentages) are
+/// [`VerticalAlign::Baseline`] plus
+/// [`ComputedStyle::vertical_align_offset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum VerticalAlign {
+    /// `baseline`, and the baseline shifts.
+    #[default]
+    Baseline,
+    /// `top`: aligned with the top of the line box.
+    Top,
+    /// `middle`: centered on the baseline plus half the x-height.
+    Middle,
+    /// `bottom`: aligned with the bottom of the line box.
+    Bottom,
+    /// `text-top`: aligned with the top of the parent's content area.
+    TextTop,
+    /// `text-bottom`: aligned with the bottom of the parent's content area.
+    TextBottom,
 }
 
 /// The computed `position` value (CSS Positioned Layout 3 §2).
@@ -284,9 +385,36 @@ pub(crate) enum Dimension {
     Auto,
     Px(f32),
     Percent(f32),
+    /// A `calc()` length-percentage: `px` plus `percent` of the basis.
+    Calc {
+        px: f32,
+        percent: f32,
+    },
+    /// A `min()`/`max()`/`clamp()` (or `calc()` containing one) that depends
+    /// on a percentage basis. The tree is interned (see `intern_calc`) so
+    /// `Dimension` stays `Copy`.
+    Expr(&'static css::values::CalcExpr),
     MinContent,
     MaxContent,
     FitContent,
+}
+
+/// Returns a process-lifetime copy of `expr`, reusing an earlier identical
+/// one. Interning keeps [`Dimension`] `Copy` while bounding the memory used to
+/// the number of distinct `min()`/`max()`/`clamp()` expressions seen, not the
+/// number of restyles.
+fn intern_calc(expr: css::values::CalcExpr) -> &'static css::values::CalcExpr {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static INTERNED: OnceLock<Mutex<HashMap<String, &'static css::values::CalcExpr>>> =
+        OnceLock::new();
+    let mut map = INTERNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // `Debug` output of the f32 tree is exact, so equal keys mean equal trees.
+    map.entry(format!("{expr:?}"))
+        .or_insert_with(|| Box::leak(Box::new(expr)))
 }
 
 impl Dimension {
@@ -297,6 +425,8 @@ impl Dimension {
             Self::Auto => None,
             Self::Px(px) => Some(px),
             Self::Percent(percent) => basis.map(|basis| basis * percent / 100.0),
+            Self::Calc { px, percent } => basis.map(|basis| px + basis * percent / 100.0),
+            Self::Expr(expr) => basis.map(|basis| expr.resolve(basis)),
             Self::MinContent | Self::MaxContent | Self::FitContent => None,
         }
     }
@@ -327,11 +457,57 @@ pub(crate) enum TextTransform {
     Capitalize,
 }
 
+/// Parses the common one- and two-component forms of `object-position`.
+/// Edge-offset three- and four-component forms are not implemented yet.
+fn parse_object_position(
+    value: &str,
+    context: &LengthContext,
+) -> Option<(LengthPercentage, LengthPercentage)> {
+    let parse_component = |part: &str| {
+        if let Some(percent) = parse_percentage(part) {
+            Some(LengthPercentage::Percent(percent))
+        } else {
+            Some(LengthPercentage::Px(parse_length(part)?.to_px(context)))
+        }
+    };
+    let parse_x = |part: &str| match part.to_ascii_lowercase().as_str() {
+        "left" => Some(LengthPercentage::Percent(0.0)),
+        "center" => Some(LengthPercentage::Percent(50.0)),
+        "right" => Some(LengthPercentage::Percent(100.0)),
+        "top" | "bottom" => None,
+        _ => parse_component(part),
+    };
+    let parse_y = |part: &str| match part.to_ascii_lowercase().as_str() {
+        "top" => Some(LengthPercentage::Percent(0.0)),
+        "center" => Some(LengthPercentage::Percent(50.0)),
+        "bottom" => Some(LengthPercentage::Percent(100.0)),
+        "left" | "right" => None,
+        _ => parse_component(part),
+    };
+    let parts: Vec<_> = value.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        [one] if matches!(one.to_ascii_lowercase().as_str(), "top" | "bottom") => {
+            Some((LengthPercentage::Percent(50.0), parse_y(one)?))
+        }
+        [one] => Some((parse_x(one)?, LengthPercentage::Percent(50.0))),
+        [first, second] if matches!(first.to_ascii_lowercase().as_str(), "top" | "bottom") => {
+            Some((parse_x(second)?, parse_y(first)?))
+        }
+        [first, second]
+            if first.eq_ignore_ascii_case("center")
+                && matches!(second.to_ascii_lowercase().as_str(), "left" | "right") =>
+        {
+            Some((parse_x(second)?, parse_y(first)?))
+        }
+        [first, second] => Some((parse_x(first)?, parse_y(second)?)),
+        _ => None,
+    }
+}
+
 /// The `object-fit` property: how a replaced element's picture is fitted into
 /// its content box (CSS Images 3 §5.5).
 ///
-/// Limitation: `object-position` is not supported; the picture is always
-/// centered.
+/// `object-position` controls the picture's alignment after fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum ObjectFit {
     /// Stretch the picture to the content box, ignoring its aspect ratio.
@@ -365,6 +541,27 @@ impl ObjectFit {
     /// picture of `natural` (width, height) occupies inside a `width` x
     /// `height` content box. It may extend past the content box; callers clip.
     pub fn destination(self, natural: (f32, f32), width: f32, height: f32) -> (f32, f32, f32, f32) {
+        self.destination_at_position(
+            natural,
+            width,
+            height,
+            (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ),
+        )
+    }
+
+    /// The picture rectangle for a CSS object position. Each percentage is
+    /// relative to the free space between the content box and fitted picture;
+    /// lengths offset from the corresponding content-box edge.
+    pub fn destination_at_position(
+        self,
+        natural: (f32, f32),
+        width: f32,
+        height: f32,
+        position: (LengthPercentage, LengthPercentage),
+    ) -> (f32, f32, f32, f32) {
         let (nw, nh) = natural;
         if nw <= 0.0 || nh <= 0.0 {
             return (0.0, 0.0, width, height);
@@ -385,7 +582,12 @@ impl ObjectFit {
                 (nw * scale, nh * scale)
             }
         };
-        ((width - w) / 2.0, (height - h) / 2.0, w, h)
+        (
+            position.0.resolve(width - w),
+            position.1.resolve(height - h),
+            w,
+            h,
+        )
     }
 }
 
@@ -556,6 +758,10 @@ impl BoxSizing {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ComputedStyle {
     pub display: Display,
+    /// Whether the original display value included `list-item`.
+    pub list_item: bool,
+    /// Marker glyph style used by list items.
+    pub list_style_type: String,
     pub hidden: bool,
     /// End ellipsis for overflowing LTR text runs; atomic content and bidi placement are unsupported.
     pub ellipsis: bool,
@@ -599,6 +805,8 @@ pub(crate) struct ComputedStyle {
     pub width: Dimension,
     /// `height`, as for `width`; see [`ComputedStyle::content_height`].
     pub height: Dimension,
+    /// Preferred width-to-height ratio from `aspect-ratio`; `None` means `auto`.
+    pub aspect_ratio: Option<f32>,
     /// Which box `width`, `height`, and their limits measure.
     pub box_sizing: BoxSizing,
     /// `min-width`; ordinary blocks, replaced elements, and flex items honor it.
@@ -638,12 +846,45 @@ pub(crate) struct ComputedStyle {
     pub text_transform: TextTransform,
     /// The computed `object-fit` (not inherited).
     pub object_fit: ObjectFit,
+    /// The computed `object-position`, horizontal then vertical. Percentages
+    /// are retained until the fitted picture dimensions are known.
+    pub object_position: (LengthPercentage, LengthPercentage),
     /// Lines painted over this element's text by `text-decoration`.
     pub text_decoration: Vec<String>,
-    /// Approximate baseline shift for inline boxes using `vertical-align`.
+    /// Whether underlines approximately skip descenders (`auto`) or remain
+    /// continuous (`none`). The automatic behavior uses character advances,
+    /// not glyph ink bounds.
+    pub text_decoration_skip_ink: bool,
+    /// The baseline shift of `vertical-align` in CSS pixels, positive
+    /// downward: `sub`, `super`, lengths, and percentages of the line-height.
+    /// Keyword alignment (`middle`, `top`, ...) is in `vertical_align`.
     pub vertical_align_offset: f32,
     pub text_align: TextAlign,
+    /// How block-level children narrower than this box are placed, from the
+    /// legacy `-webkit-*` `text-align` values; inherited with `text-align`.
+    pub block_align: BlockAlign,
+    /// The `vertical-align` keyword, which places a table cell's content.
+    pub vertical_align: VerticalAlign,
+    /// The box's role inside a table, from its `display` value.
+    pub table_role: TableRole,
+    /// The number of columns and rows a table cell spans, from the `colspan`
+    /// and `rowspan` attributes of `td` and `th`; `(1, 1)` otherwise.
+    pub table_span: (u32, u32),
+    /// The computed `border-spacing`, horizontal then vertical, in CSS
+    /// pixels. Used by tables with separated borders.
+    pub border_spacing: (f32, f32),
+    /// Whether `border-collapse` is `collapse`, which removes the spacing
+    /// between cells. Borders are not merged.
+    pub border_collapse: bool,
+    /// Whether `caption-side` is `bottom`.
+    pub caption_bottom: bool,
+    /// Whether a form control is drawn with the platform's native look: its
+    /// `appearance` is not `none` and no author-origin declaration sets its
+    /// border or background (HTML §15.5.1). Meaningless for other elements.
+    pub native_appearance: bool,
     pub background_color: Option<CssColor>,
+    /// The computed `background-image` list, first (topmost) layer first.
+    pub background_layers: Arc<[BackgroundLayer]>,
     pub borders: crate::BoxStyle,
     /// Outline color; `currentcolor` resolves to the computed text color.
     pub outline_color: CssColor,
@@ -660,6 +901,9 @@ pub(crate) struct ComputedStyle {
     /// Cross-axis placement for flex items; partial support includes start,
     /// center, and end alignment when the container has a definite cross size.
     pub flex_align_items: String,
+    /// This flex item's `align-self`; `auto` defers to the container's
+    /// `align-items`.
+    pub flex_align_self: String,
     /// Main-axis distribution for flex items when free space remains.
     pub flex_justify_content: String,
     pub flex_grow: f32,
@@ -668,7 +912,23 @@ pub(crate) struct ComputedStyle {
     pub flex_basis: Dimension,
     /// The factor used to distribute negative free space among flex items.
     pub flex_shrink: f32,
-    pub gap: f32,
+    /// The gap between flex lines in a row container or between items in a
+    /// column container, in CSS pixels (`row-gap`, or the first `gap` value).
+    pub row_gap: f32,
+    /// The gap between flex items in a row container or between lines in a
+    /// column container, in CSS pixels (`column-gap`, or the last `gap` value).
+    pub column_gap: f32,
+    /// Whether a flex container breaks items onto multiple lines
+    /// (`flex-wrap: wrap` or `wrap-reverse`).
+    pub flex_wrap: bool,
+    /// Whether `flex-wrap: wrap-reverse` stacks lines from the cross end.
+    pub flex_wrap_reverse: bool,
+    /// Distribution of flex lines on the cross axis (`align-content`); one of
+    /// `normal`, `stretch`, `flex-start`, `flex-end`, `center`,
+    /// `space-between`, `space-around`, or `space-evenly`.
+    pub flex_align_content: String,
+    /// The `order` of a flex item, which sorts items before layout.
+    pub order: i32,
     /// The text a `::before` / `::after` box holds, from the `content`
     /// property. `None` means no box is generated. Ignored on elements.
     pub content: Option<String>,
@@ -817,10 +1077,13 @@ impl ComputedStyle {
                 outside: DisplayOutside::Block,
                 inside: DisplayInside::Flow,
             },
+            list_item: false,
+            list_style_type: parent.map_or_else(|| "disc".into(), |p| p.list_style_type.clone()),
             margin: zero,
             padding: zero,
             width: Dimension::Auto,
             height: Dimension::Auto,
+            aspect_ratio: None,
             box_sizing: BoxSizing::ContentBox,
             hidden: false,
             ellipsis: false,
@@ -863,10 +1126,24 @@ impl ComputedStyle {
             ),
             text_transform: parent.map_or(TextTransform::None, |parent| parent.text_transform),
             object_fit: ObjectFit::Fill,
+            object_position: (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ),
             text_decoration: parent.map_or_else(Vec::new, |parent| parent.text_decoration.clone()),
+            text_decoration_skip_ink: parent.is_none_or(|parent| parent.text_decoration_skip_ink),
             vertical_align_offset: 0.0,
             text_align: parent.map_or(TextAlign::Start, |parent| parent.text_align),
+            block_align: parent.map_or(BlockAlign::Auto, |parent| parent.block_align),
+            vertical_align: VerticalAlign::Baseline,
+            table_role: TableRole::None,
+            table_span: (1, 1),
+            border_spacing: parent.map_or((0.0, 0.0), |parent| parent.border_spacing),
+            border_collapse: parent.is_some_and(|parent| parent.border_collapse),
+            caption_bottom: parent.is_some_and(|parent| parent.caption_bottom),
+            native_appearance: true,
             background_color: None,
+            background_layers: Arc::from(Vec::new()),
             content: None,
             borders: crate::BoxStyle::default(),
             outline_color: css::user_agent_default_color("color")
@@ -878,11 +1155,17 @@ impl ComputedStyle {
             box_shadow: Arc::from(Vec::new()),
             flex_column: false,
             flex_align_items: "stretch".to_owned(),
+            flex_align_self: "auto".to_owned(),
             flex_justify_content: "flex-start".to_owned(),
             flex_grow: 0.0,
             flex_basis: Dimension::Auto,
             flex_shrink: 1.0,
-            gap: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            flex_wrap: false,
+            flex_wrap_reverse: false,
+            flex_align_content: "normal".to_owned(),
+            order: 0,
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -909,6 +1192,31 @@ impl ComputedStyle {
                 .map(|declaration| declaration.value.trim())
         };
         let mut style = Self::anonymous(None);
+        if let Some(value) = get("list-style-type") {
+            style.list_style_type = value.to_ascii_lowercase();
+        } else if let Some(value) = get("list-style")
+            && let Some(kind) = value.split_ascii_whitespace().find(|part| {
+                matches!(
+                    *part,
+                    "disc"
+                        | "circle"
+                        | "square"
+                        | "decimal"
+                        | "decimal-leading-zero"
+                        | "lower-alpha"
+                        | "upper-alpha"
+                        | "lower-latin"
+                        | "upper-latin"
+                        | "lower-roman"
+                        | "upper-roman"
+                        | "none"
+                        | "disclosure-open"
+                        | "disclosure-closed"
+                )
+            })
+        {
+            style.list_style_type = kind.to_ascii_lowercase();
+        }
         style.content = get("content").and_then(parse_content);
         if let Some(value) = get("word-break")
             .filter(|v| ["normal", "break-all", "keep-all", "break-word"].contains(v))
@@ -942,6 +1250,8 @@ impl ComputedStyle {
             style.text_rendering = value.to_ascii_lowercase();
         }
 
+        style.list_item = get("display")
+            .is_some_and(|v| v.split_ascii_whitespace().any(|part| part == "list-item"));
         style.display = match get("display") {
             Some(value) => Display::parse(value).unwrap_or_else(|| {
                 log::debug!("ignoring invalid display value {value:?}; using inline");
@@ -1058,7 +1368,35 @@ impl ComputedStyle {
                 .map(str::to_owned)
                 .collect();
         }
+        if let Some(value) = get("text-decoration-skip-ink") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => style.text_decoration_skip_ink = true,
+                "none" => style.text_decoration_skip_ink = false,
+                _ => log::debug!("ignoring unsupported text-decoration-skip-ink value {value:?}"),
+            }
+        }
         style.text_align = TextAlign::compute(get("text-align"), parent_text_align);
+        style.block_align = BlockAlign::parse(get("text-align"));
+        style.native_appearance = !get("appearance")
+            .or_else(|| get("-webkit-appearance"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+            && get(css::AUTHOR_STYLED_PROPERTY).is_none_or(str::is_empty);
+        style.table_role = get("display").map_or(TableRole::None, TableRole::parse);
+        style.border_collapse =
+            get("border-collapse").is_some_and(|value| value.eq_ignore_ascii_case("collapse"));
+        style.caption_bottom =
+            get("caption-side").is_some_and(|value| value.eq_ignore_ascii_case("bottom"));
+        style.vertical_align = match get("vertical-align")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("top") => VerticalAlign::Top,
+            Some("middle") => VerticalAlign::Middle,
+            Some("bottom") => VerticalAlign::Bottom,
+            Some("text-top") => VerticalAlign::TextTop,
+            Some("text-bottom") => VerticalAlign::TextBottom,
+            _ => VerticalAlign::Baseline,
+        };
         if let Some(value) = get("position") {
             match Position::parse(value) {
                 Some(position) => style.position = position,
@@ -1107,11 +1445,39 @@ impl ComputedStyle {
         }
         style.flex_column =
             get("flex-direction").is_some_and(|value| value.eq_ignore_ascii_case("column"));
+        style.flex_align_self = get("align-self")
+            .filter(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "auto"
+                        | "normal"
+                        | "stretch"
+                        | "flex-start"
+                        | "start"
+                        | "self-start"
+                        | "center"
+                        | "flex-end"
+                        | "end"
+                        | "self-end"
+                        | "baseline"
+                )
+            })
+            .unwrap_or("auto")
+            .to_ascii_lowercase();
         style.flex_align_items = get("align-items")
             .filter(|value| {
                 matches!(
                     value.to_ascii_lowercase().as_str(),
-                    "stretch" | "flex-start" | "start" | "center" | "flex-end" | "end" | "baseline"
+                    "normal"
+                        | "stretch"
+                        | "flex-start"
+                        | "start"
+                        | "self-start"
+                        | "center"
+                        | "flex-end"
+                        | "end"
+                        | "self-end"
+                        | "baseline"
                 )
             })
             .unwrap_or("stretch")
@@ -1132,6 +1498,30 @@ impl ComputedStyle {
             })
             .unwrap_or("flex-start")
             .to_ascii_lowercase();
+        let wrap = get("flex-wrap").map(str::to_ascii_lowercase);
+        style.flex_wrap = matches!(wrap.as_deref(), Some("wrap" | "wrap-reverse"));
+        style.flex_wrap_reverse = wrap.as_deref() == Some("wrap-reverse");
+        style.flex_align_content = get("align-content")
+            .filter(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "normal"
+                        | "stretch"
+                        | "flex-start"
+                        | "start"
+                        | "flex-end"
+                        | "end"
+                        | "center"
+                        | "space-between"
+                        | "space-around"
+                        | "space-evenly"
+                )
+            })
+            .unwrap_or("normal")
+            .to_ascii_lowercase();
+        style.order = get("order")
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .unwrap_or(0);
         style.flex_grow = get("flex-grow")
             .and_then(|value| value.parse::<f32>().ok())
             .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1147,18 +1537,44 @@ impl ComputedStyle {
             viewport_width: viewport.width,
             viewport_height: viewport.height,
         };
+        if let Some(value) = get("object-position") {
+            match parse_object_position(value, &context) {
+                Some(position) => style.object_position = position,
+                None if is_css_wide_keyword(value) => {}
+                None => log::debug!("ignoring unsupported object-position value {value:?}"),
+            }
+        }
+        if let Some(value) = get("border-spacing") {
+            let lengths: Vec<f32> = value
+                .split_ascii_whitespace()
+                .map(|part| parse_length(part).map(|length| length.to_px(&context)))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            match lengths.as_slice() {
+                [both] if *both >= 0.0 => style.border_spacing = (*both, *both),
+                [x, y] if *x >= 0.0 && *y >= 0.0 => style.border_spacing = (*x, *y),
+                _ => log::debug!("ignoring invalid border-spacing value {value:?}"),
+            }
+        }
+        // Percentages refer to the element's own line-height; `normal` is
+        // approximated as 1.2em because font metrics are unavailable here.
+        let line_height_px = match style.line_height {
+            LineHeight::Normal => style.font_size * 1.2,
+            LineHeight::Number(number) => style.font_size * number,
+            LineHeight::Length(length) => length,
+        };
         style.vertical_align_offset =
             get("vertical-align").map_or(0.0, |value| match value.to_ascii_lowercase().as_str() {
-                "baseline" | "initial" | "inherit" | "unset" => 0.0,
-                "middle" => -style.font_size * 0.25,
+                // Keyword alignment is in `vertical_align`, resolved during
+                // line layout.
+                "baseline" | "initial" | "inherit" | "unset" | "middle" | "text-top" | "top"
+                | "text-bottom" | "bottom" => 0.0,
                 "sub" => style.font_size * 0.2,
                 "super" => -style.font_size * 0.4,
-                "text-top" | "top" => -style.font_size * 0.8,
-                "text-bottom" | "bottom" => style.font_size * 0.2,
                 _ => parse_length(value)
-                    .map(|length| length.to_px(&context))
+                    .map(|length| -length.to_px(&context))
                     .or_else(|| {
-                        parse_percentage(value).map(|percent| style.font_size * percent / 100.0)
+                        parse_percentage(value).map(|percent| -line_height_px * percent / 100.0)
                     })
                     .filter(|offset| offset.is_finite())
                     .unwrap_or(0.0),
@@ -1178,6 +1594,29 @@ impl ComputedStyle {
                     log::debug!("ignoring invalid {property} value {value:?}; using 0");
                 }
                 return allow_auto.then_some(Dimension::Auto);
+            }
+            if ["calc(", "min(", "max(", "clamp("].iter().any(|name| {
+                value
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+            }) {
+                return match css::values::parse_calc_expression(value, &context) {
+                    Some(expr) => match expr.as_linear() {
+                        Some((px, 0.0)) => {
+                            (allow_negative || px >= 0.0).then_some(Dimension::Px(px))
+                        }
+                        Some((px, percent)) => Some(Dimension::Calc { px, percent }),
+                        None if expr.has_percent() => Some(Dimension::Expr(intern_calc(expr))),
+                        None => {
+                            let px = expr.resolve(0.0);
+                            (allow_negative || px >= 0.0).then_some(Dimension::Px(px))
+                        }
+                    },
+                    None => {
+                        log::debug!("ignoring unsupported {property} value {value:?}");
+                        None
+                    }
+                };
             }
             let (parsed, amount) = match parse_percentage(value) {
                 Some(percent) => (Dimension::Percent(percent), percent),
@@ -1240,6 +1679,26 @@ impl ComputedStyle {
         style.padding = side("padding", false, false);
         style.width = dimension("width", true, false).unwrap_or(Dimension::Auto);
         style.height = dimension("height", true, false).unwrap_or(Dimension::Auto);
+        style.aspect_ratio = get("aspect-ratio").and_then(|value| {
+            let value = value.trim();
+            let ratio = if value.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                let ratio = value.strip_prefix("auto ").unwrap_or(value);
+                let (width, height) = ratio.split_once('/').unwrap_or((ratio, "1"));
+                match (width.trim().parse::<f32>(), height.trim().parse::<f32>()) {
+                    (Ok(width), Ok(height)) if width > 0.0 && height > 0.0 => {
+                        let ratio = width / height;
+                        ratio.is_finite().then_some(ratio)
+                    }
+                    _ => None,
+                }
+            };
+            if ratio.is_none() && !value.eq_ignore_ascii_case("auto") {
+                log::debug!("ignoring invalid aspect-ratio value {value:?}");
+            }
+            ratio
+        });
         // Store the numeric fallback here and retain whether the flex
         // automatic minimum applies in the flags below. `max-*: none` is
         // stored as `Auto` (no maximum).
@@ -1341,9 +1800,34 @@ impl ComputedStyle {
             .map(|length| length.to_px(&context))
             .filter(|offset| offset.is_finite())
             .unwrap_or(0.0);
-        style.gap = get("gap")
-            .and_then(|value| parse_length(value).map(|length| length.to_px(&context)))
-            .filter(|value| value.is_finite() && *value >= 0.0)
+        let gap_length = |value: &str| {
+            parse_length(value)
+                .map(|length| length.to_px(&context))
+                .filter(|value| value.is_finite() && *value >= 0.0)
+        };
+        // `gap` is `<row-gap> <column-gap>?`; a single value sets both.
+        let (gap_row, gap_column) = get("gap")
+            .map(|value| {
+                let mut parts = value.split_whitespace();
+                let row = parts.next().and_then(gap_length);
+                let column = match parts.next() {
+                    Some(part) => gap_length(part),
+                    None => row,
+                };
+                if parts.next().is_some() {
+                    (None, None)
+                } else {
+                    (row, column)
+                }
+            })
+            .unwrap_or((None, None));
+        style.row_gap = get("row-gap")
+            .and_then(gap_length)
+            .or(gap_row)
+            .unwrap_or(0.0);
+        style.column_gap = get("column-gap")
+            .and_then(gap_length)
+            .or(gap_column)
             .unwrap_or(0.0);
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
@@ -1351,6 +1835,18 @@ impl ComputedStyle {
                 None if is_css_wide_keyword(value) => {}
                 None => {
                     log::debug!("ignoring invalid box-sizing value {value:?}; using content-box")
+                }
+            }
+        }
+        if let Some(value) = get("background-image") {
+            match parse_background_image(value, &context, style.color) {
+                Some(images) => {
+                    let get = |property: &str| get(property).map(str::to_owned);
+                    style.background_layers = build_layers(images, get, &context).into();
+                }
+                None if is_css_wide_keyword(value) => {}
+                None => {
+                    log::debug!("ignoring invalid background-image value {value:?}; using none")
                 }
             }
         }

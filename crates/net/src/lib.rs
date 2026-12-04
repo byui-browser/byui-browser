@@ -58,6 +58,7 @@ mod tests;
 pub use api::{
     body::{Blob, Body, BodyStatus, FormData, FormDataEntry},
     cancellation::{AbortController, AbortSignal},
+    client_hints::ClientHints,
     config::Config,
     diagnostics::{NetworkEvent, NetworkObserver, NetworkPhase},
     error::{ProviderErrorKind, RequestError},

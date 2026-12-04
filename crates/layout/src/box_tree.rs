@@ -153,6 +153,38 @@ fn parent_text_align(
     crate::style::TextAlign::Start
 }
 
+/// The columns and rows a `td` or `th` element spans, from its `colspan`
+/// (1–1000) and `rowspan` (1–65534) attributes, parsed as non-negative
+/// integers (HTML §4.9.11). Other elements, missing or invalid values, and
+/// `rowspan="0"` span one; a zero row span ("to the end of the row group")
+/// is not supported.
+fn cell_span(document: &HTMLDocument, node: NodeID) -> (u32, u32) {
+    let Some(NodeKind::Element(element)) = document.get_node(node).map(|node| node.get_kind())
+    else {
+        return (1, 1);
+    };
+    if !matches!(element.get_name().as_str(), "td" | "th") {
+        return (1, 1);
+    }
+    let span = |name: &str, max: u32| {
+        element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == name)
+            .and_then(|attribute| {
+                let value = attribute.get_value().trim_start();
+                let value = value.strip_prefix('+').unwrap_or(value);
+                let digits = value
+                    .find(|character: char| !character.is_ascii_digit())
+                    .unwrap_or(value.len());
+                value[..digits].parse::<u32>().ok()
+            })
+            .filter(|span| *span > 0)
+            .map_or(1, |span| span.min(max))
+    };
+    (span("colspan", 1000), span("rowspan", 65534))
+}
+
 /// Fades `color` by `alpha` (0 to 1).
 fn fade(color: css::CssColor, alpha: f32) -> css::CssColor {
     css::CssColor {
@@ -180,6 +212,11 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
     if alpha < 1.0 {
         style.color = fade(style.color, alpha);
         style.background_color = style.background_color.map(|color| fade(color, alpha));
+        style.background_layers = style
+            .background_layers
+            .iter()
+            .map(|layer| layer.map_colors(|color| fade(color, alpha)))
+            .collect();
         style.outline_color = fade(style.outline_color, alpha);
         style.borders.border_color = style.borders.border_color.map(|color| fade(color, alpha));
         style.box_shadow = style
@@ -198,7 +235,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
 /// tree, walking from `root` in tree order:
 ///
 /// - inline opacity folding ([`apply_inline_alpha`]);
-/// - whether each element is a flex or grid item, for `z-index`;
+/// - whether each element is a flex or grid item, for `z-index`, and the
+///   blockification of flex and grid items' `display`;
 /// - `overflow` propagation: the root element's, or if that is `visible`,
 ///   `body`'s, applies to the viewport (CSS Overflow 3 §3.3), so that
 ///   element itself does not clip. Viewport clipping needs no work since
@@ -233,8 +271,14 @@ fn apply_tree_context(
         let mut passed = (inherited, flex_parent);
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
-            let alpha = apply_inline_alpha(style, inherited);
             style.flex_item = flex_parent;
+            // Flex and grid items are blockified (CSS Display 3 §2.7): an
+            // inline-block or inline child becomes a block-level item of its
+            // own rather than part of an anonymous inline run.
+            if flex_parent && let Display::Box { .. } = style.display {
+                style.display = style.display.blockified();
+            }
+            let alpha = apply_inline_alpha(style, inherited);
             if !root_clips
                 && is_element(node, "body")
                 && document.get_node(node).and_then(|body| body.get_parent()) == Some(root)
@@ -295,6 +339,7 @@ impl StyleMap {
                 if Some(node) == root {
                     style.display = style.display.blockified();
                 }
+                style.table_span = cell_span(document, node);
                 style.font =
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
@@ -451,12 +496,78 @@ struct Builder<'a> {
     stats: BuildStats,
 }
 
+/// Formats positive values in the range commonly used by CSS ordered lists.
+fn roman(mut value: usize) -> String {
+    let mut output = String::new();
+    for (amount, numeral) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while value >= amount {
+            output.push_str(numeral);
+            value -= amount;
+        }
+    }
+    output
+}
+
 impl Builder<'_> {
     /// The tag name of an element node, or `""` for other nodes.
     fn tag(&self, node: NodeID) -> &str {
         match self.document.get_node(node).map(|node| node.get_kind()) {
             Some(NodeKind::Element(element)) => element.get_name(),
             _ => "",
+        }
+    }
+
+    /// Returns a basic textual marker for a generated list-item box.
+    ///
+    /// This supports the common built-in marker types only; custom counters,
+    /// reversed/start/value controls, and outside marker positioning are not
+    /// implemented. Markers currently participate in the item's inline flow.
+    fn list_marker(&self, owner: NodeID, kind: &str) -> String {
+        let ordinal = self
+            .document
+            .get_node(owner)
+            .and_then(|node| node.get_parent())
+            .and_then(|parent| self.document.get_node(parent))
+            .map(|parent| {
+                parent
+                    .get_children()
+                    .iter()
+                    .take_while(|sibling| **sibling != owner)
+                    .filter(|sibling| self.tag(**sibling) == "li")
+                    .count()
+                    + 1
+            })
+            .unwrap_or(1);
+        match kind {
+            "circle" => "◦ ".into(),
+            "square" => "▪ ".into(),
+            "decimal" => format!("{ordinal}. "),
+            "decimal-leading-zero" => format!("{ordinal:02}. "),
+            "lower-alpha" | "lower-latin" => {
+                format!("{}. ", (b'a' + ((ordinal - 1) % 26) as u8) as char)
+            }
+            "upper-alpha" | "upper-latin" => {
+                format!("{}. ", (b'A' + ((ordinal - 1) % 26) as u8) as char)
+            }
+            "lower-roman" => format!("{}. ", roman(ordinal).to_ascii_lowercase()),
+            "upper-roman" => format!("{}. ", roman(ordinal)),
+            "disclosure-open" => "▾ ".into(),
+            "disclosure-closed" => "▸ ".into(),
+            _ => "• ".into(),
         }
     }
 
@@ -547,6 +658,20 @@ impl Builder<'_> {
     ) -> BlockContents {
         let mut levels = Vec::new();
         let mut open_inlines = Vec::new();
+        if let Some(owner) = owner
+            && let Some(owner_style) = self.styles.get(owner)
+            && owner_style.list_item
+            && owner_style.list_style_type != "none"
+        {
+            let marker = self.list_marker(owner, &owner_style.list_style_type);
+            levels.push(Level::Inline(InlineItem::Text {
+                node: owner,
+                element: Some(owner),
+                text: marker,
+                style: Rc::clone(owner_style),
+                white_space: WhiteSpace::Pre,
+            }));
+        }
         if let Some(owner) = owner {
             self.generated(owner, PseudoElement::Before, &mut levels, &open_inlines);
         }

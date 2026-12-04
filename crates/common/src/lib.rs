@@ -10,4 +10,8 @@
 pub mod dom;
 pub mod error;
 pub mod ipc;
+pub mod locale;
 pub mod logging;
+pub mod user_agent;
+
+pub use user_agent::USER_AGENT;

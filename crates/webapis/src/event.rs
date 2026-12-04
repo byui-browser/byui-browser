@@ -86,6 +86,7 @@ pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) 
     event.set("target", Value::Null);
     event.set("currentTarget", Value::Null);
     event.set("eventPhase", Value::Number(0.0));
+    event.set("__dispatchFlag", Value::Boolean(false));
     event.set("__stopPropagation", Value::Boolean(false));
     event.set("__stopImmediatePropagation", Value::Boolean(false));
     event.set("__passiveListener", Value::Boolean(false));
@@ -186,6 +187,111 @@ pub fn event_constructor(arguments: &[Value]) -> JsResult<Value> {
         bubbles,
         cancelable,
     )))
+}
+
+/// Implements the DOM Standard's `CustomEvent(type, eventInitDict)` constructor.
+///
+/// The `detail` member preserves its original JavaScript value and defaults to
+/// `null`, while `bubbles` and `cancelable` use the same defaults as `Event`.
+/// The legacy `initCustomEvent()` method is also provided for compatibility.
+pub fn custom_event_constructor(arguments: &[Value]) -> JsResult<Value> {
+    let Some(event_type) = arguments.first() else {
+        return Err(JsError::new("CustomEvent() expects an event type"));
+    };
+    let (bubbles, cancelable, detail) = match arguments.get(1) {
+        Some(Value::Object(options) | Value::Array(options)) => (
+            options
+                .get("bubbles")
+                .is_some_and(|value| javascript_truthy(&value)),
+            options
+                .get("cancelable")
+                .is_some_and(|value| javascript_truthy(&value)),
+            options.get("detail").unwrap_or(Value::Null),
+        ),
+        _ => (false, false, Value::Null),
+    };
+    let event = event_object(event_type.to_string(), bubbles, cancelable);
+    event.set("detail", detail);
+
+    let init_event = event.clone();
+    event.set_method(
+        "initCustomEvent",
+        Arc::new(move |arguments| {
+            if matches!(init_event.get("__dispatchFlag"), Some(Value::Boolean(true))) {
+                return Ok(Value::Undefined);
+            }
+            let Some(event_type) = arguments.first() else {
+                return Err(JsError::new("initCustomEvent() expects an event type"));
+            };
+            let bubbles = arguments.get(1).is_some_and(javascript_truthy);
+            let cancelable = arguments.get(2).is_some_and(javascript_truthy);
+            let detail = arguments.get(3).cloned().unwrap_or(Value::Null);
+            init_event.set("type", Value::String(event_type.to_string()));
+            init_event.set("bubbles", Value::Boolean(bubbles));
+            init_event.set("cancelable", Value::Boolean(cancelable));
+            init_event.set("detail", detail);
+            Ok(Value::Undefined)
+        }),
+    );
+    Ok(Value::Object(event))
+}
+
+/// Implements the UI Events/Input Events `InputEvent(type, eventInitDict)`
+/// constructor supported by this runtime.
+///
+/// `bubbles` and `cancelable` default to `false`; `data` and `dataTransfer`
+/// default to `null`; `inputType` defaults to the empty string; and
+/// `isComposing` defaults to `false`. The returned object can be dispatched
+/// through the shared `Node`/`EventTarget` path.
+pub fn input_event_constructor(arguments: &[Value]) -> JsResult<Value> {
+    let Some(event_type) = arguments.first() else {
+        return Err(JsError::new("InputEvent() expects an event type"));
+    };
+    let options = match arguments.get(1) {
+        Some(Value::Object(options) | Value::Array(options)) => Some(options),
+        _ => None,
+    };
+    let boolean = |name: &str| {
+        options
+            .and_then(|options| options.get(name))
+            .is_some_and(|value| javascript_truthy(&value))
+    };
+    let number = |name: &str| {
+        options
+            .and_then(|options| options.get(name))
+            .and_then(|value| match value {
+                Value::Number(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or(0.0)
+    };
+    let property = |name: &str, default: Value| {
+        options
+            .and_then(|options| options.get(name))
+            .filter(|value| !matches!(value, Value::Undefined))
+            .unwrap_or(default)
+    };
+    let event = event_object(
+        event_type.to_string(),
+        boolean("bubbles"),
+        boolean("cancelable"),
+    );
+    event.set("composed", Value::Boolean(boolean("composed")));
+    event.set("view", property("view", Value::Null));
+    event.set("detail", Value::Number(number("detail")));
+    event.set("data", property("data", Value::Null));
+    event.set(
+        "inputType",
+        Value::String(
+            options
+                .and_then(|options| options.get("inputType"))
+                .filter(|value| !matches!(value, Value::Undefined))
+                .map_or_else(String::new, |value| value.to_string()),
+        ),
+    );
+    event.set("isComposing", Value::Boolean(boolean("isComposing")));
+    event.set("dataTransfer", property("dataTransfer", Value::Null));
+    Ok(Value::Object(event))
 }
 
 /// Implements the HTML Standard's `HashChangeEvent` constructor.
@@ -523,6 +629,7 @@ pub(crate) fn dispatch_event_target_with_target(
     event.set("target", event_target_value);
     event.set("currentTarget", Value::Object(target_object.clone()));
     event.set("eventPhase", Value::Number(2.0));
+    event.set("__dispatchFlag", Value::Boolean(true));
     event.set("__stopPropagation", Value::Boolean(false));
     event.set("__stopImmediatePropagation", Value::Boolean(false));
     let evaluator = event_evaluator(target);
@@ -556,6 +663,7 @@ pub(crate) fn dispatch_event_target_with_target(
     }
     event.set("eventPhase", Value::Number(0.0));
     event.set("currentTarget", Value::Null);
+    event.set("__dispatchFlag", Value::Boolean(false));
     Ok(Value::Boolean(
         !handler_cancelled && !matches!(event.get("defaultPrevented"), Some(Value::Boolean(true))),
     ))
@@ -667,6 +775,7 @@ pub(crate) fn dispatch_event_at(
     event.set("target", Value::Object(target_object.clone()));
     event.set("currentTarget", Value::Object(target_object.clone()));
     event.set("eventPhase", Value::Number(2.0));
+    event.set("__dispatchFlag", Value::Boolean(true));
     event.set("__stopPropagation", Value::Boolean(false));
     event.set("__stopImmediatePropagation", Value::Boolean(false));
 
@@ -771,6 +880,7 @@ pub(crate) fn dispatch_event_at(
 
     event.set("eventPhase", Value::Number(0.0));
     event.set("currentTarget", Value::Null);
+    event.set("__dispatchFlag", Value::Boolean(false));
     Ok(Value::Boolean(!matches!(
         event.get("defaultPrevented"),
         Some(Value::Boolean(true))

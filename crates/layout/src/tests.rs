@@ -483,7 +483,9 @@ fn match_parent_takes_the_parents_alignment() {
         "body { margin: 0 } ul { padding: 0; margin: 0 }",
         100.0,
     );
-    assert_eq!(text_xs(box_for(&tree, &document, "li")), [[84.0]]);
+    // The generated marker shares the right-aligned text run and precedes the
+    // item text; the content still ends at the container's right edge.
+    assert_eq!(text_xs(box_for(&tree, &document, "li")), [[68.0, 84.0]]);
 }
 
 #[test]
@@ -2082,6 +2084,196 @@ fn toggles_survive_floats_positioning_borders_and_pseudo_elements() {
     assert_eq!(texts(box_for(&tree, &document, "p")), ["after "]);
 }
 
+/// The top of `layout_box`'s first line box.
+fn first_line_y(layout_box: &LayoutBox) -> f32 {
+    layout_box.lines.first().expect("a line box").rect.y
+}
+
+#[test]
+fn auto_tables_shrink_to_their_columns_max_content_widths() {
+    // Default `border-spacing: 2px` and `td { padding: 1px }`.
+    let (document, tree) = lay_out(
+        "<table id=t><tr><td id=a>AAAA</td><td id=b>BB</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let (table, a, b) = (
+        box_for(&tree, &document, "t"),
+        box_for(&tree, &document, "a"),
+        box_for(&tree, &document, "b"),
+    );
+    // Columns of 32 + 2 and 16 + 2 pixels, with three 2px gaps.
+    assert_close(table.rect.width, 58.0);
+    assert_close(a.rect.x, 2.0);
+    assert_close(a.rect.width, 34.0);
+    assert_close(b.rect.x, 38.0);
+    assert_close(b.rect.width, 18.0);
+    assert_close(a.rect.y, b.rect.y);
+    assert_close(a.rect.height, LINE + 2.0);
+}
+
+#[test]
+fn percentage_columns_size_the_table_and_get_their_share() {
+    let (document, tree) = lay_out(
+        "<center><table id=t cellspacing=0 cellpadding=0><tr>\
+         <td width=25%>x</td><td id=mid><div style='width:200px'></div></td>\
+         <td id=last width=25%>y</td></tr></table></center>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let table = box_for(&tree, &document, "t");
+    // The auto column needs 200px and gets the other half: 400px in all.
+    assert_close(table.rect.width, 400.0);
+    // `<center>` centers the table.
+    assert_close(table.rect.x, 200.0);
+    assert_close(box_for(&tree, &document, "mid").rect.x, 300.0);
+    assert_close(box_for(&tree, &document, "mid").rect.width, 200.0);
+    assert_close(box_for(&tree, &document, "last").rect.x, 500.0);
+}
+
+#[test]
+fn column_and_row_spans_take_grid_slots_and_widen_what_they_cover() {
+    let (document, tree) = lay_out(
+        "<table cellspacing=0 cellpadding=0>\
+         <tr><td id=a colspan=2>AAAAAA</td><td id=r rowspan=2>R</td></tr>\
+         <tr><td id=b>B</td><td id=c>C</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let rect = |name| box_for(&tree, &document, name).rect;
+    // The 48px spanning cell widens its two 8px columns equally.
+    assert_close(rect("a").width, 48.0);
+    assert_close(rect("b").x, 0.0);
+    assert_close(rect("c").x, 24.0);
+    assert_close(rect("r").x, 48.0);
+    assert_close(rect("b").y, LINE);
+    // The row-spanning cell is as tall as both rows.
+    assert_close(rect("r").height, 2.0 * LINE);
+}
+
+#[test]
+fn cells_stretch_to_the_row_and_place_content_by_vertical_align() {
+    let (document, tree) = lay_out(
+        "<table cellspacing=0 cellpadding=0><tr>\
+         <td id=tall>A<br>B<br>C</td><td id=default>D</td><td id=top valign=top>T</td>\
+         <td id=bottom style='vertical-align: bottom'>Y</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let cell = |name| box_for(&tree, &document, name);
+    for name in ["tall", "default", "top", "bottom"] {
+        assert_close(cell(name).rect.height, 3.0 * LINE);
+    }
+    // Cells inherit `vertical-align: middle` from the implied `tbody`.
+    assert_close(first_line_y(cell("default")), LINE);
+    assert_close(first_line_y(cell("top")), 0.0);
+    assert_close(first_line_y(cell("bottom")), 2.0 * LINE);
+}
+
+#[test]
+fn header_and_footer_groups_are_moved_around_the_body_below_captions() {
+    let (document, tree) = lay_out(
+        "<table cellspacing=0 cellpadding=0><caption id=cap>Cap</caption>\
+         <tfoot><tr><td id=f>F</td></tr></tfoot>\
+         <tbody><tr><td id=b>B</td></tr></tbody>\
+         <thead><tr><td id=h>H</td></tr></thead></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let y = |name| box_for(&tree, &document, name).rect.y;
+    assert_close(y("cap"), 0.0);
+    assert_close(y("h"), LINE);
+    assert_close(y("b"), 2.0 * LINE);
+    assert_close(y("f"), 3.0 * LINE);
+}
+
+#[test]
+fn tables_never_shrink_below_their_min_content_width() {
+    let (document, tree) = lay_out(
+        "<table id=t style='width: 10px' cellspacing=0 cellpadding=0>\
+         <tr><td nowrap>AAAA BBBB</td></tr></table>\
+         <table id=wide style='width: 300px' cellspacing=0 cellpadding=0>\
+         <tr><td id=fixed width=50>A</td><td id=auto>B</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    assert_close(box_for(&tree, &document, "t").rect.width, 72.0);
+    // Extra width goes to the auto column, not the fixed one.
+    assert_close(box_for(&tree, &document, "fixed").rect.width, 50.0);
+    assert_close(box_for(&tree, &document, "auto").rect.width, 250.0);
+}
+
+#[test]
+fn collapsed_borders_remove_cell_spacing() {
+    let (document, tree) = lay_out(
+        "<table id=t style='border-collapse: collapse; border-spacing: 9px' cellpadding=0>\
+         <tr><td id=a>A</td><td id=b>B</td></tr></table>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.x, 0.0);
+    assert_close(box_for(&tree, &document, "b").rect.x, 8.0);
+    assert_close(box_for(&tree, &document, "t").rect.width, 16.0);
+}
+
+#[test]
+fn legacy_alignment_places_fixed_width_blocks_but_not_auto_margins() {
+    let (document, tree) = lay_out(
+        "<center><div id=c style='width: 100px; margin: 0 10px'>x</div></center>\
+         <div align=right><div id=r style='width: 100px'>x</div></div>\
+         <center><div id=auto style='width: 100px; margin-left: auto; margin-right: 0'>x</div></center>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // 680px of free space split around the box, after its own margins.
+    assert_close(box_for(&tree, &document, "c").rect.x, 350.0);
+    assert_close(box_for(&tree, &document, "r").rect.x, 700.0);
+    // An `auto` margin still wins over the legacy alignment.
+    assert_close(box_for(&tree, &document, "auto").rect.x, 700.0);
+}
+
+#[test]
+fn column_flex_items_shrink_center_and_take_auto_margins_after_max_sizes() {
+    let (document, tree) = lay_out(
+        "<div id=c><div id=i><div id=logo></div></div></div>",
+        "body { margin: 0 }\
+         #c { display: flex; flex-direction: column; align-items: center; height: 240px }\
+         #i { height: 100%; margin-top: auto; max-height: 92px; position: relative }\
+         #logo { width: 272px; height: 92px }",
+        800.0,
+    );
+    let item = box_for(&tree, &document, "i").rect;
+    // The 100% height is clamped to 92px before free space is shared, so
+    // the `auto` top margin takes the other 148px.
+    assert_close(item.height, 92.0);
+    assert_close(item.y, 148.0);
+    // `align-items: center` sizes the item to its content and centers it.
+    assert_close(item.width, 272.0);
+    assert_close(item.x, 264.0);
+}
+
+#[test]
+fn row_flex_items_keep_their_margins_and_stretch_to_the_line() {
+    let (document, tree) = lay_out(
+        "<div id=c><span id=a>A</span><div id=b>B<br>B</div><div id=end>E</div></div>",
+        "body { margin: 0 }\
+         #c { display: flex }\
+         #a { margin-right: 10px; width: 20px }\
+         #b { width: 20px }\
+         #end { margin-left: auto; width: 20px }",
+        800.0,
+    );
+    let rect = |name| box_for(&tree, &document, name).rect;
+    // The inline `span` is blockified into an item of its own, and its right
+    // margin separates it from the next item.
+    assert_close(rect("a").x, 0.0);
+    assert_close(rect("b").x, 30.0);
+    // Items stretch to the tallest item in the line.
+    assert_close(rect("a").height, 2.0 * LINE);
+    // An `auto` margin takes the free space and pushes the item to the end.
+    assert_close(rect("end").x, 780.0);
+}
+
 #[test]
 fn video_iframe_and_embed_are_300_by_150_replaced_boxes_unless_sized() {
     let (document, tree) = lay_out(
@@ -2152,6 +2344,377 @@ fn object_fit_places_the_picture_inside_the_content_box() {
     assert_eq!(place(Cover), (-100.0, 0.0, 400.0, 200.0));
     assert_eq!(place(None), (50.0, 75.0, 100.0, 50.0));
     assert_eq!(place(ScaleDown), (50.0, 75.0, 100.0, 50.0));
+    assert_eq!(
+        Contain.destination_at_position(
+            (100.0, 50.0),
+            200.0,
+            200.0,
+            (
+                crate::LengthPercentage::Percent(0.0),
+                crate::LengthPercentage::Percent(100.0),
+            ),
+        ),
+        (0.0, 100.0, 200.0, 100.0)
+    );
     assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
     assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
+}
+
+#[test]
+fn aspect_ratio_sets_auto_height_from_the_content_width() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id=a style='width:240px;aspect-ratio:16/9'></div></body>",
+        "",
+        800.0,
+    );
+    let rect = box_for(&tree, &document, "a").content_rect();
+    assert_eq!((rect.width, rect.height), (240.0, 135.0));
+}
+
+#[test]
+fn object_position_is_retained_on_the_computed_box_style() {
+    let (document, tree) = lay_out(
+        "<body><img id=a style='object-position:right bottom'></body>",
+        "",
+        800.0,
+    );
+    let position = box_for(&tree, &document, "a").style.object_position;
+    assert_eq!(position.0, crate::LengthPercentage::Percent(100.0));
+    assert_eq!(position.1, crate::LengthPercentage::Percent(100.0));
+}
+
+#[test]
+fn min_with_percentage_resolves_against_the_container_width() {
+    let width_in = |container: f32| {
+        let (document, tree) = lay_out(
+            &format!(
+                "<body style='margin:0'><div style='width:{container}px'>\
+                 <div id=a style='width:min(50%, 300px);height:10px'></div></div></body>"
+            ),
+            "",
+            800.0,
+        );
+        box_for(&tree, &document, "a").content_rect().width
+    };
+    assert_eq!(width_in(800.0), 300.0);
+    assert_eq!(width_in(400.0), 200.0);
+}
+
+#[test]
+fn clamp_with_percentage_limits_the_width() {
+    let width_in = |container: f32| {
+        let (document, tree) = lay_out(
+            &format!(
+                "<body style='margin:0'><div style='width:{container}px'>\
+                 <div id=a style='width:clamp(100px, 50%, 200px);height:10px'></div></div></body>"
+            ),
+            "",
+            800.0,
+        );
+        box_for(&tree, &document, "a").content_rect().width
+    };
+    assert_eq!(width_in(800.0), 200.0);
+    assert_eq!(width_in(300.0), 150.0);
+    assert_eq!(width_in(100.0), 100.0);
+}
+
+#[test]
+fn max_margin_mixes_pixels_and_font_relative_lengths() {
+    let margin_top_for = |font_size: f32| {
+        let (document, tree) = lay_out(
+            &format!(
+                "<body style='margin:0'><div id=a style='font-size:{font_size}px;\
+                 margin-top:max(10px, 1em);height:10px'></div></body>"
+            ),
+            "",
+            800.0,
+        );
+        box_for(&tree, &document, "a").margin.top
+    };
+    assert_eq!(margin_top_for(20.0), 20.0);
+    assert_eq!(margin_top_for(5.0), 10.0);
+}
+
+#[test]
+fn flex_wrap_moves_overflowing_items_onto_a_second_line() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;width:250px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y)
+    };
+    assert_eq!(at("a"), (0.0, 0.0));
+    assert_eq!(at("b"), (100.0, 0.0));
+    assert_eq!(at("d"), (0.0, 30.0));
+    assert_eq!(box_for(&tree, &document, "c").rect.height, 60.0);
+}
+
+#[test]
+fn flex_flow_shorthand_and_row_gap_separate_the_lines() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-flow:row wrap;width:250px;gap:10px 20px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y)
+    };
+    assert_eq!(at("b"), (120.0, 0.0));
+    assert_eq!(at("d"), (0.0, 40.0));
+    assert_eq!(box_for(&tree, &document, "c").rect.height, 70.0);
+}
+
+#[test]
+fn align_content_center_centers_the_lines_in_a_definite_height() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;align-content:center;width:150px;height:200px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    assert_eq!(box_for(&tree, &document, "a").rect.y, 70.0);
+    assert_eq!(box_for(&tree, &document, "b").rect.y, 100.0);
+}
+
+#[test]
+fn align_content_stretch_grows_each_line_and_stretches_items() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;width:150px;height:200px} \
+         #c div{width:100px;flex:none}",
+        800.0,
+    );
+    let a = box_for(&tree, &document, "a").rect;
+    let b = box_for(&tree, &document, "b").rect;
+    assert_eq!((a.y, a.height), (0.0, 100.0));
+    assert_eq!((b.y, b.height), (100.0, 100.0));
+}
+
+#[test]
+fn wrap_reverse_stacks_lines_from_the_cross_end() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap-reverse;width:150px;height:100px} \
+         #c div{width:100px;height:30px;flex:none}",
+        800.0,
+    );
+    let a = box_for(&tree, &document, "a").rect;
+    let b = box_for(&tree, &document, "b").rect;
+    assert_eq!((a.x, a.y), (0.0, 70.0));
+    // `align-content: normal` stretches both lines to 50px; items sit at the
+    // cross end of their line, and the first line is the bottom one.
+    assert_eq!((b.x, b.y), (0.0, 20.0));
+}
+
+#[test]
+fn order_sorts_flex_items_stably() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a style='order:2'></div><div id=b></div>\
+         <div id=d style='order:-1'></div><div id=e></div></div></body>",
+        "body{margin:0} #c{display:flex;width:400px} #c div{width:50px;height:10px;flex:none}",
+        800.0,
+    );
+    let x = |name: &str| box_for(&tree, &document, name).rect.x;
+    assert_eq!((x("d"), x("b"), x("e"), x("a")), (0.0, 50.0, 100.0, 150.0));
+}
+
+#[test]
+fn wrapping_flex_container_shrinks_to_fit_its_max_content_and_min_content() {
+    let (document, tree) = lay_out(
+        "<body><div id=o style='float:left'><div id=c><div></div><div></div><div></div></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;column-gap:10px} \
+         #c div{width:100px;height:10px}",
+        800.0,
+    );
+    // Max-content: three items plus two gaps.
+    assert_eq!(box_for(&tree, &document, "o").rect.width, 320.0);
+    let (document, tree) = lay_out(
+        "<body><div id=o style='float:left;width:min-content'><div id=c><div></div><div></div>\
+         <div></div></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;column-gap:10px} \
+         #c div{width:100px;height:10px}",
+        800.0,
+    );
+    // Min-content: the largest single item.
+    assert_eq!(box_for(&tree, &document, "o").rect.width, 100.0);
+}
+
+#[test]
+fn space_between_footer_wraps_children_wider_than_the_container() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;justify-content:space-between;width:300px} \
+         #c div{width:200px;height:20px}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y, r.width)
+    };
+    // Each item is too wide to share a line, so each gets its own line and
+    // `space-between` falls back to the start.
+    assert_eq!(at("a"), (0.0, 0.0, 200.0));
+    assert_eq!(at("b"), (0.0, 20.0, 200.0));
+    assert_eq!(at("d"), (0.0, 40.0, 200.0));
+}
+
+#[test]
+fn space_between_distributes_each_wrapped_line_separately() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-wrap:wrap;justify-content:space-between;width:300px} \
+         #c div{width:140px;height:20px;flex:none}",
+        800.0,
+    );
+    let x = |name: &str| box_for(&tree, &document, name).rect.x;
+    assert_eq!((x("a"), x("b"), x("d")), (0.0, 160.0, 0.0));
+}
+
+#[test]
+fn column_wrap_with_a_definite_height_starts_a_new_column() {
+    let (document, tree) = lay_out(
+        "<body><div id=c><div id=a></div><div id=b></div><div id=d></div></div></body>",
+        "body{margin:0} #c{display:flex;flex-flow:column wrap;width:300px;height:100px;\
+         align-content:flex-start} #c div{width:50px;height:40px;flex:none}",
+        800.0,
+    );
+    let at = |name: &str| {
+        let r = box_for(&tree, &document, name).rect;
+        (r.x, r.y)
+    };
+    assert_eq!(at("a"), (0.0, 0.0));
+    assert_eq!(at("b"), (0.0, 40.0));
+    assert_eq!(at("d"), (50.0, 0.0));
+}
+
+/// The baseline of the first text fragment of the first line that contains
+/// `needle`.
+fn text_baseline(layout_box: &LayoutBox, needle: &str) -> f32 {
+    layout_box.lines[0]
+        .fragments
+        .iter()
+        .find_map(|fragment| match fragment {
+            LineFragment::Text(text) if text.text.contains(needle) => Some(text.baseline),
+            _ => None,
+        })
+        .expect("text fragment")
+}
+
+const INLINE_ALIGN_CSS: &str = "body { margin: 0 } p { margin: 0 }";
+
+#[test]
+fn top_aligned_span_in_a_one_line_block_keeps_the_text_baseline() {
+    let (document, tree) = lay_out(
+        "<body><p id=p>a<span style='vertical-align:top;white-space:nowrap'>b</span>c</p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let p = box_for(&tree, &document, "p");
+    let line = &p.lines[0];
+    assert_close(line.rect.height, LINE);
+    for needle in ["a", "b", "c"] {
+        assert_close(text_baseline(p, needle), line.baseline);
+    }
+}
+
+#[test]
+fn sub_and_super_shift_the_baseline_and_grow_the_line() {
+    let (document, tree) = lay_out(
+        "<body><p id=sub>a<span style='vertical-align:sub'>b</span></p>\
+         <p id=sup>a<span style='vertical-align:super'>b</span></p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let sub = box_for(&tree, &document, "sub");
+    assert_close(sub.lines[0].rect.height, LINE + 3.2);
+    assert_close(sub.lines[0].baseline, 14.4);
+    assert_close(text_baseline(sub, "b"), 14.4 + 3.2);
+    let sup = box_for(&tree, &document, "sup");
+    assert_close(sup.lines[0].rect.height, LINE + 6.4);
+    assert_close(sup.lines[0].baseline - sup.lines[0].rect.y, 14.4 + 6.4);
+    assert_close(text_baseline(sup, "b"), sup.lines[0].baseline - 6.4);
+}
+
+#[test]
+fn middle_centers_a_larger_span_on_the_parent_baseline_plus_half_the_x_height() {
+    let (document, tree) = lay_out(
+        "<body><p id=p>a<span style='font-size:32px;vertical-align:middle'>b</span></p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let p = box_for(&tree, &document, "p");
+    let line = &p.lines[0];
+    // The 32px box (height 38.4, ascent 28.8) is centered 4px above the
+    // 16px baseline, which grows the line above and below.
+    assert_close(line.rect.height, 38.4);
+    assert_close(line.baseline, 23.2);
+    assert_close(text_baseline(p, "a"), 23.2);
+    assert_close(text_baseline(p, "b"), 28.8);
+}
+
+#[test]
+fn bottom_aligned_span_sits_at_the_bottom_of_a_line_set_by_a_taller_box() {
+    let (document, tree) = lay_out(
+        "<body><p id=p>a<span style='vertical-align:bottom'>b</span>\
+         <span style='font-size:32px'>c</span></p></body>",
+        INLINE_ALIGN_CSS,
+        200.0,
+    );
+    let p = box_for(&tree, &document, "p");
+    let line = &p.lines[0];
+    assert_close(line.rect.height, 38.4);
+    assert_close(line.baseline, 28.8);
+    // The 19.2px box ends at the line bottom (38.4), so its baseline is 4.8
+    // above that.
+    assert_close(text_baseline(p, "b"), 33.6);
+}
+
+#[test]
+fn inset_inline_end_places_an_absolute_box_from_the_right_edge() {
+    let html = "<body><div id='p'><div id='a'>abs</div></div></body>";
+    let base = "body { margin: 0 } \
+                #p { position: relative; margin-top: 20px; padding: 10px; width: 200px; height: 100px }";
+    let (document, tree) = lay_out(
+        html,
+        &format!(
+            "{base} #a {{ position: absolute; inset-inline-end: 10px; inset-block-start: 5px; \
+             width: 50px; height: 20px }}"
+        ),
+        800.0,
+    );
+    let a = box_for(&tree, &document, "a");
+    // The padding box is 220x120 at (0, 20), as with `right: 10px; top: 5px`.
+    assert_eq!((a.rect.x, a.rect.y), (160.0, 25.0));
+}
+
+#[test]
+fn webkit_box_display_lays_out_as_a_flex_row() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; width: 300px; height: 100px } \
+         #first, #second { width: 50px; height: 20px }",
+        800.0,
+    );
+    let first = box_for(&tree, &document, "first");
+    let second = box_for(&tree, &document, "second");
+    assert_eq!((first.rect.x, first.rect.y), (0.0, 0.0));
+    assert_eq!((second.rect.x, second.rect.y), (50.0, 0.0));
+}
+
+#[test]
+fn webkit_box_orient_vertical_lays_out_as_a_flex_column() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; -webkit-box-orient: vertical; \
+         width: 300px } #first, #second { width: 50px; height: 20px }",
+        800.0,
+    );
+    let second = box_for(&tree, &document, "second");
+    assert_eq!((second.rect.x, second.rect.y), (0.0, 20.0));
 }

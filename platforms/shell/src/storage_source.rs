@@ -156,13 +156,8 @@ fn category_snapshot(
     }
 }
 
-/// Converts one bridge entry to a table row.
-///
-/// The browser's cookie jar records only name, value, domain, and secure.
-/// It implements no paths, expiry, HttpOnly, or SameSite, so cookie rows
-/// show what the jar actually does: every cookie applies to path `/`, lives
-/// until the browser exits (`Session`), is not HttpOnly, and has no
-/// SameSite value (left blank rather than guessed).
+/// Converts one bridge entry to a table row. Cookie expiry is shown as an
+/// HTTP date in GMT, or `Session` for a cookie without one.
 fn row(entry: StorageEntry) -> StorageRow {
     match entry {
         StorageEntry::KeyValue { key, value } => StorageRow::new(key, value),
@@ -170,8 +165,21 @@ fn row(entry: StorageEntry) -> StorageRow {
             name,
             value,
             domain,
+            path,
+            expires,
+            http_only,
             secure,
-        } => StorageRow::cookie(name, value, domain, "/", "Session", false, secure, ""),
+            same_site,
+        } => StorageRow::cookie(
+            name,
+            value,
+            domain,
+            path,
+            expires.map_or_else(|| "Session".to_owned(), httpdate::fmt_http_date),
+            http_only,
+            secure,
+            same_site,
+        ),
     }
 }
 
@@ -303,12 +311,30 @@ mod tests {
             bridge(
                 StorageKind::Cookies,
                 StorageAvailability::Available,
-                vec![StorageEntry::CookieEntry {
-                    name: "sid".into(),
-                    value: "abc".into(),
-                    domain: "storage.example".into(),
-                    secure: true,
-                }],
+                vec![
+                    StorageEntry::CookieEntry {
+                        name: "sid".into(),
+                        value: "abc".into(),
+                        domain: "storage.example".into(),
+                        path: "/".into(),
+                        expires: None,
+                        http_only: true,
+                        secure: true,
+                        same_site: "Lax",
+                    },
+                    StorageEntry::CookieEntry {
+                        name: "cart".into(),
+                        value: "2".into(),
+                        domain: "storage.example".into(),
+                        path: "/shop".into(),
+                        expires: Some(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+                        ),
+                        http_only: false,
+                        secure: false,
+                        same_site: "Strict",
+                    },
+                ],
             ),
         ]);
         let local = category(&snapshot, StorageCategory::LocalStorage);
@@ -324,16 +350,28 @@ mod tests {
         let cookies = category(&snapshot, StorageCategory::Cookies);
         assert_eq!(
             cookies.origins[0].rows,
-            vec![StorageRow::cookie(
-                "sid",
-                "abc",
-                "storage.example",
-                "/",
-                "Session",
-                false,
-                true,
-                ""
-            )]
+            vec![
+                StorageRow::cookie(
+                    "sid",
+                    "abc",
+                    "storage.example",
+                    "/",
+                    "Session",
+                    true,
+                    true,
+                    "Lax"
+                ),
+                StorageRow::cookie(
+                    "cart",
+                    "2",
+                    "storage.example",
+                    "/shop",
+                    "Fri, 15 Jan 2027 08:00:00 GMT",
+                    false,
+                    false,
+                    "Strict"
+                ),
+            ]
         );
     }
 

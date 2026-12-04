@@ -48,10 +48,59 @@ fn main() -> Result<(), winit::error::EventLoopError> {
             .map(PathBuf::from)
             .collect()
         },
+        page_font_faces,
         // The traffic lights end near x = 72; the rest leaves a Brave-like gap
         // before the first tab.
         window_controls_inset: 88.0,
     })
+}
+
+/// The installed faces for the families page text can name: Helvetica for
+/// `sans-serif`, Times for `serif`, and Courier for `monospace`, as Safari
+/// and Chrome use by default, plus the supplemental Arial, Times New Roman,
+/// and Courier New families.
+///
+/// The system Helvetica, Times, and Courier files are collections whose
+/// first face is the regular style, and only that face is loaded, so their
+/// bold and italic text is synthesized.
+#[cfg(target_os = "macos")]
+fn page_font_faces() -> Vec<browser_shell::PageFontFace> {
+    use std::path::PathBuf;
+
+    use browser_shell::PageFontFace;
+    const SUPPLEMENTAL: &str = "/System/Library/Fonts/Supplemental";
+    let mut faces = vec![
+        PageFontFace::new(
+            "sans-serif",
+            false,
+            false,
+            vec![PathBuf::from("/System/Library/Fonts/Helvetica.ttc")],
+        ),
+        PageFontFace::new(
+            "serif",
+            false,
+            false,
+            vec![PathBuf::from("/System/Library/Fonts/Times.ttc")],
+        ),
+        PageFontFace::new(
+            "monospace",
+            false,
+            false,
+            vec![PathBuf::from("/System/Library/Fonts/Courier.ttc")],
+        ),
+    ];
+    for family in ["Arial", "Times New Roman", "Courier New"] {
+        for (bold, italic, style) in [
+            (false, false, ""),
+            (true, false, " Bold"),
+            (false, true, " Italic"),
+            (true, true, " Bold Italic"),
+        ] {
+            let file = PathBuf::from(format!("{SUPPLEMENTAL}/{family}{style}.ttf"));
+            faces.push(PageFontFace::new(family, bold, italic, vec![file]));
+        }
+    }
+    faces
 }
 
 /// Logical distance from the window's left edge to the close button, chosen

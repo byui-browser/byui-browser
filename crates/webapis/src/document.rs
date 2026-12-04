@@ -14,8 +14,8 @@ use crate::element::{
     wrap_element,
 };
 use crate::event::{
-    EventTarget, EventTargetRef, abort_controller_constructor, dispatch_event_at,
-    event_constructor, hashchange_event_constructor,
+    EventTarget, EventTargetRef, abort_controller_constructor, custom_event_constructor,
+    dispatch_event_at, event_constructor, hashchange_event_constructor, input_event_constructor,
 };
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
@@ -369,14 +369,23 @@ pub(crate) fn register_shared_document(
     );
     crate::node::register(realm, &shared_document)?;
     realm.register_global_function("Event", Arc::new(event_constructor))?;
+    realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
     realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
+    realm.register_global_function("InputEvent", Arc::new(input_event_constructor))?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
     let document_value = Value::Object(document_object);
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
-    for name in ["Node", "Document", "Element", "EventTarget"] {
+    for name in [
+        "Node",
+        "Document",
+        "Element",
+        "EventTarget",
+        "CustomEvent",
+        "InputEvent",
+    ] {
         if let Some(constructor) = realm.registered_global_value(name) {
             window_object.set(name, constructor);
         }
@@ -555,7 +564,13 @@ fn get_computed_style(document: &Arc<Mutex<Document>>, arguments: &[Value]) -> J
 
 fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Object {
     let styles = document.lock().unwrap().computed_styles();
-    let declarations = styles.declarations_for(node).unwrap_or_default();
+    // Internal properties the engine keeps for itself are not exposed.
+    let declarations: Vec<_> = styles
+        .declarations_for(node)
+        .unwrap_or_default()
+        .iter()
+        .filter(|declaration| !declaration.property.starts_with("-internal-"))
+        .collect();
     let object = Object::new();
     let node_id = node.get() as f64;
     object.set_read_only("cssText", Value::String(String::new()));
@@ -569,9 +584,12 @@ fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Objec
                     return Err(JsError::new("getPropertyValue() expects a property name"));
                 };
                 let styles = document.lock().unwrap().computed_styles();
-                let value = styles
-                    .value_for(node, &normalize_css_property(property))
-                    .unwrap_or("");
+                let property = normalize_css_property(property);
+                let value = if property.starts_with("-internal-") {
+                    ""
+                } else {
+                    styles.value_for(node, &property).unwrap_or("")
+                };
                 Ok(Value::String(value.to_owned()))
             }
         }),

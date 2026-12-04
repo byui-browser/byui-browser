@@ -1,12 +1,14 @@
 //! Typed DevTools access to storage owned by one live page session.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 use common::ipc::StorageRequest;
 use js::{Object, Realm, Value};
-use security::{Origin, RendererSecurityContext};
+use security::permissions::{PermissionKind, PermissionPolicy, PermissionState};
+use security::{CookieJar, Origin, RendererSecurityContext, SameSite};
 
-use crate::{PageSession, fetch_capabilities::BrowserFetchCapabilities};
+use crate::PageSession;
 
 /// Storage area presented by the browser's DevTools Storage panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,16 +57,25 @@ pub enum StorageEntry {
         /// Stored value.
         value: String,
     },
-    /// A cookie matching the active document origin.
+    /// A cookie that applies to the active document's host, on any path.
     CookieEntry {
         /// Cookie name.
         name: String,
         /// Cookie value.
         value: String,
-        /// Exact host domain recorded by the current cookie implementation.
+        /// Canonical host or domain the cookie is scoped to, without a
+        /// leading dot.
         domain: String,
+        /// URL path scope.
+        path: String,
+        /// Absolute expiry instant, or `None` for a session cookie.
+        expires: Option<SystemTime>,
+        /// Whether page scripts are denied access to the cookie.
+        http_only: bool,
         /// Whether the cookie is limited to HTTPS requests.
         secure: bool,
+        /// Cross-site restriction: `"Strict"`, `"Lax"`, or `"None"`.
+        same_site: &'static str,
     },
 }
 
@@ -114,18 +125,23 @@ pub enum StorageAction {
 pub(crate) struct PageStorageContext {
     origin: Origin,
     security_context: RendererSecurityContext,
-    fetch_capabilities: Arc<BrowserFetchCapabilities>,
+    /// The browser session's cookie jar, shared with its request controllers.
+    cookies: Arc<Mutex<CookieJar>>,
+    /// The browser session's permission policy, which gates cookie access.
+    permission_policy: Arc<RwLock<PermissionPolicy>>,
 }
 
 impl PageStorageContext {
     pub(crate) fn new(
         security_context: RendererSecurityContext,
-        fetch_capabilities: Arc<BrowserFetchCapabilities>,
+        cookies: Arc<Mutex<CookieJar>>,
+        permission_policy: Arc<RwLock<PermissionPolicy>>,
     ) -> Self {
         Self {
             origin: security_context.origin().clone(),
             security_context,
-            fetch_capabilities,
+            cookies,
+            permission_policy,
         }
     }
 
@@ -139,20 +155,7 @@ impl PageStorageContext {
         let result = match kind {
             StorageKind::LocalStorage => self.key_value_entries(realm, "localStorage"),
             StorageKind::SessionStorage => self.key_value_entries(realm, "sessionStorage"),
-            StorageKind::Cookies => self
-                .fetch_capabilities
-                .cookies_for_devtools(&self.origin)
-                .map(|cookies| {
-                    cookies
-                        .into_iter()
-                        .map(|cookie| StorageEntry::CookieEntry {
-                            name: cookie.name,
-                            value: cookie.value,
-                            domain: cookie.domain,
-                            secure: cookie.secure,
-                        })
-                        .collect()
-                }),
+            StorageKind::Cookies => self.cookie_entries(),
             StorageKind::IndexedDb | StorageKind::CacheStorage => {
                 snapshot.availability = StorageAvailability::Unavailable;
                 return snapshot;
@@ -262,18 +265,71 @@ impl PageStorageContext {
         Ok(())
     }
 
+    fn cookie_entries(&self) -> Result<Vec<StorageEntry>, StorageBridgeError> {
+        self.authorize_cookies()?;
+        let jar = self.cookie_jar()?;
+        Ok(jar
+            .cookies_for_host(self.origin.host(), SystemTime::now())
+            .into_iter()
+            .map(|cookie| StorageEntry::CookieEntry {
+                name: cookie.name().to_owned(),
+                value: cookie.value().to_owned(),
+                domain: cookie.domain().to_owned(),
+                path: cookie.path().to_owned(),
+                expires: cookie.expires_at(),
+                http_only: cookie.http_only(),
+                secure: cookie.secure(),
+                same_site: match cookie.same_site() {
+                    SameSite::Strict => "Strict",
+                    SameSite::Lax => "Lax",
+                    SameSite::None => "None",
+                },
+            })
+            .collect())
+    }
+
     fn apply_cookie(&self, action: StorageAction) -> Result<(), StorageBridgeError> {
+        self.authorize_cookies()?;
+        let mut jar = self.cookie_jar()?;
         match action {
-            StorageAction::Add { key, value } | StorageAction::Edit { key, value } => self
-                .fetch_capabilities
-                .set_cookie_from_devtools(&self.origin, &key, &value),
-            StorageAction::Delete { key } => self
-                .fetch_capabilities
-                .remove_cookie_from_devtools(&self.origin, &key),
-            StorageAction::Clear => self
-                .fetch_capabilities
-                .clear_cookies_from_devtools(&self.origin),
+            StorageAction::Add { key, value } | StorageAction::Edit { key, value } => {
+                let url = net::Url::parse(&self.origin.ascii_serialization())
+                    .map_err(|_| StorageBridgeError::InvalidEntry)?;
+                jar.set_value_for_url(&url, &key, &value, SystemTime::now())
+                    .map_err(|_| StorageBridgeError::InvalidEntry)
+            }
+            StorageAction::Delete { key } => {
+                jar.remove_for_host(self.origin.host(), &key);
+                Ok(())
+            }
+            StorageAction::Clear => {
+                jar.clear_for_host(self.origin.host());
+                Ok(())
+            }
             StorageAction::Refresh => Ok(()),
+        }
+    }
+
+    fn cookie_jar(&self) -> Result<std::sync::MutexGuard<'_, CookieJar>, StorageBridgeError> {
+        self.cookies
+            .lock()
+            .map_err(|_| StorageBridgeError::BackendUnavailable)
+    }
+
+    /// Cookies are shown and changed only when the page's origin holds the
+    /// cookie permission, the same gate page requests use.
+    fn authorize_cookies(&self) -> Result<(), StorageBridgeError> {
+        let granted = !self.origin.is_opaque()
+            && self
+                .permission_policy
+                .read()
+                .map_err(|_| StorageBridgeError::BackendUnavailable)?
+                .check(&self.origin, PermissionKind::Cookies)
+                == PermissionState::Granted;
+        if granted {
+            Ok(())
+        } else {
+            Err(StorageBridgeError::AccessDenied)
         }
     }
 

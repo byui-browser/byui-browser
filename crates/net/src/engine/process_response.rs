@@ -63,6 +63,11 @@ impl RequestController {
         finalization: ResponseFinalization,
     ) -> Result<(), RequestError> {
         self.finalize_response(request, response, finalization)?;
+        if request.destination() == crate::RequestDestination::Document
+            && let Some(client_hints) = &self.inner.client_hints
+        {
+            client_hints.record_accept_ch(url, response.headers.get_all("accept-ch").iter());
+        }
         self.process_response_cookies(request, url, response)
     }
 
