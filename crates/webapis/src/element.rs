@@ -25,6 +25,7 @@ mod first_child;
 #[cfg(test)]
 mod first_element_child;
 mod focus;
+mod form;
 mod form_action;
 mod form_enctype;
 mod get_elements_by_class_name;
@@ -197,6 +198,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     closest::install(&object, &element, &document);
     dataset::install(&object, &element, &document);
     focus::install(&object, &element, &document);
+    form::install(&object, &element, &document);
     form_action::install(&object, &element, &document);
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
