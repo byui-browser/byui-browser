@@ -1130,7 +1130,7 @@ pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument) + Send + Sync>;
 enum PageCommand {
     Unload,
     Load {
-        page: Page,
+        page: Box<Page>,
         console: Arc<dyn ConsoleSink>,
         alert_sink: Arc<dyn AlertSink>,
         runtime: BrowserRuntime,
@@ -1326,7 +1326,7 @@ impl PageEvents {
         if self
             .commands
             .send(PageCommand::Load {
-                page: page.clone(),
+                page: Box::new(page.clone()),
                 console,
                 alert_sink,
                 runtime,

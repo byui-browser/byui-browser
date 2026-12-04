@@ -7,7 +7,7 @@ use crate::{
             CredentialsMode, InitiatorType, PreparedRequest, Request, RequestDestination,
             ServiceWorkersMode,
         },
-        services::ServiceWorkerDecision,
+        services::{ServiceWorkerDecision, ServiceWorkerResponse},
     },
     engine::RequestController,
 };
@@ -17,7 +17,14 @@ impl RequestController {
     pub(crate) fn prepare_request(
         &self,
         request: Request,
-    ) -> Result<(PreparedRequest, crate::policy::FetchScheme), RequestError> {
+    ) -> Result<
+        (
+            PreparedRequest,
+            crate::policy::FetchScheme,
+            Option<Box<ServiceWorkerResponse>>,
+        ),
+        RequestError,
+    > {
         if request.signal().is_aborted() {
             log::debug!(
                 "request aborted before preparation: {}",
@@ -70,24 +77,37 @@ impl RequestController {
             return Err(missing_capability(request, "service-worker service"));
         }
 
-        if let Some(policy) = &self.inner.request_policy {
+        let worker_response = if let Some(policy) = &self.inner.request_policy {
+            if let Some(upgraded) = policy.upgrade_insecure_request(request, &prepared.url)? {
+                self.inner.policy.validate_target(request, &upgraded)?;
+                request.upgrade_current_url(upgraded.clone());
+                prepared.url = upgraded;
+            }
             policy.check_request(request)?;
             if validated_url.scheme != crate::policy::FetchScheme::File
                 && request.service_workers_mode() == ServiceWorkersMode::All
                 && let Some(service_workers) = &self.inner.service_workers
-                && service_workers.service_worker(request)? == ServiceWorkerDecision::Intercept
             {
-                log::warn!(
-                    "service-worker interception is unsupported: {}",
-                    crate::log_url::loggable(request.url())
-                );
-                return Err(RequestError::UnsupportedFeature(
-                    "service-worker interception",
-                ));
+                match service_workers.service_worker(request)? {
+                    ServiceWorkerDecision::Network => None,
+                    ServiceWorkerDecision::Response(response) => Some(response),
+                    ServiceWorkerDecision::Refused(refusal) => {
+                        log::warn!(
+                            "service worker refused request {:?}: {}",
+                            refusal,
+                            crate::log_url::loggable(request.url())
+                        );
+                        return Err(RequestError::ServiceWorkerRefused(refusal));
+                    }
+                }
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        if validated_url.scheme.is_http() {
+        if worker_response.is_none() && validated_url.scheme.is_http() {
             let partition = self
                 .inner
                 .cache_partitions
@@ -110,7 +130,21 @@ impl RequestController {
             validated_url.scheme,
             request.is_cacheable_method()
         );
-        Ok((prepared, validated_url.scheme))
+        let scheme = crate::policy::FetchScheme::from_url(&prepared.url)?;
+        Ok((prepared, scheme, worker_response))
+    }
+
+    /// Applies a browser-owned insecure-URL upgrade before a redirect hop.
+    pub(crate) fn upgrade_insecure_request_target(
+        &self,
+        request: &Request,
+        target: crate::Url,
+    ) -> Result<crate::Url, RequestError> {
+        let Some(policy) = &self.inner.request_policy else {
+            return Ok(target);
+        };
+        let upgraded = policy.upgrade_insecure_request(request, &target)?;
+        Ok(upgraded.unwrap_or(target))
     }
 }
 

@@ -270,6 +270,13 @@ pub fn check_request(request: &Request) -> Result<(), RequestError> {
         if document.scheme() == "https"
             && target.scheme() == "http"
             && request.destination() != RequestDestination::Document
+            && (policy.is_some()
+                || matches!(
+                    request.destination(),
+                    RequestDestination::Script
+                        | RequestDestination::Style
+                        | RequestDestination::Worker
+                ))
         {
             return Err(denied());
         }

@@ -18,7 +18,8 @@ use security::{
     permissions::{PermissionKind, PermissionPolicy},
 };
 use storage::{
-    OriginStorage, PersistentOriginStorage, SharedStorage, StorageError, shared_storage,
+    NetworkPartitionStore, OriginStorage, PersistentOriginStorage, SharedStorage, StorageError,
+    shared_storage,
 };
 use webapis::local_storage::register_local_storage_with_url;
 use webapis::session_storage::register_session_storage;
@@ -229,10 +230,11 @@ impl FileAccessConfiguration {
 /// function does not infer roots from process state. Local-file navigations
 /// must be created through [`FileAccessConfiguration::navigation_request`],
 /// not by setting [`net::RequestMode::Navigate`] on an ordinary request.
-/// Browser services use a conservative no-cookie, no-worker default and
-/// permit requests carrying browser client context. This standalone constructor
-/// owns an isolated cookie jar; use [`BrowserRuntime::request_controller`] for
-/// controllers that must share a browser session's cookies across navigations.
+/// Browser services use isolated session cookies and service-worker
+/// registrations, and permit requests carrying browser client context. This
+/// standalone constructor owns isolated session state; use
+/// [`BrowserRuntime::request_controller`] for controllers that must share a
+/// browser session across navigations.
 pub fn request_controller(file_access: Option<FileAccessConfiguration>) -> Arc<RequestController> {
     request_controller_with_observer(file_access, None)
 }
@@ -264,6 +266,8 @@ pub fn request_controller_with_observer_and_policy(
         observer,
         permission_policy,
         Arc::new(Mutex::new(CookieJar::new())),
+        fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+        NetworkPartitionStore::in_memory(),
         None,
     )
 }
@@ -275,6 +279,8 @@ fn request_controller_with_cookie_jar(
     observer: Option<Arc<dyn net::NetworkObserver>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
+    service_workers: fetch_capabilities::BrowserServiceWorkerStore,
+    network_partitions: NetworkPartitionStore,
     client_hints: Option<Arc<net::ClientHints>>,
 ) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
@@ -300,7 +306,9 @@ fn request_controller_with_cookie_jar(
             "browser-default",
             permission_policy,
             cookies,
-        ),
+        )
+        .with_service_worker_store(service_workers)
+        .with_network_partition_store(network_partitions),
     );
     let builder = RequestController::builder(net::Config::default())
         .with_browser_capabilities(capabilities)
@@ -516,6 +524,8 @@ pub struct BrowserRuntime {
     storage: SharedStorage,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
+    service_workers: fetch_capabilities::BrowserServiceWorkerStore,
+    network_partitions: NetworkPartitionStore,
 }
 
 impl BrowserRuntime {
@@ -532,11 +542,20 @@ impl BrowserRuntime {
                 root.display()
             );
         })?;
+        let network_partitions = NetworkPartitionStore::open(root.join("network-partitions"))
+            .inspect_err(|error| {
+                log::error!(
+                    "network partition storage initialization failed in {}: {error}",
+                    root.display()
+                );
+            })?;
         log::info!("runtime opened: data directory {}", root.display());
         Ok(Self {
             storage: shared_storage(storage),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
+            service_workers: fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+            network_partitions,
         })
     }
 
@@ -548,6 +567,8 @@ impl BrowserRuntime {
             storage: shared_storage(OriginStorage::new()),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
+            service_workers: fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+            network_partitions: NetworkPartitionStore::in_memory(),
         }
     }
 
@@ -574,6 +595,8 @@ impl BrowserRuntime {
             observer,
             self.permission_policy(),
             Arc::clone(&self.cookies),
+            self.service_workers(),
+            self.network_partitions.clone(),
             None,
         )
     }
@@ -590,6 +613,8 @@ impl BrowserRuntime {
             observer,
             self.permission_policy(),
             Arc::clone(&self.cookies),
+            self.service_workers(),
+            self.network_partitions.clone(),
             client_hints,
         )
     }
@@ -642,6 +667,16 @@ impl BrowserRuntime {
     #[must_use]
     pub fn permission_policy(&self) -> Arc<RwLock<PermissionPolicy>> {
         Arc::clone(&self.permission_policy)
+    }
+
+    /// Returns the session's browser-owned service-worker registrations.
+    ///
+    /// Controllers created from this runtime share the returned store, so a
+    /// registration, deactivation, or removal affects future requests from
+    /// every session controller.
+    #[must_use]
+    pub fn service_workers(&self) -> fetch_capabilities::BrowserServiceWorkerStore {
+        self.service_workers.clone()
     }
 
     /// Creates a renderer security context using this runtime's shared

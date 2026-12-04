@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fetch_policy;
 pub mod file_access;
 pub mod permissions;
 
