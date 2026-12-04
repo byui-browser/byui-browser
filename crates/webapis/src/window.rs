@@ -924,6 +924,7 @@ fn register_window_object(
     initial_url: &str,
     device_pixel_ratio: f64,
     viewport: Option<ViewportSize>,
+    allow_string_compilation: bool,
 ) -> JsResult<Object> {
     let window = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
@@ -1995,6 +1996,11 @@ fn register_window_object(
         Arc::new(move |arguments| {
             let handler = match arguments.first() {
                 Some(Value::Function(function)) => TimerHandler::Callback(function.clone()),
+                Some(_) if !allow_string_compilation => {
+                    return Err(JsError::runtime(
+                        "string timer compilation denied by document policy",
+                    ));
+                }
                 Some(value) => TimerHandler::Source(value.to_string()),
                 None => return Err(JsError::runtime("setTimeout() requires a handler")),
             };
@@ -2163,6 +2169,9 @@ fn register_window_object(
                         timer_this.clone(),
                         &callback.arguments,
                     ),
+                    TimerHandler::Source(_) if !allow_string_compilation => Err(JsError::runtime(
+                        "string timer compilation denied by document policy",
+                    )),
                     TimerHandler::Source(source) => {
                         evaluator_for_timers.evaluate_script_with_this(&source, timer_this.clone())
                     }
@@ -2805,13 +2814,13 @@ fn encode_form_component(input: &str) -> String {
     output
 }
 
-/// Runs callbacks whose `setInterval()` deadlines have elapsed.
+/// Runs callbacks whose `setTimeout()` or `setInterval()` deadlines have elapsed.
 ///
 /// Browser integrations call this from the owning page/event-loop thread.
 /// The timer API queues work and never invokes JavaScript from a background
 /// thread. The return value is the number of callbacks delivered.
-/// String handlers are intentionally unsupported because dynamic script
-/// compilation is not yet exposed by this engine.
+/// Timeout string handlers run only when trusted document configuration permits
+/// string compilation. Intervals accept function callbacks only.
 pub fn run_window_timers(window: &Object) -> JsResult<usize> {
     let Some(Value::Function(pump)) = window.get("__runTimers") else {
         return Err(JsError::runtime("window timer pump is not installed"));
@@ -3021,7 +3030,7 @@ pub fn run_window_animation_frames(window: &Object) -> JsResult<usize> {
 
 /// Registers the script-visible window globals using `about:blank` as its URL.
 pub fn register_window(realm: &mut Realm) -> JsResult<()> {
-    register_window_object(realm, "about:blank", 1.0, None).map(|_| ())
+    register_window_object(realm, "about:blank", 1.0, None, true).map(|_| ())
 }
 
 /// Registers Window globals with the immutable renderer security context's
@@ -3034,7 +3043,7 @@ pub fn register_window_with_security_context(
     realm: &mut Realm,
     security_context: RendererSecurityContext,
 ) -> JsResult<()> {
-    let window = register_window_object(realm, "about:blank", 1.0, None)?;
+    let window = register_window_object(realm, "about:blank", 1.0, None, true)?;
     let serialized_origin = security_context.origin().ascii_serialization();
     window.set("origin", Value::String(serialized_origin.clone()));
     window.set(
@@ -3052,7 +3061,7 @@ pub fn register_window_with_security_context(
 /// browser shell still owns cross-document navigation, so traversing an entry
 /// created by a separate loaded document is not routed back to that shell.
 pub fn register_window_with_url(realm: &mut Realm, url: &str) -> JsResult<Object> {
-    register_window_object(realm, url, 1.0, None)
+    register_window_object(realm, url, 1.0, None, true)
 }
 
 /// Registers the script-visible window globals for `url` with the output
@@ -3078,7 +3087,7 @@ pub fn register_window_with_security_context_and_viewport(
     viewport: ViewportSize,
 ) -> JsResult<()> {
     register_window_with_security_context(realm, security_context)?;
-    register_window_object(realm, "about:blank", 1.0, Some(viewport)).map(|_| ())
+    register_window_object(realm, "about:blank", 1.0, Some(viewport), true).map(|_| ())
 }
 
 /// Registers the script-visible window globals for `url` with the output
@@ -3094,10 +3103,38 @@ pub fn register_window_with_url_device_pixel_ratio_and_viewport(
     device_pixel_ratio: f64,
     viewport: Option<ViewportSize>,
 ) -> JsResult<Object> {
+    register_window_with_document_policy(realm, url, device_pixel_ratio, viewport, true)
+}
+
+/// Registers Window globals with a trusted document string-compilation decision.
+///
+/// `url` seeds document history. `device_pixel_ratio` is the number of device
+/// pixels per CSS pixel and must be finite and positive; `viewport` uses CSS
+/// pixels, with absent dimensions exposed as zero. Call before page scripts.
+///
+/// Set `allow_string_compilation` from the browser's enforced CSP decision.
+/// When false, string timeout handlers fail at scheduling and cannot execute;
+/// function callbacks remain available. The decision is captured by host
+/// closures and cannot be changed through script-visible Window properties.
+/// Intervals currently accept functions only, regardless of this decision.
+/// Existing registration helpers permit string compilation by default.
+pub fn register_window_with_document_policy(
+    realm: &mut Realm,
+    url: &str,
+    device_pixel_ratio: f64,
+    viewport: Option<ViewportSize>,
+    allow_string_compilation: bool,
+) -> JsResult<Object> {
     if !device_pixel_ratio.is_finite() || device_pixel_ratio <= 0.0 {
         return Err(JsError::runtime(
             "window.devicePixelRatio must be finite and greater than zero",
         ));
     }
-    register_window_object(realm, url, device_pixel_ratio, viewport)
+    register_window_object(
+        realm,
+        url,
+        device_pixel_ratio,
+        viewport,
+        allow_string_compilation,
+    )
 }

@@ -46,6 +46,7 @@ impl RequestController {
         let mut prepared = PreparedRequest::new(request, validated_url.url.clone());
         let request = &mut prepared.request;
         let requires_browser_capabilities = request.environment().origin.is_some()
+            || request.environment().document_policy.is_some()
             || request.credentials_mode() == CredentialsMode::Include
             || request.destination() != RequestDestination::Empty
             || request.initiator() != InitiatorType::Other;

@@ -478,7 +478,7 @@ impl RequestPolicyService for BrowserFetchCapabilities {
         ) {
             return Err(RequestError::MixedContentBlocked);
         }
-        Ok(())
+        crate::document_policy::check_request(request)
     }
 
     fn generated_request_headers(
@@ -561,7 +561,8 @@ impl ResponsePolicyService for BrowserFetchCapabilities {
                 RequestError::CrossOriginResourcePolicyDenied
             }
             ResponsePolicyError::MimeType => RequestError::MimeTypeBlocked,
-        })
+        })?;
+        crate::document_policy::check_response(request, info)
     }
 }
 

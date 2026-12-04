@@ -1108,3 +1108,26 @@ fn same_origin_mode_rejects_a_cross_origin_http_response_before_exposure() {
 
     assert!(matches!(error, RequestError::SameOriginViolation));
 }
+
+#[test]
+fn policy_metadata_without_client_origin_still_requires_browser_authorization() {
+    let mut request = Request::get("data:text/plain,restricted");
+    request.set_environment(FetchEnvironment {
+        document_policy: Some(net::DocumentPolicy {
+            document_url: net::Url::parse("https://client.test/").unwrap(),
+            content_security_policies: vec!["default-src 'none'".into()],
+            block_external_network: false,
+        }),
+        ..FetchEnvironment::default()
+    });
+    let result = runtime().block_on(
+        RequestController::builder(Config::default())
+            .build()
+            .unwrap()
+            .fetch(request),
+    );
+    assert!(matches!(
+        result,
+        Err(RequestError::UnsupportedFeature("request policy service"))
+    ));
+}

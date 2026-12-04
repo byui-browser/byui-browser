@@ -60,6 +60,11 @@ impl RequestPolicy {
                 None => return Err(RequestError::InvalidUrl(request.url().to_owned())),
             },
         };
+        let url = request
+            .environment()
+            .document_policy
+            .as_ref()
+            .map_or(url.clone(), |policy| policy.upgrade_url(url));
         self.validate_target(request, &url)?;
         let scheme = FetchScheme::from_url(&url)?;
         if request.mode() == crate::RequestMode::Navigate

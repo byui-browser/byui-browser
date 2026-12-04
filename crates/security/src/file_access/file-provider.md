@@ -129,22 +129,23 @@ must explicitly call `close`, `navigation_away`, `shutdown`, or revoke the
 grant, unless a grant lifetime is configured. The audit stream contains only
 the path-free events `Replaced`, `Revoked`, `Expired`, and `Shutdown`.
 
+## Browser enforcement
+
+The provider supplies authorized bytes and media metadata; browser composition
+supplies the static interpretation boundary. The loader sanitizes local HTML,
+skips every subresource (including CSS imports and fonts), and removes scripts,
+embedded documents, refresh/base elements, event attributes, and URL-bearing
+navigation/resource attributes. The runtime repeats these checks for hand-built
+local pages, refuses script evaluation, and disables page-driven navigation.
+Browser request policy rejects HTTP(S) initiated from a file document before
+cache, cookie, or transport processing, including legacy requests carrying only
+a local base URL. These are in-process capability checks, not OS sandboxing.
+
 ## Potential future security work
 
 The following risks are known and intentionally remain for now. They must not
 be treated as guarantees supplied by the file provider alone.
 
-- **Active HTML content:** `text/html` is currently admitted as a static
-  document type, but the provider does not itself install a CSP, sandbox
-  policy, or HTML/script filtering. A future renderer integration must ensure
-  that scripts, inline event handlers, active navigation, and other HTML
-  capabilities cannot execute or escape the intended local-file policy. The
-  existing opaque origin and `nosniff` header are not sufficient by themselves.
-- **Outbound network policy:** the file provider blocks local-file
-  subresources, but it does not by itself prevent a future document or renderer
-  from issuing HTTP(S) requests. A browser-owned request policy must enforce the
-  documented no-external-network default for file documents, including markup,
-  script, form, popup, and navigation paths.
 - **Content integrity after open:** retained handles prevent pathname
   replacement and symlink redirection, but they do not snapshot file bytes.
   Another process may modify the file in place after metadata and the bounded

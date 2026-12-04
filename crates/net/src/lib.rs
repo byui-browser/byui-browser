@@ -68,7 +68,7 @@ pub use api::{
         SchemeProviders, SchemeResource,
     },
     request::{
-        CacheMode, CredentialsMode, FetchContext, FetchEnvironment, InitiatorType,
+        CacheMode, CredentialsMode, DocumentPolicy, FetchContext, FetchEnvironment, InitiatorType,
         NetworkPartitionKey, Origin, RedirectMode, Referrer, ReferrerPolicy, Request,
         RequestDestination, RequestDuplex, RequestMode, RequestPriority, ServiceWorkersMode,
     },

@@ -860,12 +860,18 @@ fn storage_label(storage_key: &StorageKey) -> String {
 }
 
 fn origin_file_prefix(storage_key: &StorageKey) -> String {
-    let identity = format!(
-        "{}\0{}\0{}",
-        storage_key.get().scheme(),
-        storage_key.get().host(),
-        storage_key.get().port()
-    );
+    let origin = storage_key.get();
+    let mut identity = format!("{}\0{}\0{}", origin.scheme(), origin.host(), origin.port());
+    // Preserve existing filenames, including unspecified internal-page ports.
+    // Only explicit zero on a scheme without a default previously collided
+    // with the absent port. Give that distinct tuple its own storage identity.
+    if origin.effective_port() == Some(0)
+        && security::Origin::new(origin.scheme(), origin.host(), None)
+            .effective_port()
+            .is_none()
+    {
+        identity.push_str("\0explicit-port");
+    }
     format!("{}-", hex_encode(identity.as_bytes()))
 }
 
@@ -1252,6 +1258,54 @@ mod tests {
             Some("alternate-port".into())
         );
         remove_test_directory(&path);
+    }
+
+    #[test]
+    fn persistent_internal_origins_distinguish_absent_port_and_explicit_zero() {
+        let path = test_directory("absent-zero-port");
+        let no_port = StorageKey::new(Origin::new("byui", "welcome", None));
+        let zero_port = StorageKey::new(Origin::new("byui", "welcome", Some(0)));
+        let no_port_context = context_for(&no_port);
+        let zero_port_context = context_for(&zero_port);
+        let no_port = no_port_context.trusted_storage_key();
+        let zero_port = zero_port_context.trusted_storage_key();
+        // The established internal-page filename remains unchanged.
+        assert_eq!(
+            origin_file_prefix(no_port.storage_key()),
+            format!("{}-", hex_encode(b"byui\0welcome\x000"))
+        );
+        assert_ne!(
+            origin_file_prefix(no_port.storage_key()),
+            origin_file_prefix(zero_port.storage_key())
+        );
+        let mut storage = PersistentOriginStorage::open(&path).unwrap();
+        storage.write_item(&no_port, "value", "no port").unwrap();
+        storage
+            .write_item(&zero_port, "value", "port zero")
+            .unwrap();
+        drop(storage);
+        let mut reopened = PersistentOriginStorage::open(&path).unwrap();
+        assert_eq!(
+            reopened.read_item(&no_port, "value").unwrap(),
+            Some("no port".into())
+        );
+        assert_eq!(
+            reopened.read_item(&zero_port, "value").unwrap(),
+            Some("port zero".into())
+        );
+        remove_test_directory(&path);
+    }
+
+    #[test]
+    fn persistent_http_origin_filenames_keep_their_existing_identity() {
+        for (scheme, port) in [("https", 443), ("http", 80), ("https", 8443), ("http", 0)] {
+            let key = storage_key(scheme, "example.com", port);
+            let legacy_identity = format!("{scheme}\0example.com\0{port}");
+            assert_eq!(
+                origin_file_prefix(&key),
+                format!("{}-", hex_encode(legacy_identity.as_bytes()))
+            );
+        }
     }
 
     #[test]

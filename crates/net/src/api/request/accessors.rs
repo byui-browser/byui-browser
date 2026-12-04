@@ -62,7 +62,7 @@ impl Request {
     pub(crate) fn redirect_mode(&self) -> RedirectMode {
         self.redirect_mode
     }
-    /// Returns the request destination used by browser policy and generated headers.
+    /// Returns the resource destination used by browser security policy and generated headers.
     pub fn destination(&self) -> RequestDestination {
         self.destination
     }
