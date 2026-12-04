@@ -1213,6 +1213,14 @@ mod logical_tests {
             map("border-inline-start-color", h, true).as_deref(),
             Some("border-right-color")
         );
+        assert_eq!(
+            map("border-inline-end-width", h, false).as_deref(),
+            Some("border-right-width")
+        );
+        assert_eq!(
+            map("border-inline-end-width", h, true).as_deref(),
+            Some("border-left-width")
+        );
     }
 
     #[test]
