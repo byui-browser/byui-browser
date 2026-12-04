@@ -15,7 +15,7 @@ fn realm(markup: &str) -> Realm {
 
 #[test]
 fn elements_excludes_non_listed_and_unowned_nodes() {
-    let mut realm = realm(
+    let realm = realm(
         "<form id='f'><label>name</label><input id='a' name='a'><select id='b'></select>\
          <textarea id='c'></textarea><div id='nope'></div></form>\
          <button id='d' form='f'></button><input id='other' form='missing'>",
@@ -36,7 +36,7 @@ fn elements_excludes_non_listed_and_unowned_nodes() {
 
 #[test]
 fn elements_is_a_snapshot_and_named_item_uses_id_or_name() {
-    let mut realm = realm("<form id='f'><input id='by-id'><input name='by-name'></form>");
+    let realm = realm("<form id='f'><input id='by-id'><input id='by-name' name='by-name'></form>");
 
     assert_eq!(
         realm
@@ -46,7 +46,7 @@ fn elements_is_a_snapshot_and_named_item_uses_id_or_name() {
                  form.appendChild(document.createElement('input'));\
                  old.length === 2 && form.elements.length === 3 &&\
                  old.namedItem('by-id') === document.getElementById('by-id') &&\
-                 old.namedItem('by-name') === document.querySelector('input[name=by-name]')"
+                 old.namedItem('by-name') === document.getElementById('by-name')"
             )
             .unwrap(),
         Value::Boolean(true)

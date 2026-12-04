@@ -55,13 +55,14 @@ fn associated_controls(source: &HTMLDocument, form: NodeID) -> Vec<(NodeID, Item
         let Some(node) = source.get_node(id) else {
             continue;
         };
-        if let NodeKind::Element(data) = node.get_kind() {
-            if is_listed_element(data.get_name()) && form_owner(source, id) == Some(form) {
-                controls.push((
-                    id,
-                    (attribute(source, id, "id"), attribute(source, id, "name")),
-                ));
-            }
+        if let NodeKind::Element(data) = node.get_kind()
+            && is_listed_element(data.get_name())
+            && form_owner(source, id) == Some(form)
+        {
+            controls.push((
+                id,
+                (attribute(source, id, "id"), attribute(source, id, "name")),
+            ));
         }
         stack.extend(node.get_children().iter().rev().copied());
     }
