@@ -74,7 +74,7 @@ impl Vm {
     }
 }
 
-fn rebuild_frame(state: FrameState) -> Frame {
+pub(super) fn rebuild_frame(state: FrameState) -> Frame {
     let captures = state
         .callee
         .as_ref()

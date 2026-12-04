@@ -35,11 +35,11 @@ cancellation branch does not emit that phase.
 | URL and scheme fetch        | HTTP(S), relative URLs, `data:`, provider-backed `blob:`, authorized `file:`, `byui:`, and `about:blank` fetch work; other `about:` URLs are rejected                                                                                            | Medium       |
 | Request headers and methods | Method validation, request/no-CORS guards, internal generated-header channels, and response filtering exist; later redirect/header rules remain                                                                                                  | Medium       |
 | Request and response bodies | Authoritative buffered/streaming `Body`, helpers, metadata, fallible cloning, bounded teeing, and null-body handling exist in the committed slice; JavaScript conversion, keepalive lifetime, and the in-progress body ownership refactor remain | Medium       |
-| Credentials and cookies     | `CookieService` exposes selection/storage hooks, but the current browser capability selects no cookies and stores none; matching, persistence, and policy remain provider work                                                               | Critical     |
+| Credentials and cookies     | Browser composition has a profile/top-level-site partitioned cookie store with host/domain/path/secure/SameSite/expiry matching and profile-owned persistent records; TLS client certificates and HTTP authentication remain absent                  | High         |
 | CORS and response tainting  | Simple and preflighted CORS checks, URL-list-derived redirect taint, a partitioned preflight cache, and filtered views exist on every HTTP redirect hop; browser-generated headers participate in the same per-hop preflight decision, while browser policy values remain partial | High         |
 | Redirects                   | Controller follows validated HTTP(S) redirects with per-hop policy, credentials, origin/referrer transitions, cache lookup, and `follow`, `error`, and `manual` modes; broader browser subsystems remain partial                                  | Medium       |
 | HTTP cache                  | Process-local bounded cache with network-key-derived partitions, `Vary` variants, validators, revalidation, stale extensions, cache modes, and invalidation; durable persistence and complete shared HTTP admission/freshness policy remain absent | High |
-| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; CSP, mixed content, CORP, SRI, and worker interception remain provider/later-step work                                                                                                         | Critical     |
+| Fetch policy integrations   | Browser-context requests require `RequestPolicyService`; browser document policies and configurable CSP `connect-src` enforce a conservative CSP subset, mixed content, Upgrade Insecure Requests, CORP, and destination-aware MIME/nosniff checks. Bounded SHA-2 Subresource Integrity verification and in-memory worker interception are integrated; response-delivered policy installation and durable worker lifecycle remain later work | Critical     |
 | Cancellation and lifecycle  | Basic abort signal and broad best-effort lifecycle observer events work, but Fetch controller state, abort reasons, body timing, and abort-event reporting are absent                                                               | Medium       |
 | Fetch API surface           | Rust `Request`, filtered `Response`, guarded `Headers`, shared `Body`, response cloning, and body helpers exist; complete JavaScript bindings remain                                                                                             | High         |
 | Scheduling and transport    | HTTP/2, compression, pooling, priority mapping, and lifecycle diagnostics are available; scheduler ordering, body timing, and HTTP/3 are absent                                                                                          | Low/Medium   |
@@ -119,11 +119,24 @@ add aggregate keepalive quotas when keepalive lifetime support is integrated.
 
 ### 4. Credentials, cookies, and authentication
 
-**Evidence:** [`CookieService`](../src/api/services.rs) supplies cookie selection and storage decisions for browser-context requests. The controller calls those methods only when the credentials mode permits credentials. The engine itself has no durable cookie store. `FetchEnvironment` carries an optional `NetworkPartitionKey`, while `CachePartitionService` supplies the process-local cache partition key.
+**Evidence:** [`CookieService`](../src/api/services.rs) supplies cookie selection and storage decisions for browser-context requests. The controller calls those methods only when the credentials mode permits credentials. The engine itself has no durable cookie store. `FetchEnvironment` carries an optional `NetworkPartitionKey`, while `CachePartitionService` receives an opaque browser/storage-owned cache partition identity.
 
 Fetch credentials include cookies, TLS client certificates, and HTTP authentication entries. The engine delegates cookie matching, persistence, and policy to its provider; it does not implement those rules. TLS client certificate selection and HTTP authentication entries are still absent. `omit`, `same-origin`, and `include` now determine whether provider credential methods are invoked.
 
-This remains a critical integration gap: the provider-owned cookie store must be keyed by the request's network partition/origin context and integrated with CORS credentials checks rather than simply attaching every matching cookie.
+Browser composition now uses a profile-namespace and top-level-site-partitioned
+cookie store. It parses separate `Set-Cookie` fields after response approval,
+matches host-only/domain/path/secure/SameSite rules at selection time, prunes
+expired records, and provides profile-owned persistent records while retaining
+session-only records in memory. `net` continues to gate both selection and
+storage on credentials mode and CORS approval. Remaining credential work is
+TLS client-certificate and HTTP-authentication selection, plus integrating a
+durable cookie persistence and a standards-aware durable HTTP cache.
+
+The browser integration suite additionally loads a cookie-setting document and
+proves that its same-origin stylesheet, script, image, and API request share
+the runtime's profile and top-level-site partition. This closes the supported
+browser-capability composition slice; the remaining items above are broader
+credential and durable-cache work.
 
 ### 5. CORS, no-CORS, and response filtering
 
@@ -194,18 +207,27 @@ The referrer-policy enum and explicit/client referrer reduction logic are presen
 
 ### 9. Security and browser integration hooks
 
-**Evidence:** Browser-context requests require [`RequestPolicyService`](../src/api/services.rs), while response authorization and service-worker decisions use their own focused capabilities. Integrity, navigation fetch, and keepalive lifetime are rejected before transport. A provider may authorize destination/initiator context and return a service-worker network decision; an interception decision fails closed until worker responses are supported.
+**Evidence:** Browser-context requests require [`RequestPolicyService`](../src/api/services.rs), while response authorization and service-worker decisions use their own focused capabilities. Malformed integrity metadata, navigation fetch, and keepalive lifetime are rejected before transport. Supported SHA-2 integrity metadata buffers a bounded terminal body and verifies it before exposure, cookies, client hints, or cache capture. A service worker may return a browser-owned response, continue to network, or refuse before HTTP cache, cookie, or transport work; worker responses use the shared response policy and filtering path.
 
-The Fetch Standard coordinates with other web-platform policies. Remaining integrations include:
+The browser now supplies document-owned CSP source-list checks, HTTPS mixed-content
+blocking, CORP and script/style MIME/nosniff checks through those services. The
+network layer retains `FetchEnvironment.document_policy` across clones and redirects,
+and applies `upgrade-insecure-requests` before validating initial and redirect
+URLs. Browser composition propagates the final document policy to subresources
+and script fetches; web-authored request options cannot override it. Script
+Location requests apply the inherited URL upgrade before browser navigation.
+Full inherited navigation-policy lifecycle across browser UI navigation remains
+outside this subset. See the
+[supported browser policy subset](../../browser/src/document_policy.rs), including
+conservative denial for unsupported enforcement directives and nonce/hash-based
+inline authentication. Full CSP semantics, report delivery, body sniffing and
+Cross-Origin-Embedder-Policy remain incomplete.
 
-- Content Security Policy and mixed-content checks;
-- Upgrade Insecure Requests;
-- service-worker interception and bypass behavior;
+- response-delivered Content Security Policy installation;
+- durable service-worker installation, lifecycle, and worker-runtime behavior;
 - Fetch Metadata request headers and navigation/client context;
-- Cross-Origin-Resource-Policy and MIME/nosniff blocking;
-- Subresource Integrity verification of the response body;
 - `keepalive` lifetime/quota enforcement and deferred fetch;
-- durable network partition state and standards-aware HTTP cache partitions;
+- a standards-aware durable HTTP cache;
 - offline/network-state integration;
 - TLS client certificates and HTTP authentication entries;
 - timing information for Resource Timing/Navigation Timing and server timing;
@@ -229,9 +251,10 @@ keepalive request currently fails with `UnsupportedFeature` before network I/O,
 including an in-quota request, until lifetime handling exists. Integrity still
 fails explicitly. Navigation is currently permitted only for the authorized
 `file:` provider path; other navigation fetches fail explicitly. The browser's
-current `BrowserFetchCapabilities` is deliberately conservative: it supplies no
-cookies, ignores `Set-Cookie`, and always selects the network path for service
-workers. Browser policy, durable cookie/cache state, worker-network,
+current `BrowserFetchCapabilities` supplies partitioned cookie selection and
+`Set-Cookie` storage through a profile-owned record store, plus session-owned
+service-worker matching by scope and top-level-site partition. Browser policy,
+durable cache state, worker installation/lifecycle,
 diagnostics, and scheme-provider inputs remain outside this crate.
 
 ### 10. Cancellation and fetch lifecycle
@@ -267,7 +290,7 @@ subset and limitations are stated in
 
 **Evidence:** [`Request::transport_priority`](../src/api/request/definition.rs) maps Fetch low/auto/high priority to scheduler priority classes, but [`RequestScheduler::submit`](../src/scheduling/scheduler.rs) still receives `_priority` and never reorders admission. Reqwest is configured for Rustls, HTTP/2, compression, pooling, and a custom user agent in [`ReqwestTransport::new`](../src/transport/reqwest.rs).
 
-The semaphore provides concurrency admission, and Fetch priority now reaches the scheduler boundary, but it still has no effect on ordering. Lifecycle events cover decision points and response headers, but not body timing, and cancellation does not yet emit the reserved abort event. There are no per-origin/host limits, network partition-aware connection pools, connection timing records, proxy policy, offline mode, or HTTP/3 transport. These are not all required for a minimal HTTP(S) Fetch subset, but they are gaps from the browser-wide behavior described by the standard and the crate's stated browser boundary.
+The semaphore provides concurrency admission, and Fetch priority now reaches the scheduler boundary, but it still has no effect on ordering. Lifecycle events cover decision points, response headers, and aborts after preparation, but not body timing; an abort before preparation has no prepared-request event. There are no per-origin/host limits, network partition-aware connection pools, connection timing records, proxy policy, offline mode, or HTTP/3 transport. These are not all required for a minimal HTTP(S) Fetch subset, but they are gaps from the browser-wide behavior described by the standard and the crate's stated browser boundary.
 
 ### 13. Scheme-provider contract and local response lifecycle
 
@@ -303,10 +326,10 @@ currently composed `byui:` and `file:` providers, while retaining the generic
 1. Expand `data:`, `byui:`, `file:`, and `about:blank` edge-case and provider-isolation coverage.
 2. Implement credentials/cookie policy and strict same-origin/CORS/no-CORS response filtering across HTTP and local schemes.
 3. Complete per-hop redirect CORS/security and credential policy.
-4. Complete durable partitioning and shared-cache policy if a standards-aware cache is added or a cache backend is adopted.
+4. Complete shared-cache policy if a standards-aware durable cache backend is added or adopted.
 5. Complete JavaScript body conversion semantics on top of the explicit Rust fork/tee API.
 6. Resume browser-owned `blob:` lifecycle integration when its registry owner is scheduled.
-7. Add integrity, keepalive, service-worker, CSP/mixed-content, MIME/CORP, and timing hooks as the surrounding browser subsystems become available.
+7. Add streaming integrity, keepalive, durable service-worker, response-delivered policy, and timing hooks as the surrounding browser subsystems become available.
 
 ## Suggested regression-test matrix
 

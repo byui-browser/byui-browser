@@ -70,7 +70,9 @@ impl CookieService for FailingServices {
 impl ServiceWorkerService for FailingServices {
     fn service_worker(&self, _request: &Request) -> Result<ServiceWorkerDecision, RequestError> {
         if matches!(self.0, FailurePoint::Worker) {
-            Ok(ServiceWorkerDecision::Intercept)
+            Ok(ServiceWorkerDecision::Refused(
+                net::ServiceWorkerRefusal::Rejected,
+            ))
         } else {
             Ok(ServiceWorkerDecision::Network)
         }

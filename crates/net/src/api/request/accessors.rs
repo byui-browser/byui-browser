@@ -62,16 +62,24 @@ impl Request {
     pub(crate) fn redirect_mode(&self) -> RedirectMode {
         self.redirect_mode
     }
-    /// Returns the request destination used by browser policy.
-    pub(crate) fn destination(&self) -> RequestDestination {
+    /// Returns the resource destination used by browser security policy and generated headers.
+    pub fn destination(&self) -> RequestDestination {
         self.destination
+    }
+    /// Returns whether a user activation initiated this request.
+    ///
+    /// Browser policy uses this signal when deciding whether a navigation may
+    /// carry user-activation metadata. It is request-scoped and remains true
+    /// across redirects belonging to the same fetch.
+    pub fn has_user_activation(&self) -> bool {
+        self.user_activation
     }
     /// Returns whether service-worker interception remains enabled.
     pub(crate) fn service_workers_mode(&self) -> ServiceWorkersMode {
         self.service_workers
     }
     /// Returns the request initiator category.
-    pub(crate) fn initiator(&self) -> InitiatorType {
+    pub fn initiator(&self) -> InitiatorType {
         self.initiator
     }
     /// Returns optional subresource-integrity metadata.

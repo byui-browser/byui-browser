@@ -1030,6 +1030,7 @@ impl Context<'_> {
             synthetic_bold: source.style.font_synthesis.0,
             synthetic_italic: source.style.font_synthesis.1,
             text_decoration: source.style.text_decoration.clone(),
+            text_decoration_skip_ink: source.style.text_decoration_skip_ink,
             clip: None,
         }));
     }

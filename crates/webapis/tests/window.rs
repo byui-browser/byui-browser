@@ -161,6 +161,39 @@ fn keyboard_event_constructor_exposes_ui_events_defaults_and_modifier_state() {
 }
 
 #[test]
+fn input_event_constructor_exposes_input_events_defaults_and_dispatches_on_nodes() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+    register_document(
+        &mut realm,
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+    )
+    .unwrap();
+    assert_eq!(
+        realm.evaluate_script(
+            "var target = document.getElementById('target'); var seen = null;
+             target.addEventListener('input', function(event) {
+               seen = [event.type, event.data, event.inputType, event.isComposing,
+                       event.dataTransfer, event.bubbles, event.cancelable,
+                       event.target === target];
+             });
+             var defaults = InputEvent('input');
+             var payload = {answer: 42};
+             var event = InputEvent('input', {bubbles: true, cancelable: true,
+                 data: 'x', inputType: 'insertText', isComposing: true,
+                 dataTransfer: payload});
+             target.dispatchEvent(event);
+             defaults.data === null && defaults.inputType === '' &&
+             !defaults.isComposing && defaults.dataTransfer === null &&
+             seen !== null && seen[0] === 'input' && seen[1] === 'x' &&
+             seen[2] === 'insertText' && seen[3] && seen[4] === payload &&
+             seen[5] && seen[6] && seen[7]"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
 fn custom_event_preserves_detail_and_dispatches_like_an_event() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();
@@ -1373,6 +1406,63 @@ fn clear_timeout_cancels_callback_and_string_handler_runs() {
     let Some(Value::Object(window)) = realm.registered_global_value("window") else {
         panic!("window global should be registered");
     };
+    assert_eq!(webapis::run_window_timers(&window).unwrap(), 1);
+    assert_eq!(realm.evaluate_script("calls"), Ok(Value::Number(1.0)));
+}
+
+#[test]
+fn document_policy_blocks_string_timeouts_but_preserves_function_callbacks() {
+    let mut realm = Realm::new();
+    // Browser boot installs security globals first, then the final policy.
+    register_window(&mut realm).unwrap();
+    let window = webapis::register_window_with_document_policy(
+        &mut realm,
+        "https://example.com/",
+        1.0,
+        None,
+        false,
+    )
+    .unwrap();
+    realm
+        .evaluate_script("var calls = 0; window.allow_string_compilation = true")
+        .unwrap();
+    assert!(
+        realm
+            .evaluate_script("setTimeout('calls = 99', 0)")
+            .is_err()
+    );
+    assert!(
+        realm
+            .evaluate_script("window.setTimeout('calls = 99', 0)")
+            .is_err()
+    );
+    assert!(
+        realm
+            .evaluate_script("setInterval('calls = 99', 0)")
+            .is_err()
+    );
+    realm
+        .evaluate_script("function tick() { calls = calls + 1; } setTimeout(tick, 0)")
+        .unwrap();
+    assert_eq!(webapis::run_window_timers(&window).unwrap(), 1);
+    assert_eq!(realm.evaluate_script("calls"), Ok(Value::Number(1.0)));
+    assert_eq!(webapis::run_window_timers(&window).unwrap(), 0);
+}
+
+#[test]
+fn document_policy_can_explicitly_allow_string_timeout_compilation() {
+    let mut realm = Realm::new();
+    let window = webapis::register_window_with_document_policy(
+        &mut realm,
+        "https://example.com/",
+        1.0,
+        None,
+        true,
+    )
+    .unwrap();
+    realm
+        .evaluate_script("var calls = 0; setTimeout('calls = calls + 1', 0)")
+        .unwrap();
     assert_eq!(webapis::run_window_timers(&window).unwrap(), 1);
     assert_eq!(realm.evaluate_script("calls"), Ok(Value::Number(1.0)));
 }

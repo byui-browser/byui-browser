@@ -11,7 +11,8 @@ const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
 
 /// CSS-wide keywords, which a shorthand copies to each longhand unchanged.
-const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "revert-layer"];
+pub(crate) const CSS_WIDE_KEYWORDS: [&str; 5] =
+    ["inherit", "initial", "unset", "revert", "revert-layer"];
 
 /// Expands one declaration into the longhand declarations it sets.
 ///
@@ -29,10 +30,11 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["inherit", "initial", "unset", "revert", "
 /// §3.10). The supported WebKit animation and flexbox aliases normalize to
 /// their standard property names; legacy box alignment values are translated
 /// to their modern flex equivalents.
-/// `background` currently expands only its color component; image and other
-/// layer components are ignored. Numeric `flex` forms and the common
-/// `-webkit-flex`, `-webkit-box-flex`, `-webkit-box-sizing`, and
-/// `-webkit-box-shadow` aliases map to the corresponding supported longhands.
+/// `background` expands to `background-color`, `-image`, `-position`,
+/// `-size`, and `-repeat`, resetting omitted ones; attachment, origin, and
+/// clip components and unrecognized ones are ignored. Numeric `flex` forms and the common
+/// `-webkit-flex`, `-webkit-box-flex`, `-webkit-box-sizing`,
+/// `-webkit-background-size`, and `-webkit-box-shadow` aliases map to the corresponding supported longhands.
 /// `font` expands to `font-style`, `font-variant`, `font-weight`,
 /// `font-stretch`, `font-size`, `line-height`, and `font-family`, resetting
 /// omitted components to `normal` (CSS Fonts 4 §2.8). System font keywords
@@ -137,6 +139,7 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             | "transform" | "transform-origin" => (property, declaration.value.clone()),
             "box-shadow" => ("box-shadow", declaration.value.clone()),
             "box-sizing" => ("box-sizing", declaration.value.clone()),
+            "background-size" => ("background-size", declaration.value.clone()),
             "box-flex" => ("flex-grow", declaration.value.clone()),
             "box-orient" => ("flex-direction", legacy_box_orient(&declaration.value)),
             "flex" => return expand_flex(&declaration.value),
@@ -156,7 +159,7 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
         }];
     }
     if declaration.property == "background" {
-        return expand_background(&declaration.value);
+        return crate::background::expand(&declaration.value);
     }
     if declaration.property == "outline" {
         return expand_outline(&declaration.value);
@@ -237,7 +240,15 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     }
     if matches!(
         declaration.property.as_str(),
-        "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+        "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-block-start"
+            | "border-block-end"
     ) {
         return expand_border(declaration);
     }
@@ -338,27 +349,6 @@ fn legacy_box_pack(value: &str) -> String {
         "justify" => "space-between".to_owned(),
         _ => value.to_owned(),
     }
-}
-
-/// Expands the supported color-only portion of `background`. Image, repeat,
-/// position, and sizing components are ignored; the shorthand still resets
-/// the background color when it contains no supported color.
-fn expand_background(value: &str) -> Vec<Declaration> {
-    let color = if CSS_WIDE_KEYWORDS
-        .iter()
-        .any(|keyword| value.trim().eq_ignore_ascii_case(keyword))
-    {
-        value.trim()
-    } else {
-        split_components(value)
-            .into_iter()
-            .find(|part| crate::parse_color(part).is_some())
-            .unwrap_or("transparent")
-    };
-    vec![Declaration {
-        property: "background-color".to_owned(),
-        value: color.to_owned(),
-    }]
 }
 
 /// Expands the width, style, and color components of the outline shorthand.
@@ -967,10 +957,36 @@ mod tests {
     }
 
     #[test]
+    fn logical_border_shorthand_expands_to_logical_longhands() {
+        assert_eq!(
+            expanded("border-inline-end", "2px solid red"),
+            [
+                ("border-inline-end-width".into(), "2px".into()),
+                ("border-inline-end-style".into(), "solid".into()),
+                ("border-inline-end-color".into(), "red".into()),
+            ]
+        );
+        assert_eq!(
+            expanded("border-inline-end", "none"),
+            [
+                ("border-inline-end-width".into(), "medium".into()),
+                ("border-inline-end-style".into(), "none".into()),
+                ("border-inline-end-color".into(), "currentcolor".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn supported_css_property_shorthands_expand_to_longhands() {
         assert_eq!(
             expanded("background", "url(image.png) center red"),
-            [("background-color".into(), "red".into())]
+            [
+                ("background-color".into(), "red".into()),
+                ("background-image".into(), "url(image.png)".into()),
+                ("background-position".into(), "center".into()),
+                ("background-size".into(), "auto".into()),
+                ("background-repeat".into(), "repeat".into()),
+            ]
         );
         assert_eq!(
             expanded("outline", "2px dashed blue"),
@@ -995,6 +1011,10 @@ mod tests {
         assert_eq!(
             expanded("-webkit-box-flex", "2"),
             [("flex-grow".into(), "2".into())]
+        );
+        assert_eq!(
+            expanded("-webkit-background-size", "10px 50%"),
+            [("background-size".into(), "10px 50%".into())]
         );
         assert_eq!(
             expanded("-ms-transform", "rotate(45deg)"),

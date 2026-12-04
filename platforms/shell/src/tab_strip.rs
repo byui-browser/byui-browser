@@ -29,19 +29,22 @@ pub(crate) enum Action {
 /// Reads the macOS accessibility setting at startup. Other desktops may opt
 /// out through BYUI_BROWSER_REDUCED_MOTION=1 until native queries are exposed.
 pub(crate) fn reduced_motion() -> bool {
-    if std::env::var_os("BYUI_BROWSER_REDUCED_MOTION").is_some_and(|v| v == "1") {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("defaults")
-            .args(["read", "com.apple.universalaccess", "reduceMotion"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "1")
-    }
-    #[cfg(not(target_os = "macos"))]
+    std::env::var_os("BYUI_BROWSER_REDUCED_MOTION").is_some_and(|v| v == "1")
+        || system_reduced_motion()
+}
+
+#[cfg(target_os = "macos")]
+fn system_reduced_motion() -> bool {
+    std::process::Command::new("defaults")
+        .args(["read", "com.apple.universalaccess", "reduceMotion"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "1")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_reduced_motion() -> bool {
     false
 }
 
@@ -930,6 +933,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn long_labels_fit_using_font_width_and_complete_graphemes() {
         let font = toolbar::load_ui_font([

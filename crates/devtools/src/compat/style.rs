@@ -1211,6 +1211,28 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
         // The shorthand currently applies its color component; image, repeat,
         // position, and sizing components are reported as separate gaps.
         "background" => Some(differs("#t{background:#ff0000}", "")),
+        // Sizes, positions, and repeats only show on a background image.
+        "background-size" | "-webkit-background-size" => Some(differs(
+            &format!("#t{{background-image:linear-gradient(red,blue);{property}:10px 10px}}"),
+            "#t{background-image:linear-gradient(red,blue)}",
+        )),
+        // `url()` images are reported as a partial-support gap instead.
+        "background-image" => Some(differs(
+            "#t{background-image:linear-gradient(red,blue)}",
+            "",
+        )),
+        "background-position" | "background-repeat" => Some(differs(
+            &format!(
+                "#t{{background-image:linear-gradient(red,blue);background-size:10px 10px;\
+                 {property}:{}}}",
+                if property == "background-repeat" {
+                    "no-repeat"
+                } else {
+                    "5px 5px"
+                }
+            ),
+            "#t{background-image:linear-gradient(red,blue);background-size:10px 10px}",
+        )),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
             page.list.items.iter().any(|item| {
                 matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)
@@ -1237,6 +1259,16 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
         "border-left-color" => Some(differs(
             "#t{border:4px solid;border-left-color:#ff0000}",
             "#t{border:4px solid}",
+        )),
+        // Width has no visible effect while the corresponding border style
+        // is `none` (the default), so give the left edge a visible border.
+        "border-left-width" => Some(differs(
+            "#t{border-left-style:solid;border-left-width:10px}",
+            "#t{border-left-style:solid;border-left-width:1px}",
+        )),
+        "border-right-width" => Some(differs(
+            "#t{border-right-style:solid;border-right-width:10px}",
+            "#t{border-right-style:solid;border-right-width:1px}",
         )),
         "clear" => Some(differs(
             "#c{float:left;width:50px;height:40px}#d{clear:left}",
@@ -1265,6 +1297,12 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
                 )
             })
         })),
+        // The fixture text includes descenders, so auto should break the
+        // underline into multiple strokes while none keeps a continuous line.
+        "text-decoration-skip-ink" => Some(differs(
+            "#t{text-decoration:underline;text-decoration-skip-ink:auto}",
+            "#t{text-decoration:underline;text-decoration-skip-ink:none}",
+        )),
 
         "animation" => Some(same(
             "@keyframes probe{from{height:40px}to{height:40px}}#t{animation:probe 1s linear infinite}",
@@ -1325,6 +1363,26 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
     for declaration in declarations {
         let value = declaration.value.trim().to_ascii_lowercase();
         let gap = match declaration.property.as_str() {
+            "background" | "background-image" if calls(&value, "url") => Some((
+                "Background url() images",
+                "Background images from url() are not loaded or painted; the layer keeps its place, so the other layers and the background color still paint.",
+            )),
+            "background" | "background-image"
+                if [
+                    "radial-gradient",
+                    "conic-gradient",
+                    "repeating-linear-gradient",
+                    "image-set",
+                    "cross-fade",
+                ]
+                .iter()
+                .any(|name| calls(&value, name)) =>
+            {
+                Some((
+                    "Non-linear gradients and image functions",
+                    "Only linear-gradient() paints. Radial, conic, and repeating gradients, image-set(), and cross-fade() are dropped, leaving the earlier background-image in effect.",
+                ))
+            }
             "cursor" if calls(&value, "url") => Some((
                 "Image cursors",
                 "Custom cursor images and hotspots are not implemented; the native cursor uses the keyword fallback.",
@@ -1619,6 +1677,21 @@ mod tests {
             find_property(css, "justify-content").map(|o| line_at(css, o)),
             Some(1)
         );
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_changes_underlined_descenders() {
+        assert!(property_has_effect("text-decoration-skip-ink", &[]));
+    }
+
+    #[test]
+    fn border_left_width_probe_uses_visible_border_style() {
+        assert!(property_has_effect("border-left-width", &[]));
+    }
+
+    #[test]
+    fn border_right_width_probe_uses_visible_border_style() {
+        assert!(property_has_effect("border-right-width", &[]));
     }
 
     #[test]

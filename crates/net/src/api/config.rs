@@ -24,6 +24,11 @@ pub struct Config {
     pub max_keepalive_body_size: u64,
     /// Maximum response-body size, in bytes, captured by the process-local cache.
     pub max_cache_body_size: usize,
+    /// Maximum response-body size, in bytes, buffered to verify subresource integrity.
+    ///
+    /// Requests with integrity metadata are not exposed until their complete
+    /// body fits within this limit and matches a supported digest.
+    pub max_integrity_body_size: usize,
     /// Maximum number of primary entries retained by the process-local response cache.
     ///
     /// A primary entry may contain multiple `Vary` variants. Zero disables
@@ -49,6 +54,7 @@ impl Default for Config {
             max_in_flight: 32,
             max_keepalive_body_size: 65_536,
             max_cache_body_size: 8 * 1024 * 1024,
+            max_integrity_body_size: 8 * 1024 * 1024,
             max_cache_entries: 256,
             max_cache_total_body_size: 64 * 1024 * 1024,
             max_preflight_cache_age: Duration::from_secs(2 * 60 * 60),

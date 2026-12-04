@@ -18,8 +18,9 @@ shared by controller clones, receives best-effort non-failing events, and must
 be quick, non-blocking, and panic-free. The feed reports request preparation,
 cache and preflight decisions, queue start and admission, transport start and
 response headers, redirects, response finalization, and completion or failure
-for the relevant execution paths. The abort phase is reserved in the public
-enum but is not currently emitted by the controller's cancellation branch.
+for the relevant execution paths. The controller emits the abort phase when
+an abort occurs after preparation; requests already aborted before preparation
+fail before an event can be associated with a prepared request.
 Events contain request IDs, active URLs, timestamps, status when known, cache
 provenance, and redirect counts, but never bodies, credentials, or error
 strings.
@@ -129,16 +130,23 @@ work.
   controller without request policy is for standalone requests without client
   context. A request carrying browser client context requires a browser-owned
   `RequestPolicyService`; the other focused traits supply response decisions,
-  credential selection and storage, a service-worker network decision, a cache
-  partition, and a response-header observation hook. `Set-Cookie` reaches only
+  credential selection and storage, a service-worker response/network/refusal
+  decision, a cache partition, and a response-header observation hook. `Set-Cookie` reaches only
   the trusted cookie capability. Credential mode still decides whether the
   engine invokes it.
+- Browser composition installs all completed browser-owned capabilities for a
+  `BrowserRuntime`. Its page-level regression loads a document that establishes
+  cookie state, then verifies that the linked stylesheet, script, image, and a
+  same-origin API request share that profile and top-level-site context. This
+  is coverage of the composition boundary; standalone `net` consumers may
+  continue to install only the focused capabilities they own.
 - Integrity, navigation fetch, keepalive lifetime, and nondefault priority
   scheduling fail with `UnsupportedFeature`.
   Manual/error redirect modes are handled by the controller. A service-worker
-  `Intercept` decision also
-  fails closed until worker responses are integrated. The default standalone
-  service-worker mode means no worker is installed.
+  response follows the normal response-policy and filtering path without
+  entering the HTTP cache or cookie store; a worker refusal fails closed before
+  those HTTP side effects. The default standalone service-worker mode means no
+  worker is installed.
 - Reqwest never follows redirects. The controller handles the supported
   redirect loop and returns filtered `OpaqueRedirect` results for manual mode;
   error mode fails before public headers. Per-hop policy checks remain

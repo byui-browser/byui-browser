@@ -236,6 +236,64 @@ pub fn custom_event_constructor(arguments: &[Value]) -> JsResult<Value> {
     Ok(Value::Object(event))
 }
 
+/// Implements the UI Events/Input Events `InputEvent(type, eventInitDict)`
+/// constructor supported by this runtime.
+///
+/// `bubbles` and `cancelable` default to `false`; `data` and `dataTransfer`
+/// default to `null`; `inputType` defaults to the empty string; and
+/// `isComposing` defaults to `false`. The returned object can be dispatched
+/// through the shared `Node`/`EventTarget` path.
+pub fn input_event_constructor(arguments: &[Value]) -> JsResult<Value> {
+    let Some(event_type) = arguments.first() else {
+        return Err(JsError::new("InputEvent() expects an event type"));
+    };
+    let options = match arguments.get(1) {
+        Some(Value::Object(options) | Value::Array(options)) => Some(options),
+        _ => None,
+    };
+    let boolean = |name: &str| {
+        options
+            .and_then(|options| options.get(name))
+            .is_some_and(|value| javascript_truthy(&value))
+    };
+    let number = |name: &str| {
+        options
+            .and_then(|options| options.get(name))
+            .and_then(|value| match value {
+                Value::Number(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or(0.0)
+    };
+    let property = |name: &str, default: Value| {
+        options
+            .and_then(|options| options.get(name))
+            .filter(|value| !matches!(value, Value::Undefined))
+            .unwrap_or(default)
+    };
+    let event = event_object(
+        event_type.to_string(),
+        boolean("bubbles"),
+        boolean("cancelable"),
+    );
+    event.set("composed", Value::Boolean(boolean("composed")));
+    event.set("view", property("view", Value::Null));
+    event.set("detail", Value::Number(number("detail")));
+    event.set("data", property("data", Value::Null));
+    event.set(
+        "inputType",
+        Value::String(
+            options
+                .and_then(|options| options.get("inputType"))
+                .filter(|value| !matches!(value, Value::Undefined))
+                .map_or_else(String::new, |value| value.to_string()),
+        ),
+    );
+    event.set("isComposing", Value::Boolean(boolean("isComposing")));
+    event.set("dataTransfer", property("dataTransfer", Value::Null));
+    Ok(Value::Object(event))
+}
+
 /// Implements the HTML Standard's `HashChangeEvent` constructor.
 pub fn hashchange_event_constructor(arguments: &[Value]) -> JsResult<Value> {
     let Some(event_type) = arguments.first() else {

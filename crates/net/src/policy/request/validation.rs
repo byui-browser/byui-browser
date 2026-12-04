@@ -45,8 +45,8 @@ impl RequestPolicy {
         {
             return Err(RequestError::UnsupportedFeature("client origin"));
         }
-        if request.integrity().is_some() {
-            return Err(RequestError::UnsupportedFeature("subresource integrity"));
+        if let Some(integrity) = request.integrity() {
+            crate::engine::integrity::parse_integrity(integrity)?;
         }
         if request.priority() != RequestPriority::Auto {
             return Err(RequestError::UnsupportedFeature("priority scheduling"));
@@ -60,6 +60,11 @@ impl RequestPolicy {
                 None => return Err(RequestError::InvalidUrl(request.url().to_owned())),
             },
         };
+        let url = request
+            .environment()
+            .document_policy
+            .as_ref()
+            .map_or(url.clone(), |policy| policy.upgrade_url(url));
         self.validate_target(request, &url)?;
         let scheme = FetchScheme::from_url(&url)?;
         if request.mode() == crate::RequestMode::Navigate
@@ -74,7 +79,7 @@ impl RequestPolicy {
         );
         Ok(ValidatedUrl { url, scheme })
     }
-    pub(super) fn validate_target(
+    pub(crate) fn validate_target(
         &self,
         request: &Request,
         url: &reqwest::Url,

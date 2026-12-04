@@ -15,7 +15,7 @@ use crate::element::{
 };
 use crate::event::{
     EventTarget, EventTargetRef, abort_controller_constructor, custom_event_constructor,
-    dispatch_event_at, event_constructor, hashchange_event_constructor,
+    dispatch_event_at, event_constructor, hashchange_event_constructor, input_event_constructor,
 };
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
@@ -371,13 +371,21 @@ pub(crate) fn register_shared_document(
     realm.register_global_function("Event", Arc::new(event_constructor))?;
     realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
     realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
+    realm.register_global_function("InputEvent", Arc::new(input_event_constructor))?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
     let document_value = Value::Object(document_object);
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
-    for name in ["Node", "Document", "Element", "EventTarget", "CustomEvent"] {
+    for name in [
+        "Node",
+        "Document",
+        "Element",
+        "EventTarget",
+        "CustomEvent",
+        "InputEvent",
+    ] {
         if let Some(constructor) = realm.registered_global_value(name) {
             window_object.set(name, constructor);
         }
@@ -685,6 +693,8 @@ pub struct Document {
     /// `blur`. The next successful `focus()` skips `blur` when the recorded
     /// element is no longer connected.
     focused: Option<NodeID>,
+    allow_inline_style_elements: bool,
+    allow_inline_style_attributes: bool,
     /// The JavaScript `document` object and `customElements` registry this
     /// document is registered with, once a realm exposes it to scripts.
     pub(crate) script_bindings: Option<ScriptBindings>,
@@ -713,6 +723,8 @@ impl PartialEq for Document {
             && self.custom_element_nodes == other.custom_element_nodes
             && self.script_elements == other.script_elements
             && self.focused == other.focused
+            && self.allow_inline_style_elements == other.allow_inline_style_elements
+            && self.allow_inline_style_attributes == other.allow_inline_style_attributes
     }
 }
 
@@ -735,15 +747,43 @@ impl Document {
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             focused: None,
+            allow_inline_style_elements: true,
+            allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
         }
+    }
+
+    /// Sets browser-owned permission for inline style elements and attributes.
+    ///
+    /// Both permissions default to allowed. Call this before exposing the
+    /// document to JavaScript; the decisions are not exposed as page properties
+    /// and are retained by document clones. Denied style elements are excluded
+    /// from computed style even after DOM insertion. Denied style attributes
+    /// are ignored during style calculation, and `setAttribute("style", ...)`
+    /// becomes a no-op. This does not authorize external stylesheets or apply
+    /// a Content Security Policy parser; the browser supplies these decisions.
+    pub fn set_inline_style_policy(&mut self, allow_elements: bool, allow_attributes: bool) {
+        self.allow_inline_style_elements = allow_elements;
+        self.allow_inline_style_attributes = allow_attributes;
     }
 
     pub(crate) fn computed_styles(&self) -> ComputedStyles {
         let Some(source) = &self.source_document else {
             return ComputedStyles::default();
         };
+        let sanitized = (!self.allow_inline_style_attributes).then(|| {
+            let mut source = source.clone();
+            for index in 0..source.get_nodes_count() {
+                if let Some(node) = source.get_mut_node(NodeID::new(index))
+                    && let NodeKind::Element(element) = node.get_mut_kind()
+                {
+                    element.remove_attribute("style".to_owned());
+                }
+            }
+            source
+        });
+        let source = sanitized.as_ref().unwrap_or(source);
         let sheets = source
             .get_nodes()
             .iter()
@@ -752,7 +792,7 @@ impl Document {
                 let NodeKind::Element(element) = node.get_kind() else {
                     return None;
                 };
-                (element.get_name() == "style").then(|| {
+                (self.allow_inline_style_elements && element.get_name() == "style").then(|| {
                     parse_stylesheet(&source.text_content(NodeID::new(index)).unwrap_or_default())
                 })
             })
@@ -770,6 +810,8 @@ impl Document {
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             focused: None,
+            allow_inline_style_elements: true,
+            allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
         }
@@ -984,6 +1026,9 @@ impl Document {
         qualified_name: &str,
         value: &str,
     ) -> JsResult<Value> {
+        if !self.allow_inline_style_attributes && qualified_name.eq_ignore_ascii_case("style") {
+            return Ok(Value::Undefined);
+        }
         log::debug!(
             "setAttribute {qualified_name:?} ({} bytes) bridged to the DOM",
             value.len()
@@ -1680,5 +1725,33 @@ mod tests {
             document.inner_html(),
             "<!DOCTYPE html><main id=\"content\"><p>A &amp; B</p><!-- note --><br></main>"
         );
+    }
+
+    #[test]
+    fn inline_style_policy_blocks_existing_and_dynamic_dom_styles() {
+        let mut document = Document::from_html_document(&parse_raw_html(
+            "<main id='root'><style>#target { color: red; }</style><p id='target' style='color: green'>text</p></main>".into(),
+        ));
+        document.set_inline_style_policy(false, false);
+        assert_eq!(document, document.clone());
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+        assert_eq!(realm.evaluate_script(
+            "var target = document.getElementById('target'); var before = window.getComputedStyle(target).color; var sheet = document.createElement('style'); sheet.textContent = '#target { color: blue; }'; document.getElementById('root').appendChild(sheet); target.setAttribute('style', 'color: purple'); before !== 'red' && before !== 'green' && window.getComputedStyle(target).color === before && target.getAttribute('style') === 'color: green'"
+        ), Ok(Value::Boolean(true)));
+    }
+
+    #[test]
+    fn style_element_and_attribute_permissions_are_independent() {
+        let mut document = Document::from_html_document(&parse_raw_html(
+            "<main id='root'><style>#target { color: red; }</style><p id='target'>text</p></main>"
+                .into(),
+        ));
+        document.set_inline_style_policy(false, true);
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+        assert_eq!(realm.evaluate_script(
+            "var target = document.getElementById('target'); var before = window.getComputedStyle(target).color; target.setAttribute('style', 'color: green'); before !== 'red' && window.getComputedStyle(target).color === 'green'"
+        ), Ok(Value::Boolean(true)));
     }
 }
