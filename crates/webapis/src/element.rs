@@ -26,6 +26,7 @@ mod first_child;
 mod first_element_child;
 mod focus;
 mod form_action;
+mod form_enctype;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
@@ -187,6 +188,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
         }),
     );
     define_element_properties(&object, &element, &document);
+    form_enctype::install(&object, &element, &document);
     define_tree_methods(&object, node, &document);
     append::install(&object, &element, &document);
     children::install(&object, &element, &document);
