@@ -1378,6 +1378,63 @@ fn clear_timeout_cancels_callback_and_string_handler_runs() {
 }
 
 #[test]
+fn document_policy_blocks_string_timeouts_but_preserves_function_callbacks() {
+    let mut realm = Realm::new();
+    // Browser boot installs security globals first, then the final policy.
+    register_window(&mut realm).unwrap();
+    let window = webapis::register_window_with_document_policy(
+        &mut realm,
+        "https://example.com/",
+        1.0,
+        None,
+        false,
+    )
+    .unwrap();
+    realm
+        .evaluate_script("var calls = 0; window.allow_string_compilation = true")
+        .unwrap();
+    assert!(
+        realm
+            .evaluate_script("setTimeout('calls = 99', 0)")
+            .is_err()
+    );
+    assert!(
+        realm
+            .evaluate_script("window.setTimeout('calls = 99', 0)")
+            .is_err()
+    );
+    assert!(
+        realm
+            .evaluate_script("setInterval('calls = 99', 0)")
+            .is_err()
+    );
+    realm
+        .evaluate_script("function tick() { calls = calls + 1; } setTimeout(tick, 0)")
+        .unwrap();
+    assert_eq!(webapis::run_window_timers(&window).unwrap(), 1);
+    assert_eq!(realm.evaluate_script("calls"), Ok(Value::Number(1.0)));
+    assert_eq!(webapis::run_window_timers(&window).unwrap(), 0);
+}
+
+#[test]
+fn document_policy_can_explicitly_allow_string_timeout_compilation() {
+    let mut realm = Realm::new();
+    let window = webapis::register_window_with_document_policy(
+        &mut realm,
+        "https://example.com/",
+        1.0,
+        None,
+        true,
+    )
+    .unwrap();
+    realm
+        .evaluate_script("var calls = 0; setTimeout('calls = calls + 1', 0)")
+        .unwrap();
+    assert_eq!(webapis::run_window_timers(&window).unwrap(), 1);
+    assert_eq!(realm.evaluate_script("calls"), Ok(Value::Number(1.0)));
+}
+
+#[test]
 fn queue_microtask_runs_in_fifo_order_and_drains_new_microtasks() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();

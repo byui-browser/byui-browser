@@ -153,9 +153,10 @@ impl HeadlessBrowser {
     }
 
     /// Starts a browser on an existing runtime, for example one opened on a
-    /// persistent profile with [`BrowserRuntime::open`].
+    /// persistent profile with [`BrowserRuntime::open`]. Navigation and script
+    /// fetches share its session cookies and current permission policy.
     pub fn with_runtime(runtime: BrowserRuntime, options: HeadlessOptions) -> io::Result<Self> {
-        let loader = PageLoader::with_permission_policy(runtime.permission_policy())?;
+        let loader = PageLoader::with_runtime(&runtime)?;
         Ok(Self {
             runtime,
             loader,
@@ -184,11 +185,16 @@ impl HeadlessBrowser {
 
     /// Downloads `address` and its subresources, waiting at most the load
     /// timeout.
-    fn fetch(&self, address: &str) -> BackendResult<Page> {
+    fn fetch(&self, address: &str, initiating_document: Option<Url>) -> BackendResult<Page> {
         let (sender, receiver) = mpsc::channel();
-        self.loader.load(address, move |navigation| {
-            let _ = sender.send(navigation);
-        });
+        self.loader.load_with_redirects_from(
+            address,
+            initiating_document,
+            |_| {},
+            move |navigation| {
+                let _ = sender.send(navigation);
+            },
+        );
         let navigation = receiver
             .recv_timeout(self.options.load_timeout)
             .map_err(|_| {
@@ -215,11 +221,7 @@ impl HeadlessBrowser {
     fn open(&mut self, page: &Page) -> BackendResult<Vec<String>> {
         // Drop the previous document first so its listeners cannot run.
         self.session = None;
-        let controller = browser::request_controller_with_observer_and_policy(
-            None,
-            None,
-            self.runtime.permission_policy(),
-        );
+        let controller = self.runtime.request_controller(None);
         let pending = Arc::clone(&self.pending);
         let navigate = Arc::new(move |url: Url, behavior: NavigationBehavior| {
             *pending
@@ -262,7 +264,12 @@ impl HeadlessBrowser {
     /// history. When the first load fails the previous page stays open; when
     /// a later script navigation fails, the last page that opened stays open
     /// and is recorded in history.
-    fn show(&mut self, address: &str, update: HistoryUpdate) -> BackendResult<PageSummary> {
+    fn show(
+        &mut self,
+        address: &str,
+        update: HistoryUpdate,
+        mut initiating_document: Option<Url>,
+    ) -> BackendResult<PageSummary> {
         // A stale request from the previous page must not redirect this one.
         self.take_pending();
         let mut address = address.to_owned();
@@ -277,7 +284,7 @@ impl HeadlessBrowser {
         };
         for _ in 0..=MAX_SCRIPT_NAVIGATIONS {
             log::info!("mcp navigating to {address}");
-            let page = match self.fetch(&address) {
+            let page = match self.fetch(&address, initiating_document.take()) {
                 Ok(page) => page,
                 Err(error) => return fail(self, opened, error),
             };
@@ -290,6 +297,7 @@ impl HeadlessBrowser {
             match self.take_pending() {
                 Some((next, _)) if !same_document(&url, &next) => {
                     log::debug!("page script navigated from {url} to {next}");
+                    initiating_document = Url::parse(&url).ok();
                     address = next.to_string();
                 }
                 pending => {
@@ -348,7 +356,12 @@ impl HeadlessBrowser {
             | NavigationBehavior::Reload
             | NavigationBehavior::History => HistoryUpdate::Replace,
         };
-        Some(self.show(url.as_str(), update))
+        Some(self.show(url.as_str(), update, Url::parse(&current).ok()))
+    }
+
+    /// Reads the initiating URL from browser history, never from page input.
+    fn document_url(&self) -> Option<Url> {
+        self.current_url().and_then(|url| Url::parse(&url).ok())
     }
 
     fn session(&self) -> BackendResult<&PageSession> {
@@ -374,7 +387,7 @@ impl BrowserBackend for HeadlessBrowser {
         if address.is_empty() {
             return Err(BackendError::new("the address is empty"));
         }
-        self.show(address, HistoryUpdate::Push)
+        self.show(address, HistoryUpdate::Push, None)
     }
 
     fn go_back(&mut self) -> BackendResult<PageSummary> {
@@ -383,7 +396,11 @@ impl BrowserBackend for HeadlessBrowser {
         }
         let target = self.index - 1;
         let address = self.history[target].clone();
-        self.show(&address, HistoryUpdate::Traverse(target))
+        self.show(
+            &address,
+            HistoryUpdate::Traverse(target),
+            self.document_url(),
+        )
     }
 
     fn go_forward(&mut self) -> BackendResult<PageSummary> {
@@ -391,12 +408,16 @@ impl BrowserBackend for HeadlessBrowser {
         let Some(address) = self.history.get(target).cloned() else {
             return Err(BackendError::new("there is no later page in history"));
         };
-        self.show(&address, HistoryUpdate::Traverse(target))
+        self.show(
+            &address,
+            HistoryUpdate::Traverse(target),
+            self.document_url(),
+        )
     }
 
     fn reload(&mut self) -> BackendResult<PageSummary> {
         let address = self.current_url().ok_or_else(BackendError::no_page)?;
-        self.show(&address, HistoryUpdate::Replace)
+        self.show(&address, HistoryUpdate::Replace, self.document_url())
     }
 
     fn current_url(&self) -> Option<String> {
@@ -464,7 +485,7 @@ impl BrowserBackend for HeadlessBrowser {
                     return Ok(ClickOutcome::Handled { default_allowed });
                 }
                 return self
-                    .show(&href, HistoryUpdate::Push)
+                    .show(&href, HistoryUpdate::Push, self.document_url())
                     .map(ClickOutcome::Navigated);
             }
         }

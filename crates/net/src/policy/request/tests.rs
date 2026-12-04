@@ -200,3 +200,19 @@ fn http_navigation_requires_browser_document_metadata_and_supports_only_get() {
         Err(RequestError::UnsupportedFeature("navigation fetch"))
     ));
 }
+
+#[test]
+fn document_upgrade_precedes_url_validation_and_preserves_original_input() {
+    let mut request = Request::get("http://app.test/script.js");
+    let mut environment =
+        crate::FetchEnvironment::from_url(crate::Url::parse("https://app.test/").unwrap()).unwrap();
+    environment.document_policy = Some(crate::DocumentPolicy {
+        document_url: crate::Url::parse("https://app.test/").unwrap(),
+        content_security_policies: vec!["upgrade-insecure-requests".into()],
+        block_external_network: false,
+    });
+    request.set_environment(environment);
+    let validated = RequestPolicy.validate_request(&request, 65_536).unwrap();
+    assert_eq!(validated.url.as_str(), "https://app.test/script.js");
+    assert_eq!(request.url(), "http://app.test/script.js");
+}

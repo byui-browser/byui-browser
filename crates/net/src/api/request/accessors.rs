@@ -62,8 +62,8 @@ impl Request {
     pub(crate) fn redirect_mode(&self) -> RedirectMode {
         self.redirect_mode
     }
-    /// Returns the request destination used by browser policy.
-    pub(crate) fn destination(&self) -> RequestDestination {
+    /// Returns the resource destination used by browser security policy.
+    pub fn destination(&self) -> RequestDestination {
         self.destination
     }
     /// Returns whether service-worker interception remains enabled.

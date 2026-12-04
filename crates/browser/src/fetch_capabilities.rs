@@ -15,8 +15,9 @@ use std::{
 
 /// Browser-owned Fetch policy defaults for the current composition slice.
 ///
-/// The service permits requests and responses after the engine's own Fetch
-/// validation. Cookies are validated by security using browser-owned request
+/// After the engine's own Fetch validation, this service enforces the browser's
+/// documented document-policy subset on requests and responses. Cookies are
+/// validated by security using browser-owned request
 /// context and the current permission policy. Service workers continue on the
 /// network path. HTTP cache partitions combine a
 /// process-local namespace with the request's network partition key; they are
@@ -145,14 +146,14 @@ impl Default for BrowserFetchCapabilities {
 }
 
 impl RequestPolicyService for BrowserFetchCapabilities {
-    fn check_request(&self, _request: &Request) -> Result<(), RequestError> {
-        Ok(())
+    fn check_request(&self, request: &Request) -> Result<(), RequestError> {
+        crate::document_policy::check_request(request)
     }
 }
 
 impl ResponsePolicyService for BrowserFetchCapabilities {
-    fn check_response(&self, _request: &Request, _info: &ResponseInfo) -> Result<(), RequestError> {
-        Ok(())
+    fn check_response(&self, request: &Request, info: &ResponseInfo) -> Result<(), RequestError> {
+        crate::document_policy::check_response(request, info)
     }
 }
 

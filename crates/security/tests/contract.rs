@@ -1,6 +1,4 @@
 //! Public-contract tests for `security`.
-//!
-//! Run ignored tests with `cargo test -p security -- --ignored` to see the backlog.
 
 use security::{CookieAccess, CookieJar, CookieRequest, Origin, same_origin};
 use std::time::SystemTime;
@@ -9,7 +7,6 @@ use url::Url;
 mod support;
 
 #[test]
-#[ignore = "TODO(security): origin parsing not implemented"]
 fn parses_origin_with_default_port() {
     let origin = Origin::parse("https://byui.instructure.com/courses/1").expect("origin");
     assert_eq!(origin.scheme(), "https");
@@ -18,7 +15,6 @@ fn parses_origin_with_default_port() {
 }
 
 #[test]
-#[ignore = "TODO(security): origin parsing not implemented"]
 fn path_does_not_affect_origin() {
     let a = Origin::parse("https://example.test/a").expect("origin");
     let b = Origin::parse("https://example.test/b").expect("origin");
