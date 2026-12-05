@@ -20,6 +20,13 @@ use crate::event::{
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
 
+fn is_value_mode_input(input_type: &str) -> bool {
+    !matches!(
+        input_type,
+        "checkbox" | "radio" | "button" | "submit" | "reset" | "image"
+    )
+}
+
 /// Implements JavaScript `document.getElementById(id)`.
 pub fn get_element_by_id(document: &Document, arguments: &[Value]) -> JsResult<Value> {
     let [Value::String(id)] = arguments else {
@@ -677,6 +684,12 @@ pub fn register_document_on_window(
     register_document(realm, document)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputValueState {
+    value: String,
+    dirty: bool,
+}
+
 /// Script-visible `document` object.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -686,6 +699,9 @@ pub struct Document {
     pub(crate) event_targets: Arc<Mutex<HashMap<usize, EventTargetRef>>>,
     custom_element_nodes: HashSet<NodeID>,
     script_elements: HashMap<NodeID, Object>,
+    /// Current values and dirty flags for input elements whose value differs
+    /// from their `value` content attribute.
+    input_values: HashMap<NodeID, InputValueState>,
     /// The element last passed to `Element.focus()`, retained until another
     /// focusable element is focused.
     ///
@@ -723,6 +739,7 @@ impl PartialEq for Document {
             && self.custom_element_nodes == other.custom_element_nodes
             && self.script_elements == other.script_elements
             && self.focused == other.focused
+            && self.input_values == other.input_values
             && self.allow_inline_style_elements == other.allow_inline_style_elements
             && self.allow_inline_style_attributes == other.allow_inline_style_attributes
     }
@@ -746,6 +763,7 @@ impl Document {
             event_targets: Arc::default(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
+            input_values: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -809,6 +827,7 @@ impl Document {
             event_targets: Arc::default(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
+            input_values: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -1033,14 +1052,17 @@ impl Document {
             "setAttribute {qualified_name:?} ({} bytes) bridged to the DOM",
             value.len()
         );
-        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
-        document
-            .set_attribute(node, qualified_name, value)
-            .map_err(|error| {
-                log::debug!("setAttribute {qualified_name:?} failed: {error}");
-                JsError::new(error.to_string())
-            })?;
-        self.elements = collect_elements(document);
+        {
+            let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+            document
+                .set_attribute(node, qualified_name, value)
+                .map_err(|error| {
+                    log::debug!("setAttribute {qualified_name:?} failed: {error}");
+                    JsError::new(error.to_string())
+                })?;
+        }
+        self.input_attribute_changed(node, qualified_name, Some(value));
+        self.elements = collect_elements(self.source_document.as_ref().unwrap());
         Ok(Value::Undefined)
     }
 
@@ -1054,15 +1076,107 @@ impl Document {
         qualified_name: &str,
     ) -> JsResult<bool> {
         log::debug!("removeAttribute {qualified_name:?} bridged to the DOM");
-        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
-        let removed = document
-            .remove_attribute(node, qualified_name)
-            .map_err(|error| {
-                log::debug!("removeAttribute {qualified_name:?} failed: {error}");
-                JsError::new(error.to_string())
-            })?;
-        self.elements = collect_elements(document);
+        let removed = {
+            let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+            document
+                .remove_attribute(node, qualified_name)
+                .map_err(|error| {
+                    log::debug!("removeAttribute {qualified_name:?} failed: {error}");
+                    JsError::new(error.to_string())
+                })?
+        };
+        if removed {
+            self.input_attribute_changed(node, qualified_name, None);
+        }
+        self.elements = collect_elements(self.source_document.as_ref().unwrap());
         Ok(removed)
+    }
+
+    /// Returns an input's current value, applying the HTML input value mode
+    /// and preserving the dirty value flag across attribute mutations.
+    pub(crate) fn input_value(&mut self, node: NodeID) -> Option<String> {
+        let (name, input_type, default) = self.input_details(node)?;
+        if !is_value_mode_input(&input_type) {
+            return Some(if matches!(input_type.as_str(), "checkbox" | "radio") {
+                default.unwrap_or_else(|| "on".into())
+            } else {
+                default.unwrap_or_default()
+            });
+        }
+        let state = self
+            .input_values
+            .entry(node)
+            .or_insert_with(|| InputValueState {
+                value: default.clone().unwrap_or_default(),
+                dirty: false,
+            });
+        let _ = name;
+        Some(state.value.clone())
+    }
+
+    /// Sets an input's value using the HTML input value mode. Value-mode
+    /// inputs update only their current value and become dirty; default-mode
+    /// inputs update their `value` content attribute.
+    pub(crate) fn set_input_value(&mut self, node: NodeID, value: String) -> JsResult<()> {
+        let Some((_name, input_type, _default)) = self.input_details(node) else {
+            return Ok(());
+        };
+        if !is_value_mode_input(&input_type) {
+            self.set_attribute(node, "value", &value)?;
+            return Ok(());
+        }
+        self.input_values
+            .insert(node, InputValueState { value, dirty: true });
+        Ok(())
+    }
+
+    /// Restores an input's current value from its `value` content attribute
+    /// and clears its dirty-value flag for the form reset algorithm.
+    pub(crate) fn reset_input_value(&mut self, node: NodeID) {
+        let Some((_name, input_type, default)) = self.input_details(node) else {
+            return;
+        };
+        if is_value_mode_input(&input_type) {
+            self.input_values.insert(
+                node,
+                InputValueState {
+                    value: default.unwrap_or_default(),
+                    dirty: false,
+                },
+            );
+        } else {
+            self.input_values.remove(&node);
+        }
+    }
+
+    fn input_attribute_changed(&mut self, node: NodeID, name: &str, value: Option<&str>) {
+        if !name.eq_ignore_ascii_case("value") {
+            return;
+        }
+        let Some(state) = self.input_values.get_mut(&node) else {
+            return;
+        };
+        if !state.dirty {
+            state.value = value.unwrap_or_default().to_owned();
+        }
+    }
+
+    fn input_details(&self, node: NodeID) -> Option<(String, String, Option<String>)> {
+        let element = self.html_document()?.get_node(node)?;
+        let NodeKind::Element(element) = element.get_kind() else {
+            return None;
+        };
+        if element.get_name() != "input" {
+            return None;
+        }
+        let input_type = element.get_attribute("type".into()).map_or_else(
+            || "text".into(),
+            |attribute| attribute.get_value().to_ascii_lowercase(),
+        );
+        let default = element
+            .get_attribute("value".into())
+            .map(|attribute| attribute.get_value().clone());
+        Some((element.get_name().clone(), input_type, default))
     }
 
     /// Returns this document's child nodes serialized as an HTML fragment.
