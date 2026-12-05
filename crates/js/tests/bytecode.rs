@@ -27,6 +27,32 @@ fn execution_modes_select_vm_for_programs_with_compiled_functions() {
 }
 
 #[test]
+fn ordinary_functions_receive_an_arguments_object_with_length_and_indexes() {
+    assert_eq!(
+        js::eval_with_mode(
+            "function f() { return arguments.length; } f(1, 2)",
+            js::ExecutionMode::Bytecode
+        ),
+        Ok(Value::Number(2.0))
+    );
+    assert_eq!(
+        js::eval_with_mode(
+            "function f() { return arguments[1]; } f(1, 7)",
+            js::ExecutionMode::Bytecode
+        ),
+        Ok(Value::Number(7.0))
+    );
+    assert_eq!(
+        js::eval_with_mode(
+            "function f(arguments) { return arguments; } f(9)",
+            js::ExecutionMode::Bytecode
+        ),
+        Ok(Value::Number(9.0)),
+        "a parameter named arguments shadows the implicit binding"
+    );
+}
+
+#[test]
 fn eval_keeps_long_compilable_scripts_on_the_bytecode_path() {
     // Previously `eval` forced the tree-walk interpreter for any source longer
     // than 256 bytes. A realistic page script is far larger than that.
