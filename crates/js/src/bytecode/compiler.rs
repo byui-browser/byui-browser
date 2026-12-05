@@ -323,6 +323,11 @@ impl Compiler {
         for param in params {
             compiler.add_binding(0, param, VarKind::Var)?;
         }
+        let has_arguments_parameter = params.iter().any(|param| param == "arguments");
+        let has_arguments_binding = kind != CallableKind::Arrow && !has_arguments_parameter;
+        if has_arguments_binding {
+            compiler.add_binding(0, "arguments", VarKind::Var)?;
+        }
         compiler.collect_block_bindings(0, body)?;
         for statement in body {
             compiler.collect_vars(statement)?;
@@ -333,6 +338,10 @@ impl Compiler {
             let argument = u16::try_from(position).map_err(|_| too_many())?;
             compiler.chunk.emit(Instruction::LoadArgument(argument));
             compiler.emit_initialize(param)?;
+        }
+        if has_arguments_binding {
+            compiler.chunk.emit(Instruction::LoadArguments);
+            compiler.emit_initialize("arguments")?;
         }
         compiler.compile_sequence(body, false)?;
         compiler.chunk.code[enter] = Instruction::EnterScope(compiler.scopes[0].slots);
