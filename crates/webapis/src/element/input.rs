@@ -46,6 +46,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     reflected_string(object, "defaultValue", node, document, "value");
     reflected_boolean(object, "checked", node, document, "checked");
     reflected_boolean(object, "defaultChecked", node, document, "checked");
+    reflected_string(object, "pattern", node, document, "pattern");
 
     for name in [
         "accept",
@@ -54,7 +55,6 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         "max",
         "min",
         "name",
-        "pattern",
         "placeholder",
         "size",
         "src",
