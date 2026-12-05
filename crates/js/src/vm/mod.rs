@@ -761,6 +761,15 @@ impl Vm {
                         .unwrap_or(Value::Undefined);
                     self.push(argument);
                 }
+                Instruction::LoadArguments => {
+                    let arguments = &self.frame.arguments;
+                    let array = Object::new();
+                    for (index, value) in arguments.iter().cloned().enumerate() {
+                        array.set(index.to_string(), value);
+                    }
+                    array.set("length", Value::Number(arguments.len() as f64));
+                    self.push(Value::Array(array));
+                }
                 Instruction::LoadCapture { index, name } => {
                     let name = self.binding_name(name, &chunk)?.to_owned();
                     let capture = self
