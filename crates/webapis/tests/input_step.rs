@@ -49,3 +49,40 @@ fn step_setter_uses_javascript_dom_string_conversion() {
         Ok(Value::Boolean(true))
     );
 }
+
+#[test]
+fn step_controls_numeric_constraint_validation() {
+    let realm = realm(
+        "<form id='form'><input id='number' type='number' min='0' step='0.5' value='1.25'></form>",
+    );
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var form = document.getElementById('form');\
+             var input = document.getElementById('number');\
+             var mismatch = !form.checkValidity();\
+             input.setAttribute('step', 'any');\
+             var any = form.checkValidity();\
+             input.setAttribute('step', '0.25');\
+             var positive = form.checkValidity();\
+             input.setAttribute('step', '0');\
+             var zero_falls_back = !form.checkValidity();\
+             input.setAttribute('step', '-2');\
+             var negative_falls_back = !form.checkValidity();\
+             input.setAttribute('step', 'not-a-number');\
+             mismatch && any && positive && zero_falls_back && negative_falls_back",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn step_uses_minimum_as_the_numeric_step_base() {
+    let realm =
+        realm("<form id='form'><input type='number' min='0.25' step='0.5' value='0.75'></form>");
+
+    assert_eq!(
+        realm.evaluate_script("document.getElementById('form').checkValidity()"),
+        Ok(Value::Boolean(true))
+    );
+}

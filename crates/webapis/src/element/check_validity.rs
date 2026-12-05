@@ -179,6 +179,9 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
         if matches!(input_type.as_str(), "number" | "range") && value.parse::<f64>().is_err() {
             return true;
         }
+        if matches!(input_type.as_str(), "number" | "range") && step_mismatch(element, &value) {
+            return true;
+        }
     }
 
     let length = value.encode_utf16().count();
@@ -201,6 +204,35 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
             .and_then(|maximum| maximum.parse::<f64>().ok())
             .zip(number)
             .is_some_and(|(maximum, number)| number > maximum)
+}
+
+/// Returns whether a numeric input value violates its allowed step.
+///
+/// The supported numeric states use a default step of one. An ASCII
+/// case-insensitive `any` step disables this constraint; invalid, zero, or
+/// negative step values use the default step, matching the HTML Standard.
+fn step_mismatch(element: &html::ElementData, value: &str) -> bool {
+    let Some(value) = value.parse::<f64>().ok().filter(|value| value.is_finite()) else {
+        return false;
+    };
+
+    let step = match attribute(element.get_attributes(), "step") {
+        Some(step) if step.eq_ignore_ascii_case("any") => return false,
+        Some(step) => step
+            .parse::<f64>()
+            .ok()
+            .filter(|step| step.is_finite() && *step > 0.0)
+            .unwrap_or(1.0),
+        None => 1.0,
+    };
+    let base = attribute(element.get_attributes(), "min")
+        .or_else(|| attribute(element.get_attributes(), "value"))
+        .and_then(|base| base.parse::<f64>().ok())
+        .filter(|base| base.is_finite())
+        .unwrap_or(0.0);
+    let quotient = (value - base) / step;
+    let nearest = quotient.round();
+    (quotient - nearest).abs() > f64::EPSILON * 16.0 * quotient.abs().max(1.0)
 }
 
 fn is_required_missing(
