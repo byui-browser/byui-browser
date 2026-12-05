@@ -179,6 +179,14 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
         if matches!(input_type.as_str(), "number" | "range") && value.parse::<f64>().is_err() {
             return true;
         }
+        if pattern_mismatch(
+            element,
+            &input_type,
+            &value,
+            has_attribute(element.get_attributes(), "multiple"),
+        ) {
+            return true;
+        }
     }
 
     let length = value.encode_utf16().count();
@@ -201,6 +209,29 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
             .and_then(|maximum| maximum.parse::<f64>().ok())
             .zip(number)
             .is_some_and(|(maximum, number)| number > maximum)
+}
+
+fn pattern_mismatch(
+    element: &html::ElementData,
+    input_type: &str,
+    value: &str,
+    multiple: bool,
+) -> bool {
+    if !matches!(
+        input_type,
+        "email" | "password" | "search" | "tel" | "text" | "url"
+    ) {
+        return false;
+    }
+    let Some(pattern) = attribute(element.get_attributes(), "pattern") else {
+        return false;
+    };
+    let matches = |candidate: &str| js::matches_regexp_pattern(&pattern, candidate).unwrap_or(true);
+    if input_type == "email" && multiple {
+        value.split(',').map(str::trim).any(|part| !matches(part))
+    } else {
+        !matches(value)
+    }
 }
 
 fn is_required_missing(
