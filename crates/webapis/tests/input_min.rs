@@ -42,3 +42,23 @@ fn min_contributes_to_number_input_constraint_validation() {
         Ok(Value::Boolean(true))
     );
 }
+
+#[test]
+fn min_is_ignored_for_text_inputs_and_malformed_numeric_values() {
+    let realm = realm(
+        "<form id='form'>\
+            <input id='text' min='10' value='9'>\
+            <input id='number' type='number' min='not-a-number' value='9'>\
+        </form>",
+    );
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var form = document.getElementById('form'); \
+             form.checkValidity() && \
+             (document.getElementById('number').min = 'Infinity') === 'Infinity' && \
+             form.checkValidity()",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
