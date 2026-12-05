@@ -111,6 +111,8 @@ pub struct Compiler {
     /// Native stack budget shared by this compiler and any nested function
     /// compilers it creates, so deep trees fail as a limit error.
     stack: StackGuard,
+    /// Lazily-created implicit `arguments` binding for ordinary functions.
+    implicit_arguments: Option<Binding>,
 }
 
 /// A construct that an abrupt exit may have to leave.
@@ -191,6 +193,7 @@ impl Compiler {
             control: Vec::new(),
             optional_exits: Vec::new(),
             stack: StackGuard::new(),
+            implicit_arguments: None,
         }
     }
 
@@ -285,6 +288,7 @@ impl Compiler {
             // Keep measuring from the outer compile entry so nested functions
             // share one stack budget instead of resetting it per body.
             stack: self.stack,
+            implicit_arguments: None,
         }
     }
 
@@ -323,11 +327,6 @@ impl Compiler {
         for param in params {
             compiler.add_binding(0, param, VarKind::Var)?;
         }
-        let has_arguments_parameter = params.iter().any(|param| param == "arguments");
-        let has_arguments_binding = kind != CallableKind::Arrow && !has_arguments_parameter;
-        if has_arguments_binding {
-            compiler.add_binding(0, "arguments", VarKind::Var)?;
-        }
         compiler.collect_block_bindings(0, body)?;
         for statement in body {
             compiler.collect_vars(statement)?;
@@ -339,11 +338,27 @@ impl Compiler {
             compiler.chunk.emit(Instruction::LoadArgument(argument));
             compiler.emit_initialize(param)?;
         }
-        if has_arguments_binding {
-            compiler.chunk.emit(Instruction::LoadArguments);
-            compiler.emit_initialize("arguments")?;
-        }
+        let body_start = compiler.chunk.code.len();
         compiler.compile_sequence(body, false)?;
+        if let Some(binding) = compiler.implicit_arguments {
+            let name = compiler.name("arguments")?;
+            compiler.chunk.code.splice(
+                body_start..body_start,
+                [
+                    Instruction::DeclareLocal {
+                        slot: binding.slot,
+                        kind: VarKind::Var,
+                        name,
+                    },
+                    Instruction::LoadArguments,
+                    Instruction::InitializeLocal {
+                        depth: 0,
+                        slot: binding.slot,
+                        name,
+                    },
+                ],
+            );
+        }
         compiler.chunk.code[enter] = Instruction::EnterScope(compiler.scopes[0].slots);
         compiler.constant(Value::Undefined)?;
         compiler.chunk.emit(Instruction::Return);
@@ -1246,7 +1261,19 @@ impl Compiler {
             })
     }
 
+    fn ensure_implicit_arguments(&mut self, name: &str) -> Result<(), CompileError> {
+        if name == "arguments"
+            && self.function.is_some_and(|kind| kind != CallableKind::Arrow)
+            && !self.scopes[0].bindings.contains_key(name)
+        {
+            let binding = self.add_binding(0, name, VarKind::Var)?;
+            self.implicit_arguments = Some(binding);
+        }
+        Ok(())
+    }
+
     fn compile_load(&mut self, name: &str) -> Result<(), CompileError> {
+        self.ensure_implicit_arguments(name)?;
         let name_index = self.name(name)?;
         let Some(binding) = self.resolve(name)? else {
             self.chunk
@@ -1280,6 +1307,7 @@ impl Compiler {
     }
 
     fn compile_store(&mut self, name: &str) -> Result<(), CompileError> {
+        self.ensure_implicit_arguments(name)?;
         let name_index = self.name(name)?;
         let Some(binding) = self.resolve(name)? else {
             self.chunk
