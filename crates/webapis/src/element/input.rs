@@ -103,6 +103,9 @@ fn reflected_string(
 }
 
 /// Installs a boolean content-attribute reflection on an input wrapper.
+///
+/// The setter applies JavaScript `ToBoolean`, then mutates the presence-only
+/// content attribute through the document's Command Node path.
 fn reflected_boolean(
     object: &Object,
     property: &str,
@@ -127,7 +130,7 @@ fn reflected_boolean(
         }),
         Some(Arc::new(move |value| {
             let mut document = setter_document.lock().unwrap();
-            if value.to_string() == "true" {
+            if javascript_truthy(&value) {
                 document
                     .set_attribute(node, &setter_attribute, "")
                     .map(|_| ())
@@ -138,4 +141,15 @@ fn reflected_boolean(
             }
         })),
     );
+}
+
+/// Applies ECMAScript `ToBoolean` to a JavaScript value.
+fn javascript_truthy(value: &Value) -> bool {
+    match value {
+        Value::Undefined | Value::Null => false,
+        Value::Boolean(value) => *value,
+        Value::Number(value) => *value != 0.0 && !value.is_nan(),
+        Value::String(value) => !value.is_empty(),
+        Value::Function(_) | Value::Object(_) | Value::Array(_) => true,
+    }
 }
