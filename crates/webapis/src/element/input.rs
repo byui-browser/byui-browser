@@ -50,7 +50,6 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     // applicability and presentation (including stripping line breaks) are
     // outside webapis until input controls are rendered by the UI pipeline.
     reflected_string(object, "placeholder", node, document, "placeholder");
-    reflected_string(object, "pattern", node, document, "pattern");
 
     for name in [
         "accept",
@@ -59,6 +58,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         "max",
         "min",
         "name",
+        "pattern",
         "size",
         "src",
         "step",
