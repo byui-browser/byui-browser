@@ -169,6 +169,7 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
     let input_type = attribute(element.get_attributes(), "type")
         .unwrap_or_else(|| "text".to_owned())
         .to_ascii_lowercase();
+    let numeric_input = name == "input" && matches!(input_type.as_str(), "number" | "range");
     if name == "input" {
         if matches!(input_type.as_str(), "email") && !valid_email(&value) {
             return true;
@@ -195,15 +196,26 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
         return true;
     }
 
+    if !numeric_input {
+        return false;
+    }
+
     let number = value.parse::<f64>().ok();
     attribute(element.get_attributes(), "min")
-        .and_then(|minimum| minimum.parse::<f64>().ok())
+        .and_then(parse_finite_number)
         .zip(number)
         .is_some_and(|(minimum, number)| number < minimum)
         || attribute(element.get_attributes(), "max")
-            .and_then(|maximum| maximum.parse::<f64>().ok())
+            .and_then(parse_finite_number)
             .zip(number)
             .is_some_and(|(maximum, number)| number > maximum)
+}
+
+fn parse_finite_number(value: String) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
 }
 
 /// Returns whether a numeric input value violates its allowed step.
