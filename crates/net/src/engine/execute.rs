@@ -25,12 +25,13 @@ impl RequestController {
             request.method(),
             crate::log_url::loggable(request.url())
         );
-        let (request, scheme) = self.prepare_request(request).inspect_err(|error| {
-            log::debug!(
-                "fetch rejected during preparation: {}",
-                crate::log_url::loggable_error(error)
-            );
-        })?;
+        let (request, scheme, worker_response) =
+            self.prepare_request(request).inspect_err(|error| {
+                log::debug!(
+                    "fetch rejected during preparation: {}",
+                    crate::log_url::loggable_error(error)
+                );
+            })?;
         self.observe(
             &request.request,
             NetworkPhase::Prepared,
@@ -42,7 +43,13 @@ impl RequestController {
         let method = request.request.method().clone();
         let request_id = request.request.id();
         let redirect_count = request.request.redirect_count();
-        let result = self.fetch_scheme(request, scheme).await;
+        let result = match worker_response {
+            Some(worker_response) => {
+                self.finalize_service_worker_response(&request.request, *worker_response)
+                    .await
+            }
+            None => self.fetch_scheme(request, scheme).await,
+        };
         match &result {
             Ok(response) => {
                 self.observe_parts(

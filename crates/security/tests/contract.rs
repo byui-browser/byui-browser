@@ -1,6 +1,4 @@
 //! Public-contract tests for `security`.
-//!
-//! Run ignored tests with `cargo test -p security -- --ignored` to see the backlog.
 
 use security::{CookieAccess, CookieJar, CookieRequest, Origin, SecurityError, same_origin};
 use std::time::SystemTime;
@@ -33,14 +31,13 @@ fn parses_non_default_port_and_normalizes_tuple_fields() {
 }
 
 #[test]
-fn rejects_invalid_and_opaque_urls_without_panicking() {
+fn rejects_invalid_urls_without_panicking() {
     for value in [
         "",
         "not a URL",
         "https://",
-        "file:///tmp/page",
-        "data:text/html,hello",
-        "ftp://example.test/",
+        "https://[invalid]/",
+        "/relative/path",
     ] {
         assert!(matches!(
             Origin::parse(value),

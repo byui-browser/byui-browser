@@ -265,7 +265,7 @@ non-default port) or short URL/file name. Labels use measured, grapheme-safe
 ellipsis truncation; the address bar retains the full URL. Titles are cached per
 loaded document and update on successful/failed navigation, including background
 tabs; editing an address does not rename the old page. Live JavaScript changes to
-`document.title`, drag reordering, pinned tabs, restore-closed-tab shortcuts and
+`document.title`, pinned tabs, restore-closed-tab shortcuts and
 session persistence across browser restarts are not implemented.
 
 Each `TabState` retains its loaded document, address editing state, in-memory visit
@@ -332,3 +332,17 @@ Manual macOS check (`cargo run -p byui-browser`):
 
 Windows/Linux use the same implementation; native manual UI/alert checks remain
 pending. This is an in-process desktop tab implementation, not process isolation.
+
+
+### Dragging tabs
+
+Drag a visible tab by its title area to preview a new order. The held tab
+follows the pointer, and neighbors slide into place over 150 ms. Release over
+a visible tab to commit the order, or press Escape to cancel. Overflow paging
+remains manual. Resize or focus loss cancels a gesture.
+
+The shell reads macOS Reduce Motion at startup when the setting is available.
+With reduced motion, the held tab still follows the pointer while neighbors and
+drop positions snap immediately. Other desktops can request this behavior with
+`BYUI_BROWSER_REDUCED_MOTION=1`. Native Windows/Linux reduced-motion detection
+remains a follow-up.

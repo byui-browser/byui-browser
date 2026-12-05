@@ -97,14 +97,25 @@ impl RequestScheduler {
         let request_id = request.request.id();
         let url = request.url.to_string();
         let redirect_count = request.request.redirect_count();
+        let method = request.request.method().to_string();
+        let request_headers = crate::api::diagnostics_redaction::headers(request.request.headers());
         let mut response = self.transport.send(request).await?;
-        self.observe_parts(
-            request_id,
-            &url,
-            redirect_count,
-            NetworkPhase::ResponseHeaders,
-            Some(response.status.as_u16()),
-        );
+        if let Some(observer) = &self.observer {
+            let response_headers =
+                crate::api::diagnostics_redaction::raw_headers(&response.headers);
+            let mut event = NetworkEvent::now(
+                request_id,
+                NetworkPhase::ResponseHeaders,
+                &url,
+                Some(response.status.as_u16()),
+                false,
+                redirect_count,
+            );
+            event.method = Some(method);
+            event.request_headers = request_headers;
+            event.response_headers = response_headers;
+            observer.observe(event);
+        }
         response.body.attach_permit(permit);
         Ok(response)
     }

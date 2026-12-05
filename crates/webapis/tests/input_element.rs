@@ -1,0 +1,48 @@
+//! Regression coverage for the script-visible `HTMLInputElement` wrapper.
+
+use js::{Realm, Value};
+use webapis::{Document, register_document};
+
+fn realm(markup: &str) -> Realm {
+    let mut realm = Realm::new();
+    register_document(
+        &mut realm,
+        Document::from_html_document(&html::parse_raw_html(markup.to_owned())),
+    )
+    .unwrap();
+    realm
+}
+
+#[test]
+fn value_is_dirty_and_default_value_reflects_the_content_attribute() {
+    let realm = realm("<input id='input' value='from-markup'>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var input = document.getElementById('input');\
+             var initial = input.value === 'from-markup' && input.defaultValue === 'from-markup';\
+             input.value = 'from-script';\
+             input.setAttribute('value', 'from-attribute');\
+             var dirty = input.value === 'from-script' && input.defaultValue === 'from-attribute';\
+             input.defaultValue = 'new-default';\
+             initial && dirty && input.value === 'from-script' && input.defaultValue === 'new-default'",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn checked_and_boolean_properties_use_boolean_attribute_reflection() {
+    let realm = realm("<input id='input' checked disabled>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var input = document.getElementById('input');\
+             var initial = input.checked && input.defaultChecked && input.disabled;\
+             input.checked = false; input.disabled = false; input.required = true;\
+             initial && !input.checked && !input.defaultChecked && !input.disabled &&\
+               input.required && !input.hasAttribute('checked') && !input.hasAttribute('disabled')",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}

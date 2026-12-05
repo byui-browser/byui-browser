@@ -162,5 +162,6 @@ impl RequestController {
         let operation = scheme.resolve(&self.inner.providers, &request, &url)?;
         let resource = await_provider(&request, operation).await?;
         self.finalize_scheme_resource(&request, resource, scheme.fetch_scheme)
+            .await
     }
 }

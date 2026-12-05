@@ -25,10 +25,16 @@ mod first_child;
 #[cfg(test)]
 mod first_element_child;
 mod focus;
+mod form;
 mod form_action;
+mod form_elements;
+mod form_enctype;
+mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+mod input;
+mod input_type;
 #[cfg(test)]
 mod last_element_child;
 mod matches;
@@ -40,6 +46,7 @@ mod parent_element;
 mod parent_node;
 mod prepend;
 mod query_selector;
+mod reset;
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -187,6 +194,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
         }),
     );
     define_element_properties(&object, &element, &document);
+    form_enctype::install(&object, &element, &document);
     define_tree_methods(&object, node, &document);
     append::install(&object, &element, &document);
     children::install(&object, &element, &document);
@@ -195,7 +203,9 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     closest::install(&object, &element, &document);
     dataset::install(&object, &element, &document);
     focus::install(&object, &element, &document);
+    form::install(&object, &element, &document);
     form_action::install(&object, &element, &document);
+    form_target::install(&object, &element, &document);
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
@@ -203,6 +213,10 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
     check_validity::install(&object, &element, &document);
+    form_elements::install(&object, &element, &document);
+    input::install(&object, &element, &document);
+    input_type::install(&object, &element, &document);
+    reset::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }

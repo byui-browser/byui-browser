@@ -96,7 +96,7 @@ pub fn fetch(
     base_url: Option<&str>,
     arguments: &[Value],
 ) -> JsResult<Value> {
-    fetch_with_observer(controller, base_url, arguments, None)
+    fetch_with_observer(controller, base_url, arguments, None, None)
 }
 
 fn fetch_with_observer(
@@ -104,6 +104,7 @@ fn fetch_with_observer(
     base_url: Option<&str>,
     arguments: &[Value],
     observer: Option<&FetchObserver>,
+    document_policy: Option<&net::DocumentPolicy>,
 ) -> JsResult<Value> {
     let Some(input) = arguments.first() else {
         return rejected("TypeError: fetch() requires a URL");
@@ -119,11 +120,12 @@ fn fetch_with_observer(
 
     let mut request = Request::get(url);
     if let Some(base_url) = base_url {
-        let environment = FetchEnvironment::from_url(
+        let mut environment = FetchEnvironment::from_url(
             net::Url::parse(base_url)
                 .map_err(|error| JsError::runtime(format!("invalid document URL: {error}")))?,
         )
         .map_err(|error| JsError::runtime(error.to_string()))?;
+        environment.document_policy = document_policy.cloned();
         request.set_environment(environment);
     }
     request.set_initiator(net::InitiatorType::Fetch);
@@ -435,6 +437,20 @@ pub fn register_fetch_with_url_and_observer(
     base_url: Option<&str>,
     observer: Option<FetchObserver>,
 ) -> JsResult<()> {
+    register_fetch_with_document_policy(realm, controller, base_url, observer, None)
+}
+
+/// Installs Fetch with trusted response policy owned by the current document.
+///
+/// The policy is captured by the host binding and cannot be overridden through
+/// JavaScript Request/init values. Clones retain it across redirect processing.
+pub fn register_fetch_with_document_policy(
+    realm: &mut Realm,
+    controller: Arc<RequestController>,
+    base_url: Option<&str>,
+    observer: Option<FetchObserver>,
+    document_policy: Option<net::DocumentPolicy>,
+) -> JsResult<()> {
     let base_url = base_url.map(str::to_owned);
     let function: HostFunction = Arc::new(move |arguments| {
         fetch_with_observer(
@@ -442,6 +458,7 @@ pub fn register_fetch_with_url_and_observer(
             base_url.as_deref(),
             arguments,
             observer.as_ref(),
+            document_policy.as_ref(),
         )
     });
     let window_function = Function::from_host("fetch", Arc::clone(&function));
@@ -513,6 +530,7 @@ mod tests {
                 Value::Object(init),
             ],
             Some(&observer),
+            None,
         )
         .unwrap();
 

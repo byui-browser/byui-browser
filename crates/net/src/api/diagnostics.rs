@@ -68,6 +68,12 @@ pub struct NetworkEvent {
     /// For [`NetworkPhase::Redirect`] events, the redacted URL the request is
     /// being redirected to. `None` for every other phase.
     pub redirect_target: Option<String>,
+    /// HTTP method associated with the request, when available.
+    pub method: Option<String>,
+    /// Request headers with credential-bearing values redacted.
+    pub request_headers: Vec<(String, String)>,
+    /// Response headers with credential-bearing values redacted.
+    pub response_headers: Vec<(String, String)>,
 }
 
 impl NetworkEvent {
@@ -90,6 +96,9 @@ impl NetworkEvent {
             from_cache,
             redirect_count,
             redirect_target: None,
+            method: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
         }
     }
 
@@ -99,12 +108,20 @@ impl NetworkEvent {
         self.redirect_target = Some(crate::log_url::loggable(target).into_owned());
         self
     }
+
+    pub(crate) fn with_request(mut self, request: &crate::Request) -> Self {
+        self.method = Some(request.method().to_string());
+        self.request_headers = super::diagnostics_redaction::headers(request.headers());
+        self
+    }
 }
 
 /// Receives best-effort network lifecycle diagnostics.
 ///
 /// Observers run on Fetch's asynchronous paths, must remain quick and
 /// non-blocking, and must not panic. They cannot change Fetch behavior.
+/// Header values for authorization, cookies, and API keys are redacted;
+/// request and response bodies are never included.
 pub trait NetworkObserver: Send + Sync {
     /// Observes one lifecycle event.
     fn observe(&self, event: NetworkEvent);

@@ -11,8 +11,8 @@ mod redirect;
 mod state;
 
 pub use context::{
-    CacheMode, CredentialsMode, FetchContext, FetchEnvironment, InitiatorType, RedirectMode,
-    Referrer, ReferrerPolicy, RequestDestination, RequestMode, ServiceWorkersMode,
+    CacheMode, CredentialsMode, DocumentPolicy, FetchContext, FetchEnvironment, InitiatorType,
+    RedirectMode, Referrer, ReferrerPolicy, RequestDestination, RequestMode, ServiceWorkersMode,
 };
 pub use origin::{NetworkPartitionKey, Origin};
 pub(crate) use origin::{RedirectTaint, urls_are_same_origin, urls_are_same_site};

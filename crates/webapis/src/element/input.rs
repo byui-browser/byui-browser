@@ -1,0 +1,141 @@
+//! Script-visible `HTMLInputElement` state and reflected properties.
+//!
+//! The wrapper keeps the input's live value separate from its `value` content
+//! attribute after the `value` setter makes the control dirty. Content
+//! attribute writes continue to use [`Document::set_attribute`] and
+//! [`Document::remove_attribute`], so the DOM arena remains the single
+//! mutation boundary.
+
+use std::sync::{Arc, Mutex};
+
+use html::Namespace;
+use js::{Object, Value};
+
+use crate::document::Document;
+use crate::element::Element;
+
+/// Installs the script-visible `HTMLInputElement` members on an input wrapper.
+pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
+    if element.local_name != "input" || element.namespace != Namespace::Html {
+        return;
+    }
+
+    let node = element.node;
+
+    let value_document = Arc::clone(document);
+    let value_set_document = Arc::clone(document);
+    object.define_accessor(
+        "value",
+        Arc::new(move || {
+            Ok(Value::String(
+                value_document
+                    .lock()
+                    .unwrap()
+                    .input_value(node)
+                    .unwrap_or_default(),
+            ))
+        }),
+        Some(Arc::new(move |value| {
+            value_set_document
+                .lock()
+                .unwrap()
+                .set_input_value(node, value.to_string())
+        })),
+    );
+
+    reflected_string(object, "defaultValue", node, document, "value");
+    reflected_boolean(object, "checked", node, document, "checked");
+    reflected_boolean(object, "defaultChecked", node, document, "checked");
+
+    for name in [
+        "accept",
+        "alt",
+        "autocomplete",
+        "max",
+        "min",
+        "name",
+        "pattern",
+        "placeholder",
+        "size",
+        "src",
+        "step",
+    ] {
+        reflected_string(object, name, node, document, name);
+    }
+    for name in ["disabled", "multiple", "readOnly", "required"] {
+        let attribute = if name == "readOnly" { "readonly" } else { name };
+        reflected_boolean(object, name, node, document, attribute);
+    }
+}
+
+/// Installs a DOMString content-attribute reflection on an input wrapper.
+fn reflected_string(
+    object: &Object,
+    property: &str,
+    node: html::NodeID,
+    document: &Arc<Mutex<Document>>,
+    attribute: &str,
+) {
+    let getter_document = Arc::clone(document);
+    let setter_document = Arc::clone(document);
+    let attribute = attribute.to_owned();
+    let setter_attribute = attribute.clone();
+    object.define_accessor(
+        property,
+        Arc::new(move || {
+            Ok(Value::String(
+                getter_document
+                    .lock()
+                    .unwrap()
+                    .element_snapshot(node)
+                    .and_then(|element| element.get_attribute(&attribute).map(str::to_owned))
+                    .unwrap_or_default(),
+            ))
+        }),
+        Some(Arc::new(move |value| {
+            setter_document
+                .lock()
+                .unwrap()
+                .set_attribute(node, &setter_attribute, &value.to_string())
+                .map(|_| ())
+        })),
+    );
+}
+
+/// Installs a boolean content-attribute reflection on an input wrapper.
+fn reflected_boolean(
+    object: &Object,
+    property: &str,
+    node: html::NodeID,
+    document: &Arc<Mutex<Document>>,
+    attribute: &str,
+) {
+    let getter_document = Arc::clone(document);
+    let setter_document = Arc::clone(document);
+    let attribute = attribute.to_owned();
+    let setter_attribute = attribute.clone();
+    object.define_accessor(
+        property,
+        Arc::new(move || {
+            Ok(Value::Boolean(
+                getter_document
+                    .lock()
+                    .unwrap()
+                    .element_snapshot(node)
+                    .is_some_and(|element| element.get_attribute(&attribute).is_some()),
+            ))
+        }),
+        Some(Arc::new(move |value| {
+            let mut document = setter_document.lock().unwrap();
+            if value.to_string() == "true" {
+                document
+                    .set_attribute(node, &setter_attribute, "")
+                    .map(|_| ())
+            } else {
+                document
+                    .remove_attribute(node, &setter_attribute)
+                    .map(|_| ())
+            }
+        })),
+    );
+}

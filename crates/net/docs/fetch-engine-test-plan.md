@@ -183,20 +183,26 @@ partitioning, stale-if-error/stale-while-revalidate, body capture, and all six
 Fetch cache modes. Cache integration coverage also exercises redirect and
 response-policy paths.
 
-When browser providers exist, add browser-owned partitioned cookie matching,
-persistence, expiry, SameSite/secure behavior, credentials modes,
-`Set-Cookie` handling, and CORS credential checks. Remaining cache conformance
-work is durable storage, complete shared-cache admission/freshness policy,
-range-aware partial-response handling, and a final audit of complete HTTP
-admission and invalidation rules.
+Browser composition now has focused coverage for partitioned cookie matching,
+persistent-record restoration, expiry, SameSite/secure behavior, replacement,
+and raw `Set-Cookie` handling. One end-to-end browser page test loads a
+document which sets a cookie, then verifies that its script, stylesheet, image,
+and a same-origin API request share the resulting browser state. Keep
+credentials-mode and CORS approval tests
+at the `net` service boundary, where selection and storage are gated. Remaining
+cache conformance work is durable storage, complete shared-cache
+admission/freshness policy, range-aware partial-response handling, and a final
+audit of complete HTTP admission and invalidation rules.
 
 ### 6. Policy, transport, and scheduling
 
-The current tests prove integrity, cache-revalidation, priority, keepalive,
-navigation requests fail before browser-service or network
-side effects. They also prove service-worker interception fails before cache,
-cookie, response, or transport work, and that canceling a scheduler-queued
-request releases admission for the next request.
+The current tests prove malformed integrity metadata, priority, keepalive,
+and navigation requests fail before browser-service or network
+side effects. They also prove service-worker refusals fail before cache,
+cookie, response, or transport work; worker responses pass response policy and
+filtering without HTTP cookie/cache side effects; and network redirects bypass
+renewed worker matching. Canceling a scheduler-queued request releases
+admission for the next request.
 
 The hardening slice also covers forbidden request methods/headers, no-CORS
 content-type and range safelisting, known keepalive body-size boundaries,
@@ -206,8 +212,8 @@ read. Failed, dropped, and aborted HTTP bodies now each have a regression
 proving that their scheduler permit is released and their response is not
 cached; cloned-response failure and abort paths have the same coverage.
 
-Add tests for keepalive quotas, service-worker decisions beyond interception,
-CSP/mixed-content/CORP/MIME policy, offline behavior, timing hooks,
+Add tests for keepalive quotas, durable service-worker installation/lifecycle,
+response-delivered policy, offline behavior, timing hooks,
 decompression limits and failures, range requests, explicit
 `Accept-Encoding`, per-origin scheduling, and connection failures.
 
