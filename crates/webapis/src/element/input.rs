@@ -46,6 +46,10 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     reflected_string(object, "defaultValue", node, document, "value");
     reflected_boolean(object, "checked", node, document, "checked");
     reflected_boolean(object, "defaultChecked", node, document, "checked");
+    // The HTML Standard defines this as a reflected DOMString. Type-specific
+    // applicability and presentation (including stripping line breaks) are
+    // outside webapis until input controls are rendered by the UI pipeline.
+    reflected_string(object, "placeholder", node, document, "placeholder");
 
     for name in [
         "accept",
@@ -55,7 +59,6 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         "min",
         "name",
         "pattern",
-        "placeholder",
         "size",
         "src",
         "step",
