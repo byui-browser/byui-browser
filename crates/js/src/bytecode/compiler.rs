@@ -1263,7 +1263,9 @@ impl Compiler {
 
     fn ensure_implicit_arguments(&mut self, name: &str) -> Result<(), CompileError> {
         if name == "arguments"
-            && self.function.is_some_and(|kind| kind != CallableKind::Arrow)
+            && self
+                .function
+                .is_some_and(|kind| kind != CallableKind::Arrow)
             && !self.scopes[0].bindings.contains_key(name)
         {
             let binding = self.add_binding(0, name, VarKind::Var)?;
