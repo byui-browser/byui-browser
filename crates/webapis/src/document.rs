@@ -727,6 +727,8 @@ pub struct Document {
     input_values: HashMap<NodeID, InputValueState>,
     /// UTF-16 selection offsets for text-entry inputs.
     input_selections: HashMap<NodeID, InputSelectionState>,
+    /// Non-empty custom validity messages set on input elements.
+    input_custom_validity: HashMap<NodeID, String>,
     /// The element last passed to `Element.focus()`, retained until another
     /// focusable element is focused.
     ///
@@ -766,6 +768,7 @@ impl PartialEq for Document {
             && self.focused == other.focused
             && self.input_values == other.input_values
             && self.input_selections == other.input_selections
+            && self.input_custom_validity == other.input_custom_validity
             && self.allow_inline_style_elements == other.allow_inline_style_elements
             && self.allow_inline_style_attributes == other.allow_inline_style_attributes
     }
@@ -791,6 +794,7 @@ impl Document {
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
+            input_custom_validity: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -856,6 +860,7 @@ impl Document {
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
+            input_custom_validity: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -1188,6 +1193,20 @@ impl Document {
             .entry(node)
             .or_insert(InputSelectionState { start: 0, end: 0 });
         Some((selection.start, selection.end))
+    }
+
+    /// Sets or clears an input's custom validity error message.
+    pub(crate) fn set_input_custom_validity(&mut self, node: NodeID, message: String) {
+        if message.is_empty() {
+            self.input_custom_validity.remove(&node);
+        } else {
+            self.input_custom_validity.insert(node, message);
+        }
+    }
+
+    /// Returns an input's custom validity error message, if set.
+    pub(crate) fn input_custom_validity(&self, node: NodeID) -> Option<&str> {
+        self.input_custom_validity.get(&node).map(String::as_str)
     }
 
     /// Restores an input's current value from its `value` content attribute

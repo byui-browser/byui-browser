@@ -98,6 +98,24 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         Arc::new(move |_| super::check_validity::validate_input(&validity_document, node)),
     );
 
+    let custom_validity_document = Arc::clone(document);
+    object.set_method(
+        "setCustomValidity",
+        Arc::new(move |arguments| {
+            let message = arguments
+                .first()
+                .ok_or_else(|| {
+                    js::JsError::new("HTMLInputElement.setCustomValidity() expects one argument")
+                })?
+                .to_string();
+            custom_validity_document
+                .lock()
+                .unwrap()
+                .set_input_custom_validity(node, message);
+            Ok(Value::Undefined)
+        }),
+    );
+
     for name in [
         "accept",
         "alt",

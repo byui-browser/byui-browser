@@ -48,3 +48,38 @@ fn check_validity_ignores_barred_and_disabled_inputs() {
         Ok(Value::Boolean(true))
     );
 }
+
+#[test]
+fn set_custom_validity_controls_input_and_form_validity() {
+    let realm = realm("<form id='form'><input id='input'></form>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var input = document.getElementById('input');\
+             var form = document.getElementById('form');\
+             var result = input.setCustomValidity('Please choose a value');\
+             var invalid = !input.checkValidity() && !form.checkValidity();\
+             input.setCustomValidity('');\
+             result === undefined && invalid && input.checkValidity() && form.checkValidity()"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn set_custom_validity_uses_dom_string_conversion() {
+    let realm = realm("<input id='input'>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var input = document.getElementById('input');\
+             input.setCustomValidity(42);\
+             var custom = !input.checkValidity();\
+             input.setCustomValidity(null);\
+             var null_still_invalid = !input.checkValidity();\
+             input.setCustomValidity('');\
+             custom && null_still_invalid && input.checkValidity()"
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
