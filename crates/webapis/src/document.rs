@@ -707,6 +707,12 @@ struct InputValueState {
     dirty: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputSelectionState {
+    start: usize,
+    end: usize,
+}
+
 /// Script-visible `document` object.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -719,6 +725,8 @@ pub struct Document {
     /// Current values and dirty flags for input elements whose value differs
     /// from their `value` content attribute.
     input_values: HashMap<NodeID, InputValueState>,
+    /// UTF-16 selection offsets for text-entry inputs.
+    input_selections: HashMap<NodeID, InputSelectionState>,
     /// The element last passed to `Element.focus()`, retained until another
     /// focusable element is focused.
     ///
@@ -757,6 +765,7 @@ impl PartialEq for Document {
             && self.script_elements == other.script_elements
             && self.focused == other.focused
             && self.input_values == other.input_values
+            && self.input_selections == other.input_selections
             && self.allow_inline_style_elements == other.allow_inline_style_elements
             && self.allow_inline_style_attributes == other.allow_inline_style_attributes
     }
@@ -781,6 +790,7 @@ impl Document {
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
+            input_selections: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -845,6 +855,7 @@ impl Document {
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
+            input_selections: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -1144,7 +1155,39 @@ impl Document {
         }
         self.input_values
             .insert(node, InputValueState { value, dirty: true });
+        self.input_selections.remove(&node);
         Ok(())
+    }
+
+    /// Selects all UTF-16 code units in a text-entry input.
+    pub(crate) fn select_input(&mut self, node: NodeID) -> Option<usize> {
+        let value = self.input_value(node)?;
+        let length = value.encode_utf16().count();
+        self.input_selections.insert(
+            node,
+            InputSelectionState {
+                start: 0,
+                end: length,
+            },
+        );
+        Some(length)
+    }
+
+    /// Returns an input's UTF-16 selection offsets.
+    pub(crate) fn input_selection(&mut self, node: NodeID) -> Option<(usize, usize)> {
+        let (_, input_type, _) = self.input_details(node)?;
+        if !matches!(
+            input_type.as_str(),
+            "text" | "search" | "url" | "tel" | "email" | "password"
+        ) {
+            return None;
+        }
+        self.input_value(node)?;
+        let selection = self
+            .input_selections
+            .entry(node)
+            .or_insert(InputSelectionState { start: 0, end: 0 });
+        Some((selection.start, selection.end))
     }
 
     /// Restores an input's current value from its `value` content attribute

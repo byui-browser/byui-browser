@@ -47,27 +47,33 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
                     "Element.focus() ignores preventScroll; the element is not scrolled into view"
                 );
             }
-            let (focusable, previous) = {
-                let locked = document.lock().unwrap();
-                (is_focusable(&locked, node), locked.focused_element())
-            };
-            if !focusable {
-                log::debug!("Element.focus() ignored a non-focusable element");
-                return Ok(Value::Undefined);
-            }
-            if previous == Some(node) {
-                return Ok(Value::Undefined);
-            }
-            let previous_connected =
-                previous.is_some_and(|previous| document.lock().unwrap().is_connected(previous));
-            document.lock().unwrap().set_focused_element(Some(node));
-            if let Some(previous) = previous.filter(|_| previous_connected) {
-                dispatch_simple(&document, previous, "blur")?;
-            }
-            dispatch_simple(&document, node, "focus")?;
+            focus_node(&document, node)?;
             Ok(Value::Undefined)
         }),
     );
+}
+
+/// Focuses `node` and dispatches the corresponding focus transition events.
+pub(super) fn focus_node(document: &Arc<Mutex<Document>>, node: NodeID) -> JsResult<bool> {
+    let (focusable, previous) = {
+        let locked = document.lock().unwrap();
+        (is_focusable(&locked, node), locked.focused_element())
+    };
+    if !focusable {
+        log::debug!("Element.focus() ignored a non-focusable element");
+        return Ok(false);
+    }
+    if previous == Some(node) {
+        return Ok(true);
+    }
+    let previous_connected =
+        previous.is_some_and(|previous| document.lock().unwrap().is_connected(previous));
+    document.lock().unwrap().set_focused_element(Some(node));
+    if let Some(previous) = previous.filter(|_| previous_connected) {
+        dispatch_simple(document, previous, "blur")?;
+    }
+    dispatch_simple(document, node, "focus")?;
+    Ok(true)
 }
 
 /// Removes focus from `node` when it is the document's focused element.

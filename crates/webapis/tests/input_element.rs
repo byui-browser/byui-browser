@@ -48,6 +48,25 @@ fn checked_and_boolean_properties_use_boolean_attribute_reflection() {
 }
 
 #[test]
+fn select_focuses_text_inputs_and_selects_their_utf16_value() {
+    let realm = realm("<input id='text' value='A😀z'><input id='number' type='number' value='12'>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var text = document.getElementById('text');\
+             var number = document.getElementById('number');\
+             var log = '';\
+             text.addEventListener('focus', () => { log = log + 'focus;'; });\
+             text.select();\
+             var selected = text.selectionStart === 0 && text.selectionEnd === 4;\
+             number.select();\
+             selected && log === 'focus;' && number.selectionStart === null && number.selectionEnd === null",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
 fn files_is_null_unless_input_is_file_and_file_list_is_empty() {
     let realm = realm("<input id='text'><input id='file' type='file'>");
 
