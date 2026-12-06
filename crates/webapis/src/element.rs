@@ -48,7 +48,6 @@ mod parent_node;
 mod prepend;
 mod query_selector;
 mod reset;
-mod select;
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -178,47 +177,22 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
         }),
     );
     let remove_document = document.clone();
-    let remove_target = object.clone();
-    let is_select = element.local_name == "select";
+    let is_select = element.namespace == Namespace::Html && element.local_name == "select";
     object.set_method(
         "remove",
         Arc::new(move |arguments| {
             if is_select && !arguments.is_empty() {
-                let Some(index) = select_remove_index(arguments.first().unwrap()) else {
-                    return Ok(Value::Undefined);
-                };
-                let option = {
-                    let document = remove_document.lock().unwrap();
-                    select_option_at(&document, node, index)
-                };
-                if let Some(option) = option {
-                    let was_connected = remove_document.lock().unwrap().is_connected(option);
-                    let option_target = remove_document
-                        .lock()
-                        .unwrap()
-                        .cached_script_element(option);
-                    let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
-                    remove_document.lock().unwrap().remove(option);
-                    if was_connected && let Some(option_target) = option_target {
-                        invoke_lifecycle_callback(
-                            &option_target,
-                            "disconnectedCallback",
-                            evaluator.as_ref(),
-                        );
-                    }
+                let index = select_remove_index(arguments.first().unwrap());
+                if index >= 0
+                    && let Some(option) = options::option_nodes(&remove_document, node)
+                        .get(index as usize)
+                        .copied()
+                {
+                    crate::node::remove_node(&remove_document, option);
                 }
                 return Ok(Value::Undefined);
             }
-            let was_connected = remove_document.lock().unwrap().is_connected(node);
-            let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
-            remove_document.lock().unwrap().remove(node);
-            if was_connected {
-                invoke_lifecycle_callback(
-                    &remove_target,
-                    "disconnectedCallback",
-                    evaluator.as_ref(),
-                );
-            }
+            crate::node::remove_node(&remove_document, node);
             Ok(Value::Undefined)
         }),
     );
@@ -247,51 +221,29 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
     reset::install(&object, &element, &document);
-    select::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
 
-/// Returns the indexed option descendant of a select element, if present.
-///
-/// The HTMLSelectElement `options` collection includes options nested in
-/// `optgroup` elements, so this walks descendants rather than only direct
-/// children. The caller performs the actual removal through `Document::remove`.
-fn select_option_at(document: &Document, select: NodeID, index: usize) -> Option<NodeID> {
-    fn visit(document: &html::HTMLDocument, node: NodeID, index: &mut usize) -> Option<NodeID> {
-        let entry = document.get_node(node)?;
-        for child in entry.get_children() {
-            let Some(child_entry) = document.get_node(*child) else {
-                continue;
-            };
-            if matches!(child_entry.get_kind(), NodeKind::Element(element) if element.get_name() == "option")
-            {
-                if *index == 0 {
-                    return Some(*child);
-                }
-                *index -= 1;
-            } else if let Some(option) = visit(document, *child, index) {
-                return Some(option);
-            }
-        }
-        None
-    }
-
-    let source = document.html_document()?;
-    visit(source, select, &mut index)
-}
-
-/// Converts the indexed HTMLSelectElement.remove overload's argument to an
-/// unsigned option index. Invalid and negative values select no option.
-fn select_remove_index(value: &Value) -> Option<usize> {
+/// Converts an argument using Web IDL's signed 32-bit `long` conversion.
+fn select_remove_index(value: &Value) -> i32 {
     let number = match value {
         Value::Number(number) => *number,
-        Value::String(value) => value.parse::<f64>().ok()?,
+        Value::Boolean(value) => f64::from(u8::from(*value)),
+        Value::String(value) => value.trim().parse::<f64>().unwrap_or(f64::NAN),
         Value::Null => 0.0,
         Value::Undefined => f64::NAN,
-        _ => return None,
+        _ => value.to_string().trim().parse::<f64>().unwrap_or(f64::NAN),
     };
-    (number.is_finite() && number >= 0.0).then_some(number as usize)
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
+    if modulo >= 2_147_483_648.0 {
+        (modulo - 4_294_967_296.0) as i32
+    } else {
+        modulo as i32
+    }
 }
 
 /// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`,
@@ -957,6 +909,47 @@ mod tests {
             eval(
                 &mut realm,
                 "select.remove(99); document.getElementById('first') !== null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_converts_long_indices_and_options_remove_uses_same_path() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='a'>A</option><option id='b'>B</option><option id='c'>C</option><option id='d'>D</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); s.remove(true); s.remove(Infinity); s.remove(-4294967295); s.options.remove(0); s.options.length === 0 && document.getElementById('a') === null && document.getElementById('b') === null && document.getElementById('c') === null && document.getElementById('d') === null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_options_skip_non_option_subtrees_and_nested_optgroups() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); var direct = document.createElement('option'); direct.id = 'direct'; s.appendChild(direct); var group = document.createElement('optgroup'); var grouped = document.createElement('option'); grouped.id = 'grouped'; group.appendChild(grouped); var nestedGroup = document.createElement('optgroup'); var nested = document.createElement('option'); nested.id = 'nested'; nestedGroup.appendChild(nested); group.appendChild(nestedGroup); s.appendChild(group); var list = document.createElement('datalist'); var listed = document.createElement('option'); listed.id = 'listed'; list.appendChild(listed); s.appendChild(list); var innerSelect = document.createElement('select'); var inner = document.createElement('option'); inner.id = 'inner'; innerSelect.appendChild(inner); s.appendChild(innerSelect); s.options.length === 2 && s.options[0] === direct && s.options[1] === grouped",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_notifies_lifecycle_for_removed_option_descendants() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var log = ''; class XChild { disconnectedCallback() { log += 'out;'; } } customElements.define('x-child', XChild); var s = document.getElementById('choice'); var option = document.createElement('option'); var child = document.createElement('x-child'); option.appendChild(child); s.appendChild(option); s.remove(0); log === 'out;'",
             ),
             Value::Boolean(true)
         );

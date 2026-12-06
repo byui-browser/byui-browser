@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use html::{NodeID, NodeKind};
+use html::{Namespace, NodeID, NodeKind};
 use js::{JsResult, Object, Value};
 
 use crate::document::Document;
@@ -17,7 +17,7 @@ use crate::element::{Element, wrap_element};
 
 /// Installs the read-only, live `options` collection on `<select>` wrappers.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
-    if element.local_name == "select" {
+    if element.namespace == Namespace::Html && element.local_name == "select" {
         object.set_read_only(
             "options",
             Value::Object(options_collection(element.node, document)),
@@ -49,6 +49,23 @@ fn options_collection(select: NodeID, document: &Arc<Mutex<Document>>) -> Object
         }),
     );
 
+    let remove_document = document.clone();
+    collection.set_method(
+        "remove",
+        Arc::new(move |arguments| {
+            let Some(value) = arguments.first() else {
+                return Ok(Value::Undefined);
+            };
+            let index = signed_long(value);
+            if index >= 0
+                && let Some(&node) = option_nodes(&remove_document, select).get(index as usize)
+            {
+                crate::node::remove_node(&remove_document, node);
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+
     let get_document = document.clone();
     let keys_document = document.clone();
     collection.set_property_hooks(
@@ -72,8 +89,8 @@ fn options_collection(select: NodeID, document: &Arc<Mutex<Document>>) -> Object
     collection
 }
 
-/// Returns all option descendants of `select`, in tree order.
-fn option_nodes(document: &Arc<Mutex<Document>>, select: NodeID) -> Vec<NodeID> {
+/// Returns the select's list of options in WHATWG tree order.
+pub(super) fn option_nodes(document: &Arc<Mutex<Document>>, select: NodeID) -> Vec<NodeID> {
     let document = document.lock().unwrap();
     let Some(source) = document.html_document() else {
         return Vec::new();
@@ -91,12 +108,50 @@ fn collect_options(source: &html::HTMLDocument, node: NodeID, options: &mut Vec<
         let Some(child_entry) = source.get_node(child) else {
             continue;
         };
-        if matches!(child_entry.get_kind(), NodeKind::Element(element) if element.get_name() == "option")
-        {
+        let is_html_element = matches!(child_entry.get_kind(), NodeKind::Element(element) if element.get_namespace() == &Namespace::Html);
+        let is_option = matches!(child_entry.get_kind(), NodeKind::Element(element) if element.get_name() == "option");
+        if is_html_element && is_option {
             options.push(child);
         }
-        collect_options(source, child, options);
+        if !skip_option_descendants(source, node, child) {
+            collect_options(source, child, options);
+        }
     }
+}
+
+fn skip_option_descendants(source: &html::HTMLDocument, parent: NodeID, node: NodeID) -> bool {
+    let Some(node_entry) = source.get_node(node) else {
+        return false;
+    };
+    let NodeKind::Element(element) = node_entry.get_kind() else {
+        return false;
+    };
+    if element.get_namespace() != &Namespace::Html {
+        return false;
+    }
+    match element.get_name().as_str() {
+        "select" | "hr" | "option" | "datalist" | "selectedcontent" => true,
+        "optgroup" => has_optgroup_ancestor(source, parent),
+        _ => false,
+    }
+}
+
+fn has_optgroup_ancestor(source: &html::HTMLDocument, mut node: NodeID) -> bool {
+    while let Some(parent) = source.get_node(node).and_then(|entry| entry.get_parent()) {
+        let Some(parent_entry) = source.get_node(parent) else {
+            node = parent;
+            continue;
+        };
+        let NodeKind::Element(element) = parent_entry.get_kind() else {
+            node = parent;
+            continue;
+        };
+        if element.get_namespace() == &Namespace::Html && element.get_name() == "optgroup" {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }
 
 fn option_at(document: &Arc<Mutex<Document>>, select: NodeID, index: usize) -> JsResult<Value> {
@@ -128,6 +183,26 @@ fn unsigned_long(value: &Value) -> usize {
         return 0;
     }
     number.trunc().rem_euclid(4_294_967_296.0) as usize
+}
+
+fn signed_long(value: &Value) -> i32 {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::Boolean(value) => f64::from(u8::from(*value)),
+        Value::String(value) => value.trim().parse::<f64>().unwrap_or(f64::NAN),
+        Value::Null => 0.0,
+        Value::Undefined => f64::NAN,
+        _ => value.to_string().trim().parse::<f64>().unwrap_or(f64::NAN),
+    };
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
+    if modulo >= 2_147_483_648.0 {
+        (modulo - 4_294_967_296.0) as i32
+    } else {
+        modulo as i32
+    }
 }
 
 #[cfg(test)]

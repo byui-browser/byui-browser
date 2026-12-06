@@ -1023,6 +1023,22 @@ fn connected_wrappers(document: &Document, ids: &[NodeID]) -> Vec<Object> {
     objects
 }
 
+/// Removes `node` through the shared document mutation path and notifies all
+/// cached custom-element wrappers that leave the connected tree, including
+/// descendants of `node`.
+pub(crate) fn remove_node(document: &SharedDocument, node: NodeID) {
+    let removed = {
+        let mut locked = document.lock().unwrap();
+        let removed = connected_wrappers(&locked, &[node]);
+        locked.remove(node);
+        removed
+    };
+    let evaluator = document.lock().unwrap().event_evaluator.clone();
+    for object in removed {
+        invoke_lifecycle_callback(&object, "disconnectedCallback", evaluator.as_ref());
+    }
+}
+
 fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
     let node = receiver()?;
     if arguments.is_empty()
