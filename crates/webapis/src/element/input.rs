@@ -14,6 +14,7 @@ use js::{Object, Value};
 use super::focus::focus_node;
 use crate::document::Document;
 use crate::element::Element;
+use crate::element::focus::blur_element;
 
 /// Installs the script-visible `HTMLInputElement` members on an input wrapper.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
@@ -78,6 +79,15 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
                 let _ = focus_node(&select_document, node)?;
                 select_document.lock().unwrap().select_input(node);
             }
+            Ok(Value::Undefined)
+        }),
+    );
+
+    let blur_document = Arc::clone(document);
+    object.set_method(
+        "blur",
+        Arc::new(move |_| {
+            blur_element(&blur_document, node)?;
             Ok(Value::Undefined)
         }),
     );
@@ -268,5 +278,63 @@ fn javascript_truthy(value: &Value) -> bool {
         Value::Number(value) => *value != 0.0 && !value.is_nan(),
         Value::String(value) => !value.is_empty(),
         Value::Function(_) | Value::Object(_) | Value::Array(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use html::parse_raw_html;
+    use js::{Realm, Value};
+
+    use crate::document::{Document, register_document};
+
+    fn realm_with(markup: &str) -> Realm {
+        let mut realm = Realm::new();
+        register_document(
+            &mut realm,
+            Document::from_html_document(&parse_raw_html(markup.to_owned())),
+        )
+        .unwrap();
+        realm
+    }
+
+    fn eval(realm: &mut Realm, script: &str) -> Value {
+        realm
+            .evaluate_script(script)
+            .unwrap_or_else(|error| panic!("{script}: {error:?}"))
+    }
+
+    #[test]
+    fn blur_clears_input_focus_and_dispatches_non_bubbling_event() {
+        let mut realm =
+            realm_with("<div id='parent'><input id='field'><button id='next'></button></div>");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var log = ''; \
+                 var parent = document.getElementById('parent'); \
+                 var field = document.getElementById('field'); \
+                 var next = document.getElementById('next'); \
+                 parent.addEventListener('blur', () => { log = log + 'parent;'; }); \
+                 field.addEventListener('blur', () => { log = log + 'field;'; }); \
+                 field.focus(); field.blur(); field.blur(); next.focus(); log"
+            ),
+            Value::String("field;".to_owned())
+        );
+    }
+
+    #[test]
+    fn blur_on_an_unfocused_input_is_a_no_op() {
+        let mut realm = realm_with("<input id='field'><button id='next'></button>");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var count = 0; \
+                 var field = document.getElementById('field'); \
+                 field.addEventListener('blur', () => { count = count + 1; }); \
+                 field.blur(); count"
+            ),
+            Value::Number(0.0)
+        );
     }
 }
