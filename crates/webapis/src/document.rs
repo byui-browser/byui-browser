@@ -713,6 +713,13 @@ struct InputSelectionState {
     end: usize,
 }
 
+/// The live selectedness and dirtiness state of an option element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OptionSelectionState {
+    pub(crate) selected: bool,
+    pub(crate) dirty: bool,
+}
+
 /// Script-visible `document` object.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -729,6 +736,8 @@ pub struct Document {
     input_selections: HashMap<NodeID, InputSelectionState>,
     /// Non-empty custom validity messages set on input elements.
     input_custom_validity: HashMap<NodeID, String>,
+    /// Live selectedness and dirtiness for option elements.
+    option_selection: HashMap<NodeID, OptionSelectionState>,
     /// The element last passed to `Element.focus()`, retained until another
     /// focusable element is focused.
     ///
@@ -769,6 +778,7 @@ impl PartialEq for Document {
             && self.input_values == other.input_values
             && self.input_selections == other.input_selections
             && self.input_custom_validity == other.input_custom_validity
+            && self.option_selection == other.option_selection
             && self.allow_inline_style_elements == other.allow_inline_style_elements
             && self.allow_inline_style_attributes == other.allow_inline_style_attributes
     }
@@ -795,6 +805,7 @@ impl Document {
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -861,6 +872,7 @@ impl Document {
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
             allow_inline_style_attributes: true,
@@ -1094,6 +1106,7 @@ impl Document {
                     JsError::new(error.to_string())
                 })?;
         }
+        self.option_attribute_changed(node, qualified_name, true);
         self.input_attribute_changed(node, qualified_name, Some(value));
         self.elements = collect_elements(self.source_document.as_ref().unwrap());
         Ok(Value::Undefined)
@@ -1118,11 +1131,76 @@ impl Document {
                     JsError::new(error.to_string())
                 })?
         };
+        self.option_attribute_changed(node, qualified_name, false);
         if removed {
             self.input_attribute_changed(node, qualified_name, None);
         }
         self.elements = collect_elements(self.source_document.as_ref().unwrap());
         Ok(removed)
+    }
+
+    /// Returns an option's live selectedness, falling back to its initial
+    /// `selected` attribute when no script mutation has created state.
+    pub(crate) fn option_selected(&self, node: NodeID) -> bool {
+        if let Some(state) = self.option_selection.get(&node) {
+            return state.selected;
+        }
+        self.source_document
+            .as_ref()
+            .and_then(|document| document.get_node(node))
+            .and_then(|node| match node.get_kind() {
+                NodeKind::Element(element) if element.get_name() == "option" => Some(
+                    element
+                        .get_attributes()
+                        .iter()
+                        .any(|attribute| attribute.get_name() == "selected"),
+                ),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Sets an option's live selectedness through the document mutation path.
+    ///
+    /// `dirty` is set when the caller is an IDL selectedness setter. Content
+    /// attribute changes update clean options but never overwrite dirty state.
+    pub(crate) fn set_option_selectedness(
+        &mut self,
+        node: NodeID,
+        selected: bool,
+        dirty: bool,
+    ) -> JsResult<()> {
+        let Some(document) = self.source_document.as_ref() else {
+            return Ok(());
+        };
+        let is_option = document.get_node(node).is_some_and(|node| {
+            matches!(node.get_kind(), NodeKind::Element(element) if element.get_name() == "option")
+        });
+        if !is_option {
+            return Ok(());
+        }
+        let current = self.option_selected(node);
+        let state = self
+            .option_selection
+            .entry(node)
+            .or_insert(OptionSelectionState {
+                selected: current,
+                dirty: false,
+            });
+        state.selected = selected;
+        state.dirty |= dirty;
+        Ok(())
+    }
+
+    fn option_attribute_changed(&mut self, node: NodeID, name: &str, present: bool) {
+        if !name.eq_ignore_ascii_case("selected") {
+            return;
+        }
+        if let Some(state) = self.option_selection.get_mut(&node)
+            && !state.dirty
+        {
+            state.selected = present;
+        }
     }
 
     /// Returns an input's current value, applying the HTML input value mode
