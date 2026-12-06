@@ -46,3 +46,17 @@ fn checked_and_boolean_properties_use_boolean_attribute_reflection() {
         Ok(Value::Boolean(true))
     );
 }
+
+#[test]
+fn files_is_null_unless_input_is_file_and_file_list_is_empty() {
+    let realm = realm("<input id='text'><input id='file' type='file'>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var text = document.getElementById('text');\
+             var file = document.getElementById('file');\
+             text.files === null && file.files !== null && file.files.length === 0 && file.files.item(0) === null",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
