@@ -48,6 +48,7 @@ mod parent_node;
 mod prepend;
 mod query_selector;
 mod reset;
+mod select;
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -178,9 +179,36 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     );
     let remove_document = document.clone();
     let remove_target = object.clone();
+    let is_select = element.local_name == "select";
     object.set_method(
         "remove",
-        Arc::new(move |_| {
+        Arc::new(move |arguments| {
+            if is_select && !arguments.is_empty() {
+                let Some(index) = select_remove_index(arguments.first().unwrap()) else {
+                    return Ok(Value::Undefined);
+                };
+                let option = {
+                    let document = remove_document.lock().unwrap();
+                    select_option_at(&document, node, index)
+                };
+                if let Some(option) = option {
+                    let was_connected = remove_document.lock().unwrap().is_connected(option);
+                    let option_target = remove_document
+                        .lock()
+                        .unwrap()
+                        .cached_script_element(option);
+                    let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
+                    remove_document.lock().unwrap().remove(option);
+                    if was_connected && let Some(option_target) = option_target {
+                        invoke_lifecycle_callback(
+                            &option_target,
+                            "disconnectedCallback",
+                            evaluator.as_ref(),
+                        );
+                    }
+                }
+                return Ok(Value::Undefined);
+            }
             let was_connected = remove_document.lock().unwrap().is_connected(node);
             let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
             remove_document.lock().unwrap().remove(node);
@@ -219,8 +247,51 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
     reset::install(&object, &element, &document);
+    select::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
+}
+
+/// Returns the indexed option descendant of a select element, if present.
+///
+/// The HTMLSelectElement `options` collection includes options nested in
+/// `optgroup` elements, so this walks descendants rather than only direct
+/// children. The caller performs the actual removal through `Document::remove`.
+fn select_option_at(document: &Document, select: NodeID, index: usize) -> Option<NodeID> {
+    fn visit(document: &html::HTMLDocument, node: NodeID, index: &mut usize) -> Option<NodeID> {
+        let entry = document.get_node(node)?;
+        for child in entry.get_children() {
+            let Some(child_entry) = document.get_node(*child) else {
+                continue;
+            };
+            if matches!(child_entry.get_kind(), NodeKind::Element(element) if element.get_name() == "option")
+            {
+                if *index == 0 {
+                    return Some(*child);
+                }
+                *index -= 1;
+            } else if let Some(option) = visit(document, *child, index) {
+                return Some(option);
+            }
+        }
+        None
+    }
+
+    let source = document.html_document()?;
+    visit(source, select, &mut index)
+}
+
+/// Converts the indexed HTMLSelectElement.remove overload's argument to an
+/// unsigned option index. Invalid and negative values select no option.
+fn select_remove_index(value: &Value) -> Option<usize> {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::String(value) => value.parse::<f64>().ok()?,
+        Value::Null => 0.0,
+        Value::Undefined => f64::NAN,
+        _ => return None,
+    };
+    (number.is_finite() && number >= 0.0).then_some(number as usize)
 }
 
 /// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`,
@@ -852,6 +923,42 @@ mod tests {
                 "var child = document.createElement('x-panel'); child.setAttribute('id', 'created'); document.getElementById('root').appendChild(child); document.getElementById('created') !== null"
             ),
             Ok(Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn select_remove_without_an_argument_removes_the_select_element() {
+        let mut realm =
+            realm_with("<main id='root'><select id='choice'><option>A</option></select></main>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(); document.getElementById('choice') === null && document.getElementById('root').children.length === 0",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_with_an_index_removes_only_that_option() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='first'>A</option><optgroup><option id='second'>B</option></optgroup><option id='third'>C</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(1); document.getElementById('first') !== null && document.getElementById('second') === null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "select.remove(99); document.getElementById('first') !== null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
         );
     }
 
