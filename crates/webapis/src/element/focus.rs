@@ -65,6 +65,29 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     );
 }
 
+/// Removes focus from `node` when it is the document's focused element.
+///
+/// The document focus state is cleared before dispatching `blur`, so a blur
+/// listener that calls `focus()` observes the same unfocused state as the DOM
+/// focus algorithm. Detached nodes lose the recorded focus without receiving
+/// an event because they are no longer in the document's focus chain.
+pub(crate) fn blur_element(document: &Arc<Mutex<Document>>, node: NodeID) -> JsResult<()> {
+    let connected = {
+        let mut document = document.lock().unwrap();
+        if document.focused_element() != Some(node) {
+            return Ok(());
+        }
+        let connected = document.is_connected(node);
+        document.set_focused_element(None);
+        connected
+    };
+
+    if connected {
+        dispatch_simple(document, node, "blur")?;
+    }
+    Ok(())
+}
+
 /// Reports whether `node` can take script focus.
 fn is_focusable(document: &Document, node: NodeID) -> bool {
     if !document.is_connected(node) {
