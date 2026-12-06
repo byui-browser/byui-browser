@@ -7,7 +7,7 @@ fn realm(markup: &str) -> Realm {
     let mut realm = Realm::new();
     register_document(
         &mut realm,
-        Document::from_html_document(html::parse_raw_html(markup.to_owned())),
+        Document::from_html_document(&html::parse_raw_html(markup.to_owned())),
     )
     .unwrap();
     realm
@@ -26,7 +26,7 @@ fn add_appends_and_inserts_before_numeric_and_element_references() {
 
 #[test]
 fn add_appends_for_null_or_out_of_range_and_rejects_other_elements() {
-    let mut realm = realm("<select id='s'><option id='a'>A</option></select>");
+    let realm = realm("<select id='s'><option id='a'>A</option></select>");
     assert_eq!(
         realm.evaluate_script(
             "var s=document.getElementById('s'); var b=document.createElement('option'); b.id='b'; s.add(b,null); var c=document.createElement('option'); c.id='c'; s.add(c,99); s.lastElementChild.id==='c'",
