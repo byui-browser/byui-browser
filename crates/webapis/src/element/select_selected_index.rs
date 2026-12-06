@@ -150,7 +150,7 @@ fn option_nodes(source: &html::HTMLDocument, select: NodeID) -> Vec<NodeID> {
 #[cfg(test)]
 mod tests {
     use html::parse_raw_html;
-    use js::{Object, Realm, Value};
+    use js::{Realm, Value};
 
     use crate::document::{Document, register_document};
 
@@ -185,11 +185,14 @@ mod tests {
 
     #[test]
     fn selected_index_setter_clears_and_selects_the_requested_option() {
-        let mut realm = realm_with(
+        let realm = realm_with(
             "<select id='s'><option selected>one</option><option>two</option><option>three</option></select>",
         );
         realm
             .evaluate_script("var s = document.getElementById('s'); s.selectedIndex = 2")
+            .unwrap();
+        realm
+            .evaluate_script("var s = document.getElementById('s')")
             .unwrap();
         for (script, expected) in [
             ("s.selectedIndex", Value::Number(2.0)),
