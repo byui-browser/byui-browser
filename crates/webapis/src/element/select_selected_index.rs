@@ -127,11 +127,11 @@ fn option_nodes(source: &html::HTMLDocument, select: NodeID) -> Vec<NodeID> {
         let Some(node_data) = source.get_node(node) else {
             return;
         };
-        if let NodeKind::Element(element) = node_data.get_kind() {
-            if element.get_name() == "option" {
-                options.push(node);
-                return;
-            }
+        if let NodeKind::Element(element) = node_data.get_kind()
+            && element.get_name() == "option"
+        {
+            options.push(node);
+            return;
         }
         for child in node_data.get_children() {
             collect(source, *child, options);
