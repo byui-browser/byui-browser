@@ -47,6 +47,7 @@ mod parent_node;
 mod prepend;
 mod query_selector;
 mod reset;
+mod select_selected_index;
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -217,6 +218,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
     reset::install(&object, &element, &document);
+    select_selected_index::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
