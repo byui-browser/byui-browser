@@ -218,6 +218,14 @@ fn is_invalid_control(
         if matches!(input_type.as_str(), "number" | "range") && value.parse::<f64>().is_err() {
             return true;
         }
+        if pattern_mismatch(
+            element,
+            &input_type,
+            &value,
+            has_attribute(element.get_attributes(), "multiple"),
+        ) {
+            return true;
+        }
         if matches!(input_type.as_str(), "number" | "range") && step_mismatch(element, &value) {
             return true;
         }
@@ -259,6 +267,29 @@ fn parse_finite_number(value: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
+}
+
+fn pattern_mismatch(
+    element: &html::ElementData,
+    input_type: &str,
+    value: &str,
+    multiple: bool,
+) -> bool {
+    if !matches!(
+        input_type,
+        "email" | "password" | "search" | "tel" | "text" | "url"
+    ) {
+        return false;
+    }
+    let Some(pattern) = attribute(element.get_attributes(), "pattern") else {
+        return false;
+    };
+    let matches = |candidate: &str| js::matches_regexp_pattern(&pattern, candidate).unwrap_or(true);
+    if input_type == "email" && multiple {
+        value.split(',').map(str::trim).any(|part| !matches(part))
+    } else {
+        !matches(value)
+    }
 }
 
 /// Returns whether a numeric input value violates its allowed step.
