@@ -46,3 +46,23 @@ fn max_participates_in_number_input_constraint_validation() {
         Ok(Value::Boolean(true))
     );
 }
+
+#[test]
+fn max_only_applies_to_numeric_inputs_and_ignores_invalid_limits() {
+    let realm = realm(
+        "<form id='text'><input type='text' value='11' max='10'></form>\
+         <form id='invalid'><input type='number' value='11' max='not-a-number'></form>\
+         <form id='nan'><input type='number' value='11' max='NaN'></form>\
+         <form id='number'><input type='number' value='11' max='10'></form>",
+    );
+
+    assert_eq!(
+        realm.evaluate_script(
+            "document.getElementById('text').checkValidity() && \
+             document.getElementById('invalid').checkValidity() && \
+             document.getElementById('nan').checkValidity() && \
+             !document.getElementById('number').checkValidity()",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
