@@ -1023,7 +1023,7 @@ fn connected_wrappers(document: &Document, ids: &[NodeID]) -> Vec<Object> {
     objects
 }
 
-fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
+pub(crate) fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
     let node = receiver()?;
     if arguments.is_empty()
         && matches!(
