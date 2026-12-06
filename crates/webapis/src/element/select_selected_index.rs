@@ -222,10 +222,16 @@ mod tests {
         let realm =
             realm_with("<select id='s'><option selected>one</option><option>two</option></select>");
         for (script, expected) in [
-            ("s.selectedIndex", Value::Number(0.0)),
-            ("s.children[0].selected", Value::Boolean(true)),
             (
-                "s.children[0].hasAttribute('selected')",
+                "document.getElementById('s').selectedIndex",
+                Value::Number(0.0),
+            ),
+            (
+                "document.getElementById('s').children[0].selected",
+                Value::Boolean(true),
+            ),
+            (
+                "document.getElementById('s').children[0].hasAttribute('selected')",
                 Value::Boolean(true),
             ),
         ] {
