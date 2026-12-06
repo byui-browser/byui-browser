@@ -137,21 +137,21 @@ fn skip_option_descendants(source: &html::HTMLDocument, parent: NodeID, node: No
 }
 
 fn has_optgroup_ancestor(source: &html::HTMLDocument, mut node: NodeID) -> bool {
-    while let Some(parent) = source.get_node(node).and_then(|entry| entry.get_parent()) {
-        let Some(parent_entry) = source.get_node(parent) else {
-            node = parent;
-            continue;
+    loop {
+        let Some(entry) = source.get_node(node) else {
+            return false;
         };
-        let NodeKind::Element(element) = parent_entry.get_kind() else {
-            node = parent;
-            continue;
-        };
-        if element.get_namespace() == &Namespace::Html && element.get_name() == "optgroup" {
+        if let NodeKind::Element(element) = entry.get_kind()
+            && element.get_namespace() == &Namespace::Html
+            && element.get_name() == "optgroup"
+        {
             return true;
         }
+        let Some(parent) = entry.get_parent() else {
+            return false;
+        };
         node = parent;
     }
-    false
 }
 
 fn option_at(document: &Arc<Mutex<Document>>, select: NodeID, index: usize) -> JsResult<Value> {
