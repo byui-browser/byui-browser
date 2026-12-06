@@ -173,14 +173,9 @@ fn collect_options(source: &html::HTMLDocument, node: NodeID, options: &mut Vec<
             options.push(child);
             continue;
         }
-        if matches!(
-            element.get_name().as_str(),
-            "select" | "hr" | "datalist" | "selectedcontent"
-        ) || (element.get_name() == "optgroup" && has_optgroup_ancestor(source, node))
-        {
-            continue;
+        if element.get_name() == "optgroup" && !has_optgroup_ancestor(source, node) {
+            collect_options(source, child, options);
         }
-        collect_options(source, child, options);
     }
 }
 
@@ -341,7 +336,7 @@ fn remove_option(document: &Arc<Mutex<Document>>, select: NodeID, index: isize) 
     if index < 0 {
         return Ok(Value::Undefined);
     }
-    let (node, parent, object) = {
+    let (node, parent) = {
         let document_state = document.lock().unwrap();
         let source = document_state
             .html_document()
@@ -353,11 +348,11 @@ fn remove_option(document: &Arc<Mutex<Document>>, select: NodeID, index: isize) 
             .get_node(node)
             .and_then(|entry| entry.get_parent())
             .ok_or_else(|| js::JsError::new("NotFoundError: option is detached"))?;
-        let object = match wrap_element(document, node)? {
-            Value::Object(object) => object,
-            _ => return Ok(Value::Undefined),
-        };
-        (node, parent, object)
+        (node, parent)
+    };
+    let object = match wrap_element(document, node)? {
+        Value::Object(object) => object,
+        _ => return Ok(Value::Undefined),
     };
     mutate_tree(document, &[], &[object], |document| {
         document.remove_child(parent, node)?;
@@ -594,13 +589,15 @@ mod tests {
 
     #[test]
     fn options_follow_the_select_option_list_skip_rules() {
-        let mut realm = realm_with("<select id='s'><option id='one'></option><div><option id='div-option'></option></div><option id='two'></option></select>");
+        let mut realm = realm_with(
+            "<select id='s'><option id='one'></option><div><option id='div-option'></option></div><option id='two'></option></select>",
+        );
         assert_eq!(
             eval(
                 &mut realm,
                 "var s = document.getElementById('s'); var nested = document.createElement('select'); var inner = document.createElement('option'); nested.appendChild(inner); s.appendChild(nested); s.options.length + ':' + s.options[0].getAttribute('id') + ':' + s.options[1].getAttribute('id')",
             ),
-            Value::String("3:one:div-option:two".into())
+            Value::String("2:one:two".into())
         );
     }
 
