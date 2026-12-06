@@ -64,6 +64,38 @@ fn validate_form(document: &Arc<Mutex<Document>>, form: NodeID) -> js::JsResult<
     Ok(Value::Boolean(invalid.is_empty()))
 }
 
+/// Runs constraint validation for one form-associated input and dispatches its
+/// `invalid` event when the control is invalid.
+pub(super) fn validate_input(
+    document: &Arc<Mutex<Document>>,
+    input: NodeID,
+) -> js::JsResult<Value> {
+    let (snapshot, invalid) = {
+        let mut document = document.lock().unwrap();
+        let value = document.input_value(input);
+        let snapshot = document.clone();
+        let invalid = snapshot
+            .html_document()
+            .is_some_and(|source| is_invalid_control(source, input, &[input], value.as_deref()));
+        (snapshot, invalid)
+    };
+
+    if invalid {
+        let Some(control) = snapshot.element_snapshot(input) else {
+            return Ok(Value::Boolean(false));
+        };
+        let target = snapshot
+            .cached_script_element(input)
+            .unwrap_or_else(|| element_object(control, Arc::clone(document)));
+        let event = Value::Object(event_object("invalid".to_owned(), false, true));
+        if let Err(error) = dispatch_event_at(&snapshot, Some(input), &target, &[event]) {
+            log::warn!("dispatching invalid event failed: {error}");
+        }
+    }
+
+    Ok(Value::Boolean(!invalid))
+}
+
 fn invalid_controls(document: &Document, form: NodeID) -> Vec<NodeID> {
     let Some(source) = document.html_document() else {
         return Vec::new();
@@ -91,7 +123,7 @@ fn invalid_controls(document: &Document, form: NodeID) -> Vec<NodeID> {
     controls
         .iter()
         .copied()
-        .filter(|node| is_invalid_control(source, *node, &controls))
+        .filter(|node| is_invalid_control(source, *node, &controls, None))
         .collect()
 }
 
@@ -142,7 +174,12 @@ fn nearest_form(source: &html::HTMLDocument, node: NodeID) -> NodeID {
     NodeID::new(usize::MAX)
 }
 
-fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[NodeID]) -> bool {
+fn is_invalid_control(
+    source: &html::HTMLDocument,
+    node: NodeID,
+    controls: &[NodeID],
+    current_value: Option<&str>,
+) -> bool {
     let Some(entry) = source.get_node(node) else {
         return false;
     };
@@ -157,7 +194,9 @@ fn is_invalid_control(source: &html::HTMLDocument, node: NodeID, controls: &[Nod
         return false;
     }
 
-    let value = control_value(source, node, element);
+    let value = current_value
+        .map(str::to_owned)
+        .unwrap_or_else(|| control_value(source, node, element));
     let required = has_attribute(element.get_attributes(), "required");
     if required && is_required_missing(source, element, &value, node, controls) {
         return true;
