@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use html::Namespace;
 use js::{Object, Value};
 
+use super::focus::focus_node;
 use crate::document::Document;
 use crate::element::Element;
 
@@ -44,8 +45,37 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     );
 
     reflected_string(object, "defaultValue", node, document, "value");
+    selection_offset(object, "selectionStart", node, document, true);
+    selection_offset(object, "selectionEnd", node, document, false);
     reflected_boolean(object, "checked", node, document, "checked");
     reflected_boolean(object, "defaultChecked", node, document, "checked");
+
+    let select_document = Arc::clone(document);
+    object.set_method(
+        "select",
+        Arc::new(move |_| {
+            let text_entry = {
+                let document = select_document.lock().unwrap();
+                document
+                    .element_snapshot(node)
+                    .and_then(|element| element.get_attribute("type").map(str::to_owned))
+                    .is_none_or(|input_type| is_text_entry_type(&input_type))
+            };
+            if !text_entry {
+                return Ok(Value::Undefined);
+            }
+            let rendered = {
+                let document = select_document.lock().unwrap();
+                document.is_connected(node)
+                    && document.computed_styles().value_for(node, "display") != Some("none")
+            };
+            if rendered {
+                let _ = focus_node(&select_document, node)?;
+                select_document.lock().unwrap().select_input(node);
+            }
+            Ok(Value::Undefined)
+        }),
+    );
 
     for name in [
         "accept",
@@ -66,6 +96,54 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         let attribute = if name == "readOnly" { "readonly" } else { name };
         reflected_boolean(object, name, node, document, attribute);
     }
+}
+
+/// Installs a read-only input selection offset in UTF-16 code units.
+fn selection_offset(
+    object: &Object,
+    property: &str,
+    node: html::NodeID,
+    document: &Arc<Mutex<Document>>,
+    start: bool,
+) {
+    let document = Arc::clone(document);
+    object.define_accessor(
+        property,
+        Arc::new(move || {
+            let mut document = document.lock().unwrap();
+            let Some((selection_start, selection_end)) = document.input_selection(node) else {
+                return Ok(Value::Null);
+            };
+            Ok(Value::Number(if start {
+                selection_start as f64
+            } else {
+                selection_end as f64
+            }))
+        }),
+        None,
+    );
+}
+
+fn is_text_entry_type(input_type: &str) -> bool {
+    !matches!(
+        input_type.to_ascii_lowercase().as_str(),
+        "hidden"
+            | "button"
+            | "checkbox"
+            | "color"
+            | "date"
+            | "datetime-local"
+            | "file"
+            | "image"
+            | "month"
+            | "number"
+            | "radio"
+            | "range"
+            | "reset"
+            | "submit"
+            | "time"
+            | "week"
+    )
 }
 
 /// Installs a DOMString content-attribute reflection on an input wrapper.
