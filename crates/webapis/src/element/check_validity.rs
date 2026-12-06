@@ -234,15 +234,31 @@ fn is_invalid_control(
         return true;
     }
 
-    let number = value.parse::<f64>().ok();
-    attribute(element.get_attributes(), "min")
-        .and_then(|minimum| minimum.parse::<f64>().ok())
-        .zip(number)
-        .is_some_and(|(minimum, number)| number < minimum)
-        || attribute(element.get_attributes(), "max")
-            .and_then(|maximum| maximum.parse::<f64>().ok())
+    if name == "input" && matches!(input_type.as_str(), "number" | "range") {
+        let number = value
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite());
+        return attribute(element.get_attributes(), "min")
+            .and_then(|minimum| parse_finite_number(&minimum))
             .zip(number)
-            .is_some_and(|(maximum, number)| number > maximum)
+            .is_some_and(|(minimum, number)| number < minimum)
+            || attribute(element.get_attributes(), "max")
+                .and_then(|maximum| parse_finite_number(&maximum))
+                .zip(number)
+                .is_some_and(|(maximum, number)| number > maximum);
+    }
+
+    false
+}
+
+/// Parses a numeric constraint attribute according to the HTML floating-point
+/// fallback rule: malformed and non-finite values do not impose a constraint.
+fn parse_finite_number(value: &str) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
 }
 
 /// Returns whether a numeric input value violates its allowed step.
