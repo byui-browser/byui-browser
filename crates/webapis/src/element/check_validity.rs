@@ -74,9 +74,15 @@ pub(super) fn validate_input(
         let mut document = document.lock().unwrap();
         let value = document.input_value(input);
         let snapshot = document.clone();
-        let invalid = snapshot
-            .html_document()
-            .is_some_and(|source| is_invalid_control(source, input, &[input], value.as_deref()));
+        let invalid = snapshot.html_document().is_some_and(|source| {
+            is_invalid_control(
+                source,
+                input,
+                &[input],
+                value.as_deref(),
+                snapshot.input_custom_validity(input).is_some(),
+            )
+        });
         (snapshot, invalid)
     };
 
@@ -123,7 +129,15 @@ fn invalid_controls(document: &Document, form: NodeID) -> Vec<NodeID> {
     controls
         .iter()
         .copied()
-        .filter(|node| is_invalid_control(source, *node, &controls, None))
+        .filter(|node| {
+            is_invalid_control(
+                source,
+                *node,
+                &controls,
+                None,
+                document.input_custom_validity(*node).is_some(),
+            )
+        })
         .collect()
 }
 
@@ -179,6 +193,7 @@ fn is_invalid_control(
     node: NodeID,
     controls: &[NodeID],
     current_value: Option<&str>,
+    custom_error: bool,
 ) -> bool {
     let Some(entry) = source.get_node(node) else {
         return false;
@@ -192,6 +207,9 @@ fn is_invalid_control(
         || is_disabled(source, node)
     {
         return false;
+    }
+    if custom_error {
+        return true;
     }
 
     let value = current_value
