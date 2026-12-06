@@ -47,8 +47,13 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     reflected_string(object, "defaultValue", node, document, "value");
     selection_offset(object, "selectionStart", node, document, true);
     selection_offset(object, "selectionEnd", node, document, false);
+    install_files(object, node, document);
     reflected_boolean(object, "checked", node, document, "checked");
     reflected_boolean(object, "defaultChecked", node, document, "checked");
+    // The HTML Standard defines this as a reflected DOMString. Type-specific
+    // applicability and presentation (including stripping line breaks) are
+    // outside webapis until input controls are rendered by the UI pipeline.
+    reflected_string(object, "placeholder", node, document, "placeholder");
 
     let select_document = Arc::clone(document);
     object.set_method(
@@ -91,7 +96,6 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         "min",
         "name",
         "pattern",
-        "placeholder",
         "size",
         "src",
         "step",
@@ -125,6 +129,35 @@ fn selection_offset(
             } else {
                 selection_end as f64
             }))
+        }),
+        None,
+    );
+}
+
+/// Installs the read-only `HTMLInputElement.files` getter.
+///
+/// The DOM exposes `null` for non-file inputs. This engine has no host file
+/// picker or file-list source yet, so file inputs expose an empty, read-only
+/// `FileList` object until file selection is wired to the browser UI.
+fn install_files(object: &Object, node: html::NodeID, document: &Arc<Mutex<Document>>) {
+    let getter_document = Arc::clone(document);
+    object.define_accessor(
+        "files",
+        Arc::new(move || {
+            let is_file = getter_document
+                .lock()
+                .unwrap()
+                .element_snapshot(node)
+                .and_then(|element| element.get_attribute("type").map(str::to_owned))
+                .is_some_and(|input_type| input_type.eq_ignore_ascii_case("file"));
+            if !is_file {
+                return Ok(Value::Null);
+            }
+
+            let files = Object::new();
+            files.set_read_only("length", Value::Number(0.0));
+            files.set_method("item", Arc::new(|_| Ok(Value::Null)));
+            Ok(Value::Object(files))
         }),
         None,
     );

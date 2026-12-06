@@ -285,6 +285,23 @@ pub(crate) fn register_shared_document(
         }),
         None,
     );
+    let active_element_document = shared_document.clone();
+    document_object.define_accessor(
+        "activeElement",
+        Arc::new(move || {
+            let active = {
+                let document = active_element_document.lock().unwrap();
+                document
+                    .focused_element()
+                    .filter(|node| document.is_connected(*node))
+            };
+            match active {
+                Some(node) => wrap_element(&active_element_document, node),
+                None => Ok(Value::Null),
+            }
+        }),
+        None,
+    );
     shared_document.lock().unwrap().script_bindings = Some(ScriptBindings {
         document: document_object.clone(),
         registry: custom_elements_registry.clone(),

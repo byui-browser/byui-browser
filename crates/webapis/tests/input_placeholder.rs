@@ -47,3 +47,35 @@ fn placeholder_is_an_empty_dom_string_when_missing_on_any_input_type() {
         Ok(Value::Boolean(true))
     );
 }
+
+#[test]
+fn placeholder_reflection_is_available_even_when_the_attribute_does_not_apply() {
+    let realm = realm("<input id='hidden' type='hidden'><input id='button' type='button'>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var hidden = document.getElementById('hidden'); \
+             var button = document.getElementById('button'); \
+             hidden.placeholder = 'hidden hint'; button.setAttribute('placeholder', 'button hint'); \
+             hidden.placeholder === 'hidden hint' && button.placeholder === 'button hint' && \
+               hidden.getAttribute('placeholder') === 'hidden hint' && \
+               button.getAttribute('placeholder') === 'button hint'",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn placeholder_dom_string_reflection_preserves_line_breaks() {
+    let realm = realm("<input id='input'>");
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var input = document.getElementById('input'); \
+             input.placeholder = 'line\\nfeed\\rreturn'; \
+             input.placeholder === 'line\\nfeed\\rreturn' && \
+               input.getAttribute('placeholder') === 'line\\nfeed\\rreturn'",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
