@@ -40,6 +40,7 @@ mod last_element_child;
 mod matches;
 #[cfg(test)]
 mod node_type;
+mod options;
 #[cfg(test)]
 mod parent_element;
 #[cfg(test)]
@@ -198,6 +199,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     define_tree_methods(&object, node, &document);
     append::install(&object, &element, &document);
     children::install(&object, &element, &document);
+    options::install(&object, &element, &document);
     class_list::install(&object, &element, &document);
     class_name::install(&object, &element, &document);
     closest::install(&object, &element, &document);
