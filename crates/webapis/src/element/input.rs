@@ -47,6 +47,12 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     reflected_boolean(object, "checked", node, document, "checked");
     reflected_boolean(object, "defaultChecked", node, document, "checked");
 
+    let validity_document = Arc::clone(document);
+    object.set_method(
+        "checkValidity",
+        Arc::new(move |_| super::check_validity::validate_input(&validity_document, node)),
+    );
+
     for name in [
         "accept",
         "alt",
