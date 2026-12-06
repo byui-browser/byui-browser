@@ -496,10 +496,10 @@ fn set_selected_index(
     for node in &nodes {
         document.remove_attribute(*node, "selected")?;
     }
-    if index >= 0 {
-        if let Some(node) = nodes.get(index as usize) {
-            document.set_attribute(*node, "selected", "")?;
-        }
+    if index >= 0
+        && let Some(node) = nodes.get(index as usize)
+    {
+        document.set_attribute(*node, "selected", "")?;
     }
     Ok(())
 }
