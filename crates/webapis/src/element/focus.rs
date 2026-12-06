@@ -16,6 +16,11 @@
 //! does not scroll the page. `focusin` and `focusout` are not dispatched.
 //! `relatedTarget` is not set. A disabled fieldset does not disable its
 //! descendants. Removing the focused element does not dispatch `blur`.
+//!
+//! Input-specific behavior follows HTML's focusable-area rules: readonly
+//! inputs can be focused, while disabled and hidden inputs cannot. The focus
+//! record is stored on [`Document`] so `document.activeElement` and trusted
+//! keyboard dispatch observe the same state through the Node boundary.
 
 use std::sync::{Arc, Mutex};
 
