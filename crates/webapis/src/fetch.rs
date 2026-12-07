@@ -109,16 +109,24 @@ fn fetch_with_observer(
     let Some(input) = arguments.first() else {
         return rejected("TypeError: fetch() requires a URL");
     };
-    let url = match input {
-        Value::String(url) => url.clone(),
-        Value::Object(request) => match request.get("url") {
-            Some(Value::String(url)) => url,
-            _ => return rejected("TypeError: fetch() input must be a URL string or Request"),
-        },
+    let mut request = match input {
+        Value::String(url) => Request::get(url.clone()),
+        Value::Object(source) => {
+            let Some(Value::Function(snapshot)) = source.get("__fetch_init") else {
+                return rejected("TypeError: fetch() input must be a URL string or Request");
+            };
+            let Value::Object(init) = snapshot.call(&[])? else {
+                return rejected("TypeError: invalid Request input");
+            };
+            let Some(Value::String(url)) = init.get("url") else {
+                return rejected("TypeError: invalid Request URL");
+            };
+            let mut request = Request::get(url);
+            apply_init(&mut request, Some(&Value::Object(init)))?;
+            request
+        }
         _ => return rejected("TypeError: fetch() input must be a URL string or Request"),
     };
-
-    let mut request = Request::get(url);
     if let Some(base_url) = base_url {
         let mut environment = FetchEnvironment::from_url(
             net::Url::parse(base_url)
@@ -143,6 +151,12 @@ fn fetch_with_observer(
         .and_then(|body| match body {
             Value::String(body) => preview(body.as_bytes()),
             _ => None,
+        })
+        .or_else(|| {
+            request
+                .body()
+                .and_then(|body| body.length())
+                .map(|_| "[buffered body]".into())
         });
     let started = Instant::now();
 
@@ -243,53 +257,51 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             .map_err(|error| JsError::new(error.to_string()))?;
     }
     if let Some(value) = init.get("headers") {
-        let (Value::Object(headers) | Value::Array(headers)) = value else {
-            return Err(JsError::new("TypeError: headers must be an object"));
-        };
-        for name in headers.keys() {
-            let Some(value) = headers.get(&name) else {
-                continue;
-            };
-            request
-                .set_header(
-                    net::HeaderName::try_from(name.as_str())
-                        .map_err(|_| JsError::new("TypeError: invalid header name"))?,
-                    net::HeaderValue::try_from(value.to_string())
-                        .map_err(|_| JsError::new("TypeError: invalid header value"))?,
-                )
-                .map_err(|error| JsError::new(error.to_string()))?;
-        }
+        crate::request::apply_headers_init(request, &value)?;
     }
     if let Some(Value::String(body)) = init.get("body") {
         request
             .set_body(Some(net::Body::from_bytes(body.as_bytes().to_vec())))
             .map_err(|error| JsError::new(error.to_string()))?;
     }
-    if let Some(Value::String(mode)) = init.get("mode") {
+    if let Some(value) = init.get("mode") {
+        let Value::String(mode) = value else {
+            return Err(JsError::new("TypeError: mode must be a string"));
+        };
+        let mode = match mode.as_str() {
+            "same-origin" => RequestMode::SameOrigin,
+            "no-cors" => RequestMode::NoCors,
+            "navigate" => RequestMode::Navigate,
+            "cors" => RequestMode::Cors,
+            _ => return Err(JsError::new("TypeError: invalid request mode")),
+        };
         request
-            .set_mode(match mode.as_str() {
-                "same-origin" => RequestMode::SameOrigin,
-                "no-cors" => RequestMode::NoCors,
-                "navigate" => RequestMode::Navigate,
-                _ => RequestMode::Cors,
-            })
+            .set_mode(mode)
             .map_err(|error| JsError::new(error.to_string()))?;
     }
-    if let Some(Value::String(credentials)) = init.get("credentials") {
+    if let Some(value) = init.get("credentials") {
+        let Value::String(credentials) = value else {
+            return Err(JsError::new("TypeError: credentials must be a string"));
+        };
         request.set_credentials_mode(match credentials.as_str() {
             "omit" => CredentialsMode::Omit,
             "include" => CredentialsMode::Include,
-            _ => CredentialsMode::SameOrigin,
+            "same-origin" => CredentialsMode::SameOrigin,
+            _ => return Err(JsError::new("TypeError: invalid credentials mode")),
         });
     }
-    if let Some(Value::String(cache)) = init.get("cache") {
+    if let Some(value) = init.get("cache") {
+        let Value::String(cache) = value else {
+            return Err(JsError::new("TypeError: cache must be a string"));
+        };
         request.set_cache_mode(match cache.as_str() {
+            "default" => CacheMode::Default,
             "no-store" => CacheMode::NoStore,
             "reload" => CacheMode::Reload,
             "no-cache" => CacheMode::NoCache,
             "force-cache" => CacheMode::ForceCache,
             "only-if-cached" => CacheMode::OnlyIfCached,
-            _ => CacheMode::Default,
+            _ => return Err(JsError::new("TypeError: invalid cache mode")),
         });
         if cache == "only-if-cached" && request.mode() != RequestMode::SameOrigin {
             return Err(JsError::new(
@@ -297,11 +309,15 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             ));
         }
     }
-    if let Some(Value::String(redirect)) = init.get("redirect") {
+    if let Some(value) = init.get("redirect") {
+        let Value::String(redirect) = value else {
+            return Err(JsError::new("TypeError: redirect must be a string"));
+        };
         request.set_redirect_mode(match redirect.as_str() {
             "error" => RedirectMode::Error,
             "manual" => RedirectMode::Manual,
-            _ => RedirectMode::Follow,
+            "follow" => RedirectMode::Follow,
+            _ => return Err(JsError::new("TypeError: invalid redirect mode")),
         });
     }
     Ok(())
