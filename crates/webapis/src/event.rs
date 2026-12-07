@@ -951,8 +951,45 @@ fn dispatch_click_at_in(
     options.set("cancelable", Value::Boolean(true));
     let event = event_constructor(&[Value::String("click".into()), Value::Object(options)])?;
     let target_node = element.node;
-    let target = element_object(element, target_document);
-    dispatch_event_at(document, Some(target_node), &target, &[event])
+    let target = element_object(element.clone(), target_document);
+    let result = dispatch_event_at(document, Some(target_node), &target, &[event])?;
+    if matches!(result, Value::Boolean(true)) {
+        follow_link(document, &element, &target)?;
+    }
+    Ok(result)
+}
+
+/// Runs the HTML activation default action for a same-context anchor.
+///
+/// Navigation is sent through the document's registered `Location` object so
+/// the browser-owned `LocationNavigate` callback remains the single command
+/// path for both script and user navigation. New browsing contexts are not
+/// modeled by this crate, so non-`_self` targets are left to the host.
+fn follow_link(document: &Document, element: &Element, target: &Object) -> JsResult<()> {
+    if element.local_name != "a" || element.namespace != html::Namespace::Html {
+        return Ok(());
+    }
+    let target_name = element
+        .get_attribute("target")
+        .unwrap_or("_self")
+        .trim()
+        .to_ascii_lowercase();
+    if !target_name.is_empty() && target_name != "_self" {
+        return Ok(());
+    }
+    let Some(Value::String(href)) = target.get("href") else {
+        return Ok(());
+    };
+    if href.is_empty() {
+        return Ok(());
+    }
+    let Some(bindings) = document.script_bindings() else {
+        return Ok(());
+    };
+    let Some(Value::Object(location)) = bindings.document.get("location") else {
+        return Ok(());
+    };
+    location.set_property("href", Value::String(href))
 }
 
 fn nearest_element(document: &Document, node: NodeID) -> Option<Element> {

@@ -37,6 +37,7 @@ mod input;
 mod input_type;
 #[cfg(test)]
 mod last_element_child;
+mod link;
 mod matches;
 #[cfg(test)]
 mod node_type;
@@ -222,6 +223,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     form_elements::install(&object, &element, &document);
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
+    link::install(&object, &element, &document);
     reset::install(&object, &element, &document);
     select_selected_index::install(&object, &element, &document);
     select::install(&object, &element, &document);
