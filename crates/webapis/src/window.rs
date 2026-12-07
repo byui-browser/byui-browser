@@ -1145,6 +1145,7 @@ fn register_window_object(
     );
     realm.register_global_value("URLSearchParams", Value::Function(params_constructor))?;
     crate::headers::register(realm, &window)?;
+    crate::response::register(realm, &window)?;
     if let Some(console) = realm.registered_global_value("console") {
         window.set_read_only("console", console);
     }
