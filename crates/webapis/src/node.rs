@@ -1039,7 +1039,7 @@ pub(crate) fn remove_node(document: &SharedDocument, node: NodeID) {
     }
 }
 
-fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
+pub(crate) fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
     let node = receiver()?;
     if arguments.is_empty()
         && matches!(
