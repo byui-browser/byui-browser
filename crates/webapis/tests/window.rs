@@ -2,11 +2,65 @@ use js::{JsError, Realm, Value};
 use security::{Origin, RendererSecurityContext, StoragePermission};
 use std::{thread, time::Duration};
 use webapis::{
-    Document, dispatch_window_keydown, dispatch_window_keyup, dispatch_window_scroll,
-    register_document, register_window, register_window_with_security_context,
-    register_window_with_url, register_window_with_url_and_device_pixel_ratio, report_window_error,
+    Document, dispatch_window_beforeunload, dispatch_window_keydown, dispatch_window_keyup,
+    dispatch_window_scroll, register_document, register_window,
+    register_window_with_security_context, register_window_with_url,
+    register_window_with_url_and_device_pixel_ratio, report_window_error,
     run_window_hashchange_events, run_window_messages,
 };
+
+#[test]
+fn beforeunload_handler_cancels_with_return_value_and_preserves_event_semantics() {
+    let mut realm = Realm::new();
+    let window =
+        webapis::register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    realm
+        .evaluate_script(
+            "var seen = null; var order = []; \
+             window.addEventListener('beforeunload', event => { \
+                 order.push('listener'); seen = [event.type, event.target === window, \
+                 event.currentTarget === window, event.bubbles, event.cancelable, \
+                 event.returnValue]; }); \
+             window.onbeforeunload = function(event) { order.push('handler'); \
+                 if (this !== window) throw 'wrong this'; return 'leave'; };",
+        )
+        .unwrap();
+
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+    assert_eq!(
+        realm.evaluate_script(
+            "order.length === 2 && order[0] === 'listener' && order[1] === 'handler' && \
+             seen[0] === 'beforeunload' && seen[1] && seen[2] && !seen[3] && seen[4] && \
+             seen[5] === '' && window.onbeforeunload !== null",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn beforeunload_can_be_canceled_by_prevent_default_or_return_value() {
+    let mut realm = Realm::new();
+    webapis::register_window(&mut realm).unwrap();
+    let Some(Value::Object(window)) = realm.registered_global_value("window") else {
+        panic!("window global should be registered");
+    };
+
+    realm
+        .evaluate_script("window.onbeforeunload = event => event.preventDefault();")
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+
+    realm
+        .evaluate_script("window.onbeforeunload = event => { event.returnValue = 'changed'; };")
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+
+    realm
+        .evaluate_script("window.onbeforeunload = null;")
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(true));
+}
 
 #[test]
 fn window_onkeydown_receives_keyboard_event_metadata_and_can_cancel() {

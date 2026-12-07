@@ -44,6 +44,13 @@ struct WindowLoadState {
     fired: bool,
 }
 
+/// Per-Window state for the `beforeunload` event handler attribute.
+#[derive(Default)]
+struct WindowBeforeunloadState {
+    /// The current `window.onbeforeunload` event handler, if any.
+    handler: Option<Function>,
+}
+
 /// Per-Window state for the `popstate` event handler attribute.
 #[derive(Default)]
 struct WindowPopstateState {
@@ -209,6 +216,22 @@ fn dispatch_load_event(
         .unwrap_or_else(|| Value::Object(window.clone()));
     dispatch_event_target_with_target(event_target, window, target, &[Value::Object(event)])?;
     Ok(())
+}
+
+/// Dispatches a cancelable HTML `beforeunload` event on a Window.
+fn dispatch_beforeunload_event(window: &Object, event_target: &EventTargetRef) -> JsResult<bool> {
+    let event = event_object("beforeunload".into(), false, true);
+    event.set("returnValue", Value::String(String::new()));
+    let result = dispatch_event_target(event_target, window, &[Value::Object(event.clone())])?;
+    if matches!(event.get("returnValue"), Some(Value::String(value)) if !value.is_empty()) {
+        return Ok(false);
+    }
+    match result {
+        Value::Boolean(allowed) => Ok(allowed),
+        _ => Err(JsError::runtime(
+            "beforeunload event dispatcher returned a non-boolean",
+        )),
+    }
 }
 
 struct AnimationFrameCallbacks {
@@ -963,6 +986,7 @@ fn register_window_object(
     let event_target: EventTargetRef = Arc::new(Mutex::new(EventTarget::default()));
     let animation_frames = Arc::new(Mutex::new(AnimationFrameCallbacks::new()));
     let load_state = Arc::new(Mutex::new(WindowLoadState::default()));
+    let beforeunload_state = Arc::new(Mutex::new(WindowBeforeunloadState::default()));
     let scroll_state = Arc::new(Mutex::new(WindowScrollState::default()));
     let resize_state = Arc::new(Mutex::new(WindowResizeState::default()));
     let click_state = Arc::new(Mutex::new(WindowClickState::default()));
@@ -1261,6 +1285,97 @@ fn register_window_object(
                 }
                 (true, false) => {
                     remove_event_listener_from_target(&onload_event_target, &listener_arguments)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })),
+    );
+    // HTML's `beforeunload` event handler attribute uses one stable listener
+    // so it participates in Window EventTarget ordering.
+    let onbeforeunload_listener = {
+        let window = window.clone();
+        let beforeunload_state = Arc::clone(&beforeunload_state);
+        let evaluator = evaluator.clone();
+        Function::from_host(
+            "onbeforeunload",
+            Arc::new(move |arguments| {
+                let handler = beforeunload_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .handler
+                    .clone();
+                let Some(handler) = handler else {
+                    return Ok(Value::Undefined);
+                };
+                let result = evaluator.call_with_this_reentrant(
+                    &handler,
+                    Value::Object(window.clone()),
+                    arguments,
+                )?;
+                if let Some(Value::Object(event)) = arguments.first() {
+                    if matches!(result, Value::Boolean(false)) {
+                        if let Some(Value::Function(prevent_default)) = event.get("preventDefault")
+                        {
+                            prevent_default.call(&[])?;
+                        }
+                    } else if !matches!(result, Value::Null | Value::Undefined)
+                        && let Some(Value::String(return_value)) = event.get("returnValue")
+                        && return_value.is_empty()
+                    {
+                        event.set("returnValue", Value::String(result.to_string()));
+                    }
+                }
+                Ok(Value::Undefined)
+            }),
+        )
+    };
+    let beforeunload_state_for_get = Arc::clone(&beforeunload_state);
+    let beforeunload_state_for_set = Arc::clone(&beforeunload_state);
+    let onbeforeunload_event_target = event_target.clone();
+    window.define_accessor(
+        "onbeforeunload",
+        Arc::new(move || {
+            let state = beforeunload_state_for_get
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Ok(state.handler.clone().map_or(Value::Null, Value::Function))
+        }),
+        Some(Arc::new(move |value| {
+            let handler = match value {
+                Value::Null | Value::Undefined => None,
+                Value::Function(handler) => Some(handler),
+                _ => {
+                    return Err(type_error(
+                        "window.onbeforeunload must be a function or null",
+                    ));
+                }
+            };
+            let had_handler = {
+                let mut state = beforeunload_state_for_set
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let had_handler = state.handler.is_some();
+                state.handler = handler.clone();
+                had_handler
+            };
+            let listener_arguments = [
+                Value::String("beforeunload".into()),
+                Value::Function(onbeforeunload_listener.clone()),
+            ];
+            match (had_handler, handler.is_some()) {
+                (false, true) => {
+                    add_event_listener_to_target(
+                        &onbeforeunload_event_target,
+                        &listener_arguments,
+                        "window",
+                    )?;
+                }
+                (true, false) => {
+                    remove_event_listener_from_target(
+                        &onbeforeunload_event_target,
+                        &listener_arguments,
+                    )?;
                 }
                 _ => {}
             }
@@ -1801,6 +1916,16 @@ fn register_window_object(
                 &load_state_for_dispatch,
             )?;
             Ok(Value::Undefined)
+        }),
+    );
+
+    let beforeunload_window = window.clone();
+    let beforeunload_event_target = event_target.clone();
+    window.set_method(
+        "__dispatchBeforeunload",
+        Arc::new(move |_| {
+            dispatch_beforeunload_event(&beforeunload_window, &beforeunload_event_target)
+                .map(Value::Boolean)
         }),
     );
 
@@ -2846,6 +2971,27 @@ pub fn dispatch_window_load(window: &Object) -> JsResult<()> {
     };
     dispatch.call(&[])?;
     run_window_microtasks(window).map(|_| ())
+}
+
+/// Dispatches a trusted, cancelable HTML `beforeunload` event on a Window.
+///
+/// The return value is `true` when the event was not canceled and `false` when
+/// a listener called `preventDefault()`, assigned a non-empty
+/// `event.returnValue`, or returned a non-null value from `window.onbeforeunload`.
+/// Browser integrations can use `false` to decide whether to present their
+/// navigation confirmation UI.
+pub fn dispatch_window_beforeunload(window: &Object) -> JsResult<bool> {
+    let Some(Value::Function(dispatch)) = window.get("__dispatchBeforeunload") else {
+        return Err(JsError::runtime(
+            "window beforeunload dispatcher is not installed",
+        ));
+    };
+    match dispatch.call(&[])? {
+        Value::Boolean(allowed) => Ok(allowed),
+        _ => Err(JsError::runtime(
+            "window beforeunload dispatcher returned a non-boolean",
+        )),
+    }
 }
 
 /// Dispatches a trusted native `keydown` event on a Window.
