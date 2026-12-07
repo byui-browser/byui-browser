@@ -227,7 +227,7 @@ fn fetch_with_observer(
     ))))
 }
 
-fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResult<()> {
+pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResult<()> {
     let Some(Value::Object(init)) = init else {
         if init.is_some() {
             return Err(JsError::new("TypeError: fetch() init must be an object"));
@@ -380,11 +380,11 @@ fn response_type_name(response_type: ResponseType) -> &'static str {
     }
 }
 
-fn fulfilled(value: Value) -> Value {
+pub(crate) fn fulfilled(value: Value) -> Value {
     settled_thenable(Some(value), None)
 }
 
-fn rejected(message: impl Into<String>) -> JsResult<Value> {
+pub(crate) fn rejected(message: impl Into<String>) -> JsResult<Value> {
     Ok(settled_thenable(None, Some(message.into())))
 }
 
@@ -451,6 +451,7 @@ pub fn register_fetch_with_document_policy(
     observer: Option<FetchObserver>,
     document_policy: Option<net::DocumentPolicy>,
 ) -> JsResult<()> {
+    crate::request::register(realm, base_url)?;
     let base_url = base_url.map(str::to_owned);
     let function: HostFunction = Arc::new(move |arguments| {
         fetch_with_observer(
