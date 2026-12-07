@@ -109,35 +109,32 @@ fn request_object(request: NetRequest) -> Object {
     let request = Arc::new(Mutex::new(request));
     let body_used = Arc::new(Mutex::new(false));
     let object = Object::new();
-    let snapshot = |request: &Arc<Mutex<NetRequest>>| request.lock().unwrap();
-    object.set("url", Value::String(snapshot(&request).url().to_owned()));
+    let request_snapshot = request.lock().unwrap();
+    object.set("url", Value::String(request_snapshot.url().to_owned()));
     object.set(
         "method",
-        Value::String(snapshot(&request).method().to_string()),
+        Value::String(request_snapshot.method().to_string()),
     );
     object.set(
         "destination",
-        Value::String(destination(snapshot(&request).destination()).into()),
+        Value::String(destination(request_snapshot.destination()).into()),
     );
     object.set("referrer", Value::String("about:client".into()));
     object.set("referrerPolicy", Value::String("".into()));
-    object.set(
-        "mode",
-        Value::String(mode(snapshot(&request).mode()).into()),
-    );
+    object.set("mode", Value::String(mode(request_snapshot.mode()).into()));
     object.set(
         "credentials",
-        Value::String(credentials(snapshot(&request).credentials_mode()).into()),
+        Value::String(credentials(request_snapshot.credentials_mode()).into()),
     );
     object.set(
         "cache",
-        Value::String(cache(snapshot(&request).cache()).into()),
+        Value::String(cache(request_snapshot.cache()).into()),
     );
     object.set(
         "redirect",
-        Value::String(redirect(snapshot(&request).redirect()).into()),
+        Value::String(redirect(request_snapshot.redirect()).into()),
     );
-    object.set("integrity", Value::String(String::new().into()));
+    object.set("integrity", Value::String(String::new()));
     object.set("keepalive", Value::Boolean(false));
     object.set("body", Value::Null);
     object.set(
@@ -150,9 +147,9 @@ fn request_object(request: NetRequest) -> Object {
         "__body_copy",
         Arc::new(move |_| {
             let request = body_copy_request.lock().unwrap();
-            let Some(body) = request.body() else {
+            if request.body().is_none() {
                 return Ok(Value::Null);
-            };
+            }
             let runtime =
                 tokio::runtime::Runtime::new().map_err(|error| JsError::new(error.to_string()))?;
             let body = request

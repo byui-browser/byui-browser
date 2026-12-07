@@ -44,7 +44,7 @@ fn node(document: &Arc<Mutex<Document>>, id: &str) -> NodeID {
 
 #[test]
 fn anchor_href_resolves_and_click_uses_location_navigation() {
-    let (mut realm, document, navigations) =
+    let (realm, document, navigations) =
         setup("<base href='/docs/'><a id='link' href='next.html'>next</a>");
     assert_eq!(
         realm.evaluate_script(
@@ -68,7 +68,7 @@ fn anchor_href_resolves_and_click_uses_location_navigation() {
 
 #[test]
 fn canceled_or_new_context_anchor_click_does_not_navigate() {
-    let (mut realm, document, navigations) = setup(
+    let (realm, document, navigations) = setup(
         "<a id='canceled' href='/canceled'>canceled</a><a id='new' href='/new' target='_blank'>new</a>",
     );
     assert_eq!(
@@ -90,7 +90,7 @@ fn canceled_or_new_context_anchor_click_does_not_navigate() {
 
 #[test]
 fn anchor_href_setter_mutates_the_content_attribute() {
-    let (mut realm, _document, _navigations) = setup("<a id='link'></a>");
+    let (realm, _document, _navigations) = setup("<a id='link'></a>");
     assert_eq!(
         realm.evaluate_script(
             "var link = document.getElementById('link'); link.href = '/updated'; link.getAttribute('href') === '/updated' && link.href === 'https://example.test/updated'",

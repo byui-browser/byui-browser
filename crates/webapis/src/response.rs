@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use js::{Function, JsError, JsResult, Object, Realm, Value};
-use net::{Body, HeaderName, HeaderValue, Headers};
+use net::{HeaderName, HeaderValue, Headers};
 
 fn fulfilled(value: Value) -> Value {
     let thenable = Object::new();
@@ -170,7 +170,8 @@ fn construct(arguments: &[Value]) -> JsResult<Value> {
     let status_text = init
         .and_then(|value| value.get("statusText"))
         .map_or_else(String::new, |value| value.to_string());
-    let headers = header_list(init.and_then(|value| value.get("headers")))?;
+    let headers_value = init.and_then(|value| value.get("headers"));
+    let headers = header_list(headers_value.as_ref())?;
     Ok(Value::Object(make_response(
         body,
         status,
