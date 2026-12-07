@@ -145,7 +145,7 @@ fn options_collection(select: NodeID, document: &Arc<Mutex<Document>>) -> Object
 }
 
 /// Returns the select element's list of options, in tree order.
-fn option_nodes(document: &Arc<Mutex<Document>>, select: NodeID) -> Vec<NodeID> {
+pub(super) fn option_nodes(document: &Arc<Mutex<Document>>, select: NodeID) -> Vec<NodeID> {
     let document = document.lock().unwrap();
     let Some(source) = document.html_document() else {
         return Vec::new();
@@ -180,14 +180,19 @@ fn collect_options(source: &html::HTMLDocument, node: NodeID, options: &mut Vec<
 }
 
 fn has_optgroup_ancestor(source: &html::HTMLDocument, mut node: NodeID) -> bool {
-    while let Some(parent) = source.get_node(node).and_then(|entry| entry.get_parent()) {
-        node = parent;
-        if matches!(source.get_node(node).map(|entry| entry.get_kind()), Some(NodeKind::Element(element)) if element.get_namespace() == &Namespace::Html && element.get_name() == "optgroup")
+    loop {
+        let Some(entry) = source.get_node(node) else {
+            return false;
+        };
+        if matches!(entry.get_kind(), NodeKind::Element(element) if element.get_namespace() == &Namespace::Html && element.get_name() == "optgroup")
         {
             return true;
         }
+        let Some(parent) = entry.get_parent() else {
+            return false;
+        };
+        node = parent;
     }
-    false
 }
 
 fn option_at(document: &Arc<Mutex<Document>>, select: NodeID, index: usize) -> JsResult<Value> {

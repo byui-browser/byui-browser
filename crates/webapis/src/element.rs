@@ -179,20 +179,22 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
         }),
     );
     let remove_document = document.clone();
-    let remove_target = object.clone();
+    let is_select = element.namespace == Namespace::Html && element.local_name == "select";
     object.set_method(
         "remove",
-        Arc::new(move |_| {
-            let was_connected = remove_document.lock().unwrap().is_connected(node);
-            let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
-            remove_document.lock().unwrap().remove(node);
-            if was_connected {
-                invoke_lifecycle_callback(
-                    &remove_target,
-                    "disconnectedCallback",
-                    evaluator.as_ref(),
-                );
+        Arc::new(move |arguments| {
+            if is_select && !arguments.is_empty() {
+                let index = select_remove_index(arguments.first().unwrap());
+                if index >= 0
+                    && let Some(option) = options::option_nodes(&remove_document, node)
+                        .get(index as usize)
+                        .copied()
+                {
+                    crate::node::remove_node(&remove_document, option);
+                }
+                return Ok(Value::Undefined);
             }
+            crate::node::remove_node(&remove_document, node);
             Ok(Value::Undefined)
         }),
     );
@@ -225,6 +227,27 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     select::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
+}
+
+/// Converts an argument using Web IDL's signed 32-bit `long` conversion.
+fn select_remove_index(value: &Value) -> i32 {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::Boolean(value) => f64::from(u8::from(*value)),
+        Value::String(value) => value.trim().parse::<f64>().unwrap_or(f64::NAN),
+        Value::Null => 0.0,
+        Value::Undefined => f64::NAN,
+        _ => value.to_string().trim().parse::<f64>().unwrap_or(f64::NAN),
+    };
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
+    if modulo >= 2_147_483_648.0 {
+        (modulo - 4_294_967_296.0) as i32
+    } else {
+        modulo as i32
+    }
 }
 
 /// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`,
@@ -856,6 +879,83 @@ mod tests {
                 "var child = document.createElement('x-panel'); child.setAttribute('id', 'created'); document.getElementById('root').appendChild(child); document.getElementById('created') !== null"
             ),
             Ok(Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn select_remove_without_an_argument_removes_the_select_element() {
+        let mut realm =
+            realm_with("<main id='root'><select id='choice'><option>A</option></select></main>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(); document.getElementById('choice') === null && document.getElementById('root').children.length === 0",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_with_an_index_removes_only_that_option() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='first'>A</option><optgroup><option id='second'>B</option></optgroup><option id='third'>C</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(1); document.getElementById('first') !== null && document.getElementById('second') === null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "select.remove(99); document.getElementById('first') !== null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_converts_long_indices_and_options_remove_uses_same_path() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='a'>A</option><option id='b'>B</option><option id='c'>C</option><option id='d'>D</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); s.remove(true); s.remove(Infinity); s.remove(-4294967295); s.options.remove(0); s.options.length === 0 && document.getElementById('a') === null && document.getElementById('b') === null && document.getElementById('c') === null && document.getElementById('d') === null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_options_skip_non_option_subtrees_and_nested_optgroups() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); var direct = document.createElement('option'); direct.id = 'direct'; s.appendChild(direct); var group = document.createElement('optgroup'); var grouped = document.createElement('option'); grouped.id = 'grouped'; group.appendChild(grouped); var nestedGroup = document.createElement('optgroup'); var nested = document.createElement('option'); nested.id = 'nested'; nestedGroup.appendChild(nested); group.appendChild(nestedGroup); s.appendChild(group); var list = document.createElement('datalist'); var listed = document.createElement('option'); listed.id = 'listed'; list.appendChild(listed); s.appendChild(list); var innerSelect = document.createElement('select'); var inner = document.createElement('option'); inner.id = 'inner'; innerSelect.appendChild(inner); s.appendChild(innerSelect); s.options.length === 2 && s.options[0] === direct && s.options[1] === grouped",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_notifies_lifecycle_for_removed_option_descendants() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var log = ''; class XChild { disconnectedCallback() { log += 'out;'; } } customElements.define('x-child', XChild); var s = document.getElementById('choice'); var option = document.createElement('option'); var child = document.createElement('x-child'); option.appendChild(child); s.appendChild(option); s.remove(0); log === 'out;'",
+            ),
+            Value::Boolean(true)
         );
     }
 
