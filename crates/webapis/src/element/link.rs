@@ -9,9 +9,11 @@ use net::Url;
 use crate::document::Document;
 use crate::element::Element;
 
-/// Installs the reflected, resolved `HTMLAnchorElement.href` property.
+/// Installs the reflected, resolved `HTMLAnchorElement.href` or
+/// `HTMLAreaElement.href` property.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
-    if element.namespace != Namespace::Html || element.local_name != "a" {
+    if element.namespace != Namespace::Html || !matches!(element.local_name.as_str(), "a" | "area")
+    {
         return;
     }
 
@@ -32,7 +34,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
             let base = crate::node::base_uri(&getter_document);
             let resolved = Url::parse(&base)
                 .and_then(|base| base.join(&attribute))
-                .map_or(attribute, |url| url.to_string());
+                .map_or_else(|_| String::new(), |url| url.to_string());
             Ok(Value::String(resolved))
         }),
         Some(Arc::new(move |value| {
