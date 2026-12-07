@@ -40,6 +40,7 @@ mod last_element_child;
 mod matches;
 #[cfg(test)]
 mod node_type;
+mod options;
 #[cfg(test)]
 mod parent_element;
 #[cfg(test)]
@@ -47,6 +48,7 @@ mod parent_node;
 mod prepend;
 mod query_selector;
 mod reset;
+mod select;
 mod select_selected_index;
 
 /// Script-visible view of a DOM element.
@@ -199,6 +201,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     define_tree_methods(&object, node, &document);
     append::install(&object, &element, &document);
     children::install(&object, &element, &document);
+    options::install(&object, &element, &document);
     class_list::install(&object, &element, &document);
     class_name::install(&object, &element, &document);
     closest::install(&object, &element, &document);
@@ -219,6 +222,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     input_type::install(&object, &element, &document);
     reset::install(&object, &element, &document);
     select_selected_index::install(&object, &element, &document);
+    select::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
