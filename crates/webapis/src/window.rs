@@ -51,6 +51,15 @@ struct WindowBeforeunloadState {
     handler: Option<Function>,
 }
 
+/// Per-Window state for the page `unload` event.
+#[derive(Default)]
+struct WindowUnloadState {
+    /// The current `window.onunload` event handler, if any.
+    onunload: Option<Function>,
+    /// Whether the unload event has already been dispatched.
+    fired: bool,
+}
+
 /// Per-Window state for the `popstate` event handler attribute.
 #[derive(Default)]
 struct WindowPopstateState {
@@ -232,6 +241,24 @@ fn dispatch_beforeunload_event(window: &Object, event_target: &EventTargetRef) -
             "beforeunload event dispatcher returned a non-boolean",
         )),
     }
+}
+
+fn dispatch_unload_event(
+    window: &Object,
+    event_target: &EventTargetRef,
+    state: &Mutex<WindowUnloadState>,
+) -> JsResult<()> {
+    {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.fired {
+            return Ok(());
+        }
+        state.fired = true;
+    }
+
+    let event = event_object("unload".into(), false, false);
+    dispatch_event_target(event_target, window, &[Value::Object(event)])?;
+    Ok(())
 }
 
 struct AnimationFrameCallbacks {
@@ -987,6 +1014,7 @@ fn register_window_object(
     let animation_frames = Arc::new(Mutex::new(AnimationFrameCallbacks::new()));
     let load_state = Arc::new(Mutex::new(WindowLoadState::default()));
     let beforeunload_state = Arc::new(Mutex::new(WindowBeforeunloadState::default()));
+    let unload_state = Arc::new(Mutex::new(WindowUnloadState::default()));
     let scroll_state = Arc::new(Mutex::new(WindowScrollState::default()));
     let resize_state = Arc::new(Mutex::new(WindowResizeState::default()));
     let click_state = Arc::new(Mutex::new(WindowClickState::default()));
@@ -1376,6 +1404,78 @@ fn register_window_object(
                         &onbeforeunload_event_target,
                         &listener_arguments,
                     )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })),
+    );
+
+    // The `onunload` event handler is backed by one stable listener on the
+    // Window's EventTarget, so it runs in registration order alongside
+    // `addEventListener("unload", ...)` listeners.
+    let onunload_listener = {
+        let window = window.clone();
+        let unload_state = Arc::clone(&unload_state);
+        let evaluator = evaluator.clone();
+        Function::from_host(
+            "onunload",
+            Arc::new(move |arguments| {
+                let handler = unload_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .onunload
+                    .clone();
+                match handler {
+                    Some(handler) => evaluator.call_with_this_reentrant(
+                        &handler,
+                        Value::Object(window.clone()),
+                        arguments,
+                    ),
+                    None => Ok(Value::Undefined),
+                }
+            }),
+        )
+    };
+    let unload_state_for_get = Arc::clone(&unload_state);
+    let unload_state_for_set = Arc::clone(&unload_state);
+    let onunload_event_target = event_target.clone();
+    window.define_accessor(
+        "onunload",
+        Arc::new(move || {
+            let state = unload_state_for_get
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Ok(state.onunload.clone().map_or(Value::Null, Value::Function))
+        }),
+        Some(Arc::new(move |value| {
+            let handler = match value {
+                Value::Null | Value::Undefined => None,
+                Value::Function(handler) => Some(handler),
+                _ => return Err(type_error("window.onunload must be a function or null")),
+            };
+            let had_handler = {
+                let mut state = unload_state_for_set
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let had_handler = state.onunload.is_some();
+                state.onunload = handler.clone();
+                had_handler
+            };
+            let listener_arguments = [
+                Value::String("unload".into()),
+                Value::Function(onunload_listener.clone()),
+            ];
+            match (had_handler, handler.is_some()) {
+                (false, true) => {
+                    add_event_listener_to_target(
+                        &onunload_event_target,
+                        &listener_arguments,
+                        "window",
+                    )?;
+                }
+                (true, false) => {
+                    remove_event_listener_from_target(&onunload_event_target, &listener_arguments)?;
                 }
                 _ => {}
             }
@@ -1926,6 +2026,21 @@ fn register_window_object(
         Arc::new(move |_| {
             dispatch_beforeunload_event(&beforeunload_window, &beforeunload_event_target)
                 .map(Value::Boolean)
+        }),
+    );
+
+    let unload_window = window.clone();
+    let unload_state_for_dispatch = Arc::clone(&unload_state);
+    let unload_dispatch_event_target = event_target.clone();
+    window.set_method(
+        "__dispatchUnload",
+        Arc::new(move |_| {
+            dispatch_unload_event(
+                &unload_window,
+                &unload_dispatch_event_target,
+                &unload_state_for_dispatch,
+            )?;
+            Ok(Value::Undefined)
         }),
     );
 
@@ -2992,6 +3107,21 @@ pub fn dispatch_window_beforeunload(window: &Object) -> JsResult<bool> {
             "window beforeunload dispatcher returned a non-boolean",
         )),
     }
+}
+
+/// Dispatches the page's `unload` event on its `Window` and runs the
+/// resulting microtask checkpoint. Browser integrations should call this once
+/// when a document is being unloaded. The event is non-bubbling,
+/// non-cancelable, and fires at most once per Window; later calls are no-ops
+/// apart from the microtask checkpoint.
+pub fn dispatch_window_unload(window: &Object) -> JsResult<()> {
+    let Some(Value::Function(dispatch)) = window.get("__dispatchUnload") else {
+        return Err(JsError::runtime(
+            "window unload dispatcher is not installed",
+        ));
+    };
+    dispatch.call(&[])?;
+    run_window_microtasks(window).map(|_| ())
 }
 
 /// Dispatches a trusted native `keydown` event on a Window.
