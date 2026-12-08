@@ -116,6 +116,30 @@ fn beforeunload_can_be_canceled_by_prevent_default_or_return_value() {
 }
 
 #[test]
+fn beforeunload_coerces_return_values_to_dom_strings() {
+    let mut realm = Realm::new();
+    let window =
+        webapis::register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    realm
+        .evaluate_script(
+            "var seen = null; window.onbeforeunload = event => { \
+             event.returnValue = true; seen = event.returnValue; };",
+        )
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+    assert_eq!(
+        realm.evaluate_script("seen === 'true'"),
+        Ok(Value::Boolean(true))
+    );
+
+    realm
+        .evaluate_script("window.onbeforeunload = () => false;")
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+}
+
+#[test]
 fn window_onkeydown_receives_keyboard_event_metadata_and_can_cancel() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();

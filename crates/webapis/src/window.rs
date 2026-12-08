@@ -230,9 +230,32 @@ fn dispatch_load_event(
 /// Dispatches a cancelable HTML `beforeunload` event on a Window.
 fn dispatch_beforeunload_event(window: &Object, event_target: &EventTargetRef) -> JsResult<bool> {
     let event = event_object("beforeunload".into(), false, true);
-    event.set("returnValue", Value::String(String::new()));
+    let return_value = Arc::new(Mutex::new(String::new()));
+    let return_value_for_get = Arc::clone(&return_value);
+    let return_value_for_set = Arc::clone(&return_value);
+    event.define_accessor(
+        "returnValue",
+        Arc::new(move || {
+            Ok(Value::String(
+                return_value_for_get
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ))
+        }),
+        Some(Arc::new(move |value| {
+            *return_value_for_set
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = value.to_string();
+            Ok(())
+        })),
+    );
     let result = dispatch_event_target(event_target, window, &[Value::Object(event.clone())])?;
-    if matches!(event.get("returnValue"), Some(Value::String(value)) if !value.is_empty()) {
+    if !return_value
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+    {
         return Ok(false);
     }
     match result {
@@ -1342,16 +1365,15 @@ fn register_window_object(
                     arguments,
                 )?;
                 if let Some(Value::Object(event)) = arguments.first() {
-                    if matches!(result, Value::Boolean(false)) {
+                    if !matches!(result, Value::Null | Value::Undefined) {
                         if let Some(Value::Function(prevent_default)) = event.get("preventDefault")
                         {
                             prevent_default.call(&[])?;
                         }
-                    } else if !matches!(result, Value::Null | Value::Undefined)
-                        && let Some(Value::String(return_value)) = event.get("returnValue")
-                        && return_value.is_empty()
-                    {
-                        event.set("returnValue", Value::String(result.to_string()));
+                        if matches!(event.get("returnValue"), Some(Value::String(value)) if value.is_empty())
+                        {
+                            event.set("returnValue", Value::String(result.to_string()));
+                        }
                     }
                 }
                 Ok(Value::Undefined)
