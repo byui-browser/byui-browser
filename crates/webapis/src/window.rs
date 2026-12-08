@@ -1364,16 +1364,15 @@ fn register_window_object(
                     Value::Object(window.clone()),
                     arguments,
                 )?;
-                if let Some(Value::Object(event)) = arguments.first() {
-                    if !matches!(result, Value::Null | Value::Undefined) {
-                        if let Some(Value::Function(prevent_default)) = event.get("preventDefault")
-                        {
-                            prevent_default.call(&[])?;
-                        }
-                        if matches!(event.get("returnValue"), Some(Value::String(value)) if value.is_empty())
-                        {
-                            event.set("returnValue", Value::String(result.to_string()));
-                        }
+                if let Some(Value::Object(event)) = arguments.first()
+                    && !matches!(result, Value::Null | Value::Undefined)
+                {
+                    if let Some(Value::Function(prevent_default)) = event.get("preventDefault") {
+                        prevent_default.call(&[])?;
+                    }
+                    if matches!(event.get("returnValue"), Some(Value::String(value)) if value.is_empty())
+                    {
+                        event.set("returnValue", Value::String(result.to_string()));
                     }
                 }
                 Ok(Value::Undefined)

@@ -162,7 +162,7 @@ fn fetch_with_observer(
 
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| JsError::new(format!("unable to start network runtime: {error}")))?;
-    let mut response = match runtime.block_on(controller.fetch(request)) {
+    let response = match runtime.block_on(controller.fetch(request)) {
         Ok(response) => response,
         Err(error) => {
             if let Some(observer) = observer {
@@ -190,12 +190,9 @@ fn fetch_with_observer(
     let url = response.url.clone();
     let redirected = response.redirected;
     let response_headers = capture_headers(&headers);
-    // Keep the response body for the Web API object. The observer gets a
-    // separate tee branch so instrumentation cannot consume page-visible data.
-    let observer_preview = response
-        .try_clone()
-        .ok()
-        .and_then(|clone| runtime.block_on(clone.body.bytes()).ok());
+    // Read the transport body once for the Web API object. The observer uses
+    // the same bounded preview after the body has been read; cloning the
+    // transport body here can stall clients whose body is not replayable.
     let body = match runtime.block_on(response.body.bytes()) {
         Ok(body) => body,
         Err(error) => {
@@ -226,8 +223,8 @@ fn fetch_with_observer(
             status: Some(status),
             status_text: Some(status_text.clone()),
             response_headers,
-            response_payload: preview(observer_preview.as_deref().unwrap_or(&body)),
-            response_size: Some(observer_preview.as_ref().map_or(body.len(), Vec::len)),
+            response_payload: preview(&body),
+            response_size: Some(body.len()),
             duration_ms: started.elapsed().as_millis() as u64,
             failure: None,
         });
@@ -426,6 +423,7 @@ pub fn register_fetch_with_document_policy(
 mod tests {
     use super::*;
     use net::{Config, RequestController};
+    use std::sync::Mutex;
 
     #[test]
     fn invalid_input_returns_a_rejected_thenable() {

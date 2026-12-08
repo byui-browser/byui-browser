@@ -951,10 +951,10 @@ fn dispatch_click_at_in(
     options.set("cancelable", Value::Boolean(true));
     let event = event_constructor(&[Value::String("click".into()), Value::Object(options)])?;
     let target_node = element.node;
-    let target = element_object(element.clone(), target_document);
+    let target = element_object(element.clone(), Arc::clone(&target_document));
     let result = dispatch_event_at(document, Some(target_node), &target, &[event])?;
     if matches!(result, Value::Boolean(true)) {
-        follow_link(document, &element, &target)?;
+        follow_link(&target_document, &element, &target)?;
     }
     Ok(result)
 }
@@ -966,7 +966,12 @@ fn dispatch_click_at_in(
 /// path for both script and user navigation. `_top` and `_parent` resolve to
 /// this crate's only browsing context. New named or auxiliary browsing
 /// contexts are not modeled.
-fn follow_link(document: &Document, element: &Element, target: &Object) -> JsResult<()> {
+fn follow_link(
+    target_document: &Arc<Mutex<Document>>,
+    element: &Element,
+    target: &Object,
+) -> JsResult<()> {
+    let document = target_document.lock().unwrap().clone();
     if element.namespace != html::Namespace::Html
         || !matches!(element.local_name.as_str(), "a" | "area")
     {

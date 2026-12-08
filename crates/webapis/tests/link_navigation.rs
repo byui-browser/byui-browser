@@ -8,13 +8,9 @@ use webapis::{
     register_location_with_navigation, register_shared_document_with_location,
 };
 
-fn setup(
-    markup: &str,
-) -> (
-    Realm,
-    Arc<Mutex<Document>>,
-    Arc<Mutex<Vec<(Url, NavigationBehavior)>>>,
-) {
+type NavigationLog = Arc<Mutex<Vec<(Url, NavigationBehavior)>>>;
+
+fn setup(markup: &str) -> (Realm, Arc<Mutex<Document>>, NavigationLog) {
     let mut realm = Realm::new();
     let navigations = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&navigations);

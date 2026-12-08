@@ -428,7 +428,7 @@ fn headers_object(request: Arc<Mutex<NetRequest>>) -> Object {
                             .append_header(
                                 net::HeaderName::try_from(header_name.as_str())
                                     .map_err(|_| JsError::new("TypeError: invalid header name"))?,
-                                net::HeaderValue::try_from(value)
+                                net::HeaderValue::try_from(value.clone())
                                     .map_err(|_| JsError::new("TypeError: invalid header value"))?,
                             )
                             .map_err(|error| JsError::new(error.to_string()))?;
@@ -442,10 +442,11 @@ fn headers_object(request: Arc<Mutex<NetRequest>>) -> Object {
                             )
                             .map_err(|error| JsError::new(error.to_string()))?;
                     }
-                    object_for_property.set(
-                        header_name,
-                        Value::String(request.headers().get(&header_name).unwrap_or(value)),
-                    );
+                    let current_value = request
+                        .headers()
+                        .get(&header_name)
+                        .unwrap_or_else(|| value.clone());
+                    object_for_property.set(header_name, Value::String(current_value));
                 }
                 Ok(Value::Undefined)
             }),

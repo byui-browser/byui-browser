@@ -84,6 +84,9 @@ fn header_object(headers: &Headers) -> Object {
     object
 }
 
+// The response body helper receives the complete immutable response metadata
+// so cloned/derived bodies can recreate the same public Response shape.
+#[allow(clippy::too_many_arguments)]
 fn body_methods(
     object: &Object,
     body: Arc<Mutex<Option<Vec<u8>>>>,
@@ -356,8 +359,6 @@ pub(crate) fn register(realm: &mut Realm, window: &Object) -> JsResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
 
     #[test]

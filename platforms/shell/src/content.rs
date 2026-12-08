@@ -1630,7 +1630,7 @@ fn report_dom_change(
 }
 
 fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<Option<String>>) {
-    let mut session = None;
+    let mut session: Option<browser::PageSession> = None;
     // The tree the shell lays out and who to tell when scripts change it.
     let mut shown: Option<html::HTMLDocument> = None;
     let mut watcher: Option<DomChanged> = None;
