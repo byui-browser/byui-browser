@@ -213,11 +213,9 @@ enum Control {
         live: usize,
         /// Scope depth to restore.
         scopes: usize,
-        /// Break jumps.
+        /// Break jumps. `break` leaves the latest value produced inside the
+        /// statement, or the statement's pending completion, as its result.
         breaks: Vec<usize>,
-        /// Whether `break` keeps the values pushed inside the statement (a
-        /// labeled statement) or discards them down to `live` (a switch).
-        keeps_values: bool,
     },
     /// An active runtime exception handler.
     Handler {

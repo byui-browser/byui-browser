@@ -220,21 +220,32 @@ impl Compiler<'_> {
                 cases,
             } => self.compile_switch(discriminant, cases, is_completion, Some(label)),
             _ => {
+                // The completion value waits in one slot that the body's
+                // value replaces, so `break` leaves the same stack shape.
+                self.constant(crate::Value::Undefined)?;
+                self.live += 1;
                 self.control.push(Control::Breakable {
                     label: Some(label.to_owned()),
                     live: self.live,
                     scopes: self.scopes.len(),
                     breaks: Vec::new(),
-                    keeps_values: true,
                 });
-                let produced = self.compile_statement(body, is_completion)?;
+                let produced = self.compile_statement(body, true)?;
+                if produced {
+                    self.chunk.emit(Instruction::Swap);
+                    self.chunk.emit(Instruction::Pop);
+                }
                 let Some(Control::Breakable { breaks, .. }) = self.control.pop() else {
                     return Err(internal("label entry is missing"));
                 };
                 for jump in breaks {
                     self.patch(jump)?;
                 }
-                Ok(produced)
+                self.live -= 1;
+                if !is_completion {
+                    self.chunk.emit(Instruction::Pop);
+                }
+                Ok(is_completion)
             }
         }
     }
@@ -286,7 +297,6 @@ impl Compiler<'_> {
             live: self.live,
             scopes: self.scopes.len(),
             breaks: Vec::new(),
-            keeps_values: false,
         });
         let mut default_target = None;
         for (case, entry) in cases.iter().zip(&entries) {
@@ -562,23 +572,19 @@ impl Compiler<'_> {
                     "`continue` outside a loop"
                 })
             })?;
-        let (live, scopes, continue_scopes, continue_target, preserve_completion) =
-            match self.control[index] {
-                Control::Loop {
-                    live,
-                    scopes,
-                    continue_scopes,
-                    continue_target,
-                    ..
-                } => (live, scopes, continue_scopes, continue_target, false),
-                Control::Breakable {
-                    live,
-                    scopes,
-                    keeps_values,
-                    ..
-                } if is_break => (live, scopes, usize::MAX, usize::MAX, keeps_values),
-                _ => return Err(internal("continue target is not a loop")),
-            };
+        let (live, scopes, continue_scopes, continue_target) = match self.control[index] {
+            Control::Loop {
+                live,
+                scopes,
+                continue_scopes,
+                continue_target,
+                ..
+            } => (live, scopes, continue_scopes, continue_target),
+            Control::Breakable { live, scopes, .. } if is_break => {
+                (live, scopes, usize::MAX, usize::MAX)
+            }
+            _ => return Err(internal("continue target is not a loop")),
+        };
         let end_scopes = if is_break { scopes } else { continue_scopes };
         let cleanup_start = if is_break { index } else { index + 1 };
         for entry in self.control[cleanup_start..].iter().rev() {
@@ -587,36 +593,21 @@ impl Compiler<'_> {
             }
         }
         let saved_live = self.live;
-        let switch_break = is_break
-            && matches!(
-                self.control[index],
-                Control::Breakable {
-                    keeps_values: false,
-                    ..
-                }
-            );
-        if switch_break
+        let breakable = is_break && matches!(self.control[index], Control::Breakable { .. });
+        if breakable
             && self.live > live
             && !self.control[index + 1..]
                 .iter()
                 .any(|entry| matches!(entry, Control::Handler { .. }))
         {
-            // The value produced so far becomes the switch's completion.
+            // The value produced so far becomes the statement's completion.
             for _ in live..self.live {
                 self.chunk.emit(Instruction::Swap);
                 self.chunk.emit(Instruction::Pop);
             }
             self.live = live;
         }
-        let unwound = self.unwind(
-            index + 1,
-            if preserve_completion {
-                None
-            } else {
-                Some(live)
-            },
-            Some(end_scopes),
-        );
+        let unwound = self.unwind(index + 1, Some(live), Some(end_scopes));
         self.live = saved_live;
         unwound?;
         if is_break {
