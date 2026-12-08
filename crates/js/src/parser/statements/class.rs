@@ -1,9 +1,8 @@
-use super::super::expressions::property_name;
 use super::super::{ParseResult, Parser};
-use super::{block, function};
+use super::function;
 use crate::ast::{
-    ClassDefinition, ClassMember, FieldDefinition, MethodDefinition, MethodKind, PropertyKey,
-    Statement,
+    ClassDefinition, ClassMember, FieldDefinition, FunctionFlags, MethodDefinition, MethodKind,
+    PropertyKey, Statement,
 };
 use crate::lexer::Token;
 
@@ -49,22 +48,47 @@ fn parse_body(parser: &mut Parser<'_>, name: String) -> ParseResult<ClassDefinit
         if parser.consume(&Token::Semicolon) {
             continue;
         }
-        let is_static = matches!(parser.peek(), Some(Token::Identifier(name)) if name == "static")
-            && !matches!(
-                parser.peek_at(1),
-                Some(Token::LeftParen | Token::Assign | Token::Semicolon)
-            );
+        // A modifier word followed by one of these is itself the member name.
+        let ends_name = |token: Option<&Token>| {
+            matches!(
+                token,
+                Some(Token::LeftParen | Token::Assign | Token::Semicolon | Token::RightBrace)
+                    | None
+            )
+        };
+        let is_word = |parser: &Parser<'_>, word: &str| matches!(parser.peek(), Some(Token::Identifier(name)) if name == word);
+        if is_word(parser, "static") && parser.peek_at(1) == Some(&Token::LeftBrace) {
+            parser.advance();
+            let body = function::parse_static_block(parser)?;
+            member_order.push(ClassMember::StaticBlock(body));
+            continue;
+        }
+        let is_static = is_word(parser, "static") && !ends_name(parser.peek_at(1));
         if is_static {
             parser.advance();
         }
-        let kind = if matches!(parser.peek(), Some(Token::Identifier(name)) if name == "get")
-            && !matches!(parser.peek_at(1), Some(Token::LeftParen))
+        let is_async = is_word(parser, "async")
+            && !ends_name(parser.peek_at(1))
+            && !parser
+                .line_terminators_before
+                .get(parser.position + 1)
+                .copied()
+                .unwrap_or(false);
+        if is_async {
+            parser.advance();
+        }
+        let is_generator = parser.consume(&Token::Multiply);
+        let flags = FunctionFlags {
+            is_async,
+            is_generator,
+        };
+        let kind = if !flags.is_coroutine()
+            && is_word(parser, "get")
+            && !ends_name(parser.peek_at(1))
         {
             parser.advance();
             MethodKind::Getter
-        } else if matches!(parser.peek(), Some(Token::Identifier(name)) if name == "set")
-            && !matches!(parser.peek_at(1), Some(Token::LeftParen))
-        {
+        } else if !flags.is_coroutine() && is_word(parser, "set") && !ends_name(parser.peek_at(1)) {
             parser.advance();
             MethodKind::Setter
         } else {
@@ -88,9 +112,10 @@ fn parse_body(parser: &mut Parser<'_>, name: String) -> ParseResult<ClassDefinit
             .push(field);
             continue;
         }
-        let method = parse_method(parser, key.clone(), is_static, kind)?;
+        let method = parse_method(parser, key.clone(), is_static, kind, flags)?;
         if matches!(&key, PropertyKey::Named(name) if name == "constructor")
             && kind == MethodKind::Method
+            && !flags.is_coroutine()
             && !is_static
         {
             if constructor.is_some() {
@@ -114,13 +139,7 @@ fn parse_body(parser: &mut Parser<'_>, name: String) -> ParseResult<ClassDefinit
 }
 
 fn property_key(parser: &mut Parser<'_>) -> ParseResult<PropertyKey> {
-    if parser.consume(&Token::LeftBracket) {
-        let expression = parser.parse_sequence()?;
-        parser.expect(&Token::RightBracket, "computed class member name")?;
-        Ok(PropertyKey::Computed(Box::new(expression)))
-    } else {
-        Ok(PropertyKey::Named(property_name(parser, "class body")?))
-    }
+    parser.parse_property_key("class body")
 }
 
 fn parse_method(
@@ -128,21 +147,18 @@ fn parse_method(
     key: PropertyKey,
     is_static: bool,
     kind: MethodKind,
+    flags: FunctionFlags,
 ) -> ParseResult<MethodDefinition> {
     if parser.peek() != Some(&Token::LeftParen) {
         return Err(parser.error("Expected a method", "class body"));
     }
-    let params = function::parse_params(parser)?;
-    parser.function_depth += 1;
-    parser.method_depth += 1;
-    let body = block::parse(parser);
-    parser.method_depth -= 1;
-    parser.function_depth -= 1;
+    let (params, body) = function::parse_params_and_body(parser, flags, true)?;
     Ok(MethodDefinition {
         key,
         params,
-        body: body?,
+        body,
         is_static,
         kind,
+        flags,
     })
 }

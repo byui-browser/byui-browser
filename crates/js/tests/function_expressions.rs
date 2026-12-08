@@ -142,14 +142,12 @@ fn errors_preserve_binding_and_call_boundaries() {
 }
 
 #[test]
-fn unsupported_parameters_and_invalid_function_bodies_still_fail_to_parse() {
+fn invalid_parameters_and_function_bodies_still_fail_to_parse() {
     for source in [
         "function () {}", // A statement still requires a declaration name.
         "var f = function (x, x) {};",
-        "var f = function (x = 1) {};",
-        "var f = function (...args) {};",
-        "var f = function ({x}) {};",
-        "var f = function* () {};",
+        "var f = function (...args, last) {};",
+        "var f = function ({x}) { yield 1; };",
         "var f = function () { return ;",
         "while (true) { var f = function () { break; }; }",
         "outer: while (true) { var f = function () { continue outer; }; }",

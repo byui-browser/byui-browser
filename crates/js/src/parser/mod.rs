@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 mod expressions;
+mod patterns;
 mod statements;
 
 /// A syntax error with token location and grammar context.
@@ -59,16 +60,22 @@ type ParseResult<T> = Result<T, ParseError>;
 /// Simple statements accept an explicit `;`, or an automatic semicolon at a
 /// line terminator, before `}`, or at end of input. A line terminator directly
 /// after `return` produces an empty return. Trailing commas in calls are
-/// unsupported; object
-/// literals allow a trailing comma. A `{` at the start of a statement opens a
-/// block, as in JavaScript, so wrap an object literal statement in
-/// parentheses: `({ a: 1 })`.
+/// unsupported; object literals and parameter lists allow a trailing comma.
+/// A `{` at the start of a statement opens a block, as in JavaScript, so wrap
+/// an object literal statement in parentheses: `({ a: 1 })`.
 /// `throw` must have its operand on the same line. `try` needs a `catch`
-/// clause (with an optional identifier binding) or a `finally` block.
-/// `break` and `continue` must sit in a loop of the same function and
-/// take no label. Returns outside functions, constants without initializers, duplicate
-/// parameter names, and `let`/`const`/`function` declarations used directly as
-/// an `if`, `else`, or `while` body are rejected.
+/// clause (with an optional binding or destructuring pattern) or a `finally`
+/// block. `break` and `continue` must sit in a loop (or, for `break`, a
+/// `switch` or labeled statement) of the same function; a label must name an
+/// enclosing statement. Returns outside functions, constants without
+/// initializers, duplicate simple parameter names, and `let`/`const`/
+/// `function` declarations used directly as an `if`, `else`, or `while` body
+/// are rejected.
+///
+/// Default, rest, and destructuring parameters, destructuring `for` heads, and
+/// destructuring `catch` parameters are lowered to plain names plus
+/// statements; see [`crate::ast::Expr::FunctionExpression`]. `await` is an
+/// operator only inside async functions and `yield` only inside generators.
 ///
 /// To bound stack usage, nesting beyond 128 recursive grammar levels and any
 /// expression tree deeper than 512 nodes (including long left-associative
@@ -137,6 +144,11 @@ struct Parser<'tokens> {
     labels: Vec<(String, bool, usize)>,
     /// Nonzero while parsing a class method body, where `super` is valid.
     method_depth: usize,
+    /// Whether the innermost function is `async`, making `await` an operator.
+    in_async: bool,
+    /// Whether the innermost function is a generator, making `yield` an
+    /// operator.
+    in_generator: bool,
     line_terminators_before: Cow<'tokens, [bool]>,
 }
 
@@ -153,6 +165,8 @@ impl<'tokens> Parser<'tokens> {
             breakables: Vec::new(),
             labels: Vec::new(),
             method_depth: 0,
+            in_async: false,
+            in_generator: false,
             line_terminators_before: Cow::Borrowed(line_terminators_before),
         }
     }
@@ -341,24 +355,72 @@ impl Parser<'_> {
     // quotes, comment markers, or braces inside the pattern as JS syntax.
     fn retokenize(&mut self, start: usize) {
         let source = self.source.expect("source parser");
-        let entries = crate::lexer::tokenize_spanned(&source[start..]);
-        self.tokens.to_mut().truncate(self.position);
-        self.offsets.truncate(self.position);
-        self.line_terminators_before
-            .to_mut()
-            .truncate(self.position);
+        if self.offsets.len() != self.tokens.len()
+            || self.line_terminators_before.len() != self.tokens.len()
+        {
+            // Tokens supplied without spans cannot be kept.
+            self.tokens.to_mut().truncate(self.position);
+            self.offsets.truncate(self.position);
+            self.line_terminators_before
+                .to_mut()
+                .truncate(self.position);
+        }
+        // Tokens already lexed past the regex can be kept from the first one
+        // the new scan reaches: lexing from a token boundary does not depend
+        // on what came before.
+        let stale = self.position.min(self.offsets.len());
+        let old_offsets = &self.offsets[stale..];
+        let (entries, resync) = crate::lexer::tokenize_spanned_until(&source[start..], &|offset| {
+            old_offsets.binary_search(&(start + offset)).is_ok()
+        });
+        let keep_from = resync.map(|offset| {
+            stale
+                + old_offsets
+                    .binary_search(&(start + offset))
+                    .expect("resync offset is an old token start")
+        });
+        let mut tokens = Vec::with_capacity(entries.len());
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut breaks = Vec::with_capacity(entries.len());
         let mut previous_end = start;
         for entry in entries {
             let offset = start + entry.start;
-            self.offsets.push(offset);
-            self.line_terminators_before.to_mut().push(
-                source[previous_end..offset]
-                    .chars()
-                    .any(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')),
-            );
+            offsets.push(offset);
+            breaks.push(has_line_terminator(&source[previous_end..offset]));
             previous_end = start + entry.end;
-            self.tokens.to_mut().push(entry.token);
+            tokens.push(entry.token);
         }
+        let keep = keep_from.unwrap_or(self.offsets.len());
+        let position = self.position;
+        if let Some(keep) = keep_from
+            && keep < self.offsets.len()
+        {
+            let offset = self.offsets[keep];
+            self.line_terminators_before.to_mut()[keep] =
+                has_line_terminator(&source[previous_end..offset]);
+        }
+        self.tokens.to_mut().splice(position..keep, tokens);
+        self.offsets.splice(position..keep, offsets);
+        self.line_terminators_before
+            .to_mut()
+            .splice(position..keep, breaks);
+    }
+
+    /// Replaces the regular expression literal at the current position,
+    /// which the lexer guessed, with the `/` or `/=` operator it starts with,
+    /// and re-lexes what follows.
+    fn relex_as_division(&mut self) {
+        let source = self.source.expect("source parser");
+        let start = self.offsets[self.position];
+        let (token, width) = if source[start + 1..].starts_with('=') {
+            (Token::SlashAssign, 2)
+        } else {
+            (Token::Divide, 1)
+        };
+        self.tokens.to_mut()[self.position] = token;
+        self.position += 1;
+        self.retokenize(start + width);
+        self.position -= 1;
     }
 
     fn parse_regexp(&mut self) -> ParseResult<(Expr, usize)> {
@@ -391,4 +453,10 @@ impl Parser<'_> {
         }
         Ok((Expr::RegExp { pattern, flags }, 1))
     }
+}
+
+/// Whether `text` contains an ECMAScript line terminator.
+fn has_line_terminator(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
 }

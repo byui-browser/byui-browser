@@ -56,11 +56,18 @@
 //! - An uncaught `throw` fails with [`JsErrorCategory::Thrown`](crate::JsErrorCategory)
 //!   and the thrown value in [`JsError::thrown`](crate::JsError::thrown).
 //!
-//! Function expressions and arrows capture live enclosing block and function
-//! bindings. Named function expressions keep their immutable recursive name in
-//! a private enclosing scope. Legacy function declarations and class methods
-//! see their own parameters, locals, and top-level bindings; the compiler still
-//! rejects their references to enclosing locals.
+//! Every function, arrow, class constructor, and method captures the live
+//! enclosing block and function bindings it names, and only those: a nested
+//! function's compiler resolves free names through its enclosing compiler on
+//! demand. Named function and class expressions keep their immutable name in
+//! a private enclosing scope.
+//!
+//! # Coroutines
+//!
+//! Generators and async functions compile to ordinary chunks that use
+//! [`Instruction::Yield`] and [`Instruction::Await`]. Calling one does not
+//! enter its frame; the VM wraps the prepared frame in a generator object or
+//! drives it from promise reactions, resuming it in a fresh VM each time.
 
 mod chunk;
 mod compiler;

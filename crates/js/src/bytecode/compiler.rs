@@ -3,7 +3,7 @@
 use super::{CallableKind, CaptureSource, Chunk, FunctionTemplate, Instruction};
 use crate::Value;
 use crate::ast::{
-    ArrowBody, ClassDefinition, ClassMember, Expr, MemberProperty, ObjectPropertyKind, Program,
+    ArrowBody, Expr, FieldDefinition, FunctionFlags, MemberProperty, ObjectPropertyKind, Program,
     PropertyKey, Statement, VarKind,
 };
 use crate::stack::StackGuard;
@@ -12,10 +12,14 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[path = "classes.rs"]
+mod classes;
 #[path = "control_flow.rs"]
 mod control_flow;
 #[path = "expressions.rs"]
 mod expressions;
+#[path = "patterns.rs"]
+mod patterns;
 
 /// A source construct that the initial bytecode compiler cannot lower yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,15 @@ impl CompileError {
         log::warn!("bytecode compiler exhausted the native stack budget");
         Self {
             message: "Maximum call stack size exceeded".into(),
+            unsupported: false,
+            location: None,
+        }
+    }
+
+    /// A compilation failure that is not about unsupported syntax.
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
             unsupported: false,
             location: None,
         }
@@ -82,20 +95,23 @@ impl fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 /// Compiles supported expressions and variable bindings into a fresh [`Chunk`].
-#[derive(Debug)]
-pub struct Compiler {
+///
+/// A compiler for a nested function borrows the compiler of the code around
+/// it, so names the function does not declare resolve outward on demand:
+/// only bindings a closure actually uses are captured, and capturing costs
+/// nothing for bindings it never names.
+pub struct Compiler<'p> {
     chunk: Chunk,
     scopes: Vec<Scope>,
     /// `None` for the top-level program, otherwise the kind of function being
     /// compiled. Scope 0 is the global scope only when this is `None`.
     function: Option<CallableKind>,
-    /// Top-level bindings, visible from every function body.
-    globals: HashMap<String, Binding>,
+    /// Whether the function being compiled is async or a generator.
+    flags: FunctionFlags,
+    /// The compiler of the enclosing code, for nested functions.
+    parent: Option<&'p mut dyn Enclosing>,
     /// Captured bindings available to this function.
     captures: HashMap<String, Binding>,
-    /// Names from enclosing non-global scopes, used to reject captures by
-    /// legacy function and method bodies.
-    enclosing: HashSet<String>,
     /// Runtime sources for this function's captured bindings.
     capture_sources: Vec<CaptureSource>,
     /// Number of statement-level values on the operand stack: completion
@@ -114,12 +130,56 @@ pub struct Compiler {
     /// Lazily-created implicit `arguments` binding for ordinary functions.
     implicit_arguments: Option<Binding>,
     /// Function declarations already created when their scope was entered.
-    /// Their statements compile to nothing where they appear; any other
-    /// function declaration (for example one in a `switch` case) is
-    /// unsupported. Keyed by address because the AST outlives compilation.
+    /// Their statements compile to nothing where they appear. Keyed by
+    /// address because the AST outlives compilation.
     hoisted: HashSet<*const Statement>,
     /// Whether the code being compiled is strict-mode code.
     strict: bool,
+    /// Pool indices of binding names, so lookups stay constant-time.
+    name_indices: HashMap<String, u16>,
+    /// Pool indices of string constants, shared by every use of a string.
+    string_constants: HashMap<String, u16>,
+    /// Pool indices of number constants, keyed by their bit pattern.
+    number_constants: HashMap<u64, u16>,
+    /// Pool index of the `undefined` constant, once added.
+    undefined_constant: Option<u16>,
+    /// Number of closures created by the code compiled so far, used to skip
+    /// per-iteration scope copies in loops that create none.
+    closures: usize,
+    /// Instance fields a derived constructor initializes after `super(...)`.
+    field_initializers: Option<Rc<[FieldDefinition]>>,
+}
+
+impl fmt::Debug for Compiler<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Compiler")
+            .field("function", &self.function)
+            .field("scopes", &self.scopes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Name resolution offered by an enclosing compiler to a nested function.
+trait Enclosing {
+    /// Resolves `name` as seen from a function being compiled at the current
+    /// position, capturing it into this compiler first when it comes from
+    /// further out.
+    fn lookup_for_child(&mut self, name: &str) -> Result<Option<Outer>, CompileError>;
+}
+
+/// Where an enclosing compiler found a name.
+#[derive(Debug, Clone, Copy)]
+enum Outer {
+    /// A top-level binding, addressed by name at runtime.
+    Global(Binding),
+    /// A binding the nested function captures from `source` when created.
+    Captured {
+        /// Where the closure finds the binding when it is created.
+        source: CaptureSource,
+        /// Declaration kind, for constant checks.
+        kind: VarKind,
+    },
 }
 
 /// A construct that an abrupt exit may have to leave.
@@ -153,7 +213,8 @@ enum Control {
         live: usize,
         /// Scope depth to restore.
         scopes: usize,
-        /// Break jumps.
+        /// Break jumps. `break` leaves the latest value produced inside the
+        /// statement, or the statement's pending completion, as its result.
         breaks: Vec<usize>,
     },
     /// An active runtime exception handler.
@@ -182,27 +243,51 @@ struct Binding {
     capture: Option<u16>,
 }
 
-impl Compiler {
+impl Compiler<'static> {
     /// Creates a compiler with an empty constant pool and instruction stream.
     pub fn new() -> Self {
+        Self::with_parent(
+            None,
+            None,
+            FunctionFlags::default(),
+            StackGuard::new(),
+            false,
+        )
+    }
+}
+
+impl<'p> Compiler<'p> {
+    fn with_parent(
+        parent: Option<&'p mut dyn Enclosing>,
+        function: Option<CallableKind>,
+        flags: FunctionFlags,
+        stack: StackGuard,
+        strict: bool,
+    ) -> Self {
         Self {
             chunk: Chunk::new(),
             scopes: vec![Scope {
                 bindings: HashMap::new(),
                 slots: 0,
             }],
-            function: None,
-            globals: HashMap::new(),
+            function,
+            flags,
+            parent,
             captures: HashMap::new(),
-            enclosing: HashSet::new(),
             capture_sources: Vec::new(),
             live: 0,
             control: Vec::new(),
             optional_exits: Vec::new(),
-            stack: StackGuard::new(),
+            stack,
             implicit_arguments: None,
             hoisted: HashSet::new(),
-            strict: false,
+            strict,
+            name_indices: HashMap::new(),
+            string_constants: HashMap::new(),
+            number_constants: HashMap::new(),
+            undefined_constant: None,
+            closures: 0,
+            field_initializers: None,
         }
     }
 
@@ -215,92 +300,12 @@ impl Compiler {
         }
     }
 
-    /// Creates the compiler for a function body nested in this compiler's code.
-    fn child(&self, kind: CallableKind) -> Self {
-        self.child_with_captures(kind, kind == CallableKind::Arrow)
-    }
-
-    fn child_with_captures(&self, kind: CallableKind, capture_locals: bool) -> Self {
-        let mut enclosing = self.enclosing.clone();
-        for (scope_index, scope) in self.scopes.iter().enumerate() {
-            if !self.is_global_scope(scope_index) {
-                enclosing.extend(scope.bindings.keys().cloned());
-            }
-        }
-        let mut captures = HashMap::new();
-        let mut capture_sources = Vec::new();
-        for (scope_index, scope) in self.scopes.iter().enumerate().rev() {
-            if !capture_locals {
-                break;
-            }
-            if self.is_global_scope(scope_index) {
-                continue;
-            }
-            for (name, binding) in &scope.bindings {
-                if captures.contains_key(name) {
-                    continue;
-                }
-                let index = u16::try_from(capture_sources.len()).unwrap();
-                capture_sources.push(CaptureSource::Local {
-                    depth: u16::try_from(self.scopes.len() - 1 - scope_index).unwrap(),
-                    slot: binding.slot,
-                });
-                captures.insert(
-                    name.clone(),
-                    Binding {
-                        scope: 0,
-                        slot: 0,
-                        kind: binding.kind,
-                        global: false,
-                        capture: Some(index),
-                    },
-                );
-            }
-        }
-        if capture_locals {
-            for (name, binding) in &self.captures {
-                if captures.contains_key(name) {
-                    continue;
-                }
-                let index = u16::try_from(capture_sources.len()).unwrap();
-                capture_sources.push(CaptureSource::Capture {
-                    index: binding.capture.expect("captured binding has an index"),
-                });
-                captures.insert(
-                    name.clone(),
-                    Binding {
-                        capture: Some(index),
-                        ..*binding
-                    },
-                );
-            }
-        }
-        let globals = if self.function.is_none() {
-            self.scopes[0].bindings.clone()
-        } else {
-            self.globals.clone()
-        };
-        Self {
-            chunk: Chunk::new(),
-            scopes: vec![Scope {
-                bindings: HashMap::new(),
-                slots: 0,
-            }],
-            function: Some(kind),
-            globals,
-            captures,
-            capture_sources,
-            enclosing,
-            live: 0,
-            control: Vec::new(),
-            optional_exits: Vec::new(),
-            // Keep measuring from the outer compile entry so nested functions
-            // share one stack budget instead of resetting it per body.
-            stack: self.stack,
-            implicit_arguments: None,
-            hoisted: HashSet::new(),
-            strict: self.strict,
-        }
+    /// Creates the compiler for a function body nested in this compiler's
+    /// code. Its free names resolve through this compiler.
+    fn child(&mut self, kind: CallableKind, flags: FunctionFlags) -> Compiler<'_> {
+        let stack = self.stack;
+        let strict = self.strict;
+        Compiler::with_parent(Some(self), Some(kind), flags, stack, strict)
     }
 
     /// Whether `scope` is the program's global scope.
@@ -310,31 +315,35 @@ impl Compiler {
 
     /// Compiles one function or method body into a template.
     fn compile_function(
-        &self,
+        &mut self,
         name: &str,
         kind: CallableKind,
+        flags: FunctionFlags,
         params: &[String],
         body: &[Statement],
     ) -> Result<FunctionTemplate, CompileError> {
-        self.compile_function_with_captures(name, kind, params, body, kind == CallableKind::Arrow)
+        self.compile_function_with_fields(name, kind, flags, params, body, None)
     }
 
-    fn compile_function_with_captures(
-        &self,
+    /// Compiles a function body, with the instance fields a class
+    /// constructor initializes.
+    fn compile_function_with_fields(
+        &mut self,
         name: &str,
         kind: CallableKind,
+        flags: FunctionFlags,
         params: &[String],
         body: &[Statement],
-        capture_locals: bool,
+        fields: Option<Rc<[FieldDefinition]>>,
     ) -> Result<FunctionTemplate, CompileError> {
-        let too_many = || CompileError {
-            message: "function has too many parameters".into(),
-            unsupported: false,
-            location: None,
-        };
-        let param_count = u16::try_from(params.len()).map_err(|_| too_many())?;
+        if flags.is_async && flags.is_generator {
+            return Err(CompileError::unsupported("async generator functions"));
+        }
+        let param_count = u16::try_from(params.len())
+            .map_err(|_| CompileError::invalid("function has too many parameters"))?;
         log::trace!("compiling function `{name}` ({} params)", params.len());
-        let mut compiler = self.child_with_captures(kind, capture_locals);
+        self.closures += 1;
+        let mut compiler = self.child(kind, flags);
         compiler.strict |= has_use_strict(body);
         for param in params {
             compiler.add_binding(0, param, VarKind::Var)?;
@@ -346,65 +355,71 @@ impl Compiler {
         let enter = compiler.chunk.emit(Instruction::EnterScope(0));
         compiler.emit_scope_declarations(0)?;
         for (position, param) in params.iter().enumerate() {
-            let argument = u16::try_from(position).map_err(|_| too_many())?;
+            let argument = u16::try_from(position)
+                .map_err(|_| CompileError::invalid("function has too many parameters"))?;
             compiler.chunk.emit(Instruction::LoadArgument(argument));
             compiler.emit_initialize(param)?;
         }
         // Declarations replace a parameter of the same name, as in JavaScript.
         compiler.hoist_functions(body)?;
-        let body_start = compiler.chunk.code.len();
-        compiler.compile_sequence(body, false)?;
-        if let Some(binding) = compiler.implicit_arguments {
-            let name = compiler.name("arguments")?;
-            compiler.chunk.code.splice(
-                body_start..body_start,
-                [
-                    Instruction::DeclareLocal {
-                        slot: binding.slot,
-                        kind: VarKind::Var,
-                        name,
-                    },
-                    Instruction::LoadArguments,
-                    Instruction::InitializeLocal {
-                        depth: 0,
-                        slot: binding.slot,
-                        name,
-                    },
-                ],
-            );
+        // Room for initializing `arguments`, which is only known to be needed
+        // once the body (and every closure inside it) has been compiled.
+        // Until then the two slots are a jump over themselves.
+        let arguments_slot = compiler.chunk.current_offset();
+        compiler.chunk.emit(Instruction::Jump(arguments_slot + 2));
+        compiler.chunk.emit(Instruction::Jump(arguments_slot + 2));
+        match &fields {
+            Some(fields) if kind == CallableKind::DerivedConstructor => {
+                compiler.field_initializers = Some(Rc::clone(fields));
+            }
+            Some(fields) => compiler.emit_field_initializers(fields)?,
+            None => {}
         }
+        compiler.compile_sequence(body, false)?;
         compiler.chunk.code[enter] = Instruction::EnterScope(compiler.scopes[0].slots);
         compiler.constant(Value::Undefined)?;
         compiler.chunk.emit(Instruction::Return);
+        if let Some(binding) = compiler.implicit_arguments {
+            let name = compiler.name("arguments")?;
+            compiler.chunk.code[arguments_slot] = Instruction::LoadArguments;
+            compiler.chunk.code[arguments_slot + 1] = Instruction::InitializeLocal {
+                depth: 0,
+                slot: binding.slot,
+                name,
+            };
+        } else {
+            remove_instructions(&mut compiler.chunk, arguments_slot, 2);
+        }
         Ok(FunctionTemplate {
             name: name.to_owned(),
             kind,
             param_count,
             captures: compiler.capture_sources,
             strict: compiler.strict,
+            is_async: flags.is_async,
+            is_generator: flags.is_generator,
             chunk: Arc::new(compiler.chunk),
         })
     }
 
     /// Compiles an expression-bodied arrow, whose final expression is its return value.
     fn compile_arrow_expression(
-        &self,
+        &mut self,
         params: &[String],
         expression: &Expr,
+        flags: FunctionFlags,
     ) -> Result<FunctionTemplate, CompileError> {
-        let too_many = || CompileError {
-            message: "function has too many parameters".into(),
-            unsupported: false,
-            location: None,
-        };
-        let param_count = u16::try_from(params.len()).map_err(|_| too_many())?;
-        let mut compiler = self.child(CallableKind::Arrow);
+        let param_count = u16::try_from(params.len())
+            .map_err(|_| CompileError::invalid("function has too many parameters"))?;
+        self.closures += 1;
+        let mut compiler = self.child(CallableKind::Arrow, flags);
         for param in params {
             compiler.add_binding(0, param, VarKind::Var)?;
         }
         let enter = compiler.chunk.emit(Instruction::EnterScope(0));
         for (position, param) in params.iter().enumerate() {
-            let argument = u16::try_from(position).map_err(|_| too_many())?;
+            let argument = u16::try_from(position)
+                .map_err(|_| CompileError::invalid("function has too many parameters"))?;
             compiler.chunk.emit(Instruction::LoadArgument(argument));
             compiler.emit_initialize(param)?;
         }
@@ -417,6 +432,8 @@ impl Compiler {
             param_count,
             captures: compiler.capture_sources,
             strict: compiler.strict,
+            is_async: flags.is_async,
+            is_generator: false,
             chunk: Arc::new(compiler.chunk),
         })
     }
@@ -472,17 +489,19 @@ impl Compiler {
     /// captures the enclosing bindings by reference, so it sees locals and
     /// sibling functions initialized later. Declarations in a nested block
     /// are scoped to that block; the sloppy-mode (Annex B) copy to the
-    /// enclosing function scope is not modeled.
+    /// enclosing function scope is modeled by
+    /// [`Self::collect_block_function_var`].
     fn hoist_functions(&mut self, statements: &[Statement]) -> Result<(), CompileError> {
         for statement in statements.iter().flat_map(Statement::declaration_entries) {
-            if let Statement::FunctionDeclaration { name, params, body } = statement {
-                let template = self.compile_function_with_captures(
-                    name,
-                    CallableKind::Function,
-                    params,
-                    body,
-                    true,
-                )?;
+            if let Statement::FunctionDeclaration {
+                name,
+                params,
+                body,
+                flags,
+            } = statement
+            {
+                let template =
+                    self.compile_function(name, CallableKind::Function, *flags, params, body)?;
                 let index = self.add_function(template)?;
                 self.chunk.emit(Instruction::MakeFunction(index));
                 self.emit_initialize(name)?;
@@ -495,34 +514,37 @@ impl Compiler {
     fn add_function(&mut self, template: FunctionTemplate) -> Result<u16, CompileError> {
         self.chunk
             .add_function(template)
-            .map_err(|message| CompileError {
-                message: message.into(),
-                unsupported: false,
-                location: None,
-            })
+            .map_err(CompileError::invalid)
+    }
+
+    /// The compile-time depth of `binding` from the innermost scope.
+    fn depth_of(&self, binding: Binding) -> Result<u16, CompileError> {
+        u16::try_from(self.scopes.len() - 1 - binding.scope)
+            .map_err(|_| CompileError::invalid("scope nesting is too deep"))
     }
 
     /// Stores the value on top of the stack into the declared binding `name`,
     /// popping it.
     fn emit_initialize(&mut self, name: &str) -> Result<(), CompileError> {
         let name_index = self.name(name)?;
-        let binding = self.binding(name).ok_or_else(|| CompileError {
-            message: format!("unresolved declaration `{name}`"),
-            unsupported: false,
-            location: None,
-        })?;
+        let binding = self
+            .binding(name)
+            .ok_or_else(|| CompileError::invalid(format!("unresolved declaration `{name}`")))?;
         if binding.global {
             self.chunk.emit(Instruction::InitializeGlobal {
                 slot: binding.slot,
                 name: name_index,
             });
+        } else if let Some(index) = binding.capture {
+            // A declaration that resolves to a capture cannot happen for
+            // parser output; store through the capture to stay well-formed.
+            self.chunk.emit(Instruction::StoreCapture {
+                index,
+                name: name_index,
+            });
+            self.chunk.emit(Instruction::Pop);
         } else {
-            let depth =
-                u16::try_from(self.scopes.len() - 1 - binding.scope).map_err(|_| CompileError {
-                    message: "scope nesting is too deep".into(),
-                    unsupported: false,
-                    location: None,
-                })?;
+            let depth = self.depth_of(binding)?;
             self.chunk.emit(Instruction::InitializeLocal {
                 depth,
                 slot: binding.slot,
@@ -541,6 +563,17 @@ impl Compiler {
                 ..
             } => {
                 self.add_binding(0, name, VarKind::Var)?;
+            }
+            Statement::DestructuringDeclaration {
+                kind: VarKind::Var,
+                pattern,
+                ..
+            } => {
+                let mut names = Vec::new();
+                pattern.bound_names(&mut names);
+                for name in names {
+                    self.add_binding(0, name, VarKind::Var)?;
+                }
             }
             Statement::Block(statements) => {
                 for statement in statements.iter().flat_map(Statement::declaration_entries) {
@@ -570,13 +603,24 @@ impl Compiler {
                 }
                 self.collect_vars(body)?;
             }
-            Statement::DoWhile { body, .. }
-            | Statement::ForOf { body, .. }
-            | Statement::ForIn { body, .. }
-            | Statement::Labeled { body, .. } => self.collect_vars(body)?,
+            Statement::ForOf {
+                kind, name, body, ..
+            }
+            | Statement::ForIn {
+                kind, name, body, ..
+            } => {
+                if *kind == VarKind::Var {
+                    self.add_binding(0, name, VarKind::Var)?;
+                }
+                self.collect_vars(body)?;
+            }
+            Statement::DoWhile { body, .. } | Statement::Labeled { body, .. } => {
+                self.collect_vars(body)?;
+            }
             Statement::Switch { cases, .. } => {
                 for case in cases {
                     for statement in &case.consequent {
+                        self.collect_block_function_var(statement);
                         self.collect_vars(statement)?;
                     }
                 }
@@ -600,6 +644,7 @@ impl Compiler {
             | Statement::Throw(_)
             | Statement::Break(_)
             | Statement::Continue(_)
+            | Statement::DestructuringDeclaration { .. }
             | Statement::VariableDeclaration { .. } => {}
         }
         Ok(())
@@ -643,11 +688,7 @@ impl Compiler {
                 name: name_index,
             });
         } else {
-            let depth = u16::try_from(self.scopes.len() - 1).map_err(|_| CompileError {
-                message: "scope nesting is too deep".into(),
-                unsupported: false,
-                location: None,
-            })?;
+            let depth = self.depth_of(binding)?;
             self.chunk.emit(Instruction::StoreLocal {
                 depth,
                 slot: binding.slot,
@@ -668,18 +709,12 @@ impl Compiler {
             if existing.kind == VarKind::Var && kind == VarKind::Var {
                 return Ok(existing);
             }
-            return Err(CompileError {
-                message: format!("redeclaration of `{name}`"),
-                unsupported: false,
-                location: None,
-            });
+            return Err(CompileError::invalid(format!("redeclaration of `{name}`")));
         }
         let slot = self.scopes[scope].slots;
-        self.scopes[scope].slots = slot.checked_add(1).ok_or_else(|| CompileError {
-            message: "scope has too many bindings".into(),
-            unsupported: false,
-            location: None,
-        })?;
+        self.scopes[scope].slots = slot
+            .checked_add(1)
+            .ok_or_else(|| CompileError::invalid("scope has too many bindings"))?;
         let binding = Binding {
             scope,
             slot,
@@ -692,11 +727,13 @@ impl Compiler {
     }
 
     fn emit_scope_declarations(&mut self, scope: usize) -> Result<(), CompileError> {
-        let bindings: Vec<_> = self.scopes[scope]
+        let mut bindings: Vec<_> = self.scopes[scope]
             .bindings
             .iter()
             .map(|(name, binding)| (name.clone(), *binding))
             .collect();
+        // Slot order keeps the emitted code deterministic.
+        bindings.sort_by_key(|(_, binding)| binding.slot);
         for (name, binding) in bindings {
             let name = self.name(&name)?;
             if binding.global {
@@ -735,6 +772,15 @@ impl Compiler {
                 Statement::VariableDeclaration { kind, name, .. } if *kind != VarKind::Var => {
                     self.add_binding(scope, name, *kind)?;
                 }
+                Statement::DestructuringDeclaration { kind, pattern, .. }
+                    if *kind != VarKind::Var =>
+                {
+                    let mut names = Vec::new();
+                    pattern.bound_names(&mut names);
+                    for name in names {
+                        self.add_binding(scope, name, *kind)?;
+                    }
+                }
                 // Functions at the top of a program or function body are
                 // hoisted `var`-style bindings; in a block they are lexical.
                 Statement::FunctionDeclaration { name, .. } => {
@@ -754,42 +800,73 @@ impl Compiler {
         Ok(())
     }
 
+    /// A binding declared in this function, for initialization.
     fn binding(&self, name: &str) -> Option<Binding> {
         self.scopes
             .iter()
             .rev()
             .find_map(|scope| scope.bindings.get(name).copied())
             .or_else(|| self.captures.get(name).copied())
-            .or_else(|| self.globals.get(name).copied())
     }
 
-    /// Resolves a name for reading or assignment, including closure captures.
-    fn resolve(&self, name: &str) -> Result<Option<Binding>, CompileError> {
-        let own = self
-            .scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.bindings.get(name).copied());
-        if own.is_none()
-            && !self.captures.contains_key(name)
-            && self.function != Some(CallableKind::Arrow)
-            && self.enclosing.contains(name)
-        {
-            return Err(CompileError::unsupported(&format!(
-                "functions that capture the enclosing local `{name}`"
-            )));
+    /// Records a new capture of `name` from `source`.
+    fn add_capture(
+        &mut self,
+        name: &str,
+        source: CaptureSource,
+        kind: VarKind,
+    ) -> Result<u16, CompileError> {
+        let index = u16::try_from(self.capture_sources.len())
+            .map_err(|_| CompileError::invalid("function captures too many bindings"))?;
+        self.capture_sources.push(source);
+        self.captures.insert(
+            name.to_owned(),
+            Binding {
+                scope: 0,
+                slot: 0,
+                kind,
+                global: false,
+                capture: Some(index),
+            },
+        );
+        Ok(index)
+    }
+
+    /// Resolves a name for reading or assignment, capturing it from the
+    /// enclosing code when needed. `None` means the name is not declared in
+    /// any enclosing script code and resolves at runtime.
+    fn resolve(&mut self, name: &str) -> Result<Option<Binding>, CompileError> {
+        if let Some(binding) = self.binding(name) {
+            return Ok(Some(binding));
         }
-        Ok(own
-            .or_else(|| self.captures.get(name).copied())
-            .or_else(|| self.globals.get(name).copied()))
+        let Some(parent) = self.parent.as_deref_mut() else {
+            return Ok(None);
+        };
+        Ok(match parent.lookup_for_child(name)? {
+            None => None,
+            Some(Outer::Global(binding)) => Some(binding),
+            Some(Outer::Captured { source, kind }) => {
+                let index = self.add_capture(name, source, kind)?;
+                Some(Binding {
+                    scope: 0,
+                    slot: 0,
+                    kind,
+                    global: false,
+                    capture: Some(index),
+                })
+            }
+        })
     }
 
     fn name(&mut self, name: &str) -> Result<u16, CompileError> {
-        self.chunk.add_name(name).map_err(|message| CompileError {
-            message: message.into(),
-            unsupported: false,
-            location: None,
-        })
+        if let Some(index) = self.name_indices.get(name) {
+            return Ok(*index);
+        }
+        let index = u16::try_from(self.chunk.names.len())
+            .map_err(|_| CompileError::invalid("binding name pool is full"))?;
+        self.chunk.names.push(name.to_owned());
+        self.name_indices.insert(name.to_owned(), index);
+        Ok(index)
     }
 
     fn compile_sequence(
@@ -864,6 +941,11 @@ impl Compiler {
                 self.emit_initialize(name)?;
                 Ok(false)
             }
+            Statement::DestructuringDeclaration { pattern, init, .. } => {
+                self.compile_expression(init)?;
+                self.compile_pattern(pattern, true)?;
+                Ok(false)
+            }
             Statement::If {
                 condition,
                 then_branch,
@@ -913,7 +995,7 @@ impl Compiler {
                 Ok(false)
             }
             Statement::FunctionDeclaration { .. } => Err(CompileError::unsupported(
-                "function declarations outside a program, function, or block body",
+                "function declarations outside a program, function, block, or switch body",
             )),
             Statement::ClassDeclaration(class) => {
                 self.compile_class(class)?;
@@ -971,13 +1053,21 @@ impl Compiler {
     ) -> Result<bool, CompileError> {
         let scope = self.enter_block()?;
         self.collect_block_bindings(scope, statements)?;
-        let enter = self.chunk.emit(Instruction::EnterScope(0));
-        self.emit_scope_declarations(scope)?;
-        self.hoist_functions(statements)?;
+        // A block without declarations needs no runtime scope.
+        let needs_scope = self.scopes[scope].slots > 0;
+        let enter = needs_scope.then(|| self.chunk.emit(Instruction::EnterScope(0)));
+        if !needs_scope {
+            self.scopes.pop();
+        } else {
+            self.emit_scope_declarations(scope)?;
+            self.hoist_functions(statements)?;
+        }
         self.compile_sequence(statements, true)?;
-        self.chunk.code[enter] = Instruction::EnterScope(self.scopes[scope].slots);
-        self.chunk.emit(Instruction::ExitScope);
-        self.scopes.pop();
+        if let Some(enter) = enter {
+            self.chunk.code[enter] = Instruction::EnterScope(self.scopes[scope].slots);
+            self.chunk.emit(Instruction::ExitScope);
+            self.scopes.pop();
+        }
         if !is_completion {
             self.chunk.emit(Instruction::Pop);
         }
@@ -987,7 +1077,12 @@ impl Compiler {
     fn compile_expression(&mut self, expression: &Expr) -> Result<(), CompileError> {
         self.check_stack()?;
         match expression {
-            Expr::FunctionExpression { name, params, body } => {
+            Expr::FunctionExpression {
+                name,
+                params,
+                body,
+                flags,
+            } => {
                 // The private recursive name lives outside the call's parameter
                 // scope, so a parameter or local may shadow it.
                 if let Some(name) = name {
@@ -996,12 +1091,12 @@ impl Compiler {
                     self.chunk.emit(Instruction::EnterScope(1));
                     self.emit_scope_declarations(scope)?;
                 }
-                let template = self.compile_function_with_captures(
+                let template = self.compile_function(
                     name.as_deref().unwrap_or("<anonymous>"),
                     CallableKind::Function,
+                    *flags,
                     params,
                     body,
-                    true,
                 )?;
                 let index = self.add_function(template)?;
                 self.chunk.emit(Instruction::MakeFunction(index));
@@ -1013,39 +1108,33 @@ impl Compiler {
                 }
                 Ok(())
             }
-            Expr::ArrowFunction { params, body } => {
+            Expr::ArrowFunction {
+                params,
+                body,
+                flags,
+            } => {
                 let template = match body {
-                    ArrowBody::Block(statements) => {
-                        self.compile_function("<arrow>", CallableKind::Arrow, params, statements)?
-                    }
+                    ArrowBody::Block(statements) => self.compile_function(
+                        "<arrow>",
+                        CallableKind::Arrow,
+                        *flags,
+                        params,
+                        statements,
+                    )?,
                     ArrowBody::Expression(expression) => {
-                        self.compile_arrow_expression(params, expression)?
+                        self.compile_arrow_expression(params, expression, *flags)?
                     }
                 };
                 let index = self.add_function(template)?;
                 self.chunk.emit(Instruction::MakeFunction(index));
                 Ok(())
             }
-            Expr::Class(class) => self.compile_class_value(class),
+            Expr::Class(class) => self.compile_class_expression(class),
             Expr::Number(value) => self.constant(Value::Number(*value)),
             Expr::String(value) => self.constant(Value::String(value.clone())),
             Expr::RegExp { pattern, flags } => {
-                let pattern = self
-                    .chunk
-                    .add_constant(Value::String(pattern.clone()))
-                    .map_err(|message| CompileError {
-                        message: message.into(),
-                        unsupported: false,
-                        location: None,
-                    })?;
-                let flags = self
-                    .chunk
-                    .add_constant(Value::String(flags.clone()))
-                    .map_err(|message| CompileError {
-                        message: message.into(),
-                        unsupported: false,
-                        location: None,
-                    })?;
+                let pattern = self.name_constant(pattern)?;
+                let flags = self.name_constant(flags)?;
                 self.chunk.emit(Instruction::NewRegExp { pattern, flags });
                 Ok(())
             }
@@ -1077,24 +1166,27 @@ impl Compiler {
                 self.chunk.emit(Instruction::LoadThis);
                 Ok(())
             }
-            Expr::Call { callee, arguments } => self.compile_call(callee, arguments),
-            Expr::New { callee, arguments } => self.compile_new(callee, arguments),
-            Expr::SuperCall { arguments } => {
-                if self.function != Some(CallableKind::DerivedConstructor) {
-                    return Err(CompileError {
-                        message: "`super(...)` is only valid in a derived class constructor".into(),
-                        unsupported: false,
-                        location: None,
-                    });
-                }
-                let count = self.compile_arguments(arguments)?;
-                self.chunk.emit(Instruction::SuperCall(count));
+            Expr::NewTarget => {
+                self.chunk.emit(Instruction::LoadNewTarget);
                 Ok(())
             }
+            Expr::ArgumentsFrom(index) => {
+                self.chunk.emit(Instruction::LoadArgumentsFrom(*index));
+                Ok(())
+            }
+            Expr::Call { callee, arguments } => self.compile_call(callee, arguments),
+            Expr::New { callee, arguments } => self.compile_new(callee, arguments),
+            Expr::SuperCall { arguments } => self.compile_super_call(arguments),
             Expr::SuperMember { name } => {
                 self.require_super()?;
                 let index = self.name_constant(name)?;
                 self.chunk.emit(Instruction::LoadSuperProperty(index));
+                Ok(())
+            }
+            Expr::SuperComputedMember(key) => {
+                self.require_super()?;
+                self.compile_expression(key)?;
+                self.chunk.emit(Instruction::LoadSuperComputedProperty);
                 Ok(())
             }
             Expr::Member { object, property } => {
@@ -1182,6 +1274,12 @@ impl Compiler {
                 quasis,
                 expressions,
             } => self.compile_template(quasis, expressions),
+            Expr::TaggedTemplate {
+                tag,
+                quasis,
+                raws,
+                expressions,
+            } => self.compile_tagged_template(tag, quasis, raws, expressions),
             Expr::Update {
                 target,
                 operator,
@@ -1200,22 +1298,65 @@ impl Compiler {
             Expr::OptionalCall { callee, arguments } => {
                 self.compile_optional_call(callee, arguments)
             }
-            Expr::Spread(_) => Err(CompileError {
-                message: "spread is only valid in an array, call, or object literal".into(),
-                unsupported: false,
-                location: None,
-            }),
+            Expr::DestructuringAssign { pattern, value } => {
+                self.compile_expression(value)?;
+                self.chunk.emit(Instruction::Dup);
+                self.compile_pattern(pattern, false)
+            }
+            Expr::Await(operand) => {
+                if !self.flags.is_async {
+                    return Err(CompileError::invalid(
+                        "`await` is only valid in async functions",
+                    ));
+                }
+                self.compile_expression(operand)?;
+                self.chunk.emit(Instruction::Await);
+                Ok(())
+            }
+            Expr::Yield { argument, delegate } => {
+                self.compile_yield(argument.as_deref(), *delegate)
+            }
+            Expr::Spread(_) => Err(CompileError::invalid(
+                "spread is only valid in an array, call, or object literal",
+            )),
         }
+    }
+
+    /// Lowers `yield value` and `yield* iterable`.
+    fn compile_yield(
+        &mut self,
+        argument: Option<&Expr>,
+        delegate: bool,
+    ) -> Result<(), CompileError> {
+        if !self.flags.is_generator {
+            return Err(CompileError::invalid(
+                "`yield` is only valid in generator functions",
+            ));
+        }
+        match argument {
+            Some(argument) => self.compile_expression(argument)?,
+            None => self.constant(Value::Undefined)?,
+        }
+        if !delegate {
+            self.chunk.emit(Instruction::Yield);
+            return Ok(());
+        }
+        // [iterator, received] -> next(received) -> yield each value.
+        self.chunk.emit(Instruction::GetIterator);
+        self.constant(Value::Undefined)?;
+        let step = self.chunk.current_offset();
+        let done = self.emit_placeholder(Instruction::DelegateNext(usize::MAX))?;
+        self.chunk.emit(Instruction::Yield);
+        self.chunk.emit(Instruction::Jump(step));
+        self.patch(done)
     }
 
     fn require_super(&self) -> Result<(), CompileError> {
         match self.function {
             Some(kind) if kind != CallableKind::Function => Ok(()),
-            _ => Err(CompileError {
-                message: "`super` is only valid inside a class method".into(),
-                unsupported: false,
-                location: None,
-            }),
+            _ => Err(CompileError::invalid(
+                "`super` is only valid inside a class method",
+            )),
         }
     }
 
@@ -1223,159 +1364,21 @@ impl Compiler {
         for argument in arguments {
             self.compile_expression(argument)?;
         }
-        u16::try_from(arguments.len()).map_err(|_| CompileError {
-            message: "call has too many arguments".into(),
-            unsupported: false,
-            location: None,
-        })
-    }
-
-    /// Lowers a class declaration: the optional superclass value, the
-    /// constructor, each method, then the binding the class is stored in.
-    fn compile_class(&mut self, class: &ClassDefinition) -> Result<(), CompileError> {
-        self.compile_class_value(class)?;
-        self.emit_initialize(&class.name)
-    }
-
-    fn compile_class_value(&mut self, class: &ClassDefinition) -> Result<(), CompileError> {
-        let has_superclass = class.superclass.is_some();
-        if let Some(superclass) = &class.superclass {
-            self.compile_expression(superclass)?;
-        }
-        let (kind, params, body) = match (&class.constructor, has_superclass) {
-            (Some(method), true) => (
-                CallableKind::DerivedConstructor,
-                &method.params[..],
-                &method.body[..],
-            ),
-            (Some(method), false) => (
-                CallableKind::BaseConstructor,
-                &method.params[..],
-                &method.body[..],
-            ),
-            (None, true) => (CallableKind::DefaultDerivedConstructor, &[][..], &[][..]),
-            (None, false) => (CallableKind::BaseConstructor, &[][..], &[][..]),
-        };
-        let mut constructor_body = body.to_vec();
-        let field_initializers = class
-            .instance_fields
-            .iter()
-            .map(|field| {
-                Ok(Statement::Expression(Expr::MemberAssign {
-                    object: Box::new(Expr::This),
-                    property: match &field.key {
-                        PropertyKey::Named(name) => MemberProperty::Named(name.clone()),
-                        PropertyKey::Computed(key) => MemberProperty::Computed(key.clone()),
-                        PropertyKey::Spread => {
-                            return Err(CompileError::unsupported("spread class member names"));
-                        }
-                    },
-                    value: Box::new(field.initializer.clone().unwrap_or(Expr::Undefined)),
-                }))
-            })
-            .collect::<Result<Vec<_>, CompileError>>()?;
-        if has_superclass {
-            let position = constructor_body
-                .iter()
-                .position(|statement| {
-                    matches!(statement, Statement::Expression(Expr::SuperCall { .. }))
-                })
-                .map(|index| index + 1)
-                .unwrap_or(0);
-            constructor_body.splice(position..position, field_initializers);
-        } else {
-            constructor_body.splice(0..0, field_initializers);
-        }
-        let template = self.compile_function(&class.name, kind, params, &constructor_body)?;
-        let function = self.add_function(template)?;
-        self.chunk.emit(Instruction::DefineClass {
-            function,
-            has_superclass,
-        });
-        for member in &class.member_order {
-            let ClassMember::Method(method) = member else {
-                if let ClassMember::Field(field) = member
-                    && class
-                        .static_fields
-                        .iter()
-                        .any(|candidate| candidate == field)
-                {
-                    if let PropertyKey::Computed(key) = &field.key {
-                        self.compile_expression(key)?;
-                    }
-                    self.compile_expression(
-                        field.initializer.as_ref().unwrap_or(&Expr::Undefined),
-                    )?;
-                    match &field.key {
-                        PropertyKey::Named(name) => {
-                            let name = self.name_constant(name)?;
-                            self.chunk.emit(Instruction::DefineStaticField(name));
-                        }
-                        PropertyKey::Computed(_) => {
-                            self.chunk.emit(Instruction::DefineComputedStaticField);
-                        }
-                        PropertyKey::Spread => {
-                            return Err(CompileError::unsupported("spread class member names"));
-                        }
-                    }
-                }
-                continue;
-            };
-            let template = self.compile_function(
-                &Self::method_name(&method.key),
-                CallableKind::Method,
-                &method.params,
-                &method.body,
-            )?;
-            let function = self.add_function(template)?;
-            let name = match &method.key {
-                PropertyKey::Named(name) => Some(self.name_constant(name)?),
-                PropertyKey::Computed(key) => {
-                    self.compile_expression(key)?;
-                    None
-                }
-                PropertyKey::Spread => {
-                    return Err(CompileError::unsupported("spread class member names"));
-                }
-            };
-            self.chunk.emit(match (method.kind, name) {
-                (crate::ast::MethodKind::Method, Some(name)) if method.is_static => {
-                    Instruction::DefineStaticMethod { function, name }
-                }
-                (crate::ast::MethodKind::Method, Some(name)) => {
-                    Instruction::DefineMethod { function, name }
-                }
-                (crate::ast::MethodKind::Method, None) => Instruction::DefineComputedMethod {
-                    function,
-                    is_static: method.is_static,
-                },
-                (kind, name) => Instruction::DefineAccessor {
-                    function,
-                    name: name.unwrap_or(u16::MAX),
-                    is_setter: kind == crate::ast::MethodKind::Setter,
-                    is_static: method.is_static,
-                },
-            });
-        }
-        Ok(())
-    }
-
-    fn method_name(key: &PropertyKey) -> String {
-        match key {
-            PropertyKey::Named(name) => name.clone(),
-            _ => "<computed method>".into(),
-        }
+        u16::try_from(arguments.len())
+            .map_err(|_| CompileError::invalid("call has too many arguments"))
     }
 
     /// Adds a property name to the constant pool and returns its index.
     fn name_constant(&mut self, name: &str) -> Result<u16, CompileError> {
-        self.chunk
+        if let Some(index) = self.string_constants.get(name) {
+            return Ok(*index);
+        }
+        let index = self
+            .chunk
             .add_constant(Value::String(name.to_owned()))
-            .map_err(|message| CompileError {
-                message: message.into(),
-                unsupported: false,
-                location: None,
-            })
+            .map_err(CompileError::invalid)?;
+        self.string_constants.insert(name.to_owned(), index);
+        Ok(index)
     }
 
     fn ensure_implicit_arguments(&mut self, name: &str) -> Result<(), CompileError> {
@@ -1410,12 +1413,7 @@ impl Compiler {
                 name: name_index,
             });
         } else {
-            let depth =
-                u16::try_from(self.scopes.len() - 1 - binding.scope).map_err(|_| CompileError {
-                    message: "scope nesting is too deep".into(),
-                    unsupported: false,
-                    location: None,
-                })?;
+            let depth = self.depth_of(binding)?;
             self.chunk.emit(Instruction::LoadLocal {
                 depth,
                 slot: binding.slot,
@@ -1444,12 +1442,7 @@ impl Compiler {
                 name: name_index,
             });
         } else {
-            let depth =
-                u16::try_from(self.scopes.len() - 1 - binding.scope).map_err(|_| CompileError {
-                    message: "scope nesting is too deep".into(),
-                    unsupported: false,
-                    location: None,
-                })?;
+            let depth = self.depth_of(binding)?;
             self.chunk.emit(Instruction::StoreLocal {
                 depth,
                 slot: binding.slot,
@@ -1460,16 +1453,103 @@ impl Compiler {
     }
 
     fn constant(&mut self, value: Value) -> Result<(), CompileError> {
-        let index = self
-            .chunk
-            .add_constant(value)
-            .map_err(|message| CompileError {
-                message: message.into(),
-                unsupported: false,
-                location: None,
-            })?;
+        let index = match &value {
+            Value::String(text) => self.name_constant(text)?,
+            Value::Number(number) => match self.number_constants.get(&number.to_bits()) {
+                Some(index) => *index,
+                None => {
+                    let bits = number.to_bits();
+                    let index = self
+                        .chunk
+                        .add_constant(value)
+                        .map_err(CompileError::invalid)?;
+                    self.number_constants.insert(bits, index);
+                    index
+                }
+            },
+            Value::Undefined => match self.undefined_constant {
+                Some(index) => index,
+                None => {
+                    let index = self
+                        .chunk
+                        .add_constant(value)
+                        .map_err(CompileError::invalid)?;
+                    self.undefined_constant = Some(index);
+                    index
+                }
+            },
+            _ => self
+                .chunk
+                .add_constant(value)
+                .map_err(CompileError::invalid)?,
+        };
         self.chunk.emit(Instruction::Constant(index));
         Ok(())
+    }
+}
+
+impl Enclosing for Compiler<'_> {
+    fn lookup_for_child(&mut self, name: &str) -> Result<Option<Outer>, CompileError> {
+        // An arrow's `arguments` is its enclosing function's.
+        self.ensure_implicit_arguments(name)?;
+        let innermost = self.scopes.len() - 1;
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(binding) = scope.bindings.get(name) {
+                if binding.global {
+                    return Ok(Some(Outer::Global(*binding)));
+                }
+                let depth = u16::try_from(innermost - index)
+                    .map_err(|_| CompileError::invalid("scope nesting is too deep"))?;
+                return Ok(Some(Outer::Captured {
+                    source: CaptureSource::Local {
+                        depth,
+                        slot: binding.slot,
+                    },
+                    kind: binding.kind,
+                }));
+            }
+        }
+        if let Some(binding) = self.captures.get(name) {
+            return Ok(Some(Outer::Captured {
+                source: CaptureSource::Capture {
+                    index: binding.capture.expect("captured binding has an index"),
+                },
+                kind: binding.kind,
+            }));
+        }
+        let Some(parent) = self.parent.as_deref_mut() else {
+            return Ok(None);
+        };
+        Ok(match parent.lookup_for_child(name)? {
+            Some(Outer::Captured { source, kind }) => {
+                let index = self.add_capture(name, source, kind)?;
+                Some(Outer::Captured {
+                    source: CaptureSource::Capture { index },
+                    kind,
+                })
+            }
+            other => other,
+        })
+    }
+}
+
+/// Deletes `count` instructions at `at`, none of which is a jump target,
+/// moving every later jump target back accordingly.
+fn remove_instructions(chunk: &mut Chunk, at: usize, count: usize) {
+    chunk.code.drain(at..at + count);
+    chunk.locations.drain(at..at + count);
+    for instruction in &mut chunk.code {
+        if let Instruction::Jump(target)
+        | Instruction::JumpIfFalse(target)
+        | Instruction::JumpIfTrue(target)
+        | Instruction::JumpIfNullish(target)
+        | Instruction::IteratorNext(target)
+        | Instruction::DelegateNext(target)
+        | Instruction::EnterTry(target) = instruction
+            && *target > at
+        {
+            *target -= count;
+        }
     }
 }
 
@@ -1484,7 +1564,7 @@ fn has_use_strict(body: &[Statement]) -> bool {
         .any(|directive| directive == "use strict")
 }
 
-impl Default for Compiler {
+impl Default for Compiler<'static> {
     fn default() -> Self {
         Self::new()
     }

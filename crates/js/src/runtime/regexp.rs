@@ -336,10 +336,11 @@ fn push_literal(output: &mut String, ch: char) {
 }
 
 /// Writes the character with code point `code` as a literal.
+///
+/// Strings cannot hold lone surrogates; the lexer decodes a lone surrogate
+/// escape to U+FFFD, so a lone surrogate in a pattern matches U+FFFD too.
 fn push_code_point(output: &mut String, code: u32) -> Result<(), String> {
-    let ch = char::from_u32(code).ok_or(
-        "Lone surrogate escapes are not supported; this engine's strings cannot hold them",
-    )?;
+    let ch = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
     push_literal(output, ch);
     Ok(())
 }

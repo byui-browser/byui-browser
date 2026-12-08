@@ -1,5 +1,5 @@
 use super::super::{ParseResult, Parser};
-use crate::ast::{Expr, ObjectProperty, ObjectPropertyKind, PropertyKey};
+use crate::ast::{Expr, FunctionFlags, ObjectProperty, ObjectPropertyKind, PropertyKey};
 use crate::lexer::Token;
 use crate::runtime::number_to_string;
 
@@ -37,6 +37,37 @@ fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
             depth,
         ));
     }
+    let is_word = |parser: &Parser<'_>, word: &str| matches!(parser.peek(), Some(Token::Identifier(name)) if name == word);
+    // A modifier word followed by one of these is itself the property name.
+    let ends_name = |token: Option<&Token>| {
+        matches!(
+            token,
+            Some(
+                Token::Colon | Token::LeftParen | Token::Comma | Token::RightBrace | Token::Assign
+            ) | None
+        )
+    };
+    let is_async = is_word(parser, "async")
+        && !ends_name(parser.peek_at(1))
+        && !parser
+            .line_terminators_before
+            .get(parser.position + 1)
+            .copied()
+            .unwrap_or(false);
+    if is_async {
+        parser.advance();
+    }
+    let is_generator = parser.consume(&Token::Multiply);
+    let flags = FunctionFlags {
+        is_async,
+        is_generator,
+    };
+    if flags.is_coroutine() {
+        let (key, key_depth) = key(parser)?;
+        let value = super::super::statements::parse_method_function(parser, flags)?;
+        let kind = ObjectPropertyKind::Value;
+        return Ok((ObjectProperty { key, value, kind }, key_depth.max(1)));
+    }
     if let Some(Token::Identifier(name)) = parser.peek() {
         let name = name.clone();
         parser.advance();
@@ -47,6 +78,20 @@ fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
                 kind: ObjectPropertyKind::Value,
             };
             return Ok((property, 1));
+        }
+        // `{ name = default }` is only valid as a destructuring assignment
+        // target; it is kept as an assignment for the pattern conversion.
+        if parser.consume(&Token::Assign) {
+            let (default, depth) = parser.parse_expression_with_depth(0)?;
+            let property = ObjectProperty {
+                key: PropertyKey::Named(name.clone()),
+                value: Expr::Assign {
+                    name,
+                    value: Box::new(default),
+                },
+                kind: ObjectPropertyKind::Value,
+            };
+            return Ok((property, depth + 1));
         }
         let accessor = match name.as_str() {
             "get" => Some(ObjectPropertyKind::Getter),
@@ -59,7 +104,8 @@ fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
             && !matches!(parser.peek(), Some(Token::Colon | Token::LeftParen))
         {
             let (key, key_depth) = key(parser)?;
-            let value = super::super::statements::parse_method_function(parser)?;
+            let value =
+                super::super::statements::parse_method_function(parser, FunctionFlags::default())?;
             return Ok((ObjectProperty { key, value, kind }, key_depth.max(1)));
         }
         return value(parser, PropertyKey::Named(name), 0);
@@ -104,7 +150,8 @@ fn value(
 ) -> ParseResult<(ObjectProperty, usize)> {
     let kind = ObjectPropertyKind::Value;
     if parser.peek() == Some(&Token::LeftParen) {
-        let value = super::super::statements::parse_method_function(parser)?;
+        let value =
+            super::super::statements::parse_method_function(parser, FunctionFlags::default())?;
         return Ok((ObjectProperty { key, value, kind }, key_depth.max(1)));
     }
     parser.expect(&Token::Colon, "object literal")?;

@@ -511,18 +511,16 @@ fn super_calls_are_limited_to_derived_constructors() {
 }
 
 #[test]
-fn functions_cannot_capture_enclosing_locals() {
-    let message = compile_error(
-        "function outer() { let x = 1; class A { m() { return x; } } return 1; } outer()",
+fn class_methods_capture_enclosing_locals() {
+    assert_eq!(
+        value(
+            "function outer() { let x = 1; class A { m() { return x; } } return new A().m(); } outer()"
+        ),
+        Value::Number(1.0)
     );
-    assert!(
-        message.contains("capture the enclosing local `x`"),
-        "{message}"
-    );
-    let message = compile_error("{ let y = 1; class A { m() { y = 2; } } }");
-    assert!(
-        message.contains("capture the enclosing local `y`"),
-        "{message}"
+    assert_eq!(
+        value("{ let y = 1; class A { m() { y = 2; } } new A().m(); y }"),
+        Value::Number(2.0)
     );
 }
 

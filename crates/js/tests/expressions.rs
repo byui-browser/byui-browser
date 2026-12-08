@@ -755,7 +755,7 @@ fn template_syntax_errors_are_reported_at_the_template() {
     }
     let error = parse("let a = 1;\n  `x${1 +}`").unwrap_err();
     assert_eq!((error.line, error.column), (Some(2), Some(3)));
-    let error = syntax_error("let tag = 1; tag`x`");
+    let error = syntax_error("a?.b`x`");
     assert!(error.message.contains("Tagged template"), "{error}");
 }
 
@@ -846,7 +846,7 @@ fn spread_cannot_be_used_as_an_expression_or_a_parameter() {
         "...[1]",
         "let a = ...[1];",
         "(...[1])",
-        "function f(...a) {}",
+        "function f(...a, b) {}",
     ] {
         syntax_error(source);
     }
@@ -1255,6 +1255,7 @@ fn lexer_splits_templates_into_text_and_substitutions() {
             quasis: vec!["a".into(), "c".into()],
             expressions: vec![vec![ident("b")]],
             sources: vec!["b".into()],
+            raws: vec!["a".into(), "c".into()],
         }]
     );
     assert_eq!(
@@ -1271,6 +1272,7 @@ fn lexer_splits_templates_into_text_and_substitutions() {
                 ident("a"),
             ]],
             sources: vec![" {a: 1}.a ".into()],
+            raws: vec![String::new(), String::new()],
         }]
     );
     assert_eq!(
@@ -1282,8 +1284,10 @@ fn lexer_splits_templates_into_text_and_substitutions() {
                     quasis: vec!["b".into()],
                     expressions: vec![],
                     sources: vec![],
+                    raws: vec!["b".into()],
                 }]],
                 sources: vec!["`b`".into()],
+                raws: vec!["a".into(), String::new()],
             },
             Token::Plus,
             Token::Number(1.0),
@@ -1478,10 +1482,6 @@ fn parser_rejects_unsupported_forms_with_specific_messages() {
             "Invalid or unsupported regular expression flag",
         ),
         ("/unterminated", "Unterminated regular expression literal"),
-        (
-            "let t = 1; t`x`",
-            "Tagged template literals are not supported",
-        ),
         ("-1 ** 2", "needs parentheses"),
         ("1 ?? 2 || 3", "Cannot mix `??`"),
         (

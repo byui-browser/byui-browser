@@ -79,14 +79,27 @@ fn line_continuations_are_removed_from_strings() {
 }
 
 #[test]
-fn unsupported_and_malformed_escapes_are_reported_as_invalid() {
-    let unsupported = "string contains an unsupported escape";
+fn legacy_octal_and_lone_surrogate_escapes_decode() {
+    assert_eq!(tokenize(r"'\1'"), vec![Token::String("\u{1}".into())]);
+    assert_eq!(
+        tokenize(r"'\101\08'"),
+        vec![Token::String("A\u{0}8".into())]
+    );
+    assert_eq!(
+        tokenize(r"'\uD83D'"),
+        vec![Token::String("\u{FFFD}".into())]
+    );
+    assert_eq!(
+        tokenize(r"'\uDE00'"),
+        vec![Token::String("\u{FFFD}".into())]
+    );
+    assert!(matches!(tokenize(r"`\1`").as_slice(), [Token::Invalid(_)]));
+}
+
+#[test]
+fn malformed_escapes_are_reported_as_invalid() {
     let invalid = "string contains an invalid escape";
     for (source, message) in [
-        (r"'\1'", unsupported),
-        (r"'\01'", unsupported),
-        (r"'\uD83D'", unsupported),
-        (r"'\uDE00'", unsupported),
         (r"'\x4'", invalid),
         (r"'\xZZ'", invalid),
         (r"'\u12'", invalid),
@@ -232,7 +245,7 @@ fn lexes_hexadecimal_numbers_and_rejects_invalid_suffixes() {
             Token::Semicolon
         ]
     );
-    for source in ["0x", "0Xg", "0x1g", "0x1_0", "0x1n", "0x1é"] {
+    for source in ["0x", "0Xg", "0x1g", "0x_1", "0x1_", "0x1é"] {
         assert!(
             matches!(tokenize(source).as_slice(), [Token::Invalid(_)]),
             "{source}"
