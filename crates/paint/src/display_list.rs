@@ -7,6 +7,14 @@ use crate::{
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayItem {
+    /// Blurs already-painted pixels inside a box, implementing the CSS
+    /// `backdrop-filter: blur(<px>)` subset.
+    BackdropBlur {
+        /// Region whose existing backdrop is blurred.
+        rect: Rect,
+        /// Blur radius in CSS pixels.
+        blur: f32,
+    },
     /// Fills a rectangle with an RGBA color.
     FillRect {
         /// Rectangle to fill.
@@ -126,9 +134,11 @@ pub enum DisplayItem {
         rect: Rect,
         /// Which picture to draw.
         image: ImageKey,
-        /// How the picture is fitted into `rect` (`object-fit`). The renderer
-        /// scales and centers it, and clips what overflows `rect`.
+        /// How the picture is fitted into `rect` (`object-fit`).
         fit: ObjectFit,
+        /// Horizontal and vertical alignment within the remaining free space
+        /// (`object-position`); percentages resolve against that free space.
+        position: (layout::LengthPercentage, layout::LengthPercentage),
     },
     /// Clips the items that follow, up to the next `Clip` or the end of the
     /// current layer, to `rect`; `None` removes the clip.

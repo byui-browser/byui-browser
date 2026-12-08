@@ -21,6 +21,7 @@ pub struct Request {
     pub(super) referrer: Referrer,
     pub(super) referrer_policy: ReferrerPolicy,
     pub(super) destination: RequestDestination,
+    pub(super) user_activation: bool,
     pub(super) service_workers: ServiceWorkersMode,
     pub(super) initiator: InitiatorType,
     pub(super) integrity: Option<String>,

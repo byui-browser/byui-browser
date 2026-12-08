@@ -21,7 +21,11 @@ fn run(
         let body = pages.get(url.as_str()).map(|body| (*body).to_owned());
         async move {
             match body {
-                Some(body) => Ok(Fetched { url, body }),
+                Some(body) => Ok(Fetched {
+                    url,
+                    body,
+                    policy: None,
+                }),
                 None => Err(LoadError::Status {
                     status: 404,
                     status_text: "Not Found".into(),
@@ -35,11 +39,15 @@ fn run(
         .block_on(load_page_with(
             address,
             &serve,
-            |url| {
+            |url, _| {
                 let body = pages.get(url.as_str()).map(|body| body.as_bytes().to_vec());
                 async move {
                     match body {
-                        Some(body) => Ok(Fetched { url, body }),
+                        Some(body) => Ok(Fetched {
+                            url,
+                            body,
+                            policy: None,
+                        }),
                         None => Err(LoadError::Status {
                             status: 404,
                             status_text: "Not Found".into(),
@@ -83,7 +91,7 @@ fn a_failing_document_is_still_requested_as_a_document() {
 }
 
 #[test]
-fn stylesheets_scripts_and_imports_are_not_documents() {
+fn stylesheets_scripts_and_imports_have_specific_destinations() {
     let (result, seen) = run(
         &[
             (
@@ -101,16 +109,12 @@ fn stylesheets_scripts_and_imports_are_not_documents() {
         destination_of(&seen, "https://example.test/dir/"),
         Some(RequestDestination::Document)
     );
-    for url in [
-        "https://example.test/dir/a.css",
-        "https://example.test/dir/b.js",
-        "https://example.test/dir/c.css",
+    for (url, destination) in [
+        ("https://example.test/dir/a.css", RequestDestination::Style),
+        ("https://example.test/dir/b.js", RequestDestination::Script),
+        ("https://example.test/dir/c.css", RequestDestination::Style),
     ] {
-        assert_eq!(
-            destination_of(&seen, url),
-            Some(RequestDestination::Empty),
-            "{url}"
-        );
+        assert_eq!(destination_of(&seen, url), Some(destination), "{url}");
     }
     let documents = seen
         .iter()
@@ -120,7 +124,7 @@ fn stylesheets_scripts_and_imports_are_not_documents() {
 }
 
 #[test]
-fn failed_subresources_use_the_empty_destination_too() {
+fn failed_subresources_keep_specific_destinations() {
     let (result, seen) = run(
         &[(
             "https://example.test/",
@@ -131,11 +135,11 @@ fn failed_subresources_use_the_empty_destination_too() {
     result.expect("page loads despite missing subresources");
     assert_eq!(
         destination_of(&seen, "https://example.test/gone.css"),
-        Some(RequestDestination::Empty)
+        Some(RequestDestination::Style)
     );
     assert_eq!(
         destination_of(&seen, "https://example.test/gone.js"),
-        Some(RequestDestination::Empty)
+        Some(RequestDestination::Script)
     );
 }
 

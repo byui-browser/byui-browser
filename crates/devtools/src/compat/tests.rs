@@ -97,11 +97,21 @@ fn reports_script_loading_problems_seen_in_the_page() {
         Area::ScriptExecution,
         "<script type=\"application/ld+json\">"
     ));
-    assert!(has(
-        &report,
-        Area::ScriptExecution,
-        "Page scripts stopped with an error"
-    ));
+    let stopped = report
+        .in_area(Area::ScriptExecution)
+        .find(|finding| finding.feature == "Page scripts stopped with an error")
+        .expect("the observed script error is reported");
+    assert!(
+        stopped
+            .detail
+            .contains("Statements after the failing expression")
+    );
+    assert!(
+        stopped
+            .detail
+            .contains("still attempts subsequent script elements")
+    );
+    assert!(!stopped.detail.contains("later scripts and event listeners"));
 }
 
 #[test]

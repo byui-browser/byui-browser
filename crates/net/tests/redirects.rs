@@ -1042,7 +1042,7 @@ fn network_redirects_bypass_service_worker_reinterception() {
             Ok(if call == 0 {
                 ServiceWorkerDecision::Network
             } else {
-                ServiceWorkerDecision::Intercept
+                ServiceWorkerDecision::Refused(net::ServiceWorkerRefusal::Rejected)
             })
         }
     }

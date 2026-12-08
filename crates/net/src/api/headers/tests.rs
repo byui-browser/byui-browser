@@ -26,6 +26,7 @@ fn headers_combine_duplicate_values_and_preserve_cookie_values() {
         .unwrap();
 
     assert_eq!(headers.get("x-test").as_deref(), Some("one, two"));
+    assert_eq!(headers.values("x-test"), ["one", "two"]);
     assert_eq!(headers.get_set_cookie(), ["a=1", "b=2"]);
     assert_eq!(
         headers

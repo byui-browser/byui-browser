@@ -38,8 +38,11 @@ pub(crate) struct Context<'a> {
 /// and end placement are supported for definite cross sizes. Wrapping, full
 /// baseline/stretch alignment, and anonymous flex items for mixed text are
 /// not implemented.
-/// Grid modes are preserved distinctly in computed display values, but still
-/// use ordinary flow layout.
+/// Grid currently supports one column of items with explicit
+/// `grid-template-rows` length/percentage/`auto` tracks. Items start at their
+/// row's beginning but retain natural sizes. Columns, `repeat()`, flexible
+/// tracks, auto-placement beyond this single column, and item stretching are
+/// not implemented; unsupported grid placement falls back to source order.
 /// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
 ///   model with the automatic table layout algorithm: anonymous table boxes
 ///   for misplaced content, captions, header and footer groups, `colspan`
@@ -122,9 +125,9 @@ pub fn layout_document(
 /// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
 /// size is laid out as that text.
 ///
-/// Limitations: `object-position` is not supported (pictures are centered
-/// by `object-fit`), `srcset`/`<picture>` are
-/// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
+/// Limitations: `srcset`/`<picture>` are ignored, edge-offset three- and
+/// four-component `object-position` values are unsupported, and `min-*`/`max-*`
+/// sizes apply only to replaced elements.
 pub fn layout_document_with_images(
     document: &HTMLDocument,
     styles: &css::ComputedStyles,

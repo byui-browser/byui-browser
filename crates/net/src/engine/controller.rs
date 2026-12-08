@@ -57,6 +57,8 @@ pub(crate) struct ControllerInner {
     pub(crate) max_keepalive_body_size: u64,
     /// Maximum bytes retained while capturing one response for the cache.
     pub(crate) max_cache_body_size: usize,
+    /// Maximum bytes buffered while verifying one integrity-protected response.
+    pub(crate) max_integrity_body_size: usize,
     /// Process-local response cache shared by controller clones.
     pub(crate) cache: ResponseCache,
     /// Process-local CORS-preflight permission cache.
@@ -189,8 +191,9 @@ impl RequestControllerBuilder {
 
     /// Installs a non-failing observer for request lifecycle diagnostics.
     ///
-    /// The observer is shared by controller clones. It receives no bodies,
-    /// headers, credentials, or error strings.
+    /// The observer is shared by controller clones. It receives no bodies or
+    /// error strings. Request and response headers are provided with values
+    /// redacted for authorization, cookies, and API keys.
     pub fn with_network_observer(mut self, observer: Arc<dyn crate::NetworkObserver>) -> Self {
         self.observer = Some(observer);
         self
@@ -212,6 +215,7 @@ impl RequestControllerBuilder {
         let max_in_flight = config.max_in_flight;
         let max_keepalive_body_size = config.max_keepalive_body_size;
         let max_cache_body_size = config.max_cache_body_size;
+        let max_integrity_body_size = config.max_integrity_body_size;
         let max_cache_entries = config.max_cache_entries;
         let max_cache_total_body_size = config.max_cache_total_body_size;
         let max_preflight_cache_age = config.max_preflight_cache_age;
@@ -221,7 +225,7 @@ impl RequestControllerBuilder {
         })?;
         log::debug!(
             "request controller built: max_in_flight={max_in_flight}, \
-             browser_capabilities={}, max_keepalive_body_size={max_keepalive_body_size}, max_cache_body_size={max_cache_body_size}, max_cache_entries={max_cache_entries}, max_cache_total_body_size={max_cache_total_body_size}",
+             browser_capabilities={}, max_keepalive_body_size={max_keepalive_body_size}, max_cache_body_size={max_cache_body_size}, max_integrity_body_size={max_integrity_body_size}, max_cache_entries={max_cache_entries}, max_cache_total_body_size={max_cache_total_body_size}",
             [
                 request_policy.is_some(),
                 response_policy.is_some(),
@@ -237,6 +241,7 @@ impl RequestControllerBuilder {
             inner: Arc::new(ControllerInner {
                 max_keepalive_body_size,
                 max_cache_body_size,
+                max_integrity_body_size,
                 cache: ResponseCache::new(max_cache_entries, max_cache_total_body_size),
                 preflight_cache: PreflightCache::default(),
                 max_preflight_cache_age,
@@ -266,14 +271,19 @@ impl RequestController {
         status: Option<u16>,
         from_cache: bool,
     ) {
-        self.observe_parts(
-            request.id(),
-            phase,
-            url.as_str(),
-            status,
-            from_cache,
-            request.redirect_count(),
-        );
+        if let Some(observer) = &self.inner.observer {
+            observer.observe(
+                NetworkEvent::now(
+                    request.id(),
+                    phase,
+                    url.as_str(),
+                    status,
+                    from_cache,
+                    request.redirect_count(),
+                )
+                .with_request(request),
+            );
+        }
     }
 
     /// Emits a [`NetworkPhase::Redirect`] event for `url` being redirected to `target`.

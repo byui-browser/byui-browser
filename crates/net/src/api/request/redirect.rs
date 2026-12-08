@@ -22,6 +22,21 @@ impl Request {
         self.execution.current_url = Some(url);
     }
 
+    /// Replaces the active target after browser policy upgraded an insecure URL.
+    ///
+    /// This preserves the caller input in [`Self::url`] while ensuring the URL
+    /// list, cache identity, request headers, and transport all use the
+    /// upgraded target. It is not a redirect and therefore does not change the
+    /// redirect count.
+    pub(crate) fn upgrade_current_url(&mut self, url: Url) {
+        if let Some(current) = self.execution.url_list.last_mut() {
+            *current = url.clone();
+        } else {
+            self.execution.url_list.push(url.clone());
+        }
+        self.execution.current_url = Some(url);
+    }
+
     pub(crate) fn follow_url(&mut self, url: Url) {
         log::trace!(
             "request {} now targets {}",
