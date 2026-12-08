@@ -5,7 +5,8 @@
 //! Node methods are inherited from one Node prototype per JavaScript realm;
 //! getters are installed on wrappers because host getters lack a receiver.
 //! Shadow trees, Attr/ProcessingInstruction/CDATA nodes, cross-document
-//! adoption, mutation observers, and live Range adjustment are not yet supported.
+//! adoption of anything but Text and Comment nodes, mutation observers, and
+//! live Range adjustment are not yet supported.
 use std::sync::{Arc, Mutex, Weak};
 
 use html::{HTMLDocument, Namespace, NodeID, NodeKind};
@@ -79,6 +80,12 @@ fn handle(value: &Value) -> JsResult<Handle> {
             })
             .ok_or_else(|| exception("TypeError", "Expected a Node"))
     }
+}
+
+/// The document and node ID behind a script Node wrapper, or a `TypeError`
+/// when `value` is not a Node.
+pub(crate) fn node_of(value: &Value) -> JsResult<(SharedDocument, NodeID)> {
+    handle(value).map(|handle| (handle.document, handle.id))
 }
 
 fn receiver() -> JsResult<Handle> {
@@ -1400,6 +1407,61 @@ fn append_fragment(parent: &Handle, fragment: &Handle) -> JsResult<Value> {
     Ok(Value::Object(result))
 }
 
+/// Adopts a Text or Comment node from another document into `target`
+/// before it is inserted there (the DOM's "adopt" step), keeping its script
+/// wrapper: the wrapper is re-pointed at the node's new home, so later reads
+/// through it see the new document.
+///
+/// Limitation: only Text and Comment nodes can move between documents.
+/// Elements, fragments, and other nodes still throw `NotSupportedError`,
+/// because element wrappers capture their document in many bindings.
+fn adopt_leaf(inserted: &Handle, target: &SharedDocument) -> JsResult<Handle> {
+    let kind = {
+        let mut old = inserted.document.lock().unwrap();
+        let source = old
+            .source_document
+            .as_mut()
+            .ok_or_else(|| exception("NotFoundError", "Unknown node"))?;
+        let kind = source
+            .get_node(inserted.id)
+            .map(|node| node.get_kind().clone())
+            .ok_or_else(|| exception("NotFoundError", "Unknown node"))?;
+        if !matches!(kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+            return Err(exception(
+                "NotSupportedError",
+                "Cross-document adoption is only implemented for Text and Comment nodes",
+            ));
+        }
+        source.remove(inserted.id);
+        kind
+    };
+    let id = target
+        .lock()
+        .unwrap()
+        .source_document
+        .get_or_insert_with(HTMLDocument::new)
+        .push_node(kind);
+    {
+        let mut entries = NODES.lock().unwrap();
+        for entry in entries.iter_mut() {
+            if entry.0.upgrade().as_ref() == Some(&inserted.object) {
+                entry.1 = Arc::downgrade(target);
+                entry.2 = id;
+            }
+        }
+    }
+    install(&inserted.object, id, target);
+    target
+        .lock()
+        .unwrap()
+        .remember_script_node(id, inserted.object.clone());
+    Ok(Handle {
+        document: Arc::clone(target),
+        id,
+        object: inserted.object.clone(),
+    })
+}
+
 /// Implements `Node.insertBefore(newChild, referenceChild)`.
 ///
 /// A `DocumentFragment` contributes its children, is emptied, and remains the
@@ -1572,12 +1634,11 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
     if !same_document(parent, &inserted) && method == "removeChild" {
         return Err(exception("NotFoundError", "Not a child of this node"));
     }
-    if !same_document(parent, &inserted) {
-        return Err(exception(
-            "NotSupportedError",
-            "Cross-document adoption is not implemented",
-        ));
-    }
+    let inserted = if same_document(parent, &inserted) {
+        inserted
+    } else {
+        adopt_leaf(&inserted, &parent.document)?
+    };
     if method == "appendChild"
         && parent
             .document

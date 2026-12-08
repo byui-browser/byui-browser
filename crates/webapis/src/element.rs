@@ -127,6 +127,17 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     let node = element.node;
     object.set("__nodeId", Value::Number(node.get() as f64));
     object.set("localName", Value::String(element.local_name.clone()));
+    object.set_read_only(
+        "namespaceURI",
+        Value::String(
+            match element.namespace {
+                html::Namespace::Html => "http://www.w3.org/1999/xhtml",
+                html::Namespace::Svg => "http://www.w3.org/2000/svg",
+                html::Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+            }
+            .into(),
+        ),
+    );
     object.set_read_only("style", Value::Object(style::style_object(node, &document)));
     let get_attribute_document = document.clone();
     object.set_method(
@@ -145,12 +156,17 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     object.set_method(
         "setAttribute",
         Arc::new(move |arguments| {
-            let [Value::String(qualified_name), Value::String(value)] = arguments else {
-                log::debug!("Element.setAttribute() called with invalid arguments; ignored");
-                return Err(JsError::new(
-                    "Element.setAttribute() expects a qualified name and value string",
+            // Both arguments are DOMStrings: WebIDL converts numbers,
+            // booleans, null, and objects with ToString.
+            let [qualified_name, value, ..] = arguments else {
+                log::debug!("Element.setAttribute() called with fewer than 2 arguments");
+                return Err(thrown_exception(
+                    "TypeError",
+                    "Element.setAttribute() requires 2 arguments",
                 ));
             };
+            let qualified_name = &qualified_name.to_string();
+            let value = &value.to_string();
             let old_value = {
                 let document = set_attribute_document.lock().unwrap();
                 document
@@ -349,6 +365,28 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
             Ok(Value::Array(named_node_map(&attributes, &attributes_owner)))
         }),
         None,
+    );
+
+    // `innerHTML`: see `Document::set_inner_html` for the parsing limits.
+    let inner_html_document = document.clone();
+    let inner_html_setter_document = document.clone();
+    object.define_accessor(
+        "innerHTML",
+        Arc::new(move || {
+            let html = inner_html_document.lock().unwrap().inner_html_of(node);
+            Ok(Value::String(html.unwrap_or_default()))
+        }),
+        Some(Arc::new(move |value| {
+            let markup = match value {
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            inner_html_setter_document
+                .lock()
+                .unwrap()
+                .set_inner_html(node, &markup)
+                .map_err(|error| JsError::new(error.to_string()))
+        })),
     );
 
     let outer_html_document = document.clone();

@@ -395,6 +395,63 @@ impl Document {
         self.source_document.as_ref()?.outer_html(node)
     }
 
+    /// Implements the `Element.innerHTML` getter: the children of `node`
+    /// serialized as an HTML fragment, with the limitations of
+    /// [`HTMLDocument::node_inner_html`]. Returns `None` for an unknown node.
+    pub fn inner_html_of(&self, node: NodeID) -> Option<String> {
+        self.source_document.as_ref()?.node_inner_html(node)
+    }
+
+    /// Parses `markup` as an HTML fragment into a new, detached
+    /// `DocumentFragment` node of this document and returns its ID.
+    ///
+    /// This backs `Range.createContextualFragment()` and the
+    /// `Element.innerHTML` setter.
+    ///
+    /// Limitations: the markup is always parsed as if inside `<body>`, not
+    /// in the context element's parsing mode, so table-section, `<select>`,
+    /// and foreign-content contexts may produce a different tree than a
+    /// browser would. `<script>` elements created from markup never run.
+    pub fn parse_fragment(&mut self, markup: &str) -> NodeID {
+        let parsed = html::parse_raw_html(format!(
+            "<!DOCTYPE html><html><head></head><body>{markup}</body></html>"
+        ));
+        let body = find_body(&parsed);
+        let source = self.source_document.get_or_insert_with(HTMLDocument::new);
+        let fragment = source.push_node(NodeKind::DocumentFragment);
+        if let Some(body) = body {
+            for child in parsed.get_node(body).unwrap().get_children() {
+                import_subtree(&parsed, source, *child, fragment);
+            }
+        }
+        fragment
+    }
+
+    /// Implements the `Element.innerHTML` setter: replaces the children of
+    /// `node` with the nodes parsed from `markup` (see
+    /// [`Self::parse_fragment`] for the parsing limitations).
+    ///
+    /// The removed children stay allocated, detached, so script wrappers
+    /// that still refer to them keep working.
+    pub fn set_inner_html(&mut self, node: NodeID, markup: &str) -> Result<(), DomException> {
+        let fragment = self.parse_fragment(markup);
+        let source = self
+            .source_document
+            .as_mut()
+            .ok_or(DomException::NotFoundError)?;
+        if source.get_node(node).is_none() {
+            return Err(DomException::NotFoundError);
+        }
+        for child in source.get_node(node).unwrap().get_children().clone() {
+            source.remove(child);
+        }
+        for child in source.get_node(fragment).unwrap().get_children().clone() {
+            source.append_child(node, child);
+        }
+        self.elements = collect_elements(source);
+        Ok(())
+    }
+
     /// Implements the `Element.clientWidth` and `Element.clientHeight`
     /// getters for `node`.
     ///
@@ -547,6 +604,34 @@ fn parse_px(value: &str) -> Option<f64> {
         return Some(0.0);
     }
     value.strip_suffix("px")?.trim().parse().ok()
+}
+
+/// The first `<body>` element of a parsed document, in tree order.
+fn find_body(source: &HTMLDocument) -> Option<NodeID> {
+    let mut stack = vec![*source.get_root()];
+    while let Some(id) = stack.pop() {
+        let node = source.get_node(id)?;
+        if let NodeKind::Element(element) = node.get_kind()
+            && element.get_name() == "body"
+        {
+            return Some(id);
+        }
+        stack.extend(node.get_children().iter().rev().copied());
+    }
+    None
+}
+
+/// Copies node `id` of `from` and its descendants into `into`, appending the
+/// copy to `parent`.
+fn import_subtree(from: &HTMLDocument, into: &mut HTMLDocument, id: NodeID, parent: NodeID) {
+    let Some(node) = from.get_node(id) else {
+        return;
+    };
+    let copy = into.push_node(node.get_kind().clone());
+    into.append_child(parent, copy);
+    for child in node.get_children() {
+        import_subtree(from, into, *child, copy);
+    }
 }
 
 #[cfg(test)]

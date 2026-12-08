@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use css::ComputedStyles;
-use html::{ClassList, HTMLDocument, NodeID, NodeKind};
+use html::{ClassList, HTMLDocument, Namespace, NodeID, NodeKind};
 use js::{JsError, JsResult, Object, Realm, ScriptEvaluator, Value};
 
 use crate::custom_elements::CustomElementRegistry;
@@ -397,6 +397,9 @@ pub(crate) fn register_shared_document(
             crate::event_interfaces::create_event(&interface.to_string())
         }),
     );
+    crate::range::install(realm, &document_object, &shared_document)?;
+    crate::tree_walker::install_document(&document_object);
+    crate::tree_walker::register(realm)?;
     crate::style_sheets::install_document(realm, &document_object, &shared_document)?;
     let by_class_document = shared_document.clone();
     let by_class_registry = custom_elements_registry.clone();
@@ -428,6 +431,24 @@ pub(crate) fn register_shared_document(
             }
             collection.set("length", Value::Number(collection.len() as f64));
             Ok(Value::Array(collection))
+        }),
+    );
+    let create_ns_document = shared_document.clone();
+    let create_ns_registry = custom_elements_registry.clone();
+    document_object.set_method(
+        "createElementNS",
+        Arc::new(move |arguments| {
+            let namespace = match arguments.first() {
+                None | Some(Value::Null | Value::Undefined) => None,
+                Some(value) => Some(value.to_string()),
+            };
+            let qualified_name = arguments.get(1).map(Value::to_string).unwrap_or_default();
+            let element = create_ns_document
+                .lock()
+                .unwrap()
+                .create_element_ns(namespace.as_deref(), &qualified_name)?;
+            let object = script_element_object(&create_ns_document, &create_ns_registry, element)?;
+            Ok(Value::Object(object))
         }),
     );
     let create_element_document = shared_document.clone();
@@ -1126,6 +1147,38 @@ impl Document {
             namespace: *element.get_namespace(),
             id_attr: None,
             attributes: element.get_attributes().clone(),
+        })
+    }
+
+    /// `document.createElementNS(namespace, qualifiedName)`: creates a
+    /// detached element in the HTML, SVG, or MathML namespace.
+    ///
+    /// Limitations: namespace prefixes are not modeled, so a prefix in
+    /// `qualified_name` (`svg:rect`) is dropped; namespaces other than SVG
+    /// and MathML (including `null`) create HTML-namespace elements.
+    pub fn create_element_ns(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> JsResult<Element> {
+        let namespace = match namespace {
+            Some("http://www.w3.org/2000/svg") => Namespace::Svg,
+            Some("http://www.w3.org/1998/Math/MathML") => Namespace::MathMl,
+            _ => Namespace::Html,
+        };
+        let local_name = qualified_name
+            .split_once(':')
+            .map_or(qualified_name, |(_, local)| local);
+        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+        let node = document
+            .create_element_ns(local_name, namespace)
+            .map_err(|error| JsError::new(error.to_string()))?;
+        Ok(Element {
+            node,
+            local_name: local_name.to_owned(),
+            namespace,
+            id_attr: None,
+            attributes: Vec::new(),
         })
     }
 
