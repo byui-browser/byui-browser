@@ -30,6 +30,9 @@ pub(crate) struct BrowsingState {
     /// The value each text control had when it last gained focus, used to
     /// fire `change` when focus leaves after a user edit.
     focus_values: HashMap<NodeID, String>,
+    /// The browser cookie jar behind `document.cookie`; see
+    /// [`crate::CookieStore`].
+    pub(crate) cookie_store: Option<std::sync::Arc<dyn crate::CookieStore>>,
 }
 
 impl fmt::Debug for BrowsingState {
@@ -40,6 +43,7 @@ impl fmt::Debug for BrowsingState {
             .field("navigate", &self.navigate.is_some())
             .field("backward_selections", &self.backward_selections)
             .field("focus_values", &self.focus_values)
+            .field("cookie_store", &self.cookie_store.is_some())
             .finish()
     }
 }
@@ -54,6 +58,18 @@ pub(crate) enum TextControlKind {
 }
 
 impl Document {
+    /// Connects `document.cookie` to the browser's cookie jar through
+    /// `store`. Call this before exposing the document to scripts; clones of
+    /// the document share the store.
+    pub fn set_cookie_store(&mut self, store: std::sync::Arc<dyn crate::CookieStore>) {
+        self.browsing.cookie_store = Some(store);
+    }
+
+    /// The store installed by [`Self::set_cookie_store`], if any.
+    pub(crate) fn cookie_store(&self) -> Option<std::sync::Arc<dyn crate::CookieStore>> {
+        self.browsing.cookie_store.clone()
+    }
+
     /// Records the character encoding the document was decoded with.
     ///
     /// `label` is a WHATWG Encoding Standard label such as `"utf-8"`,

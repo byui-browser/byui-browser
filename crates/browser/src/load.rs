@@ -1271,7 +1271,12 @@ pub fn security_context_for_url_with_policy(
         ]
         .into_iter()
         .map(|permission| {
-            let default = if permission == PermissionKind::Storage {
+            // Like mainstream browsers, storage (and HTTP(S) cookies) are
+            // allowed until the user blocks them for the origin.
+            let default = if permission == PermissionKind::Storage
+                || (permission == PermissionKind::Cookies
+                    && matches!(url.scheme(), "http" | "https"))
+            {
                 PermissionState::Granted
             } else {
                 PermissionState::Denied

@@ -31,7 +31,7 @@ pub(crate) fn install(object: &Object, document: &Arc<Mutex<Document>>) {
     install_queries(object, document);
     install_state(object);
     install_collections(object, document);
-    install_cookie(object);
+    crate::document_cookie::install_cookie(object, document);
     install_named_access(object, document);
     let (target, evaluator) = {
         let locked = document.lock().unwrap();
@@ -332,77 +332,6 @@ fn collection(items: Vec<(Value, Option<String>, Option<String>)>) -> Object {
         }
     }
     list
-}
-
-/// One cookie stored by [`install_cookie`].
-struct Cookie {
-    name: String,
-    value: String,
-}
-
-fn install_cookie(object: &Object) {
-    let jar: Arc<Mutex<Vec<Cookie>>> = Arc::default();
-    let read_jar = Arc::clone(&jar);
-    object.define_accessor(
-        "cookie",
-        Arc::new(move || {
-            let jar = read_jar.lock().unwrap();
-            Ok(Value::String(
-                jar.iter()
-                    .map(|cookie| {
-                        if cookie.name.is_empty() {
-                            cookie.value.clone()
-                        } else {
-                            format!("{}={}", cookie.name, cookie.value)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ))
-        }),
-        Some(Arc::new(move |value| {
-            set_cookie(&mut jar.lock().unwrap(), &value.to_string());
-            Ok(())
-        })),
-    );
-}
-
-/// Applies one `document.cookie = "..."` assignment to `jar`.
-fn set_cookie(jar: &mut Vec<Cookie>, text: &str) {
-    let mut parts = text.split(';');
-    let pair = parts.next().unwrap_or_default();
-    let (name, value) = match pair.split_once('=') {
-        Some((name, value)) => (name.trim(), value.trim()),
-        None => ("", pair.trim()),
-    };
-    let expired = parts.any(|attribute| {
-        let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
-        (key == "max-age" && value.parse::<f64>().is_ok_and(|age| age <= 0.0))
-            || (key == "expires" && expires_in_past(value))
-    });
-    jar.retain(|cookie| cookie.name != name);
-    if !expired {
-        jar.push(Cookie {
-            name: name.to_owned(),
-            value: value.to_owned(),
-        });
-    }
-}
-
-/// Whether an `expires` attribute names a year before 2000, the form pages
-/// use to delete cookies (`Thu, 01 Jan 1970 00:00:00 GMT`). Other dates are
-/// treated as in the future because no date parser is available here.
-fn expires_in_past(value: &str) -> bool {
-    value
-        .split(|character: char| !character.is_ascii_digit())
-        .filter_map(|part| {
-            (part.len() == 4)
-                .then(|| part.parse::<u32>().ok())
-                .flatten()
-        })
-        .any(|year| year < 2000)
 }
 
 /// Element names whose `name` attribute is exposed as a named property of

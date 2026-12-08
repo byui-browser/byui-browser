@@ -11,7 +11,7 @@ use security::{
         ContentSecurityPolicy, ResponseDestination, ResponsePolicyError,
         blocks_active_mixed_content, validate_response_policy,
     },
-    permissions::{PermissionKind, PermissionPolicy},
+    permissions::PermissionPolicy,
 };
 use std::{
     sync::{Arc, Mutex, RwLock},
@@ -390,10 +390,7 @@ impl BrowserFetchCapabilities {
         let target = Origin::new(url.scheme(), url.host_str()?, url.port());
         let initiator = Origin::new(client.scheme(), client.host_str()?, client.port());
         let policy = self.permission_policy.read().ok()?;
-        let granted = |origin: &Origin| {
-            policy.check(origin, PermissionKind::Cookies)
-                == security::permissions::PermissionState::Granted
-        };
+        let granted = |origin: &Origin| crate::cookies_allowed(&policy, origin);
         // Navigation is authorized by the destination's preference. Embedded
         // requests also need the initiating document's permission.
         let navigation = request.is_document_navigation();
@@ -616,6 +613,7 @@ mod tests {
     use super::*;
     use net::{FetchEnvironment, Headers, RequestMode, ResponseType, Url};
     use security::fetch_policy::ConnectSource;
+    use security::permissions::PermissionKind;
     use security::permissions::PermissionState;
 
     struct OfflineWorker;
@@ -885,7 +883,34 @@ mod tests {
         );
         runtime.revoke_permission(&site, PermissionKind::Cookies);
         assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
+        // Without a recorded decision, cookies are allowed again.
         runtime.reset_permission(&site, PermissionKind::Cookies);
+        assert_eq!(
+            capabilities.cookie_header(&request).unwrap().as_deref(),
+            Some("sid=original")
+        );
+    }
+
+    #[test]
+    fn first_party_cookies_are_allowed_until_denied() {
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let capabilities =
+            BrowserFetchCapabilities::new("test").with_permission_policy(policy.clone());
+        let mut request = Request::get("https://site.test/data");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
+        );
+        capabilities
+            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=one")])
+            .unwrap();
+        assert_eq!(
+            capabilities.cookie_header(&request).unwrap().as_deref(),
+            Some("sid=one")
+        );
+        policy.write().unwrap().deny(
+            security::Origin::new("https", "site.test", None),
+            PermissionKind::Cookies,
+        );
         assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
     }
 
@@ -899,6 +924,10 @@ mod tests {
         request.set_environment(
             FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
         );
+        policy
+            .write()
+            .unwrap()
+            .deny(site.clone(), PermissionKind::Cookies);
         capabilities
             .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=one")])
             .unwrap();

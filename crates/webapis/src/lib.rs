@@ -15,6 +15,7 @@ mod console;
 mod crypto;
 mod custom_elements;
 mod document;
+mod document_cookie;
 mod document_lifecycle;
 mod document_properties;
 mod dom_exception;
@@ -48,6 +49,7 @@ pub use document::{
     register_document_on_window, register_document_with_location,
     register_shared_document_with_location,
 };
+pub use document_cookie::CookieStore;
 pub use document_lifecycle::{DocumentLifecycle, DocumentReadyState, install_document_lifecycle};
 pub use dom_exception::DomException;
 pub use element::{Element, get_attribute};

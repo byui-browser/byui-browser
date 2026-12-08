@@ -15,7 +15,7 @@ use net::{Request, RequestController, SchemeProviders};
 use security::{
     CookieJar, Origin, RendererSecurityContext,
     file_access::{FileAccessCapability, FileAccessError, TrustedDirectorySelection},
-    permissions::{PermissionKind, PermissionPolicy},
+    permissions::{PermissionKind, PermissionPolicy, PermissionState},
 };
 use storage::{
     NetworkPartitionStore, OriginStorage, PersistentOriginStorage, SharedStorage, StorageError,
@@ -31,6 +31,7 @@ use webapis::{
 };
 
 pub mod byui_provider;
+mod document_cookies;
 pub mod document_policy;
 mod document_security;
 pub mod fetch_capabilities;
@@ -557,6 +558,18 @@ fn home_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory is unavailable"))
 }
 
+/// Whether `policy` lets `origin` use HTTP cookies.
+///
+/// Cookies are allowed by default, as in mainstream browsers: only an
+/// explicit [`PermissionState::Denied`] decision (for example from
+/// [`BrowserRuntime::deny_permission`] or
+/// [`BrowserRuntime::revoke_permission`]) blocks them. Cross-site requests
+/// additionally need the initiating document's origin to be allowed, and
+/// `SameSite` rules still apply.
+pub fn cookies_allowed(policy: &PermissionPolicy, origin: &Origin) -> bool {
+    policy.decision(origin, PermissionKind::Cookies) != Some(PermissionState::Denied)
+}
+
 /// Browser-owned state shared by renderer realms during one browser session.
 #[derive(Debug, Clone)]
 pub struct BrowserRuntime {
@@ -689,8 +702,10 @@ impl BrowserRuntime {
 
     /// Forgets a recorded permission preference, restoring document defaults.
     ///
-    /// Ordinary HTTP(S) and internal pages default to allowing storage; cookies
-    /// and geolocation default to denied. This can restore storage access, so
+    /// Ordinary HTTP(S) and internal pages default to allowing storage, and
+    /// HTTP(S) pages to allowing cookies (see [`cookies_allowed`]);
+    /// geolocation defaults to denied. This can restore storage or cookie
+    /// access, so
     /// use [`Self::deny_permission`] or [`Self::revoke_permission`] to block it.
     pub fn reset_permission(&self, origin: &Origin, permission: PermissionKind) {
         self.permission_policy
@@ -1056,6 +1071,13 @@ impl BrowserRuntime {
         );
         if let Some(label) = input.character_encoding {
             script_document.set_character_encoding(label);
+        }
+        if let Some(store) = document_cookies::DocumentCookieStore::new(
+            &document_url,
+            Arc::clone(&self.cookies),
+            self.permission_policy(),
+        ) {
+            script_document.set_cookie_store(Arc::new(store));
         }
         // Pages from the loader take their style sheets from the live
         // document; others keep the sheets they were built with.
