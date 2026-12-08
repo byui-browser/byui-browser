@@ -208,48 +208,27 @@ fn page_script_fetch_uses_the_session_jar_without_exposing_set_cookie_headers() 
             runtime.security_context_for_url(&page.url),
         )
         .unwrap();
-    // The Fetch binding's thenable can invoke host callbacks; bytecode callback
-    // re-entry belongs to the JS engine and is outside this cookie regression.
-    let response = settle(session.evaluate_script("fetch('/page')").unwrap(), "then");
-    let js::Value::Object(response) = response else {
-        panic!("response object")
-    };
-    let Some(js::Value::Object(headers)) = response.get("headers") else {
-        panic!("headers object")
-    };
-    assert!(headers.get("set-cookie").is_none());
-    let Some(js::Value::Function(text)) = response.get("text") else {
-        panic!("text method")
-    };
-    assert_eq!(
-        settle(text.call(&[]).unwrap(), "then"),
-        js::Value::String("<p>sid=one</p>".into())
-    );
-    let rejected = session
+    // `fetch()` returns real promises; their reactions run as microtasks.
+    session
         .evaluate_script(
-            "fetch('/page', {mode: 'navigate', destination: 'document', initiator: 'document'})",
+            "var seen = [];\
+             fetch('/page').then(function (r) {\
+               seen.push(String(r.headers.get('set-cookie'))); return r.text();\
+             }).then(function (t) { seen.push(t); });\
+             fetch('/page', {mode: 'navigate', destination: 'document', initiator: 'document'})\
+               .catch(function (e) { seen.push(e.name + ': ' + e.message); });",
         )
         .unwrap();
-    let js::Value::String(error) = settle(rejected, "catch") else {
-        panic!("rejected navigation")
+    session
+        .run_until_idle(std::time::Duration::from_secs(5))
+        .unwrap();
+    let js::Value::String(seen) = session.evaluate_script("seen.join('|')").unwrap() else {
+        panic!("seen log")
     };
-    assert!(error.contains("navigation fetch"));
+    assert!(seen.contains("<p>sid=one</p>"), "{seen}");
+    assert!(!seen.contains("sid=one;"), "{seen}");
+    assert!(seen.contains("navigation fetch"), "{seen}");
     server.join().unwrap();
-}
-
-fn settle(value: js::Value, method: &str) -> js::Value {
-    let js::Value::Object(promise) = value else {
-        panic!("thenable")
-    };
-    let Some(js::Value::Function(callback)) = promise.get(method) else {
-        panic!("thenable method")
-    };
-    callback
-        .call(&[js::Value::Function(js::Function::from_host(
-            "identity",
-            Arc::new(|arguments| Ok(arguments[0].clone())),
-        ))])
-        .unwrap()
 }
 
 #[test]

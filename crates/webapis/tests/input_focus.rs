@@ -1,20 +1,10 @@
-use html::parse_raw_html;
-use js::{Realm, Value};
-use webapis::{Document, register_document};
-
-fn realm_with(markup: &str) -> Realm {
-    let mut realm = Realm::new();
-    register_document(
-        &mut realm,
-        Document::from_html_document(&parse_raw_html(markup.to_owned())),
-    )
-    .unwrap();
-    realm
-}
+use js::Value;
+mod common;
+use common::realm;
 
 #[test]
 fn input_focus_uses_document_active_element_and_html_focusability() {
-    let realm = realm_with(
+    let realm = realm(
         "<input id='first'><input id='readonly' readonly><input id='hidden' type='hidden'>\
          <input id='disabled' disabled><input id='second'>",
     );

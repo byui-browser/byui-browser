@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 mod markup;
+mod pictures;
 mod render;
 mod scan;
 mod script;

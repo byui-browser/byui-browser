@@ -3,14 +3,35 @@
 //! Enforced CSP headers intersect. Supported source directives are `default-src`,
 //! `script-src`, `script-src-elem`, `script-src-attr`, `style-src`,
 //! `style-src-elem`, `style-src-attr`, `img-src`, `font-src`, `connect-src`,
-//! `media-src`, `worker-src`, `child-src`, `frame-src` and `object-src`. Sources support `'none'`, `'self'`, `*`, schemes, and
+//! `media-src`, `worker-src`, `child-src`, `frame-src`, `object-src`, `base-uri`,
+//! `form-action`, `frame-ancestors`, `manifest-src`, `navigate-to`, and
+//! `require-sri-for`. CSP
+//! `sandbox` is enforced for scripts, forms, and top-level navigation. Trusted
+//! Types policies requiring `'script'` conservatively disable page-script
+//! execution until DOM Trusted Types sinks are implemented. Sources support
+//! `'none'`, `'self'`, `*`, schemes, and
 //! HTTP(S) hosts with optional wildcard subdomains, ports and URL paths.
-//! Inline text requires `'unsafe-inline'`; nonce/hash/strict-dynamic policies
-//! deny inline execution because source authentication is not implemented.
+//! Legacy `plugin-types`, `reflected-xss`, and `disown-opener` directives are
+//! accepted without effect because this browser has no plugin runtime, legacy
+//! XSS filter, or auxiliary browsing contexts. `prefetch-src` is accepted
+//! pending speculative-fetch support.
+//! Inline text requires `'unsafe-inline'`, or a `nonce` attribute matching a
+//! `'nonce-…'` source (which, like a hash or `'strict-dynamic'`, disables
+//! `'unsafe-inline'`). Hash sources are not computed, so they never authorize
+//! inline text. Script requests whose cryptographic nonce matches a
+//! `'nonce-…'` source are allowed; under `'strict-dynamic'`, script requests
+//! are allowed without a source-list match unless the element is
+//! parser-inserted and unnonced, which callers check with
+//! [`allows_parser_inserted_script`] before fetching. A parser-inserted
+//! external script authorized only by its nonce, under a policy without
+//! `'strict-dynamic'`, is still checked against the source list because the
+//! page loader does not attach element nonces to those requests.
+//! `base-uri` is enforced on parser-inserted `<base href>` elements only.
 //! `'unsafe-eval'` is required for string compilation under a script policy.
 //! Unsupported source expressions match nothing. Unsupported enforcement
-//! directives deny protected loads and inline execution; reporting directives
-//! are ignored. Report-only headers never grant access. This subset deliberately
+//! directives deny protected loads and inline execution. Reporting endpoint
+//! discovery supports `report-uri` and `report-to`, but report delivery is not
+//! yet implemented. Report-only headers never grant access. This subset deliberately
 //! blocks some valid CSP programs rather than silently granting capabilities.
 
 use net::{DocumentPolicy, Headers, Request, RequestDestination, RequestError, ResponseInfo, Url};
@@ -35,7 +56,24 @@ pub fn policy_from_headers(document_url: &Url, headers: &Headers) -> DocumentPol
             })
             .unwrap_or_default(),
         block_external_network: document_url.scheme() == "file",
+        reporting_endpoints: reporting_endpoints(document_url, headers),
     }
+}
+
+fn reporting_endpoints(document_url: &Url, headers: &Headers) -> Vec<(String, Url)> {
+    let Some(value) = headers.get("reporting-endpoints") else {
+        return Vec::new();
+    };
+    value
+        .split(',')
+        .filter_map(|member| {
+            let (group, value) = member.trim().split_once('=')?;
+            let url = value.trim().trim_matches('"');
+            let resolved = document_url.join(url).ok()?;
+            matches!(resolved.scheme(), "http" | "https")
+                .then_some((group.trim().to_owned(), resolved))
+        })
+        .collect()
 }
 
 fn directive<'a>(policy: &'a str, name: &str) -> Option<Vec<&'a str>> {
@@ -70,6 +108,19 @@ fn supported(policy: &str) -> bool {
                     | "child-src"
                     | "frame-src"
                     | "object-src"
+                    | "base-uri"
+                    | "form-action"
+                    | "frame-ancestors"
+                    | "manifest-src"
+                    | "sandbox"
+                    | "navigate-to"
+                    | "trusted-types"
+                    | "require-trusted-types-for"
+                    | "require-sri-for"
+                    | "prefetch-src"
+                    | "plugin-types"
+                    | "reflected-xss"
+                    | "disown-opener"
                     | "upgrade-insecure-requests"
                     | "block-all-mixed-content"
                     | "report-uri"
@@ -103,12 +154,252 @@ fn authenticated_source(tokens: &[&str]) -> bool {
     })
 }
 
-/// Whether an inline script or style element may execute under every policy.
+/// Returns whether `target` may become the document's base URL under every
+/// enforced `base-uri` directive in `policy`.
 ///
-/// Nonce and hash verification is unsupported and therefore never grants access.
+/// Callers must invoke this before accepting a `<base href>` value. The policy
+/// is evaluated against the document URL, so `'self'` means the document's
+/// origin. An absent `base-uri` directive permits the target.
+#[must_use]
+pub fn allows_base_url(policy: &DocumentPolicy, target: &Url) -> bool {
+    allows_directive_target(policy, "base-uri", target)
+}
+
+/// Returns whether a form submission to `target` is permitted by every
+/// enforced `form-action` directive in `policy`.
+///
+/// This checks only the CSP decision; form method, navigation, and submission
+/// ownership remain with the caller. An absent `form-action` directive permits
+/// the target.
+#[must_use]
+pub fn allows_form_action(policy: &DocumentPolicy, target: &Url) -> bool {
+    sandbox_allows(policy, "allow-forms") && allows_directive_target(policy, "form-action", target)
+}
+
+/// Returns whether `ancestor` may embed the document protected by `policy`.
+///
+/// The current shell does not yet load nested browsing contexts; callers that
+/// add iframe or frame loading must apply this check before exposing the
+/// protected document. An absent `frame-ancestors` directive permits the
+/// ancestor.
+#[must_use]
+pub fn allows_frame_ancestor(policy: &DocumentPolicy, ancestor: &Url) -> bool {
+    allows_directive_target(policy, "frame-ancestors", ancestor)
+}
+
+/// Returns whether the web-app manifest request to `target` is permitted.
+///
+/// The current loader does not fetch manifest resources; callers that add
+/// manifest loading must invoke this before the request. `manifest-src` falls
+/// back to `default-src` when absent, as required by CSP.
+#[must_use]
+pub fn allows_manifest(policy: &DocumentPolicy, target: &Url) -> bool {
+    policy.content_security_policies.iter().all(|value| {
+        directive(value, "manifest-src")
+            .or_else(|| directive(value, "default-src"))
+            .is_none_or(|tokens| {
+                tokens
+                    .iter()
+                    .any(|source| matches_source(source, &policy.document_url, target))
+            })
+    })
+}
+
+/// Returns whether a script-initiated top-level navigation to `target` is
+/// permitted by every enforced CSP policy.
+///
+/// `navigate-to` does not fall back to `default-src`. A CSP `sandbox` policy
+/// also requires `allow-top-navigation`; this browser has only a top-level
+/// browsing context and cannot distinguish user-activated navigation.
+#[must_use]
+pub fn allows_navigation(policy: &DocumentPolicy, target: &Url) -> bool {
+    sandbox_allows(policy, "allow-top-navigation")
+        && allows_directive_target(policy, "navigate-to", target)
+}
+
+/// Returns whether CSP requires Trusted Types for script sinks.
+///
+/// This browser has not implemented Trusted Types objects or DOM sink typing.
+/// When this returns `true`, it conservatively suppresses all page-script
+/// execution rather than allowing string assignment to protected sinks.
+#[must_use]
+pub fn requires_trusted_types_for_script(policy: &DocumentPolicy) -> bool {
+    policy.content_security_policies.iter().any(|value| {
+        directive(value, "require-trusted-types-for").is_some_and(|tokens| {
+            tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("'script'"))
+        })
+    })
+}
+
+/// Returns whether every external resource with `destination` must carry
+/// Subresource Integrity metadata.
+///
+/// The supported `require-sri-for` subset recognizes the `script` and `style`
+/// tokens. Other tokens are ignored because this browser does not load the
+/// resource classes covered by the historical directive.
+#[must_use]
+pub fn requires_subresource_integrity(
+    policy: &DocumentPolicy,
+    destination: RequestDestination,
+) -> bool {
+    let required = match destination {
+        RequestDestination::Script => "script",
+        RequestDestination::Style => "style",
+        _ => return false,
+    };
+    policy.content_security_policies.iter().any(|value| {
+        directive(value, "require-sri-for").is_some_and(|tokens| {
+            tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case(required))
+        })
+    })
+}
+
+/// Returns the configured CSP report endpoints for every enforced policy.
+///
+/// `report-uri` URLs are resolved relative to the document. `report-to` group
+/// names resolve through the response's `Reporting-Endpoints` header. The
+/// returned endpoints are deduplicated in policy order. The browser currently
+/// exposes this routing data for callers but does not transmit violation
+/// reports.
+#[must_use]
+pub fn report_endpoints(policy: &DocumentPolicy) -> Vec<Url> {
+    let mut endpoints = Vec::new();
+    for value in &policy.content_security_policies {
+        if let Some(tokens) = directive(value, "report-uri") {
+            for token in tokens {
+                let Ok(endpoint) = policy.document_url.join(token) else {
+                    continue;
+                };
+                if matches!(endpoint.scheme(), "http" | "https") && !endpoints.contains(&endpoint) {
+                    endpoints.push(endpoint);
+                }
+            }
+        }
+        if let Some(groups) = directive(value, "report-to") {
+            for group in groups {
+                for (name, endpoint) in &policy.reporting_endpoints {
+                    if name == group && !endpoints.contains(endpoint) {
+                        endpoints.push(endpoint.clone());
+                    }
+                }
+            }
+        }
+    }
+    endpoints
+}
+
+fn allows_directive_target(policy: &DocumentPolicy, name: &str, target: &Url) -> bool {
+    policy.content_security_policies.iter().all(|value| {
+        directive(value, name).is_none_or(|tokens| {
+            tokens
+                .iter()
+                .any(|source| matches_source(source, &policy.document_url, target))
+        })
+    })
+}
+
+fn sandbox_allows(policy: &DocumentPolicy, capability: &str) -> bool {
+    policy.content_security_policies.iter().all(|value| {
+        directive(value, "sandbox").is_none_or(|tokens| {
+            tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case(capability))
+        })
+    })
+}
+
+fn allows_script_execution(policy: &DocumentPolicy) -> bool {
+    sandbox_allows(policy, "allow-scripts") && !requires_trusted_types_for_script(policy)
+}
+
+/// Whether an inline script or style element without a nonce may execute
+/// under every policy.
+///
+/// Hash verification is unsupported and therefore never grants access. Use
+/// [`allows_inline_script`] for a `<script>` element that may carry a nonce.
 #[must_use]
 pub fn allows_inline(policy: &DocumentPolicy, destination: RequestDestination) -> bool {
+    if destination == RequestDestination::Script && !allows_script_execution(policy) {
+        return false;
+    }
     allows_inline_kind(policy, destination, false)
+}
+
+/// Whether an inline `<script>` whose `nonce` attribute is `nonce` may run
+/// under every policy.
+///
+/// A policy allows it when its script source list holds `'nonce-<nonce>'`,
+/// or when the list allows `'unsafe-inline'` and holds no nonce, hash, or
+/// `'strict-dynamic'` source (which disable `'unsafe-inline'`). An empty or
+/// absent nonce never matches. Local file documents, sandboxed documents
+/// without `allow-scripts`, and documents requiring Trusted Types never run
+/// scripts.
+#[must_use]
+pub fn allows_inline_script(policy: &DocumentPolicy, nonce: Option<&str>) -> bool {
+    if policy.document_url.scheme() == "file" || !allows_script_execution(policy) {
+        return false;
+    }
+    policy.content_security_policies.iter().all(|value| {
+        supported(value)
+            && sources(value, RequestDestination::Script, false).is_none_or(|tokens| {
+                nonce_matches(&tokens, nonce)
+                    || (!authenticated_source(&tokens)
+                        && tokens
+                            .iter()
+                            .any(|token| token.eq_ignore_ascii_case("'unsafe-inline'")))
+            })
+    })
+}
+
+/// Whether a parser-inserted external `<script>` whose `nonce` attribute is
+/// `nonce` passes the `'strict-dynamic'` rule of every policy: such a policy
+/// blocks parser-inserted scripts unless their nonce matches.
+///
+/// This complements [`check_request`], which cannot tell parser-inserted
+/// requests apart; the URL itself is still checked when it is requested.
+#[must_use]
+pub fn allows_parser_inserted_script(policy: &DocumentPolicy, nonce: Option<&str>) -> bool {
+    policy.content_security_policies.iter().all(|value| {
+        sources(value, RequestDestination::Script, false)
+            .is_none_or(|tokens| !strict_dynamic(&tokens) || nonce_matches(&tokens, nonce))
+    })
+}
+
+/// Whether any policy has a `base-uri` directive, so `<base href>` must be
+/// checked with [`allows_base_url`].
+#[must_use]
+pub fn restricts_base_url(policy: &DocumentPolicy) -> bool {
+    policy
+        .content_security_policies
+        .iter()
+        .any(|value| directive(value, "base-uri").is_some())
+}
+
+/// Whether `tokens` hold a `'nonce-…'` source equal to `nonce`. Nonce
+/// values compare case-sensitively; the `nonce-` keyword does not.
+fn nonce_matches(tokens: &[&str], nonce: Option<&str>) -> bool {
+    let Some(nonce) = nonce.filter(|nonce| !nonce.is_empty()) else {
+        return false;
+    };
+    tokens.iter().any(|token| {
+        token
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("'nonce-"))
+            && token
+                .strip_suffix('\'')
+                .and_then(|token| token.get(7..))
+                .is_some_and(|value| value == nonce)
+    })
+}
+
+fn strict_dynamic(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("'strict-dynamic'"))
 }
 
 /// Whether an inline event handler or style attribute may execute.
@@ -143,7 +434,7 @@ fn allows_inline_kind(
 /// Callers must gate `eval` and the `Function` constructor with this decision.
 #[must_use]
 pub fn allows_eval(policy: &DocumentPolicy) -> bool {
-    if policy.document_url.scheme() == "file" {
+    if policy.document_url.scheme() == "file" || !allows_script_execution(policy) {
         return false;
     }
     policy.content_security_policies.iter().all(|value| {
@@ -281,21 +572,32 @@ pub fn check_request(request: &Request) -> Result<(), RequestError> {
             return Err(denied());
         }
     }
-    if request.is_document_navigation() {
-        return Ok(());
-    }
     if let Some(policy) = policy {
         for value in &policy.content_security_policies {
             if !supported(value) {
                 return Err(denied());
             }
+        }
+        if request.is_document_navigation() {
+            return allows_navigation(policy, &target)
+                .then_some(())
+                .ok_or_else(denied);
+        }
+        if request.destination() == RequestDestination::Script && !allows_script_execution(policy) {
+            return Err(denied());
+        }
+        for value in &policy.content_security_policies {
             if let Some(tokens) = sources(value, request.destination(), false) {
+                // CSP3 script-src pre-request check: a matching nonce allows
+                // the request, and under 'strict-dynamic' host sources are
+                // ignored and script requests are allowed (callers check
+                // parser-inserted elements with
+                // `allows_parser_inserted_script`).
                 if request.destination() == RequestDestination::Script
-                    && tokens
-                        .iter()
-                        .any(|token| token.eq_ignore_ascii_case("'strict-dynamic'"))
+                    && (nonce_matches(&tokens, request.cryptographic_nonce())
+                        || strict_dynamic(&tokens))
                 {
-                    return Err(denied());
+                    continue;
                 }
                 if !tokens
                     .iter()
@@ -504,8 +806,12 @@ mod tests {
                 RequestDestination::Script,
                 policy("script-src 'self' 'strict-dynamic'")
             ))
-            .is_err()
+            .is_ok()
         );
+        assert!(!allows_parser_inserted_script(
+            &policy("script-src 'self' 'strict-dynamic'"),
+            None
+        ));
         assert!(!allows_inline(
             &policy("script-src 'unsafe-inline' 'NONCE-abc'"),
             RequestDestination::Script
@@ -516,14 +822,197 @@ mod tests {
                 RequestDestination::Script,
                 policy("script-src 'self' 'STRICT-DYNAMIC'")
             ))
-            .is_err()
+            .is_ok()
         );
+        assert!(!allows_parser_inserted_script(
+            &policy("script-src 'self' 'STRICT-DYNAMIC'"),
+            None
+        ));
         assert!(!allows_eval(&policy("script-src 'self'")));
         assert!(allows_eval(&policy("script-src 'unsafe-eval'")));
         assert!(!allows_inline_attribute(
             &policy("script-src 'unsafe-inline'; script-src-attr 'none'"),
             RequestDestination::Script
         ));
+    }
+
+    #[test]
+    fn nonces_authorize_inline_and_external_scripts() {
+        let csp = policy("script-src 'nonce-abc' 'unsafe-inline'");
+        assert!(allows_inline_script(&csp, Some("abc")));
+        assert!(!allows_inline_script(&csp, Some("ABC")));
+        assert!(!allows_inline_script(&csp, Some("")));
+        assert!(!allows_inline_script(&csp, None));
+        // The keyword is case-insensitive; the value is not.
+        assert!(allows_inline_script(
+            &policy("script-src 'NONCE-abc'"),
+            Some("abc")
+        ));
+        // Without nonce sources, 'unsafe-inline' still applies.
+        assert!(allows_inline_script(
+            &policy("script-src 'unsafe-inline'"),
+            None
+        ));
+        // Every policy must allow it.
+        assert!(!allows_inline_script(
+            &policy("script-src 'nonce-abc', script-src 'nonce-other'"),
+            Some("abc")
+        ));
+        let mut nonced = request(
+            "https://cdn.other/a.js",
+            RequestDestination::Script,
+            policy("script-src 'nonce-abc'"),
+        );
+        assert!(check_request(&nonced).is_err());
+        nonced.set_cryptographic_nonce(Some("abc".into()));
+        assert!(check_request(&nonced).is_ok());
+        assert!(allows_parser_inserted_script(
+            &policy("script-src 'nonce-abc' 'strict-dynamic'"),
+            Some("abc")
+        ));
+        assert!(allows_parser_inserted_script(
+            &policy("script-src 'self'"),
+            None
+        ));
+        // 'strict-dynamic' does not loosen non-script destinations.
+        assert!(
+            check_request(&request(
+                "https://cdn.other/a.css",
+                RequestDestination::Style,
+                policy("default-src 'self' 'strict-dynamic'")
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn base_uri_is_supported_and_matches_sources() {
+        let csp = policy("base-uri 'self'; script-src 'unsafe-inline'");
+        assert!(allows_inline_script(&csp, None));
+        assert!(restricts_base_url(&csp));
+        assert!(allows_base_url(
+            &csp,
+            &Url::parse("https://app.test/docs/").unwrap()
+        ));
+        assert!(!allows_base_url(
+            &csp,
+            &Url::parse("https://evil.test/").unwrap()
+        ));
+        assert!(!restricts_base_url(&policy("script-src 'self'")));
+    }
+
+    #[test]
+    fn sandbox_restricts_scripts_forms_and_top_level_navigation() {
+        let target = Url::parse("https://app.test/next").unwrap();
+        let restricted = policy("sandbox; script-src 'unsafe-inline'; form-action 'self'");
+        assert!(!allows_inline(&restricted, RequestDestination::Script));
+        assert!(!allows_eval(&restricted));
+        assert!(!allows_form_action(&restricted, &target));
+        assert!(!allows_navigation(&restricted, &target));
+        assert!(
+            check_request(&request(
+                "https://app.test/main.js",
+                RequestDestination::Script,
+                restricted
+            ))
+            .is_err()
+        );
+
+        let permitted = policy(
+            "sandbox allow-scripts allow-forms allow-top-navigation; script-src 'unsafe-inline'; \
+             form-action 'self'; navigate-to 'self'",
+        );
+        assert!(allows_inline(&permitted, RequestDestination::Script));
+        assert!(allows_form_action(&permitted, &target));
+        assert!(allows_navigation(&permitted, &target));
+        assert!(!allows_navigation(
+            &permitted,
+            &Url::parse("https://other.test/next").unwrap()
+        ));
+    }
+
+    #[test]
+    fn trusted_types_requirement_disables_page_script_execution() {
+        let required = policy(
+            "require-trusted-types-for 'script'; trusted-types app-policy; script-src 'self' 'unsafe-inline'",
+        );
+        assert!(requires_trusted_types_for_script(&required));
+        assert!(!allows_inline(&required, RequestDestination::Script));
+        assert!(!allows_eval(&required));
+        assert!(
+            check_request(&request(
+                "https://app.test/main.js",
+                RequestDestination::Script,
+                required
+            ))
+            .is_err()
+        );
+
+        assert!(
+            check_request(&request(
+                "https://app.test/logo.png",
+                RequestDestination::Image,
+                policy("trusted-types app-policy; img-src 'self'")
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn require_sri_for_selects_only_scripts_and_styles() {
+        let policy = policy("require-sri-for script style");
+        assert!(requires_subresource_integrity(
+            &policy,
+            RequestDestination::Script
+        ));
+        assert!(requires_subresource_integrity(
+            &policy,
+            RequestDestination::Style
+        ));
+        assert!(!requires_subresource_integrity(
+            &policy,
+            RequestDestination::Image
+        ));
+    }
+
+    #[test]
+    fn report_endpoints_resolve_report_uri_and_report_to_groups() {
+        let mut headers = Headers::new();
+        headers
+            .append_str(
+                "content-security-policy",
+                "report-uri /csp; report-to csp-group",
+            )
+            .unwrap();
+        headers
+            .append_str(
+                "reporting-endpoints",
+                "csp-group=\"https://reports.test/csp\", ignored=\"file:///tmp/report\"",
+            )
+            .unwrap();
+        let policy = policy_from_headers(&Url::parse("https://app.test/page").unwrap(), &headers);
+        assert_eq!(
+            report_endpoints(&policy),
+            [
+                Url::parse("https://app.test/csp").unwrap(),
+                Url::parse("https://reports.test/csp").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_and_unimplemented_resource_directives_do_not_reject_the_policy() {
+        let policy = policy(
+            "plugin-types application/x-example; reflected-xss block; disown-opener; prefetch-src 'none'; img-src 'self'",
+        );
+        assert!(
+            check_request(&request(
+                "https://app.test/logo.png",
+                RequestDestination::Image,
+                policy
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
@@ -575,6 +1064,53 @@ mod tests {
             ..FetchEnvironment::default()
         });
         assert!(check_request(&request).is_err());
+    }
+
+    #[test]
+    fn additional_csp_directives_are_supported_and_enforced_at_their_boundaries() {
+        let policy = policy(
+            "base-uri 'self'; form-action https://forms.test; frame-ancestors https://embed.test; \
+             manifest-src https://assets.test; script-src https://cdn.test; default-src 'none'",
+        );
+        assert!(allows_base_url(
+            &policy,
+            &Url::parse("https://app.test/static/").unwrap()
+        ));
+        assert!(!allows_base_url(
+            &policy,
+            &Url::parse("https://other.test/static/").unwrap()
+        ));
+        assert!(allows_form_action(
+            &policy,
+            &Url::parse("https://forms.test/submit").unwrap()
+        ));
+        assert!(!allows_form_action(
+            &policy,
+            &Url::parse("https://app.test/submit").unwrap()
+        ));
+        assert!(allows_frame_ancestor(
+            &policy,
+            &Url::parse("https://embed.test/frame").unwrap()
+        ));
+        assert!(!allows_frame_ancestor(
+            &policy,
+            &Url::parse("https://other.test/frame").unwrap()
+        ));
+        assert!(allows_manifest(
+            &policy,
+            &Url::parse("https://assets.test/site.webmanifest").unwrap()
+        ));
+        assert!(!allows_manifest(
+            &policy,
+            &Url::parse("https://app.test/site.webmanifest").unwrap()
+        ));
+
+        let request = request(
+            "https://cdn.test/script.js",
+            RequestDestination::Script,
+            policy,
+        );
+        assert!(check_request(&request).is_ok());
     }
 
     #[test]

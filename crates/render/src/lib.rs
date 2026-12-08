@@ -14,8 +14,10 @@ mod compositor;
 mod display_item;
 mod fonts;
 mod frame;
+mod glyph_cache;
 mod gradient;
 mod images;
+mod inline_svg;
 
 pub use compositor::Compositor;
 pub use display_item::DisplayItem;

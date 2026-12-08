@@ -1,17 +1,8 @@
 //! Regression coverage for `HTMLInputElement.placeholder`.
 
-use js::{Realm, Value};
-use webapis::{Document, register_document};
-
-fn realm(markup: &str) -> Realm {
-    let mut realm = Realm::new();
-    register_document(
-        &mut realm,
-        Document::from_html_document(&html::parse_raw_html(markup.to_owned())),
-    )
-    .unwrap();
-    realm
-}
+use js::Value;
+mod common;
+use common::realm;
 
 #[test]
 fn placeholder_reflects_getter_setter_and_content_attribute_changes() {

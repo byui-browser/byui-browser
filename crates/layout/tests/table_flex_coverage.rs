@@ -30,7 +30,7 @@ impl FontMetrics for TestFont {
 const LINE: f32 = 19.2;
 
 fn lay_out(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-    let document = html::parse_raw_html(html.to_owned());
+    let document = html::parse_raw_html(html);
     let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
     let tree = layout_document(
         &document,
@@ -1016,6 +1016,610 @@ fn align_items_values_in_a_row() {
         );
         close(page.rect("a").height, 100.0);
     }
+}
+
+#[test]
+fn baseline_aligns_flex_items_using_their_first_line_baseline() {
+    let page = Page::new(
+        "<div style='display:flex; align-items:baseline; height:100px'>\
+         <div id=small style='font-size:10px'>small</div>\
+         <div id=large style='font-size:30px'>large</div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // The larger text starts at the container's cross-start edge. The small
+    // item is lowered so both first line baselines coincide.
+    close(page.rect("large").y, 0.0);
+    close(page.rect("small").y, 18.0);
+}
+
+#[test]
+fn first_and_last_baseline_values_are_applied() {
+    for value in ["first baseline", "last baseline"] {
+        let page = Page::new(
+            &format!(
+                "<div style='display:flex; align-items:{value}; height:100px'>\
+                 <div id=small style='font-size:10px'>small<br>line</div>\
+                 <div id=large style='font-size:30px'>large<br>line</div></div>"
+            ),
+            "body { margin: 0 }",
+            800.0,
+        );
+        assert!(
+            page.rect("small").y > 0.0,
+            "{value} should offset the small item"
+        );
+    }
+}
+
+#[test]
+fn safe_cross_axis_alignment_falls_back_to_start_on_overflow() {
+    let safe = Page::new(
+        "<div style='display:flex; align-items:safe center; height:100px'>\
+         <div id=item style='height:200px; width:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    let unsafe_page = Page::new(
+        "<div style='display:flex; align-items:unsafe center; height:100px'>\
+         <div id=item style='height:200px; width:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(safe.rect("item").y, 0.0);
+    close(unsafe_page.rect("item").y, -50.0);
+}
+
+#[test]
+fn stretch_fills_the_cross_axis_in_a_column_flex_container() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; align-items:stretch;\
+         width:200px; height:100px'><div id=item>content</div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").width, 200.0);
+}
+
+#[test]
+fn stretch_respects_cross_axis_min_and_max_constraints() {
+    let page = Page::new(
+        "<div style='display:flex; align-items:stretch; height:100px'>\
+         <div id=min style='width:10px; min-height:120px'></div>\
+         <div id=max style='width:10px; max-height:30px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("min").height, 120.0);
+    close(page.rect("max").height, 30.0);
+
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; align-items:stretch; width:100px'>\
+         <div id=min style='height:10px; min-width:120px'></div>\
+         <div id=max style='height:10px; max-width:30px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("min").width, 120.0);
+    close(page.rect("max").width, 30.0);
+}
+
+#[test]
+fn align_items_centers_items_inside_each_wrapped_line() {
+    let page = Page::new(
+        "<div style='display:flex; flex-wrap:wrap; align-items:center;\
+         align-content:stretch; width:100px; height:200px'>\
+         <div id=first style='width:100px; height:20px'></div>\
+         <div id=second style='width:100px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").y, 40.0);
+    close(page.rect("second").y, 140.0);
+}
+
+#[test]
+fn wrap_reverse_places_lines_from_the_cross_end_before_aligning_items() {
+    let page = Page::new(
+        "<div style='display:flex; flex-wrap:wrap-reverse; align-items:flex-start;\
+         align-content:flex-start; width:100px; height:200px'>\
+         <div id=first style='width:100px; height:20px'></div>\
+         <div id=second style='width:100px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").y, 180.0);
+    close(page.rect("second").y, 160.0);
+}
+
+#[test]
+fn direct_text_in_a_flex_container_becomes_an_anonymous_flex_item() {
+    let page = Page::new(
+        "<div id=container style='display:flex; align-items:center; height:100px'>\
+         direct text <span id=span>inline child</span></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("span").y, 40.4);
+}
+
+#[test]
+fn direct_text_in_a_grid_container_becomes_an_anonymous_grid_item() {
+    let page = Page::new(
+        "<div id=container style='display:grid; align-items:center; height:100px'>\
+         direct text <span id=span>inline child</span></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // The anonymous text item and the inline child auto-place into separate
+    // implicit rows in the full Grid engine. The child therefore starts in
+    // the second row rather than sharing the flex-style inline position.
+    close(page.rect("span").y, 65.4);
+}
+
+#[test]
+fn baseline_sharing_reserves_the_largest_ascent_and_descent() {
+    let page = Page::new(
+        "<div id=container style='display:flex; align-items:baseline'>\
+         <div style='font-size:40px; line-height:100px'>large</div>\
+         <div style='font-size:10px; line-height:100px'>small</div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("container").height, 109.0);
+}
+
+#[test]
+fn webkit_box_align_baseline_reaches_baseline_flex_alignment() {
+    let page = Page::new(
+        "<div id=container style='display:-webkit-box; -webkit-box-align:baseline'>\
+         <div style='font-size:40px; line-height:100px'>large</div>\
+         <div style='font-size:10px; line-height:100px'>small</div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // The shared baseline line has the same ascent/descent as the standard
+    // `align-items: baseline` path, including the larger descent reserve.
+    close(page.rect("container").height, 109.0);
+}
+
+#[test]
+fn align_items_affects_a_single_implicit_grid_cell() {
+    let page = Page::new(
+        "<div id=center style='display:grid; align-items:center; width:100px; height:100px'>\
+         <div id=center-item style='width:20px; height:10px'></div></div>\
+         <div id=stretch style='display:grid; align-items:stretch; width:100px; height:100px'>\
+         <div id=stretch-item style='width:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("center-item").y, 45.0);
+    close(page.rect("stretch-item").height, 100.0);
+}
+
+#[test]
+fn grid_item_align_self_overrides_align_items_in_a_single_cell() {
+    let page = Page::new(
+        "<div style='display:grid; align-items:start; width:100px; height:100px'>\
+         <div id=item style='width:20px; height:10px; align-self:center'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").y, 45.0);
+}
+
+#[test]
+fn grid_align_content_positions_a_short_implicit_row() {
+    let page = Page::new(
+        "<div style='display:grid; align-items:start; align-content:center;\
+         width:100px; height:100px'><div id=item style='width:20px; height:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").y, 45.0);
+}
+
+#[test]
+fn inline_grid_preserves_its_inline_outer_display_and_aligns_items() {
+    let page = Page::new(
+        "<div><span id=container style='display:inline-grid; align-items:center;\
+         width:100px; height:100px'><span id=item style='width:20px; height:10px'></span></span></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("container").width, 100.0);
+    close(page.rect("item").y - page.rect("container").y, 45.0);
+}
+
+#[test]
+fn webkit_align_items_works_in_inline_grid() {
+    let page = Page::new(
+        "<div><span id=container style='display:inline-grid; -webkit-align-items:end;\
+         width:100px; height:100px'><span id=item style='width:20px; height:10px'></span></span></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").y - page.rect("container").y, 90.0);
+}
+
+#[test]
+fn webkit_box_align_works_in_inline_box() {
+    let page = Page::new(
+        "<div><span id=container style='display:-webkit-inline-box; -webkit-box-align:end;\
+         width:100px; height:100px'><span id=item style='width:20px; height:10px'></span></span></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").y - page.rect("container").y, 90.0);
+}
+
+#[test]
+fn column_flex_start_and_end_follow_rtl_direction() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; direction:rtl;\
+         align-items:flex-start; width:100px; height:100px'><div id=start style='width:20px; height:10px'></div></div>\
+         <div style='display:flex; flex-direction:column; direction:rtl;\
+         align-items:flex-end; width:100px; height:100px'><div id=end style='width:20px; height:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("start").x, 80.0);
+    close(page.rect("end").x, 0.0);
+}
+
+#[test]
+fn wrapped_rtl_columns_stack_from_the_cross_end() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; flex-wrap:wrap;\
+         direction:rtl; align-items:flex-start; align-content:flex-start;\
+         width:200px; height:50px'>\
+         <div id=first style='width:20px; height:50px'></div>\
+         <div id=second style='width:20px; height:50px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").x, 180.0);
+    close(page.rect("second").x, 160.0);
+}
+
+#[test]
+fn reverse_flex_directions_reverse_the_main_axis() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row-reverse; width:100px; height:20px'>\
+         <div id=row style='width:20px; height:10px'></div></div>\
+         <div style='display:flex; flex-direction:column-reverse; width:20px; height:100px'>\
+         <div id=column style='width:10px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("row").x, 80.0);
+    close(page.rect("column").y, 100.0);
+}
+
+#[test]
+fn physical_left_and_right_align_column_items_in_ltr_and_rtl() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; align-items:left; width:100px; height:20px'>\
+         <div id=ltr-left style='width:20px; height:10px'></div></div>\
+         <div style='display:flex; flex-direction:column; align-items:right; direction:rtl; width:100px; height:20px'>\
+         <div id=rtl-right style='width:20px; height:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("ltr-left").x, 0.0);
+    close(page.rect("rtl-right").x, 80.0);
+}
+
+#[test]
+fn last_baseline_reserves_the_item_descent() {
+    let page = Page::new(
+        "<div id=container style='display:flex; align-items:last baseline'>\
+         <div style='font-size:40px; line-height:100px'>large<br>line</div>\
+         <div style='font-size:10px; line-height:120px'>small<br>line</div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    assert!(page.rect("container").height >= 120.0);
+}
+
+#[test]
+fn baseline_alignment_synthesizes_a_baseline_for_empty_items() {
+    let page = Page::new(
+        "<div style='display:flex; align-items:baseline; height:100px'>\
+         <div id=text>text</div><div id=empty style='height:20px; width:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // The empty item contributes its bottom edge as a baseline, lowering the
+    // text item so the two synthesized/alphabetic baselines coincide.
+    assert!(page.rect("text").y > 0.0);
+}
+
+#[test]
+fn safe_and_unsafe_logical_start_values_are_accepted() {
+    for value in [
+        "safe start",
+        "unsafe start",
+        "safe self-start",
+        "unsafe self-start",
+    ] {
+        let page = Page::new(
+            &format!(
+                "<div style='display:flex; flex-direction:column; align-items:{value}; width:100px; height:20px'>\
+                 <div id=item style='width:20px; height:10px'></div></div>"
+            ),
+            "body { margin: 0 }",
+            800.0,
+        );
+        close(page.rect("item").x, 0.0);
+    }
+}
+
+#[test]
+fn baseline_alignment_in_a_column_falls_back_to_cross_start() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; align-items:baseline; width:100px'>\
+         <div id=first style='width:20px; font-size:40px'>first</div>\
+         <div id=second style='width:20px; font-size:10px'>second</div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").x, 0.0);
+    close(page.rect("second").x, 0.0);
+}
+
+#[test]
+fn rtl_cross_axis_auto_margins_use_logical_start_and_end() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; direction:rtl;\
+         align-items:flex-start; width:100px; height:20px'>\
+         <div id=item style='width:20px; height:10px; margin-left:auto'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").x, 80.0);
+}
+
+#[test]
+fn vertical_writing_mode_rows_use_the_vertical_main_axis() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:flex-start; width:100px; height:200px'>\
+         <div id=rl style='width:20px; height:30px'></div></div>\
+         <div style='display:flex; flex-direction:row; writing-mode:vertical-lr;\
+         align-items:flex-start; width:100px; height:200px'>\
+         <div id=lr style='width:20px; height:30px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("rl").x, 80.0);
+    close(page.rect("rl").y, 0.0);
+    close(page.rect("lr").x, 0.0);
+    close(page.rect("lr").y, 200.0);
+}
+
+#[test]
+fn vertical_writing_mode_columns_use_the_horizontal_main_axis() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; writing-mode:vertical-rl;\
+         align-items:flex-end; width:200px; height:100px'>\
+         <div id=rl style='width:20px; height:20px'></div></div>\
+         <div style='display:flex; flex-direction:column; writing-mode:vertical-lr;\
+         align-items:flex-end; width:200px; height:100px'>\
+         <div id=lr style='width:20px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("rl").x, 180.0);
+    close(page.rect("rl").y, 80.0);
+    close(page.rect("lr").x, 0.0);
+    close(page.rect("lr").y, 180.0);
+}
+
+#[test]
+fn rtl_reverses_the_inline_main_axis_in_vertical_rows() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         direction:rtl; align-items:flex-start; width:100px; height:200px'>\
+         <div id=item style='width:20px; height:30px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").y, 170.0);
+}
+
+#[test]
+fn vertical_writing_mode_rows_wrap_across_the_cross_axis() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         flex-wrap:wrap; align-items:flex-start; align-content:flex-start;\
+         width:200px; height:50px'>\
+         <div id=first style='width:20px; height:50px'></div>\
+         <div id=second style='width:20px; height:50px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").x, 180.0);
+    close(page.rect("second").x, 160.0);
+}
+
+#[test]
+fn vertical_writing_mode_wrap_reverse_uses_the_cross_end() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         flex-wrap:wrap-reverse; align-items:flex-start; align-content:flex-start;\
+         width:200px; height:50px'>\
+         <div id=first style='width:20px; height:50px'></div>\
+         <div id=second style='width:20px; height:50px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").x, 0.0);
+    close(page.rect("second").x, 20.0);
+}
+
+#[test]
+fn vertical_writing_mode_columns_wrap_along_the_inline_cross_axis() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; writing-mode:vertical-rl;\
+         flex-wrap:wrap; align-items:center; align-content:flex-start;\
+         width:100px; height:100px'>\
+         <div id=first style='width:60px; height:20px'></div>\
+         <div id=second style='width:60px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").x, 40.0);
+    close(page.rect("first").y, 0.0);
+    close(page.rect("second").x, 40.0);
+    close(page.rect("second").y, 20.0);
+}
+
+#[test]
+fn rtl_reverses_the_inline_cross_axis_in_vertical_columns() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; writing-mode:vertical-rl;\
+         direction:rtl; align-items:flex-start; width:20px; height:100px'>\
+         <div id=start style='width:10px; height:20px'></div></div>\
+         <div style='display:flex; flex-direction:column; writing-mode:vertical-rl;\
+         direction:rtl; align-items:flex-end; width:20px; height:100px'>\
+         <div id=end style='width:10px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("start").y, 80.0);
+    close(page.rect("end").y, 100.0);
+}
+
+#[test]
+fn vertical_writing_mode_column_wrap_reverse_uses_the_cross_end() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:column; writing-mode:vertical-rl;\
+         flex-wrap:wrap-reverse; align-items:flex-start; align-content:flex-start;\
+         width:100px; height:100px'>\
+         <div id=first style='width:60px; height:20px'></div>\
+         <div id=second style='width:60px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").y, 80.0);
+    close(page.rect("second").y, 60.0);
+}
+
+#[test]
+fn sideways_writing_modes_use_the_vertical_flex_axes() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:sideways-rl;\
+         align-items:flex-start; width:100px; height:200px'>\
+         <div id=rl style='width:20px; height:30px'></div></div>\
+         <div style='display:flex; flex-direction:row; writing-mode:sideways-lr;\
+         align-items:flex-start; width:100px; height:200px'>\
+         <div id=lr style='width:20px; height:30px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("rl").x, 80.0);
+    close(page.rect("rl").y, 0.0);
+    close(page.rect("lr").x, 0.0);
+    close(page.rect("lr").y, 200.0);
+}
+
+#[test]
+fn vertical_flex_axes_resolve_logical_inline_and_block_sizes() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:flex-start; inline-size:200px; block-size:100px'>\
+         <div id=item style='inline-size:30px; block-size:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").x, 80.0);
+    close(page.rect("item").y, 0.0);
+    close(page.rect("item").width, 20.0);
+    close(page.rect("item").height, 30.0);
+}
+
+#[test]
+fn vertical_flex_axes_resolve_logical_min_max_sizes() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:stretch; inline-size:100px; block-size:100px'>\
+         <div id=item style='min-inline-size:120px; max-block-size:30px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").height, 120.0);
+    close(page.rect("item").width, 30.0);
+}
+
+#[test]
+fn physical_left_and_right_follow_vertical_writing_cross_direction() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:left; width:100px; height:100px'>\
+         <div id=left style='width:20px; height:20px'></div></div>\
+         <div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:right; width:100px; height:100px'>\
+         <div id=right style='width:20px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("left").x, 0.0);
+    close(page.rect("right").x, 80.0);
+}
+
+#[test]
+fn vertical_row_inline_flex_uses_column_intrinsic_width() {
+    let page = Page::new(
+        "<div><span id=container style='display:inline-flex; flex-direction:row;\
+         writing-mode:vertical-rl; height:100px'>\
+         <span style='display:block; width:20px; height:20px'>A</span>\
+         <span style='display:block; width:40px; height:20px'>B</span></span></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("container").width, 40.0);
+}
+
+#[test]
+fn vertical_row_flex_uses_column_gap_on_the_main_axis() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         column-gap:11px; row-gap:7px; width:100px; height:100px'>\
+         <div id=first style='width:20px; height:20px'></div>\
+         <div id=second style='width:20px; height:20px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("first").y, 0.0);
+    close(page.rect("second").y, 31.0);
+}
+
+#[test]
+fn vertical_flex_item_edge_percentages_use_the_inline_size() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:flex-start; width:100px; height:200px'>\
+         <div id=item style='width:20px; height:20px; margin-top:10%; padding-bottom:10px'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    // In vertical writing the inline size is the 200px height, so 10% is
+    // 20px. The physical bottom padding remains part of the item height.
+    close(page.rect("item").y, 20.0);
+    close(page.rect("item").height, 30.0);
+}
+
+#[test]
+fn align_self_overrides_align_items_in_vertical_writing() {
+    let page = Page::new(
+        "<div style='display:flex; flex-direction:row; writing-mode:vertical-rl;\
+         align-items:flex-start; width:100px; height:100px'>\
+         <div id=item style='width:20px; height:20px; align-self:flex-end'></div></div>",
+        "body { margin: 0 }",
+        800.0,
+    );
+    close(page.rect("item").x, 0.0);
 }
 
 #[test]

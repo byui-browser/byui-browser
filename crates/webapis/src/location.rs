@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use js::{HostFunction, HostGetter, HostSetter, JsError, JsResult, Object, Realm, Value};
 use net::Url;
 
+use crate::window::dispatch_window_beforeunload;
+
 /// History behavior requested by a `Location` navigation method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationBehavior {
@@ -16,6 +18,18 @@ pub enum NavigationBehavior {
     Reload,
     /// Traverse an existing history entry without adding a visit.
     History,
+    /// Open the destination in a new top-level browsing context (a new tab)
+    /// and leave the current document in place, as for a hyperlink or form
+    /// with `target="_blank"` or a Ctrl/Cmd-click. `background` asks the
+    /// browser to keep the current tab selected.
+    ///
+    /// Only hyperlink and form activation produce this behavior, through
+    /// [`Document::set_new_context_navigation`](crate::Document::set_new_context_navigation).
+    /// `Location` methods never do.
+    NewTab {
+        /// Whether the new tab should open without being selected.
+        background: bool,
+    },
 }
 
 /// Thread-safe callback used to hand a script navigation request to the
@@ -79,6 +93,11 @@ pub fn register_location_with_navigation(
                 log::warn!("same-document fragment navigation failed: {error}");
             }
             return;
+        }
+        match dispatch_window_beforeunload(&fragment_window) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => log::warn!("beforeunload dispatch failed during navigation: {error}"),
         }
         page_navigate(destination, behavior);
     }) as LocationNavigate;
@@ -485,6 +504,34 @@ mod tests {
         assert_eq!(navigations[0].1, NavigationBehavior::Auto);
         assert_eq!(navigations[1].1, NavigationBehavior::Replace);
         assert_eq!(navigations[2].1, NavigationBehavior::Reload);
+    }
+
+    #[test]
+    fn canceled_beforeunload_blocks_cross_document_navigation() {
+        let navigations = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&navigations);
+        let navigate: LocationNavigate = Arc::new(move |url, behavior| {
+            received.lock().unwrap().push((url, behavior));
+        });
+        let mut realm = Realm::new();
+        let window = register_window_with_url(&mut realm, "https://example.test/old").unwrap();
+        register_location_with_navigation(
+            &mut realm,
+            Url::parse("https://example.test/old").unwrap(),
+            navigate,
+        )
+        .unwrap();
+
+        realm
+            .evaluate_script("window.onbeforeunload = () => 'stay'; location.assign('/new');")
+            .unwrap();
+        assert!(navigations.lock().unwrap().is_empty());
+
+        realm
+            .evaluate_script("window.onbeforeunload = null; location.assign('/new');")
+            .unwrap();
+        assert_eq!(navigations.lock().unwrap().len(), 1);
+        assert!(window.get("location").is_some());
     }
 
     #[test]

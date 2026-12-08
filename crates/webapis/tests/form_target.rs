@@ -1,18 +1,8 @@
 //! Regression tests for `HTMLFormElement.target`.
 
-use html::parse_raw_html;
 use js::{Realm, Value};
-use webapis::{Document, register_document};
-
-fn realm(markup: &str) -> Realm {
-    let mut realm = Realm::new();
-    register_document(
-        &mut realm,
-        Document::from_html_document(&parse_raw_html(markup.into())),
-    )
-    .unwrap();
-    realm
-}
+mod common;
+use common::realm;
 
 fn assert_script(realm: &mut Realm, script: &str) {
     assert_eq!(

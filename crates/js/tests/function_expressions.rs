@@ -78,7 +78,15 @@ fn expressions_bind_dynamic_this_and_can_construct_instances() {
         "var o = {n: 42, get: function () { return this.n; }}; o.get()",
         Value::Number(42.0),
     );
-    assert_value("(function () { return this; })()", Value::Undefined);
+    assert_value(
+        "(function () { 'use strict'; return this; })()",
+        Value::Undefined,
+    );
+    // A sloppy-mode function called without a receiver sees the global object.
+    assert_eq!(
+        Realm::new().evaluate_script("(function () { return this; })() === globalThis"),
+        Ok(Value::Boolean(true))
+    );
     assert_value(
         "var C = function (n) { this.n = n; }; new C(42).n",
         Value::Number(42.0),
@@ -134,14 +142,12 @@ fn errors_preserve_binding_and_call_boundaries() {
 }
 
 #[test]
-fn unsupported_parameters_and_invalid_function_bodies_still_fail_to_parse() {
+fn invalid_parameters_and_function_bodies_still_fail_to_parse() {
     for source in [
         "function () {}", // A statement still requires a declaration name.
         "var f = function (x, x) {};",
-        "var f = function (x = 1) {};",
-        "var f = function (...args) {};",
-        "var f = function ({x}) {};",
-        "var f = function* () {};",
+        "var f = function (...args, last) {};",
+        "var f = function ({x}) { yield 1; };",
         "var f = function () { return ;",
         "while (true) { var f = function () { break; }; }",
         "outer: while (true) { var f = function () { continue outer; }; }",

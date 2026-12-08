@@ -34,6 +34,11 @@ pub(crate) fn is_valid_value(property: &str, value: &str) -> bool {
         return true;
     }
     let one_of = |keywords: &[&str]| keywords.contains(&lower.as_str());
+    // Area and line names are case-sensitive, so the grid parsers see the
+    // value as written.
+    if let Some(valid) = crate::grid::validate_longhand(property, value) {
+        return valid;
+    }
     match property {
         "display" => valid_display(&lower),
         "position" => one_of(&[
@@ -143,9 +148,12 @@ pub(crate) fn is_valid_value(property: &str, value: &str) -> bool {
             .or_else(|| parse_number(&lower))
             .is_some(),
         "z-index" => lower == "auto" || valid_integer(&lower),
-        "background-image" | "background-position" | "background-size" | "background-repeat" => {
-            crate::background::is_valid_longhand(property, &lower)
-        }
+        "background-image"
+        | "background-position"
+        | "background-size"
+        | "background-repeat"
+        | "background-origin"
+        | "background-clip" => crate::background::is_valid_longhand(property, &lower),
         _ => true,
     }
 }

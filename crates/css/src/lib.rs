@@ -21,6 +21,7 @@ mod cascade;
 mod color;
 mod computed;
 pub mod fonts;
+pub mod grid;
 mod matching;
 mod parser;
 mod presentational;
@@ -34,14 +35,16 @@ mod user_agent;
 mod validate;
 pub mod values;
 
+pub use background::{background_image_urls, rewrite_urls, url_argument};
 pub use cascade::{
-    AUTHOR_STYLED_PROPERTY, style_document, style_document_at, style_document_with_context,
-    style_document_with_state, style_document_with_state_at, style_document_with_state_context_at,
+    AUTHOR_STYLED_PROPERTY, media_query_matches, style_document, style_document_at,
+    style_document_with_context, style_document_with_state, style_document_with_state_at,
+    style_document_with_state_context_at,
 };
 pub use color::{CssColor, parse_color};
 pub use computed::{ComputedStyles, PseudoElement};
 pub use fonts::{FontFaceRule, FontSource, font_face_rules, parse_font_family_list};
-pub use matching::SelectorState;
+pub use matching::{SelectorMatcher, SelectorState};
 pub use parser::{parse_stylesheet, parse_stylesheet_with_errors};
 pub use selector::{
     AttributeOperator, AttributeSelector, Combinator, ComplexSelector, CompoundSelector,

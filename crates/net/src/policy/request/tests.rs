@@ -207,6 +207,7 @@ fn document_upgrade_precedes_url_validation_and_preserves_original_input() {
         document_url: crate::Url::parse("https://app.test/").unwrap(),
         content_security_policies: vec!["upgrade-insecure-requests".into()],
         block_external_network: false,
+        reporting_endpoints: Vec::new(),
     });
     request.set_environment(environment);
     let validated = RequestPolicy.validate_request(&request, 65_536).unwrap();

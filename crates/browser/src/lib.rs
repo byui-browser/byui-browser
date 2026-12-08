@@ -15,7 +15,7 @@ use net::{Request, RequestController, SchemeProviders};
 use security::{
     CookieJar, Origin, RendererSecurityContext,
     file_access::{FileAccessCapability, FileAccessError, TrustedDirectorySelection},
-    permissions::{PermissionKind, PermissionPolicy},
+    permissions::{PermissionKind, PermissionPolicy, PermissionState},
 };
 use storage::{
     NetworkPartitionStore, OriginStorage, PersistentOriginStorage, SharedStorage, StorageError,
@@ -31,13 +31,20 @@ use webapis::{
 };
 
 pub mod byui_provider;
+mod document_cookies;
 pub mod document_policy;
 mod document_security;
 pub mod fetch_capabilities;
 pub mod file_provider;
+mod input;
 mod load;
 pub mod refresh;
+mod scripts;
 mod storage_bridge;
+mod subresources;
+
+pub use input::{KeyInput, KeyModifiers, KeyOutcome};
+pub use webapis::editing::TextControlState;
 
 pub use storage_bridge::{
     StorageAction, StorageAvailability, StorageBridgeError, StorageEntry, StorageKind,
@@ -372,6 +379,39 @@ pub struct PageResources {
     /// One entry per `@font-face` rule whose font downloaded, in stylesheet
     /// order. Shared like [`Self::images`].
     pub fonts: Arc<[FontResource]>,
+    /// The character encoding label the document response declared in its
+    /// `Content-Type` `charset` (for example `"ISO-8859-1"`), which decoded
+    /// [`Page::html`]. `None` means UTF-8. Form submission encodes
+    /// `application/x-www-form-urlencoded` data with this encoding.
+    pub character_encoding: Option<String>,
+    /// The style sheet of each `<link rel="stylesheet">` and `<style>`
+    /// element the page loader read, in document order; the parts of
+    /// [`Page::stylesheets`] tied to their elements.
+    ///
+    /// When set, a page session decides which sheets apply from the live
+    /// document (scripts can add, remove, disable, or re-`media` them; see
+    /// [`PageSession::rendering_stylesheets`]) and fires `load`/`error` at
+    /// each link. `None`, as for hand-built pages, keeps
+    /// [`Page::stylesheets`] as the fixed list of sheets.
+    pub stylesheet_elements: Option<Arc<[ElementStylesheet]>>,
+}
+
+/// The style sheet the page loader read for one `<link rel="stylesheet">`
+/// or `<style>` element; see [`PageResources::stylesheet_elements`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementStylesheet {
+    /// The element's node index ([`html::NodeID::get`]) in a parse of
+    /// [`Page::html`].
+    pub node: usize,
+    /// A link's `href` attribute as written; `None` for `<style>`.
+    pub href: Option<String>,
+    /// The URL the sheet was finally served from (the document URL for
+    /// `<style>`); empty when it failed to load.
+    pub url: String,
+    /// The sheet's text in cascade order, imports first, with `url()`s
+    /// absolute; `None` when the link's sheet failed to load or was
+    /// blocked.
+    pub sources: Option<Vec<String>>,
 }
 
 /// A web font downloaded for an `@font-face` rule. The bytes are still in
@@ -518,6 +558,18 @@ fn home_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory is unavailable"))
 }
 
+/// Whether `policy` lets `origin` use HTTP cookies.
+///
+/// Cookies are allowed by default, as in mainstream browsers: only an
+/// explicit [`PermissionState::Denied`] decision (for example from
+/// [`BrowserRuntime::deny_permission`] or
+/// [`BrowserRuntime::revoke_permission`]) blocks them. Cross-site requests
+/// additionally need the initiating document's origin to be allowed, and
+/// `SameSite` rules still apply.
+pub fn cookies_allowed(policy: &PermissionPolicy, origin: &Origin) -> bool {
+    policy.decision(origin, PermissionKind::Cookies) != Some(PermissionState::Denied)
+}
+
 /// Browser-owned state shared by renderer realms during one browser session.
 #[derive(Debug, Clone)]
 pub struct BrowserRuntime {
@@ -650,8 +702,10 @@ impl BrowserRuntime {
 
     /// Forgets a recorded permission preference, restoring document defaults.
     ///
-    /// Ordinary HTTP(S) and internal pages default to allowing storage; cookies
-    /// and geolocation default to denied. This can restore storage access, so
+    /// Ordinary HTTP(S) and internal pages default to allowing storage, and
+    /// HTTP(S) pages to allowing cookies (see [`cookies_allowed`]);
+    /// geolocation defaults to denied. This can restore storage or cookie
+    /// access, so
     /// use [`Self::deny_permission`] or [`Self::revoke_permission`] to block it.
     pub fn reset_permission(&self, origin: &Origin, permission: PermissionKind) {
         self.permission_policy
@@ -717,6 +771,10 @@ impl BrowserRuntime {
                 scripts: None,
                 url: None,
                 document_policy: None,
+                character_encoding: None,
+                stylesheets: None,
+                stylesheet_elements: None,
+                images: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -757,6 +815,10 @@ impl BrowserRuntime {
                 scripts: None,
                 url: None,
                 document_policy: None,
+                character_encoding: None,
+                stylesheets: None,
+                stylesheet_elements: None,
+                images: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -779,6 +841,14 @@ impl BrowserRuntime {
     /// passed to [`PageSession::dispatch_click_at`].
     /// Script errors are retained in [`PageSession::initial_script_errors`];
     /// they do not abort loading or discard DOM changes and event listeners.
+    ///
+    /// Loading follows HTML's order: parser-blocking scripts (with
+    /// `document.currentScript` set), `readyState` `"interactive"`, `defer`
+    /// scripts, `DOMContentLoaded`, `async` scripts, then any scripts the
+    /// page inserted while loading (waiting up to ten seconds for their
+    /// downloads), `readyState` `"complete"`, `load`, and `pageshow`. Timers
+    /// and animation frames are left for the session's event loop; see
+    /// [`PageSession::run_pending_tasks`].
     pub fn open_page(
         &self,
         page: &Page,
@@ -848,6 +918,10 @@ impl BrowserRuntime {
                 scripts: Some(&page.scripts),
                 url: Some(&page.url),
                 document_policy: page.resources.document_policy.as_deref(),
+                character_encoding: page.resources.character_encoding.as_deref(),
+                stylesheets: Some(&page.stylesheets),
+                stylesheet_elements: page.resources.stylesheet_elements.as_deref(),
+                images: Some(Arc::clone(&page.resources.images)),
             },
             navigate,
             console,
@@ -882,6 +956,10 @@ impl BrowserRuntime {
                 scripts: Some(&page.scripts),
                 url: Some(&page.url),
                 document_policy: page.resources.document_policy.as_deref(),
+                character_encoding: page.resources.character_encoding.as_deref(),
+                stylesheets: Some(&page.stylesheets),
+                stylesheet_elements: page.resources.stylesheet_elements.as_deref(),
+                images: Some(Arc::clone(&page.resources.images)),
             },
             navigate,
             console,
@@ -991,8 +1069,42 @@ impl BrowserRuntime {
             document_policy::allows_inline(&policy, net::RequestDestination::Style),
             document_policy::allows_inline_attribute(&policy, net::RequestDestination::Style),
         );
+        if let Some(label) = input.character_encoding {
+            script_document.set_character_encoding(label);
+        }
+        if let Some(store) = document_cookies::DocumentCookieStore::new(
+            &document_url,
+            Arc::clone(&self.cookies),
+            self.permission_policy(),
+        ) {
+            script_document.set_cookie_store(Arc::new(store));
+        }
+        // Pages from the loader take their style sheets from the live
+        // document; others keep the sheets they were built with.
+        script_document.set_style_sheet_base_url(document_url.clone());
+        script_document.set_style_context(page_style_context(viewport, device_pixel_ratio));
+        let attached = match input.stylesheet_elements {
+            Some(elements) if !static_document => {
+                attach_stylesheets(&mut script_document, &html_document, elements)
+            }
+            _ => {
+                if let Some(sheets) = input.stylesheets {
+                    script_document.use_fixed_style_sheets(sheets.to_vec());
+                }
+                Vec::new()
+            }
+        };
+        let dynamic_styles = input.stylesheet_elements.is_some() && !static_document;
         let document = Arc::new(Mutex::new(script_document));
         let mut realm = Realm::new();
+        // Optimized execution is opt-in (BYUI_JS_BACKEND); scripts that
+        // cannot use it keep running in the VM, so the report is only logged.
+        log::debug!(
+            "{}",
+            realm
+                .set_jit_backend(js::jit::BackendRequest::from_env())
+                .diagnosis()
+        );
         register_window_with_security_context(&mut realm, security_context.clone())?;
         register_print(&mut realm, Arc::clone(&console))?;
         register_console(&mut realm, console)?;
@@ -1006,7 +1118,7 @@ impl BrowserRuntime {
         )?;
         webapis::register_fetch_with_document_policy(
             &mut realm,
-            controller,
+            Arc::clone(&controller),
             Some(initial_url),
             fetch_observer,
             Some(policy.clone()),
@@ -1018,8 +1130,21 @@ impl BrowserRuntime {
             })
         } else {
             let navigation_policy = policy.clone();
-            Arc::new(move |url, behavior| navigate(navigation_policy.upgrade_url(url), behavior))
+            Arc::new(move |url, behavior| {
+                let url = navigation_policy.upgrade_url(url);
+                if document_policy::allows_navigation(&navigation_policy, &url) {
+                    navigate(url, behavior);
+                } else {
+                    log::debug!("CSP navigation denied: {url}");
+                }
+            })
         };
+        // Links and forms that target a new tab bypass `Location`, so this
+        // document's `beforeunload` does not run for them.
+        document
+            .lock()
+            .unwrap()
+            .set_new_context_navigation(Arc::clone(&navigate));
         let location =
             register_location_with_navigation(&mut realm, document_url.clone(), navigate)?;
         register_shared_document_with_location(&mut realm, Arc::clone(&document), location)?;
@@ -1035,81 +1160,166 @@ impl BrowserRuntime {
         let sources = if static_document {
             Vec::new()
         } else {
-            let sources = match input.scripts {
+            match input.scripts {
                 Some(scripts) => scripts.to_vec(),
                 None => html_document.script_sources(),
-            };
-            if input.document_policy.is_some() {
-                // Revalidate source identity at the execution boundary as well
-                // as at load time, including hand-built Page values.
-                let scripts: Vec<_> = html_document
-                    .get_nodes()
-                    .iter()
-                    .filter_map(|node| {
-                        let html::NodeKind::Element(element) = node.get_kind() else {
-                            return None;
-                        };
-                        (element.get_name().eq_ignore_ascii_case("script"))
-                            .then(|| attribute(element.get_attributes(), "src").map(str::to_owned))
-                    })
-                    .collect();
-                sources
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, source)| {
-                        let allowed = match scripts.get(index) {
-                            Some(Some(src)) => document_url.join(src).is_ok_and(|url| {
-                                let mut request = Request::get(url.as_str());
-                                request.set_destination(net::RequestDestination::Script);
-                                let mut environment =
-                                    net::FetchEnvironment::from_url(document_url.clone())
-                                        .unwrap_or_else(|_| net::FetchEnvironment {
-                                            base_url: Some(document_url.clone()),
-                                            ..net::FetchEnvironment::default()
-                                        });
-                                environment.document_policy = Some(policy.clone());
-                                request.set_environment(environment);
-                                document_policy::check_request(&request).is_ok()
-                            }),
-                            Some(None) => document_policy::allows_inline(
-                                &policy,
-                                net::RequestDestination::Script,
-                            ),
-                            None => false,
-                        };
-                        if allowed { source } else { String::new() }
-                    })
-                    .collect()
-            } else {
-                sources
             }
         };
-        log::debug!("evaluating {} page scripts", sources.len());
-        let mut results = Vec::with_capacity(sources.len());
+        // One entry per `<script>` element, aligned with `sources`.
+        let elements = parser_script_elements(&html_document);
+        let sources: Vec<String> = if input.document_policy.is_some() {
+            // Revalidate source identity at the execution boundary as well
+            // as at load time, including hand-built Page values.
+            sources
+                .into_iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    let nonce = elements
+                        .get(index)
+                        .and_then(|element| element.nonce.as_deref());
+                    let allowed = match elements.get(index).map(|element| &element.src) {
+                        Some(Some(src)) => {
+                            document_policy::allows_parser_inserted_script(&policy, nonce)
+                                && document_url.join(src).is_ok_and(|url| {
+                                    scripts::script_url_allowed(&document_url, &policy, &url, nonce)
+                                })
+                        }
+                        Some(None) => document_policy::allows_inline_script(&policy, nonce),
+                        None => false,
+                    };
+                    if allowed { source } else { String::new() }
+                })
+                .collect()
+        } else {
+            sources
+        };
+
+        let lifecycle = webapis::install_document_lifecycle(&document)?;
+        let scripts = scripts::ScriptLoader::new(scripts::ScriptLoaderParts {
+            document: Arc::clone(&document),
+            evaluator: realm.script_evaluator(),
+            lifecycle: lifecycle.clone(),
+            window: window.clone(),
+            controller: Arc::clone(&controller),
+            document_url: document_url.clone(),
+            policy: policy.clone(),
+        });
+        if !static_document {
+            scripts.install(&document);
+        }
+        let subresources = dynamic_styles.then(|| {
+            subresources::SubresourceLoader::new(subresources::SubresourceLoaderParts {
+                document: Arc::clone(&document),
+                lifecycle: lifecycle.clone(),
+                window: window.clone(),
+                controller: Arc::clone(&controller),
+                document_url: document_url.clone(),
+                policy: policy.clone(),
+                stylesheets: &attached,
+                page_images: input.images.clone().unwrap_or_default(),
+            })
+        });
+
+        // HTML script ordering: parser-blocking scripts in document order,
+        // then readyState "interactive" and deferred scripts, then
+        // DOMContentLoaded, then async scripts
+        // (already downloaded by the loader, so they run in document order).
+        let order = parser_script_order(&elements, sources.len());
+        log::debug!("evaluating {} page scripts", order.len());
+        let mut results = vec![Value::Undefined; sources.len()];
         let mut initial_script_errors = Vec::new();
-        for (index, source) in sources.iter().enumerate() {
+        let mut run_parser_script = |index: usize, errors: &mut Vec<js::JsError>| {
+            let source = &sources[index];
+            let element = elements.get(index);
             log::trace!("evaluating script {index}: {} bytes", source.len());
-            let result = realm.evaluate_script(source);
+            let object =
+                element.and_then(|element| lifecycle.element_object(element.node).ok().flatten());
+            let previous = lifecycle.set_current_script(object.clone());
+            // Errors name the script by its URL, or the page and the
+            // script's position among the page's scripts when inline.
+            let name = match element.and_then(|element| element.src.as_deref()) {
+                Some(src) => document_url
+                    .join(src)
+                    .map_or_else(|_| src.to_owned(), |url| url.to_string()),
+                None => format!("{initial_url} (inline script {index})"),
+            };
+            let result = realm.evaluate_named_script(source, Some(&name));
+            lifecycle.set_current_script(previous);
             let checkpoint = webapis::run_window_microtasks(&window);
             let hashchange_checkpoint = webapis::run_window_hashchange_events(&window);
             match (result, checkpoint.and(hashchange_checkpoint)) {
-                (Ok(result), Ok(_)) => results.push(result),
+                (Ok(result), Ok(_)) => results[index] = result,
                 (Err(error), _) => {
                     let _ = report_window_error(&window, &error, initial_url);
-                    log::warn!("page script failed: {error}");
-                    initial_script_errors.push(error);
-                    results.push(Value::Undefined);
+                    log::warn!("page script failed: {}", error.describe());
+                    errors.push(error);
                 }
                 (Ok(_), Err(error)) => {
                     let _ = report_window_error(&window, &error, initial_url);
                     log::warn!("page script checkpoint failed: {error}");
-                    initial_script_errors.push(error);
-                    results.push(Value::Undefined);
+                    errors.push(error);
                 }
             }
+            scripts.mark_markup_scripts_started();
+            // An external parser script fires `load` once it has run.
+            if let (Some(element), Some(object)) = (element, object)
+                && element.src.is_some()
+                && !source.is_empty()
+            {
+                if let Err(error) = lifecycle.dispatch_element_event(&object, element.node, "load")
+                {
+                    log::warn!("script load event failed: {error}");
+                }
+                let _ = webapis::run_window_microtasks(&window);
+            }
+        };
+        for &index in &order.blocking {
+            run_parser_script(index, &mut initial_script_errors);
         }
-        log::debug!("evaluated {} page scripts", results.len());
+        // "The end" of parsing: the document becomes interactive before
+        // deferred scripts run.
+        lifecycle.set_ready_state(webapis::DocumentReadyState::Interactive)?;
+        webapis::run_window_microtasks(&window)?;
+        for &index in &order.deferred {
+            run_parser_script(index, &mut initial_script_errors);
+        }
+        lifecycle.dispatch_dom_content_loaded(&window)?;
+        webapis::run_window_microtasks(&window)?;
+        for &index in &order.asynchronous {
+            run_parser_script(index, &mut initial_script_errors);
+        }
+        log::debug!("evaluated {} page scripts", order.len());
+        // Scripts, style sheets, and images inserted before `load` delay it
+        // until they have run or loaded. Parser-inserted links and images
+        // fire their `load`/`error` events here, in document order.
+        let load_deadline = std::time::Instant::now() + LOAD_EVENT_SCRIPT_TIMEOUT;
+        loop {
+            scripts.run_ready();
+            if let Some(subresources) = &subresources {
+                subresources.run_ready();
+                subresources.reconcile();
+                subresources.run_ready();
+            }
+            let fetching = subresources
+                .as_ref()
+                .is_some_and(subresources::SubresourceLoader::in_flight);
+            let now = std::time::Instant::now();
+            if (!scripts.in_flight() && !fetching) || now >= load_deadline {
+                break;
+            }
+            let wake = load_deadline.min(now + SCRIPT_DOWNLOAD_POLL);
+            if scripts.in_flight() {
+                scripts.wait_for_download(wake);
+            } else {
+                std::thread::sleep(wake - now);
+            }
+        }
+        lifecycle.set_ready_state(webapis::DocumentReadyState::Complete)?;
+        webapis::run_window_microtasks(&window)?;
         webapis::dispatch_window_load(&window)?;
+        lifecycle.dispatch_pageshow(&window)?;
+        webapis::run_window_microtasks(&window)?;
+        scripts.mark_markup_scripts_started();
         Ok(BootedPage {
             session: PageSession {
                 realm,
@@ -1119,6 +1329,9 @@ impl BrowserRuntime {
                 initial_script_errors,
                 static_document,
                 document_policy: policy,
+                scripts,
+                subresources,
+                last_animation_frame: Mutex::new(None),
                 storage_context: storage_bridge::PageStorageContext::new(
                     security_context,
                     Arc::clone(&self.cookies),
@@ -1147,6 +1360,13 @@ pub struct PageSession {
     static_document: bool,
     document_policy: net::DocumentPolicy,
     storage_context: storage_bridge::PageStorageContext,
+    /// Runs script elements that page scripts insert.
+    scripts: scripts::ScriptLoader,
+    /// Fetches style sheet links and images scripts change, for pages
+    /// whose style sheets follow the live document.
+    subresources: Option<subresources::SubresourceLoader>,
+    /// When `requestAnimationFrame` callbacks last ran.
+    last_animation_frame: Mutex<Option<std::time::Instant>>,
 }
 
 impl PageSession {
@@ -1186,6 +1406,28 @@ impl PageSession {
             (Ok(value), Ok(_)) => Ok(value),
             (Ok(_), Err(error)) => Err(error),
         }
+    }
+
+    /// The author style sheet sources the page should render with now, in
+    /// cascade order, or `None` when the page keeps the fixed
+    /// [`Page::stylesheets`] it was opened with.
+    ///
+    /// For pages from the page loader (those with
+    /// [`PageResources::stylesheet_elements`]) the list follows the live
+    /// document: `<style>` elements scripts add, remove, or edit, links
+    /// scripts insert (once fetched), changed `media`, `disabled`, and
+    /// `href`, CSSOM rule edits, and adopted constructed sheets. Sheets
+    /// limited by `media` come wrapped in an `@media` block, so render the
+    /// list with the viewport's [`css::StyleContext`]. Compare lists to find
+    /// out whether a task changed the page's styles.
+    pub fn rendering_stylesheets(&self) -> Option<Vec<String>> {
+        self.subresources.as_ref()?;
+        Some(
+            self.document
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .style_sheet_sources(),
+        )
     }
 
     /// Returns the current live document serialization after script mutations.
@@ -1263,6 +1505,14 @@ impl PageSession {
                 Value::Number(ratio),
             ]);
         }
+        {
+            let mut document = self
+                .document
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let context = page_style_context(Some(viewport), ratio);
+            document.set_style_context(context);
+        }
         if dimensions_changed && let Err(error) = webapis::dispatch_window_resize(&self.window) {
             log::warn!("could not dispatch window resize event: {error}");
         } else if dimensions_changed
@@ -1285,6 +1535,15 @@ impl PageSession {
         }
         self.window
             .update_replaceable_read_only("devicePixelRatio", Value::Number(device_pixel_ratio));
+        {
+            let mut document = self
+                .document
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut context = document.style_context();
+            context.device_pixel_ratio = device_pixel_ratio as f32;
+            document.set_style_context(context);
+        }
         let width = match self.window.get("innerWidth") {
             Some(Value::Number(width)) => width,
             _ => 0.0,
@@ -1325,6 +1584,19 @@ impl PageSession {
         webapis::run_window_microtasks(&self.window)?;
         webapis::run_window_hashchange_events(&self.window)?;
         result
+    }
+
+    /// Fires this document's trusted `window` `unload` event before its
+    /// session is discarded.
+    ///
+    /// The event is delivered at most once for this session, and its
+    /// microtasks are drained before the method returns. A browser integration
+    /// should call this during document replacement or tab teardown, then
+    /// discard the session regardless of a listener error; this engine does
+    /// not provide a way to salvage the JavaScript realm or roll back effects
+    /// after teardown begins.
+    pub fn dispatch_unload(&self) -> JsResult<()> {
+        webapis::dispatch_window_unload(&self.window)
     }
 
     /// Fires a trusted native `keydown` event on this page's Window.
@@ -1415,6 +1687,137 @@ impl PageSession {
     pub fn run_animation_frames(&self) -> JsResult<usize> {
         webapis::run_window_animation_frames(&self.window)
     }
+
+    /// The document's current `document.readyState`. A session returned by
+    /// the `open_*` methods has finished loading, so this is
+    /// [`webapis::DocumentReadyState::Complete`].
+    pub fn ready_state(&self) -> webapis::DocumentReadyState {
+        self.scripts.lifecycle().ready_state()
+    }
+
+    /// Runs one turn of this page's event loop: inserted scripts whose
+    /// download finished, due `setTimeout`/`setInterval` callbacks, queued
+    /// `postMessage` deliveries, and, when a frame is due (every
+    /// [`ANIMATION_FRAME_INTERVAL`]), `requestAnimationFrame` callbacks. Each
+    /// task is followed by a microtask checkpoint.
+    ///
+    /// Call this from the page/event-loop thread whenever
+    /// [`Self::next_task_deadline`] has passed. It never blocks. Returns the
+    /// number of tasks run, so callers can skip relayout when it is zero.
+    /// Static local documents never run tasks.
+    pub fn run_pending_tasks(&self) -> JsResult<usize> {
+        if self.static_document {
+            return Ok(0);
+        }
+        let mut ran = self.scripts.run_ready();
+        if let Some(subresources) = &self.subresources {
+            subresources.reconcile();
+            ran += subresources.run_ready();
+        }
+        ran += webapis::run_window_timers(&self.window)?;
+        ran += webapis::run_window_messages(&self.window)?;
+        let now = std::time::Instant::now();
+        if self.animation_frame_due(now).is_some_and(|due| due <= now) {
+            *self
+                .last_animation_frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+            ran += webapis::run_window_animation_frames(&self.window)?;
+        }
+        ran += webapis::run_window_hashchange_events(&self.window)?;
+        webapis::run_window_microtasks(&self.window)?;
+        if ran > 0 {
+            self.scripts.mark_markup_scripts_started();
+        }
+        if let Some(subresources) = &self.subresources {
+            subresources.reconcile();
+        }
+        Ok(ran)
+    }
+
+    /// When the page next has a task for [`Self::run_pending_tasks`], or
+    /// `None` when nothing is scheduled: no timers, animation frame
+    /// callbacks, or script downloads.
+    ///
+    /// The result may already have passed. While an inserted script is
+    /// downloading, the deadline is at most a few milliseconds away so a
+    /// sleeping event loop notices the download finishing.
+    pub fn next_task_deadline(&self) -> Option<std::time::Instant> {
+        if self.static_document {
+            return None;
+        }
+        // Notice links and images the last task changed.
+        if let Some(subresources) = &self.subresources {
+            subresources.reconcile();
+        }
+        let now = std::time::Instant::now();
+        let timer = webapis::window_next_timer_delay(&self.window).map(|delay| now + delay);
+        let subresources_ready = self
+            .subresources
+            .as_ref()
+            .is_some_and(subresources::SubresourceLoader::has_ready);
+        let subresources_in_flight = self
+            .subresources
+            .as_ref()
+            .is_some_and(subresources::SubresourceLoader::in_flight);
+        let scripts = if self.scripts.has_ready() || subresources_ready {
+            Some(now)
+        } else if self.scripts.in_flight() || subresources_in_flight {
+            Some(now + SCRIPT_DOWNLOAD_POLL)
+        } else {
+            None
+        };
+        [timer, self.animation_frame_due(now), scripts]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Runs the event loop on the calling thread until no task is scheduled
+    /// or `budget` has elapsed, sleeping between tasks. Returns the number of
+    /// tasks run.
+    ///
+    /// Headless hosts use this to let a page settle after navigation: timer
+    /// chains, animation frames, and inserted scripts get to run. A page
+    /// with a repeating interval or animation loop is never idle, so it uses
+    /// the whole budget.
+    pub fn run_until_idle(&self, budget: Duration) -> JsResult<usize> {
+        let end = std::time::Instant::now() + budget;
+        let mut ran = 0;
+        loop {
+            ran += self.run_pending_tasks()?;
+            let Some(deadline) = self.next_task_deadline() else {
+                break;
+            };
+            let now = std::time::Instant::now();
+            if now >= end {
+                break;
+            }
+            let wake = deadline.min(end);
+            if wake > now {
+                if self.scripts.in_flight() {
+                    self.scripts
+                        .wait_for_download(wake.min(now + SCRIPT_DOWNLOAD_POLL));
+                } else {
+                    std::thread::sleep(wake - now);
+                }
+            }
+        }
+        Ok(ran)
+    }
+
+    /// When the next animation frame is due, if callbacks are waiting; `now`
+    /// when no frame has run yet.
+    fn animation_frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if !webapis::window_has_animation_frames(&self.window) {
+            return None;
+        }
+        let last = *self
+            .last_animation_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(last.map_or(now, |last| last + ANIMATION_FRAME_INTERVAL))
+    }
 }
 
 struct BootedPage {
@@ -1427,6 +1830,87 @@ struct PageInput<'a> {
     scripts: Option<&'a [String]>,
     url: Option<&'a str>,
     document_policy: Option<&'a net::DocumentPolicy>,
+    /// The response's declared character encoding label, if any.
+    character_encoding: Option<&'a str>,
+    /// [`Page::stylesheets`], the fixed sheets of a page without
+    /// `stylesheet_elements`.
+    stylesheets: Option<&'a [String]>,
+    /// [`PageResources::stylesheet_elements`].
+    stylesheet_elements: Option<&'a [ElementStylesheet]>,
+    /// [`PageResources::images`].
+    images: Option<Arc<[ImageResource]>>,
+}
+
+/// The style context a page is styled for in a `viewport` (CSS pixels,
+/// the CSS default when unknown) at `device_pixel_ratio`.
+fn page_style_context(
+    viewport: Option<ViewportSize>,
+    device_pixel_ratio: f64,
+) -> css::StyleContext {
+    let mut context = css::StyleContext {
+        device_pixel_ratio: device_pixel_ratio as f32,
+        ..css::StyleContext::default()
+    };
+    if let Some(viewport) = viewport.filter(|viewport| viewport.width > 0 && viewport.height > 0) {
+        context.viewport_width = viewport.width as f32;
+        context.viewport_height = viewport.height as f32;
+    }
+    context
+}
+
+/// Attaches the page loader's style sheets to their elements in `document`
+/// and returns the elements they belong to.
+///
+/// `elements` name nodes of the loader's parse of the same HTML, which
+/// matches `tree`. An entry whose node is not the expected `<link>` or
+/// `<style>` is matched to the next unclaimed element of that kind (and
+/// `href`) instead.
+fn attach_stylesheets<'a>(
+    document: &mut Document,
+    tree: &html::HTMLDocument,
+    elements: &'a [ElementStylesheet],
+) -> Vec<(html::NodeID, &'a ElementStylesheet)> {
+    let matches = |node: html::NodeID, sheet: &ElementStylesheet| {
+        let Some(html::NodeKind::Element(element)) = tree.get_node(node).map(html::Node::get_kind)
+        else {
+            return false;
+        };
+        match &sheet.href {
+            Some(href) => {
+                element.get_name() == "link"
+                    && attribute(element.get_attributes(), "href") == Some(href.as_str())
+            }
+            None => element.get_name() == "style",
+        }
+    };
+    let mut claimed = std::collections::HashSet::new();
+    let mut attached = Vec::with_capacity(elements.len());
+    for sheet in elements {
+        let expected = html::NodeID::new(sheet.node);
+        let node = if !claimed.contains(&expected) && matches(expected, sheet) {
+            Some(expected)
+        } else {
+            (0..tree.get_nodes_count())
+                .map(html::NodeID::new)
+                .find(|node| !claimed.contains(node) && matches(*node, sheet))
+        };
+        let Some(node) = node else {
+            log::warn!("no element for a loaded style sheet; it does not apply");
+            continue;
+        };
+        claimed.insert(node);
+        if let Some(sources) = &sheet.sources {
+            document.set_owned_style_sheet(
+                node,
+                webapis::OwnedStyleSheet {
+                    url: sheet.url.clone(),
+                    sources: sources.clone(),
+                },
+            );
+        }
+        attached.push((node, sheet));
+    }
+    attached
 }
 
 /// Loads the welcome page and resolves its local stylesheet and script links.
@@ -1437,6 +1921,102 @@ pub fn welcome_page() -> Page {
     runtime
         .block_on(load_page(&controller, "byui://welcome/page"))
         .expect("welcome page should be available through byui:")
+}
+
+/// Longest time the `load` event waits for scripts that page scripts
+/// inserted during loading to download and run.
+const LOAD_EVENT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the event loop checks on script downloads in flight when no
+/// other task is due sooner.
+const SCRIPT_DOWNLOAD_POLL: Duration = Duration::from_millis(10);
+
+/// Time between animation frames when `requestAnimationFrame` callbacks are
+/// waiting: about 60 frames per second.
+pub const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// A `<script>` element found by the parser, in document order.
+struct ParserScript {
+    node: html::NodeID,
+    src: Option<String>,
+    /// The `nonce` attribute, which a CSP `'nonce-…'` source may authorize.
+    nonce: Option<String>,
+    is_async: bool,
+    defer: bool,
+    classic: bool,
+}
+
+/// Lists the document's `<script>` elements in the order the loader stored
+/// their sources in [`Page::scripts`].
+fn parser_script_elements(document: &html::HTMLDocument) -> Vec<ParserScript> {
+    document
+        .get_nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let html::NodeKind::Element(element) = node.get_kind() else {
+                return None;
+            };
+            if !element.get_name().eq_ignore_ascii_case("script") {
+                return None;
+            }
+            let attributes = element.get_attributes();
+            Some(ParserScript {
+                node: html::NodeID::new(index),
+                src: attribute(attributes, "src").map(str::to_owned),
+                nonce: attribute(attributes, "nonce").map(str::to_owned),
+                is_async: attribute(attributes, "async").is_some(),
+                defer: attribute(attributes, "defer").is_some(),
+                classic: matches!(
+                    scripts::script_kind(
+                        attribute(attributes, "type"),
+                        attribute(attributes, "language")
+                    ),
+                    scripts::ScriptKind::Classic
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Parser-inserted script indices grouped by when they run.
+struct ParserScriptOrder {
+    /// Inline and plain external scripts, run while parsing.
+    blocking: Vec<usize>,
+    /// External `defer` scripts, run after parsing and before
+    /// `DOMContentLoaded`.
+    deferred: Vec<usize>,
+    /// External `async` scripts, run after `DOMContentLoaded`.
+    asynchronous: Vec<usize>,
+}
+
+impl ParserScriptOrder {
+    fn len(&self) -> usize {
+        self.blocking.len() + self.deferred.len() + self.asynchronous.len()
+    }
+}
+
+/// Groups `count` script sources by HTML execution timing. `async` and
+/// `defer` apply only to external scripts; non-classic types (modules and
+/// data blocks) do not run. Sources without a matching element (hand-built
+/// pages) run as blocking scripts.
+fn parser_script_order(elements: &[ParserScript], count: usize) -> ParserScriptOrder {
+    let mut order = ParserScriptOrder {
+        blocking: Vec::new(),
+        deferred: Vec::new(),
+        asynchronous: Vec::new(),
+    };
+    for index in 0..count {
+        match elements.get(index) {
+            Some(element) if !element.classic => {}
+            Some(element) if element.src.is_some() && element.is_async => {
+                order.asynchronous.push(index);
+            }
+            Some(element) if element.src.is_some() && element.defer => order.deferred.push(index),
+            _ => order.blocking.push(index),
+        }
+    }
+    order
 }
 
 fn attribute<'a>(attributes: &'a [html::Attribute], name: &str) -> Option<&'a str> {

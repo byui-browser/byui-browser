@@ -1,8 +1,10 @@
 //! In-memory permission decisions for web origins.
 //!
-//! This is the first, intentionally small permission layer. Decisions last
-//! only as long as the policy exists; persistence, user prompts, and IPC will
-//! be added later when the surrounding browser infrastructure is ready.
+//! Decisions last only as long as the browser-owned policy exists. The browser
+//! integration layer owns the policy's session/profile lifetime and any user
+//! prompt or persistence work; this crate only evaluates the current policy.
+//! Explicit denial is the fail-closed operation used for revocation, while
+//! clearing a decision restores the browser's default behavior.
 
 use std::collections::HashMap;
 
@@ -99,15 +101,14 @@ impl PermissionPolicy {
             .insert((origin, permission), PermissionState::Denied);
     }
 
-    /// Removes the recorded decision for `origin` and `permission`.
+    /// Clears the recorded decision for `origin` and `permission`.
     ///
-    /// After removal, [`Self::check`] returns [`PermissionState::Denied`].
-    /// A renderer bound to this policy instead falls back to its initial
-    /// decisions, which may allow storage. Use [`Self::deny`] to block access
-    /// regardless of those defaults.
+    /// This is the reset operation: later checks fall back to the renderer's
+    /// initial permission or the browser default. Use [`Self::deny`] when
+    /// revoking access must fail closed for existing renderer contexts.
     pub fn revoke(&mut self, origin: &Origin, permission: PermissionKind) {
         log::debug!(
-            "revoking {permission:?} for {}",
+            "clearing {permission:?} decision for {}",
             crate::origin_label(origin)
         );
         self.decisions.remove(&(origin.clone(), permission));
@@ -170,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn revoke_returns_permission_to_default_denial() {
+    fn revoke_returns_permission_to_default() {
         let site = origin("https", "example.com", 443);
         let mut policy = PermissionPolicy::new();
 
@@ -181,6 +182,7 @@ mod tests {
             policy.check(&site, PermissionKind::Cookies),
             PermissionState::Denied
         );
+        assert_eq!(policy.decision(&site, PermissionKind::Cookies), None);
     }
 
     #[test]

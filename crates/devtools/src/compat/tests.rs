@@ -11,7 +11,7 @@ impl PageScriptEngine for BareRealm {
     fn evaluate_page(&self, html: &str) -> js::JsResult<js::Value> {
         let realm = js::Realm::new();
         let mut last = js::Value::Undefined;
-        for source in html::parse_raw_html(html.to_owned()).script_sources() {
+        for source in html::parse_raw_html(html).script_sources() {
             last = realm.evaluate_script(&source)?;
         }
         Ok(last)
@@ -39,12 +39,12 @@ fn has(report: &AuditReport, area: Area, feature: &str) -> bool {
 
 #[test]
 fn reports_unsupported_javascript_syntax_with_locations() {
-    let script = "var total = 0;\nfunction* count() { yield total; }\nfor (var i = 0; i < 3; i++) { total += i; }\nvar kind = /x/.test('x');\nvar add = (a) => a + 1;";
+    let script = "var total = 0;\nexport const count = total;\nfor (var i = 0; i < 3; i++) { total += i; }\nvar kind = /x/.test('x');\nvar add = (a) => a + 1;";
     let report = audit("<script>x</script>", &[], &[script], None);
     let generator = report
         .in_area(Area::JavaScriptSyntax)
-        .find(|finding| finding.feature == "Generators (function*, yield)")
-        .expect("generators are not implemented by the engine");
+        .find(|finding| finding.feature == "ES module syntax (import / export)")
+        .expect("module syntax is not implemented by the engine");
     assert_eq!(generator.location.as_deref(), Some("inline script #1:2"));
     assert_eq!(generator.evidence, Evidence::Probed);
     // Supported syntax is checked but not reported. The `for` probe holds
@@ -123,7 +123,8 @@ fn css_findings_come_from_render_probes() {
                .sib + .sib { height: 10px; }";
     let report = audit("<div class=\"box\"></div>", &[css], &[], None);
     assert!(!has(&report, Area::CssAtRule, "@media"));
-    assert!(has(&report, Area::CssValue, "display: grid"));
+    // Grid layout is implemented, so its value probe passes.
+    assert!(!has(&report, Area::CssValue, "display: grid"));
     assert!(has(&report, Area::CssProperty, "text-shadow"));
     assert!(has(&report, Area::CssSelector, ":hover"));
     let shadow = report
@@ -250,18 +251,18 @@ fn parse_failures_carry_a_preview_of_the_failing_line() {
 
 #[test]
 fn located_findings_get_previews_and_unlocated_ones_do_not() {
-    let script = "var total = 0;\nfunction* count() { yield total; }";
+    let script = "var total = 0;\nexport const count = total;";
     let css = ".a { color: red; }\n.box { text-shadow: 1px 1px #000; }";
     let report = audit("<div class=\"box\"></div>", &[css], &[script], None);
     let generator = report
         .findings
         .iter()
-        .find(|finding| finding.feature == "Generators (function*, yield)")
+        .find(|finding| finding.feature == "ES module syntax (import / export)")
         .unwrap();
     let preview = generator.preview.as_ref().expect("script line is known");
     assert_eq!(preview.line, 2);
     assert_eq!(preview.column, None);
-    assert!(preview.focus().starts_with("function* count"));
+    assert!(preview.focus().starts_with("export const count"));
     let shadow = report
         .findings
         .iter()
@@ -308,6 +309,40 @@ fn previews_window_long_minified_lines_around_the_column() {
 }
 
 #[test]
+fn google_header_alignment_origin_and_svg_properties_are_supported() {
+    // The declarations Google's homepage header uses: flex alignment with
+    // its prefixed aliases, a scaled logo with a corner origin, and icons
+    // colored with `fill: currentColor`.
+    let report = audit(
+        "<div>example</div>",
+        &[
+            ".a{display:-webkit-box;display:flex;-webkit-box-align:center;-webkit-align-items:center;align-items:center;align-self:center}\
+             .b{transform:scale(.5);-webkit-transform-origin:left 0;-ms-transform-origin:left 0;transform-origin:left 0}\
+             .c{fill:currentColor;-webkit-animation:spin 1s linear infinite}@keyframes spin{to{opacity:1}}",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "align-items",
+        "-webkit-align-items",
+        "-webkit-box-align",
+        "align-self",
+        "transform-origin",
+        "-webkit-transform-origin",
+        "-ms-transform-origin",
+        "fill",
+        "-webkit-animation",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
 fn supported_css_properties_are_not_reported_as_missing() {
     let report = audit(
         "<div>example</div>",
@@ -335,7 +370,8 @@ fn supported_css_properties_are_not_reported_as_missing() {
             report.findings
         );
     }
-    assert!(has(&report, Area::CssValue, "Background url() images"));
+    // Loaded url() images paint (probed through the render crate).
+    assert!(!has(&report, Area::CssValue, "Background url() images"));
     assert!(has(
         &report,
         Area::CssValue,
@@ -427,6 +463,23 @@ fn new_css_layout_and_paint_properties_are_not_flagged_as_missing() {
 }
 
 #[test]
+fn flex_alignment_properties_are_probed_with_cross_axis_space() {
+    let report = audit(
+        "",
+        &[".a { align-items:center; -webkit-align-items:center; -webkit-box-align:center }"],
+        &[],
+        None,
+    );
+    for property in ["align-items", "-webkit-align-items", "-webkit-box-align"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
 fn visual_paint_properties_are_not_flagged_as_missing() {
     let report = audit(
         "",
@@ -480,6 +533,26 @@ fn interaction_and_text_quality_limitations_are_reported_precisely() {
         "Advanced word breaking",
     ] {
         assert!(has(&report, Area::CssValue, feature), "{feature}");
+    }
+}
+
+/// A side's border color only shows on a box with a border on that side. The
+/// generic probe's `border: 4px solid transparent` context used to be dropped
+/// as invalid, so these were reported as having no effect.
+#[test]
+fn border_top_and_bottom_color_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[".a {border-top-color:#1a1a1a;border-bottom-color:#1a1a1a}"],
+        &[],
+        None,
+    );
+    for property in ["border-top-color", "border-bottom-color"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
     }
 }
 

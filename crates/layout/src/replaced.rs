@@ -193,6 +193,15 @@ impl ReplacedBox {
             return constrain_with_ratio((w, h), (min_width, max_width), (min_height, max_height));
         }
 
+        // An `auto` width with a definite height follows the height after
+        // its own min/max clamp, keeping the ratio (CSS 2.2 §10.3.2).
+        if let (None, Some(h), Some(ratio)) = (width, height, natural.ratio) {
+            let used_height = clamp(h, min_height, max_height);
+            return (
+                clamp(used_height * ratio, min_width, max_width),
+                used_height,
+            );
+        }
         let tentative_width = width.unwrap_or_else(|| match (height, natural.ratio) {
             (Some(h), Some(ratio)) => h * ratio,
             _ => natural.width.unwrap_or(DEFAULT_WIDTH),
@@ -337,6 +346,18 @@ mod tests {
         let mut style = ComputedStyle::anonymous(None);
         style.width = Dimension::Px(60.0);
         assert_eq!(image.used_size(&style, Some(500.0), None), (60.0, 30.0));
+    }
+
+    #[test]
+    fn auto_width_follows_the_clamped_height() {
+        let mut style = ComputedStyle::anonymous(None);
+        style.height = Dimension::Px(200.0);
+        style.max_height = Dimension::Percent(100.0);
+        // A 500x200 picture capped at 50px tall is 125px wide.
+        assert_eq!(
+            replaced(bitmap(500.0, 200.0)).used_size(&style, Some(800.0), Some(50.0)),
+            (125.0, 50.0)
+        );
     }
 
     #[test]

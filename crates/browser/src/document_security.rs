@@ -15,11 +15,12 @@ pub(crate) fn sanitize_html(source: &str, url: &Url, policy: Option<&DocumentPol
                     RequestDestination::Style,
                 )
                 && crate::document_policy::allows_inline(policy, RequestDestination::Style)
+                && !crate::document_policy::restricts_base_url(policy)
         })
     {
         return source.to_owned();
     }
-    let mut document = html::parse_raw_html(source.to_owned());
+    let mut document = html::parse_raw_html(source);
     sanitize_document(&mut document, url, policy);
     document.inner_html()
 }
@@ -40,7 +41,8 @@ pub(crate) fn sanitize_document(
     let style_elements = policy.is_none_or(|policy| {
         crate::document_policy::allows_inline(policy, RequestDestination::Style)
     });
-    if !local && inline_script && inline_style && style_elements {
+    let base_policy = policy.filter(|policy| crate::document_policy::restricts_base_url(policy));
+    if !local && inline_script && inline_style && style_elements && base_policy.is_none() {
         return;
     }
     let mut removed = Vec::new();
@@ -85,6 +87,17 @@ pub(crate) fn sanitize_document(
                     return false;
                 }
                 if !inline_style && name == "style" {
+                    return false;
+                }
+                // CSP `base-uri`: a disallowed `<base href>` leaves the
+                // document URL as the base URL.
+                if tag == "base"
+                    && name == "href"
+                    && let Some(policy) = base_policy
+                    && !url
+                        .join(attribute.get_value().trim())
+                        .is_ok_and(|base| crate::document_policy::allows_base_url(policy, &base))
+                {
                     return false;
                 }
                 if local

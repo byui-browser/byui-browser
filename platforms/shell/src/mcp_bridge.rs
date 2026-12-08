@@ -185,6 +185,29 @@ impl ShellBackend {
         })
     }
 
+    /// Waits for anything keyboard input started and reports whether it
+    /// navigated away from `before`.
+    fn key_outcome(
+        &self,
+        before: &ActivePage,
+        default_allowed: bool,
+    ) -> BackendResult<ClickOutcome> {
+        let (after, script_error) = self.settled()?;
+        if after.tab != before.tab || after.document_id != before.document_id {
+            if after.failed {
+                return Err(BackendError::new(format!(
+                    "the key press navigated to {}, which could not load",
+                    after.url
+                )));
+            }
+            return Ok(ClickOutcome::Navigated(PageSummary {
+                url: after.url,
+                script_errors: script_error.into_iter().collect(),
+            }));
+        }
+        Ok(ClickOutcome::Handled { default_allowed })
+    }
+
     fn live_document(&self, active: &ActivePage) -> BackendResult<html::HTMLDocument> {
         active
             .page
@@ -288,6 +311,30 @@ impl BrowserBackend for ShellBackend {
             }
         }
         Ok(ClickOutcome::Handled { default_allowed })
+    }
+
+    fn type_text(&mut self, node: Option<html::NodeID>, text: &str) -> BackendResult<ClickOutcome> {
+        let before = self.when_idle()?;
+        before
+            .page
+            .type_text(node, text, self.timeout)
+            .map_err(BackendError::new)?;
+        self.key_outcome(&before, true)
+    }
+
+    fn press_key(
+        &mut self,
+        key: &str,
+        modifiers: browser::KeyModifiers,
+    ) -> BackendResult<ClickOutcome> {
+        let before = self.when_idle()?;
+        let mut input = browser::KeyInput::new(key);
+        input.modifiers = modifiers;
+        let outcome = before
+            .page
+            .press_key(input, self.timeout)
+            .map_err(BackendError::new)?;
+        self.key_outcome(&before, outcome.allowed)
     }
 
     fn console(&mut self, clear: bool) -> Vec<ConsoleEntry> {

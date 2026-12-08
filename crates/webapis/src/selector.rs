@@ -1,6 +1,18 @@
-//! Simple selector parsing for `Document::query_selector_all`.
+//! Selector parsing and matching for script APIs such as
+//! `querySelectorAll()`, `matches()`, and `closest()`.
+//!
+//! Parsing and matching reuse the CSS engine (`css::parse_selector_list` and
+//! [`css::SelectorMatcher`]), so scripts get the same selector support as
+//! stylesheets: type, universal, ID, class, and attribute selectors; the
+//! descendant, child, and sibling combinators; and the structural and logical
+//! pseudo-classes the style engine implements. `:focus` follows the
+//! document's focused element; hover and active state are never set.
+//! Pseudo-elements never match, and `:scope` behaves like `:root` rather than
+//! the element a query starts from.
 
-/// Error returned when a `query_selector_all` selector is invalid or unsupported.
+use html::{HTMLDocument, NodeID};
+
+/// Error returned when a selector is invalid or unsupported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectorError {
     /// Human-readable explanation of the selector error.
@@ -23,109 +35,98 @@ impl std::fmt::Display for SelectorError {
 
 impl std::error::Error for SelectorError {}
 
-#[derive(Debug)]
-pub(crate) struct SimpleSelector {
-    element_name: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
+/// Parses a comma-separated selector list, rejecting empty input.
+pub(crate) fn parse_selector_list(selector: &str) -> Result<css::SelectorList, SelectorError> {
+    if selector.trim().is_empty() {
+        return Err(SelectorError::new("empty selector"));
+    }
+    let list = css::parse_selector_list(selector).map_err(|error| {
+        SelectorError::new(format!("'{selector}' is not a valid selector: {error}"))
+    })?;
+    if list.selectors.is_empty() {
+        return Err(SelectorError::new("empty selector"));
+    }
+    Ok(list)
 }
 
-impl SimpleSelector {
-    pub(crate) fn matches(&self, element: &html::ElementData) -> bool {
-        if let Some(name) = &self.element_name
-            && element.get_name() != name
-        {
-            return false;
-        }
-        if let Some(id) = &self.id
-            && !element
-                .get_attributes()
-                .iter()
-                .any(|attribute| attribute.get_name() == "id" && *attribute.get_value() == *id)
-        {
-            return false;
-        }
-        self.classes.iter().all(|class| {
-            element.get_attributes().iter().any(|attribute| {
-                attribute.get_name() == "class"
-                    && attribute
-                        .get_value()
-                        .split_whitespace()
-                        .any(|value| value == class)
-            })
+/// Selector state for a script query: only focus is tracked by the DOM.
+fn state(focused: Option<NodeID>) -> css::SelectorState {
+    css::SelectorState {
+        focused,
+        ..css::SelectorState::default()
+    }
+}
+
+/// The element descendants of `root` matching `selector`, in tree order.
+pub(crate) fn query_all(
+    document: &HTMLDocument,
+    root: NodeID,
+    selector: &str,
+    focused: Option<NodeID>,
+) -> Result<Vec<NodeID>, SelectorError> {
+    let list = parse_selector_list(selector)?;
+    Ok(css::SelectorMatcher::new(document, state(focused)).query_all(&list, root))
+}
+
+/// A reusable matcher bound to one document snapshot and parsed selector.
+pub(crate) struct CompiledSelector<'d> {
+    matcher: css::SelectorMatcher<'d>,
+    list: css::SelectorList,
+}
+
+impl<'d> CompiledSelector<'d> {
+    /// Parses `selector` and prepares to match it against `document`.
+    pub(crate) fn new(
+        document: &'d HTMLDocument,
+        selector: &str,
+        focused: Option<NodeID>,
+    ) -> Result<Self, SelectorError> {
+        Ok(Self {
+            list: parse_selector_list(selector)?,
+            matcher: css::SelectorMatcher::new(document, state(focused)),
         })
     }
+
+    /// Whether element `node` matches the selector.
+    pub(crate) fn matches(&self, node: NodeID) -> bool {
+        self.matcher.matches(&self.list, node)
+    }
 }
 
-pub(crate) fn parse_selector_list(selector: &str) -> Result<Vec<SimpleSelector>, SelectorError> {
-    selector
-        .split(',')
-        .map(str::trim)
-        .map(parse_simple_selector)
-        .collect()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_simple_selector(selector: &str) -> Result<SimpleSelector, SelectorError> {
-    if selector.is_empty() || selector.chars().any(char::is_whitespace) {
-        return Err(SelectorError::new("unsupported or empty selector"));
+    #[test]
+    fn combinators_and_attribute_selectors_match() {
+        let document = html::parse_raw_html(
+            "<div id='d'><span class='s'>a</span></div><form name='f'>\
+             <input type='hidden' name='a'><input name='q'></form>",
+        );
+        let root = *document.get_root();
+        assert_eq!(
+            query_all(&document, root, "#d span", None).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            query_all(&document, root, "div > span.s", None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            query_all(&document, root, "input[type=hidden]", None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            query_all(&document, root, "form[name=\"f\"] input", None)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(query_all(&document, root, "", None).is_err());
+        assert!(query_all(&document, root, "p >", None).is_err());
     }
-    let mut parsed = SimpleSelector {
-        element_name: None,
-        id: None,
-        classes: Vec::new(),
-    };
-    let mut remaining = selector;
-    if let Some(first) = remaining.chars().next()
-        && first != '#'
-        && first != '.'
-        && first != '*'
-    {
-        let end = remaining.find(['#', '.']).unwrap_or(remaining.len());
-        let name = &remaining[..end];
-        if !is_identifier(name) {
-            return Err(SelectorError::new("invalid element selector"));
-        }
-        parsed.element_name = Some(name.to_ascii_lowercase());
-        remaining = &remaining[end..];
-    } else if remaining.starts_with('*') {
-        remaining = &remaining[1..];
-    }
-    while !remaining.is_empty() {
-        let marker = remaining.as_bytes()[0] as char;
-        if marker != '#' && marker != '.' {
-            return Err(SelectorError::new("invalid selector syntax"));
-        }
-        let value_end = remaining[1..]
-            .find(['#', '.'])
-            .map_or(remaining.len(), |index| index + 1);
-        let value = &remaining[1..value_end];
-        if !is_identifier(value) {
-            return Err(SelectorError::new("invalid selector name"));
-        }
-        if marker == '#' {
-            if parsed.id.replace(value.to_owned()).is_some() {
-                return Err(SelectorError::new("selector has multiple IDs"));
-            }
-        } else {
-            parsed.classes.push(value.to_owned());
-        }
-        remaining = &remaining[value_end..];
-    }
-    if parsed.element_name.is_none()
-        && parsed.id.is_none()
-        && parsed.classes.is_empty()
-        && selector != "*"
-    {
-        return Err(SelectorError::new(
-            "selector must contain a simple selector",
-        ));
-    }
-    Ok(parsed)
-}
-
-fn is_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
 }

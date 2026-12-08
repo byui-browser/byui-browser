@@ -19,6 +19,12 @@ pub(crate) fn register(realm: &mut Realm, base_url: Option<&str>) -> JsResult<()
         }),
         Arc::new(move |arguments| build(arguments, base_url.as_deref())),
     );
+    let prototype = crate::interfaces::shared_prototype("Request");
+    crate::interfaces::attach(&constructor, &prototype);
+    crate::interfaces::declare_methods(
+        &prototype,
+        &["clone", "arrayBuffer", "blob", "formData", "json", "text"],
+    );
     realm.register_global_value("Request", Value::Function(constructor.clone()))?;
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
         window.set("Request", Value::Function(constructor));
@@ -91,7 +97,9 @@ fn copy_headers(request: &mut NetRequest, headers: &Object) -> JsResult<()> {
         ) {
             continue;
         }
-        if let Some(value) = headers.get(&name) {
+        if let Some(value) = headers.get(&name)
+            && !matches!(value, Value::Null | Value::Undefined)
+        {
             request
                 .set_header(
                     net::HeaderName::try_from(name.as_str())
@@ -105,7 +113,48 @@ fn copy_headers(request: &mut NetRequest, headers: &Object) -> JsResult<()> {
     Ok(())
 }
 
-fn request_object(request: NetRequest) -> Object {
+/// Applies the supported `HeadersInit` forms to a network request.
+pub(crate) fn apply_headers_init(request: &mut NetRequest, value: &Value) -> JsResult<()> {
+    match value {
+        Value::Object(headers) => copy_headers(request, headers),
+        Value::Array(entries) => {
+            let length = entries
+                .get("length")
+                .and_then(|value| match value {
+                    Value::Number(value) => Some(value as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            for index in 0..length {
+                let Some(Value::Array(pair)) = entries.get(&index.to_string()) else {
+                    return Err(JsError::new("TypeError: header entries must be pairs"));
+                };
+                let name = pair
+                    .get("0")
+                    .ok_or_else(|| JsError::new("TypeError: header name is required"))?
+                    .to_string();
+                let value = pair
+                    .get("1")
+                    .ok_or_else(|| JsError::new("TypeError: header value is required"))?
+                    .to_string();
+                request
+                    .set_header(
+                        net::HeaderName::try_from(name.as_str())
+                            .map_err(|_| JsError::new("TypeError: invalid header name"))?,
+                        net::HeaderValue::try_from(value)
+                            .map_err(|_| JsError::new("TypeError: invalid header value"))?,
+                    )
+                    .map_err(|error| JsError::new(error.to_string()))?;
+            }
+            Ok(())
+        }
+        _ => Err(JsError::new(
+            "TypeError: headers must be an object or sequence",
+        )),
+    }
+}
+
+pub(crate) fn request_object(request: NetRequest) -> Object {
     let request = Arc::new(Mutex::new(request));
     let body_used = Arc::new(Mutex::new(false));
     let object = Object::new();
@@ -136,16 +185,29 @@ fn request_object(request: NetRequest) -> Object {
     );
     object.set("integrity", Value::String(String::new()));
     object.set("keepalive", Value::Boolean(false));
-    object.set("body", Value::Null);
+    // The engine has no ReadableStream value. A non-null marker preserves the
+    // observable distinction between a null body and a supported buffered body.
+    object.set(
+        "body",
+        if request_snapshot.body().is_some() {
+            Value::Object(Object::new())
+        } else {
+            Value::Null
+        },
+    );
     object.set(
         "headers",
         Value::Object(headers_object(Arc::clone(&request))),
     );
 
     let body_copy_request = Arc::clone(&request);
+    let body_copy_used = Arc::clone(&body_used);
     object.set_method(
         "__body_copy",
         Arc::new(move |_| {
+            if *body_copy_used.lock().unwrap() {
+                return Err(JsError::new("TypeError: body is already used"));
+            }
             let request = body_copy_request.lock().unwrap();
             if request.body().is_none() {
                 return Ok(Value::Null);
@@ -160,6 +222,36 @@ fn request_object(request: NetRequest) -> Object {
                 .block_on(body.bytes())
                 .map_err(|error| JsError::new(error.to_string()))?;
             Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        }),
+    );
+    let fetch_request = Arc::clone(&request);
+    let fetch_used = Arc::clone(&body_used);
+    object.set_method(
+        "__fetch_init",
+        Arc::new(move |_| {
+            let mut request = fetch_request.lock().unwrap();
+            let body = request
+                .clone_body()
+                .map_err(|error| JsError::new(error.to_string()))?;
+            let body_bytes = if let Some(body) = body {
+                let runtime = tokio::runtime::Runtime::new()
+                    .map_err(|error| JsError::new(error.to_string()))?;
+                Some(
+                    runtime
+                        .block_on(body.bytes())
+                        .map_err(|error| JsError::new(error.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let snapshot = request_init_object(&request, body_bytes.as_deref())?;
+            if body_bytes.is_some() {
+                request
+                    .set_body(None)
+                    .map_err(|error| JsError::new(error.to_string()))?;
+                *fetch_used.lock().unwrap() = true;
+            }
+            Ok(Value::Object(snapshot))
         }),
     );
     let clone_request = Arc::clone(&request);
@@ -178,13 +270,8 @@ fn request_object(request: NetRequest) -> Object {
             Ok(Value::Object(request_object(request)))
         }),
     );
-    object.set_method(
-        "bodyUsed",
-        Arc::new({
-            let body_used = Arc::clone(&body_used);
-            move |_| Ok(Value::Boolean(*body_used.lock().unwrap()))
-        }),
-    );
+    let body_used_property = object.clone();
+    object.set("bodyUsed", Value::Boolean(false));
     for (name, kind) in [
         ("text", 0),
         ("json", 1),
@@ -194,20 +281,33 @@ fn request_object(request: NetRequest) -> Object {
     ] {
         let request = Arc::clone(&request);
         let used = Arc::clone(&body_used);
+        let property = body_used_property.clone();
         object.set_method(
             name,
-            Arc::new(move |_| consume(request.clone(), used.clone(), kind)),
+            Arc::new(move |_| consume(request.clone(), used.clone(), property.clone(), kind)),
         );
     }
+    crate::interfaces::adopt(&object, &crate::interfaces::shared_prototype("Request"));
     object
 }
 
-fn consume(request: Arc<Mutex<NetRequest>>, used: Arc<Mutex<bool>>, kind: u8) -> JsResult<Value> {
+fn consume(
+    request: Arc<Mutex<NetRequest>>,
+    used: Arc<Mutex<bool>>,
+    object: Object,
+    kind: u8,
+) -> JsResult<Value> {
+    if kind == 4 {
+        return rejected(
+            "TypeError: formData() is unsupported without a JavaScript FormData value",
+        );
+    }
     let mut used_guard = used.lock().unwrap();
     if *used_guard {
         return rejected("TypeError: body is already used");
     }
     *used_guard = true;
+    object.set("bodyUsed", Value::Boolean(true));
     let mut request = request.lock().unwrap();
     let body = request.clone_body().ok().flatten();
     request
@@ -230,34 +330,151 @@ fn consume(request: Arc<Mutex<NetRequest>>, used: Arc<Mutex<bool>>, kind: u8) ->
             "({})",
             String::from_utf8_lossy(&bytes)
         ))?)),
-        2 => Ok(fulfilled(Value::String(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))),
-        3 => Ok(fulfilled(Value::String(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))),
-        _ => Err(JsError::new(
-            "TypeError: formData() is not supported for Request bodies",
-        )),
+        2 => Ok(fulfilled(byte_array(&bytes))),
+        3 => Ok(fulfilled(blob_object(&bytes))),
+        _ => unreachable!(),
     }
 }
 
-fn headers_object(request: Arc<Mutex<NetRequest>>) -> Object {
+fn byte_array(bytes: &[u8]) -> Value {
+    let array = Object::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        array.set(index.to_string(), Value::Number(f64::from(*byte)));
+    }
+    array.set("length", Value::Number(bytes.len() as f64));
+    Value::Array(array)
+}
+
+fn blob_object(bytes: &[u8]) -> Value {
+    let blob = Object::new();
+    blob.set_read_only("size", Value::Number(bytes.len() as f64));
+    blob.set_read_only("type", Value::String(String::new()));
+    Value::Object(blob)
+}
+
+fn request_init_object(request: &NetRequest, body: Option<&[u8]>) -> JsResult<Object> {
+    let init = Object::new();
+    init.set("method", Value::String(request.method().to_string()));
+    init.set(
+        "headers",
+        Value::Object(headers_object_from_snapshot(request.headers())),
+    );
+    init.set("mode", Value::String(mode(request.mode()).into()));
+    init.set(
+        "credentials",
+        Value::String(credentials(request.credentials_mode()).into()),
+    );
+    init.set("cache", Value::String(cache(request.cache()).into()));
+    init.set(
+        "redirect",
+        Value::String(redirect(request.redirect()).into()),
+    );
+    if let Some(body) = body {
+        init.set(
+            "body",
+            Value::String(String::from_utf8_lossy(body).into_owned()),
+        );
+    }
+    init.set("url", Value::String(request.url().to_owned()));
+    Ok(init)
+}
+
+fn headers_object_from_snapshot(headers: &net::Headers) -> Object {
     let object = Object::new();
-    for (name, value) in request.lock().unwrap().headers().iter() {
+    for (name, value) in headers.iter() {
         object.set(name.as_str(), Value::String(value));
     }
-    let request_for_get = Arc::clone(&request);
+    object
+}
+
+fn headers_object(request: Arc<Mutex<NetRequest>>) -> Object {
+    let object = headers_object_from_snapshot(request.lock().unwrap().headers());
+    let get_request = Arc::clone(&request);
     object.set_method(
         "get",
         Arc::new(move |args| {
             let name = args.first().map_or_else(String::new, Value::to_string);
-            Ok(request_for_get
+            Ok(get_request
                 .lock()
                 .unwrap()
                 .headers()
                 .get(&name)
                 .map_or(Value::Null, Value::String))
+        }),
+    );
+    let has_request = Arc::clone(&request);
+    object.set_method(
+        "has",
+        Arc::new(move |args| {
+            let name = args.first().map_or_else(String::new, Value::to_string);
+            Ok(Value::Boolean(
+                has_request.lock().unwrap().headers().has(&name),
+            ))
+        }),
+    );
+    for (name, operation) in [("append", 0), ("set", 1), ("delete", 2)] {
+        let request = Arc::clone(&request);
+        let object_for_property = object.clone();
+        object.set_method(
+            name,
+            Arc::new(move |args| {
+                let header_name = args.first().map_or_else(String::new, Value::to_string);
+                let mut request = request.lock().unwrap();
+                if operation == 2 {
+                    request
+                        .delete_header(&header_name)
+                        .map_err(|error| JsError::new(error.to_string()))?;
+                    object_for_property.set(&header_name, Value::Null);
+                } else {
+                    let value = args
+                        .get(1)
+                        .ok_or_else(|| JsError::new("TypeError: header value is required"))?
+                        .to_string();
+                    if operation == 0 {
+                        request
+                            .append_header(
+                                net::HeaderName::try_from(header_name.as_str())
+                                    .map_err(|_| JsError::new("TypeError: invalid header name"))?,
+                                net::HeaderValue::try_from(value.clone())
+                                    .map_err(|_| JsError::new("TypeError: invalid header value"))?,
+                            )
+                            .map_err(|error| JsError::new(error.to_string()))?;
+                    } else {
+                        request
+                            .set_header(
+                                net::HeaderName::try_from(header_name.as_str())
+                                    .map_err(|_| JsError::new("TypeError: invalid header name"))?,
+                                net::HeaderValue::try_from(value.clone())
+                                    .map_err(|_| JsError::new("TypeError: invalid header value"))?,
+                            )
+                            .map_err(|error| JsError::new(error.to_string()))?;
+                    }
+                    let current_value = request
+                        .headers()
+                        .get(&header_name)
+                        .unwrap_or_else(|| value.clone());
+                    object_for_property.set(header_name, Value::String(current_value));
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+    }
+    let for_each_request = Arc::clone(&request);
+    let for_each_object = object.clone();
+    object.set_method(
+        "forEach",
+        Arc::new(move |args| {
+            let Some(Value::Function(callback)) = args.first() else {
+                return Err(JsError::new("TypeError: callback is required"));
+            };
+            for (name, value) in for_each_request.lock().unwrap().headers().iter() {
+                callback.call(&[
+                    Value::String(value.clone()),
+                    Value::String(name.to_string()),
+                    Value::Object(for_each_object.clone()),
+                ])?;
+            }
+            Ok(Value::Undefined)
         }),
     );
     object

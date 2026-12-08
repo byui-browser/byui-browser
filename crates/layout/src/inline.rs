@@ -1120,9 +1120,25 @@ fn chunk(prepared: &Prepared<'_>) -> Vec<Chunk> {
     chunks
 }
 
+/// The baseline of the first line box inside a box, relative to the same
+/// origin as the box's fragments.
+pub(crate) fn first_baseline(layout_box: &LayoutBox) -> Option<f32> {
+    layout_box
+        .lines
+        .first()
+        .map(|line| line.baseline)
+        .or_else(|| {
+            layout_box
+                .children
+                .iter()
+                .filter(|child| child.placement == Placement::InFlow)
+                .find_map(first_baseline)
+        })
+}
+
 /// The baseline of the last line box inside a box, relative to the same
 /// origin as the box's fragments (CSS 2.2 §10.8.1 for inline-blocks).
-fn last_baseline(layout_box: &LayoutBox) -> Option<f32> {
+pub(crate) fn last_baseline(layout_box: &LayoutBox) -> Option<f32> {
     layout_box
         .children
         .iter()

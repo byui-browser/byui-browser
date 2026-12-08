@@ -10,6 +10,11 @@ use crate::{FontMetrics, ImageMetrics, LayoutBox, LayoutTree, NoImages, Size};
 /// State shared by the layout algorithms.
 pub(crate) struct Context<'a> {
     pub fonts: &'a dyn FontMetrics,
+    /// The definite height of the containing block of the inline content
+    /// being laid out, which percentage heights of atomic inlines (such as
+    /// `<img style="max-height:100%">`) resolve against. `None` when
+    /// indefinite or outside inline layout.
+    pub inline_cb_height: std::cell::Cell<Option<f32>>,
 }
 
 /// Lays out `document` for a viewport of `viewport` CSS pixels.
@@ -32,17 +37,24 @@ pub(crate) struct Context<'a> {
 /// - Canvas background propagation from the root element or `body`
 ///   (CSS Backgrounds 3 §2.11.2).
 ///
-/// `display:flex` and `display:inline-flex` use a single-line flex subset with
-/// `flex-direction:row|column`, `flex-basis`, `flex-grow`, `flex-shrink`, and
-/// `gap`. Main-axis free-space distribution and `align-items` start, center,
-/// and end placement are supported for definite cross sizes. Wrapping, full
-/// baseline/stretch alignment, and anonymous flex items for mixed text are
-/// not implemented.
-/// Grid currently supports one column of items with explicit
-/// `grid-template-rows` length/percentage/`auto` tracks. Items start at their
-/// row's beginning but retain natural sizes. Columns, `repeat()`, flexible
-/// tracks, auto-placement beyond this single column, and item stretching are
-/// not implemented; unsupported grid placement falls back to source order.
+/// `display:flex` and `display:inline-flex` (and the `-webkit-box` /
+/// `-webkit-flex` aliases) support
+/// `flex-direction:row|row-reverse|column|column-reverse`, `flex-wrap`,
+/// `order`, `flex-basis`, `flex-grow`, `flex-shrink`, `gap`,
+/// `justify-content`, `align-content`, and `align-items` / `align-self`
+/// (`stretch`, `flex-start`/`start`, `flex-end`/`end`, `center`, their
+/// `safe`/`unsafe` forms, and first/last `baseline`; baseline alignment
+/// applies in rows and falls back to `flex-start` in columns). Anonymous
+/// flex items for mixed text and full baseline-sharing groups are not
+/// implemented.
+/// `display: grid` and `inline-grid` follow CSS Grid Layout 1: track lists
+/// with `fr`, `minmax()`, `fit-content()`, intrinsic sizes, `repeat()`
+/// (including `auto-fill` / `auto-fit`) and named lines, named areas,
+/// implicit tracks, sparse and `dense` auto-placement in either flow, line
+/// and span placement, gaps, box alignment, absolutely positioned items
+/// against their grid area, and the container's intrinsic sizes. See the
+/// `grid` module for the algorithm and its limitations (no baseline
+/// alignment, `subgrid`, or `masonry`).
 /// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
 ///   model with the automatic table layout algorithm: anonymous table boxes
 ///   for misplaced content, captions, header and footer groups, `colspan`
@@ -93,10 +105,13 @@ pub(crate) struct Context<'a> {
 /// replaced elements, ordinary blocks, and flex items on their main axis;
 /// cross-axis flex item minimums and other `min-*`/`max-*` constraints are
 /// incomplete.
-/// `background-image` paints `linear-gradient()` layers, placed by
-/// `background-size`, `background-position`, and `background-repeat`; see
-/// [`BackgroundLayer`](crate::BackgroundLayer). `url()` and other images, the
-/// remaining background layer properties, and standards-complete
+/// `background-image` paints `linear-gradient()` and `url()` layers, placed
+/// by `background-size`, `background-position`, `background-repeat`,
+/// `background-origin`, and `background-clip`; see
+/// [`BackgroundLayer`](crate::BackgroundLayer). A `url()` layer draws the
+/// picture `images` has under [`ImageKey::Src`](crate::ImageKey::Src) of its
+/// URL text, so [`layout_document`] (which has no images) leaves it empty.
+/// Other image functions, `background-attachment`, and standards-complete
 /// `vertical-align` are not implemented.
 /// Content may overflow the viewport; the root box's rect stays viewport-sized.
 ///
@@ -144,9 +159,12 @@ pub fn layout_document_with_images(
     if root.is_none() {
         log::debug!("document has no root element; laying out an empty canvas");
     }
-    let style_map = StyleMap::new(document, styles, root, viewport, fonts);
+    let style_map = StyleMap::new(document, styles, root, viewport, fonts, images);
     let icb = build_initial_containing_block(document, &style_map, images);
-    let context = Context { fonts };
+    let context = Context {
+        fonts,
+        inline_cb_height: std::cell::Cell::new(None),
+    };
     let mut tree = LayoutTree {
         root: context.layout_initial_containing_block(&icb, viewport),
     };

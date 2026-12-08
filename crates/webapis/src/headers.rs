@@ -128,6 +128,7 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
             Ok(Value::Undefined)
         }),
     );
+    crate::interfaces::adopt(&object, &crate::interfaces::shared_prototype("Headers"));
     Ok(Value::Object(object))
 }
 
@@ -137,6 +138,14 @@ pub(crate) fn register(realm: &mut Realm, window: &Object) -> JsResult<()> {
         "Headers",
         Arc::new(|_| Err(JsError::runtime("Headers constructor requires 'new'"))),
         Arc::new(build),
+    );
+    let prototype = crate::interfaces::shared_prototype("Headers");
+    crate::interfaces::attach(&constructor, &prototype);
+    crate::interfaces::declare_methods(
+        &prototype,
+        &[
+            "append", "delete", "get", "has", "set", "forEach", "entries", "keys", "values",
+        ],
     );
     window.set_read_only("Headers", Value::Function(constructor.clone()));
     realm.register_global_value("Headers", Value::Function(constructor))

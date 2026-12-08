@@ -43,9 +43,9 @@
 //! There is no screenshot tool and no coordinate-based clicking yet (the
 //! headless backend does not lay out or paint pages at all). Elements are
 //! addressed by CSS selector, visible text, or the node IDs that [`tools`]
-//! report. Selector support is the engine's `querySelectorAll` subset (type,
-//! `*`, `#id`, `.class`, compound selectors, and selector lists; no
-//! combinators).
+//! report. Selectors are matched by the engine's CSS selector matcher, the
+//! same one `querySelectorAll` uses (combinators, attribute selectors, and
+//! structural pseudo-classes included).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

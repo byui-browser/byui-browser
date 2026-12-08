@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 log = { workspace = true }
+# Work-stealing thread pool behind `common::parallel`.
+rayon = "1"
 
 [lints]
 workspace = true

@@ -10,7 +10,7 @@ use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::document::{Document, collect_elements};
 use crate::dom_exception::DomException;
-use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
+use crate::selector::SelectorError;
 
 /// One argument to a DOM method that accepts `(Node or DOMString)...`, such as
 /// `Element.before()` and `Element.replaceChildren()`.
@@ -43,48 +43,21 @@ impl Document {
     ///
     /// Returns a static snapshot of the matching descendants of `root` in tree
     /// order; `root` itself is never a candidate. Supported selector syntax is
-    /// the same as [`Document::query_selector_all`]: type selectors, `*`, IDs,
-    /// classes, compound combinations of those, and comma-separated lists.
-    /// Selectors are matched against each element alone, so (unlike the DOM)
-    /// no combinator can reach outside `root` because combinators are not
-    /// supported. An invalid or unsupported selector returns a
-    /// [`SelectorError`], which bindings surface as a `SyntaxError`.
+    /// the same as [`Document::query_selector_all`]. As in the DOM,
+    /// combinators may match ancestors outside `root` (`div span` matches a
+    /// span inside `root` when a `div` encloses `root`). An invalid or
+    /// unsupported selector returns a [`SelectorError`], which bindings
+    /// surface as a `SyntaxError`.
     pub fn query_selector_all_within(
         &self,
         root: NodeID,
         selector: &str,
     ) -> Result<Vec<NodeID>, SelectorError> {
         log::debug!("Element.querySelectorAll({selector:?})");
-        let selectors = parse_selector_list(selector)?;
-        let mut matches = Vec::new();
         let Some(document) = &self.source_document else {
-            return Ok(matches);
+            return Ok(Vec::new());
         };
-
-        fn collect(
-            document: &HTMLDocument,
-            parent: NodeID,
-            selectors: &[SimpleSelector],
-            matches: &mut Vec<NodeID>,
-        ) {
-            let Some(parent_node) = document.get_node(parent) else {
-                return;
-            };
-            for child in parent_node.get_children() {
-                let Some(node) = document.get_node(*child) else {
-                    continue;
-                };
-                if let NodeKind::Element(element) = node.get_kind() {
-                    if selectors.iter().any(|selector| selector.matches(element)) {
-                        matches.push(*child);
-                    }
-                    collect(document, *child, selectors, matches);
-                }
-            }
-        }
-
-        collect(document, root, &selectors, &mut matches);
-        Ok(matches)
+        crate::selector::query_all(document, root, selector, self.focused_element())
     }
 
     /// Implements `Node.removeChild(child)`.
@@ -422,6 +395,63 @@ impl Document {
         self.source_document.as_ref()?.outer_html(node)
     }
 
+    /// Implements the `Element.innerHTML` getter: the children of `node`
+    /// serialized as an HTML fragment, with the limitations of
+    /// [`HTMLDocument::node_inner_html`]. Returns `None` for an unknown node.
+    pub fn inner_html_of(&self, node: NodeID) -> Option<String> {
+        self.source_document.as_ref()?.node_inner_html(node)
+    }
+
+    /// Parses `markup` as an HTML fragment into a new, detached
+    /// `DocumentFragment` node of this document and returns its ID.
+    ///
+    /// This backs `Range.createContextualFragment()` and the
+    /// `Element.innerHTML` setter.
+    ///
+    /// Limitations: the markup is always parsed as if inside `<body>`, not
+    /// in the context element's parsing mode, so table-section, `<select>`,
+    /// and foreign-content contexts may produce a different tree than a
+    /// browser would. `<script>` elements created from markup never run.
+    pub fn parse_fragment(&mut self, markup: &str) -> NodeID {
+        let parsed = html::parse_raw_html(format!(
+            "<!DOCTYPE html><html><head></head><body>{markup}</body></html>"
+        ));
+        let body = find_body(&parsed);
+        let source = self.source_document.get_or_insert_with(HTMLDocument::new);
+        let fragment = source.push_node(NodeKind::DocumentFragment);
+        if let Some(body) = body {
+            for child in parsed.get_node(body).unwrap().get_children() {
+                import_subtree(&parsed, source, *child, fragment);
+            }
+        }
+        fragment
+    }
+
+    /// Implements the `Element.innerHTML` setter: replaces the children of
+    /// `node` with the nodes parsed from `markup` (see
+    /// [`Self::parse_fragment`] for the parsing limitations).
+    ///
+    /// The removed children stay allocated, detached, so script wrappers
+    /// that still refer to them keep working.
+    pub fn set_inner_html(&mut self, node: NodeID, markup: &str) -> Result<(), DomException> {
+        let fragment = self.parse_fragment(markup);
+        let source = self
+            .source_document
+            .as_mut()
+            .ok_or(DomException::NotFoundError)?;
+        if source.get_node(node).is_none() {
+            return Err(DomException::NotFoundError);
+        }
+        for child in source.get_node(node).unwrap().get_children().clone() {
+            source.remove(child);
+        }
+        for child in source.get_node(fragment).unwrap().get_children().clone() {
+            source.append_child(node, child);
+        }
+        self.elements = collect_elements(source);
+        Ok(())
+    }
+
     /// Implements the `Element.clientWidth` and `Element.clientHeight`
     /// getters for `node`.
     ///
@@ -576,6 +606,34 @@ fn parse_px(value: &str) -> Option<f64> {
     value.strip_suffix("px")?.trim().parse().ok()
 }
 
+/// The first `<body>` element of a parsed document, in tree order.
+fn find_body(source: &HTMLDocument) -> Option<NodeID> {
+    let mut stack = vec![*source.get_root()];
+    while let Some(id) = stack.pop() {
+        let node = source.get_node(id)?;
+        if let NodeKind::Element(element) = node.get_kind()
+            && element.get_name() == "body"
+        {
+            return Some(id);
+        }
+        stack.extend(node.get_children().iter().rev().copied());
+    }
+    None
+}
+
+/// Copies node `id` of `from` and its descendants into `into`, appending the
+/// copy to `parent`.
+fn import_subtree(from: &HTMLDocument, into: &mut HTMLDocument, id: NodeID, parent: NodeID) {
+    let Some(node) = from.get_node(id) else {
+        return;
+    };
+    let copy = into.push_node(node.get_kind().clone());
+    into.append_child(parent, copy);
+    for child in node.get_children() {
+        import_subtree(from, into, *child, copy);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use html::parse_raw_html;
@@ -583,7 +641,7 @@ mod tests {
     use super::*;
 
     fn document(markup: &str) -> Document {
-        Document::from_html_document(&parse_raw_html(markup.to_owned()))
+        Document::from_html_document(&parse_raw_html(markup))
     }
 
     fn id(document: &Document, id: &str) -> NodeID {

@@ -7,12 +7,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use html::{NodeID, NodeKind};
+use html::NodeID;
 use js::{Object, Value};
 
 use crate::document::Document;
 use crate::element::Element;
-use crate::selector::parse_selector_list;
 
 /// Installs `Element.matches(selectors)` on the wrapper `object`.
 ///
@@ -40,17 +39,13 @@ fn matches_node(
     node: NodeID,
     selector: &str,
 ) -> Result<bool, crate::selector::SelectorError> {
-    let selectors = parse_selector_list(selector)?;
     let Some(source) = document.html_document() else {
+        crate::selector::parse_selector_list(selector)?;
         return Ok(false);
     };
-    let Some(node) = source.get_node(node) else {
-        return Ok(false);
-    };
-    let NodeKind::Element(element) = node.get_kind() else {
-        return Ok(false);
-    };
-    Ok(selectors.iter().any(|selector| selector.matches(element)))
+    let compiled =
+        crate::selector::CompiledSelector::new(source, selector, document.focused_element())?;
+    Ok(compiled.matches(node))
 }
 
 #[cfg(test)]
@@ -64,7 +59,7 @@ mod tests {
         let mut realm = Realm::new();
         register_document(
             &mut realm,
-            Document::from_html_document(&parse_raw_html(markup.to_owned())),
+            Document::from_html_document(&parse_raw_html(markup)),
         )
         .unwrap();
         realm
@@ -122,9 +117,9 @@ mod tests {
         assert_eq!(
             eval(
                 &mut realm,
-                "var app = document.getElementById('app'); app.matches(null) + ':' + app.matches(42) + ':' + app.matches()",
+                "var app = document.getElementById('app'); app.matches(null) + ':' + app.matches() + ':' + app.matches('main#app')",
             ),
-            Value::String("false:false:false".to_owned())
+            Value::String("false:false:true".to_owned())
         );
     }
 

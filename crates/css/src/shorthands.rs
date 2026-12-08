@@ -46,6 +46,10 @@ pub(crate) const CSS_WIDE_KEYWORDS: [&str; 5] =
 /// Properties 1 §4.4); the cascade maps those to physical sides. The `-webkit-`, `-ms-`,
 /// `-moz-`, and `-o-` prefixed `transform` and `transform-origin` map to the
 /// standard properties.
+/// The grid shorthands (`grid`, `grid-template`, `grid-row`, `grid-column`,
+/// `grid-area`), `gap` and its legacy `grid-gap` / `grid-row-gap` /
+/// `grid-column-gap` spellings, and the `place-items`, `place-content`, and
+/// `place-self` alignment shorthands expand as [`crate::grid`] describes.
 /// `outline` expands width, style, and color. `text-decoration` currently
 /// expands its line component; style, thickness, and explicit color are not
 /// interpreted.
@@ -131,6 +135,10 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             }];
         }
     }
+    // WebKit's 2009 flexbox syntax used both `-webkit-align-items` and the
+    // older `-webkit-box-align` spelling. Normalize both to the flexbox
+    // longhand consumed by layout so the aliases affect rendered geometry,
+    // rather than merely being retained as unknown declarations.
     if let Some(property) = declaration.property.strip_prefix("-webkit-") {
         let (property, value) = match property {
             "box-align" => ("align-items", legacy_box_align(&declaration.value)),
@@ -151,6 +159,11 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             property: property.to_owned(),
             value,
         });
+    }
+    if let Some(longhands) =
+        crate::grid::expand_shorthand(&declaration.property, &declaration.value)
+    {
+        return longhands;
     }
     if declaration.property == "display" {
         return vec![Declaration {
@@ -669,7 +682,11 @@ fn expand_border(declaration: &Declaration) -> Vec<Declaration> {
                 || crate::values::parse_length(&lower).is_some_and(|v| v.value >= 0.0)
             {
                 0
-            } else if lower == "currentcolor" || crate::parse_color(token).is_some() {
+            } else if matches!(lower.as_str(), "currentcolor" | "transparent")
+                || crate::parse_color(token).is_some()
+            {
+                // `parse_color` rejects `transparent`, but it is a valid
+                // <color>; layout resolves it to a zero-alpha border color.
                 2
             } else {
                 return Vec::new();
@@ -986,6 +1003,8 @@ mod tests {
                 ("background-position".into(), "center".into()),
                 ("background-size".into(), "auto".into()),
                 ("background-repeat".into(), "repeat".into()),
+                ("background-origin".into(), "padding-box".into()),
+                ("background-clip".into(), "border-box".into()),
             ]
         );
         assert_eq!(
@@ -1137,5 +1156,18 @@ mod border_tests {
         assert!(expand_value("border", "2% solid").is_empty());
         assert_eq!(expand_value("border", "inherit")[11].value, "inherit");
         assert_eq!(expand_value("border-color", "red blue")[3].value, "blue");
+    }
+
+    #[test]
+    fn border_shorthand_accepts_transparent_as_its_color() {
+        let result = expand_value("border", "4px solid transparent");
+        assert_eq!(result.len(), 12);
+        assert_eq!(result[0].value, "4px");
+        assert_eq!(result[1].value, "solid");
+        assert_eq!(result[2].value, "transparent");
+        assert_eq!(
+            expand_value("border-bottom", "TRANSPARENT 1px solid")[2].value,
+            "TRANSPARENT"
+        );
     }
 }

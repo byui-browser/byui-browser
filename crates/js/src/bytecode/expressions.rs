@@ -42,7 +42,7 @@ fn error(message: &str) -> CompileError {
     }
 }
 
-impl Compiler {
+impl Compiler<'_> {
     /// Points the jump at `jump` to the next instruction to be emitted.
     fn patch_here(&mut self, jump: usize) -> Result<(), CompileError> {
         self.patch(jump)
@@ -126,7 +126,9 @@ impl Compiler {
     /// operand is evaluated for its effects and the result is `true`.
     pub(super) fn compile_delete(&mut self, operand: &Expr) -> Result<(), CompileError> {
         match operand {
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 match self.compile_key(property)? {
                     Key::Named(index) => self.chunk.emit(Instruction::DeleteProperty(index)),
@@ -208,7 +210,9 @@ impl Compiler {
                 }
                 Ok(())
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 let key = self.compile_key(property)?;
                 self.emit_read_keeping_reference(key);
@@ -293,7 +297,9 @@ impl Compiler {
                     }
                 }
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 let key = self.compile_key(property)?;
                 self.emit_read_keeping_reference(key);
@@ -411,7 +417,9 @@ impl Compiler {
     /// beneath the function, which makes the call a method call.
     fn compile_callee(&mut self, callee: &Expr) -> Result<bool, CompileError> {
         match callee {
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 self.chunk.emit(Instruction::Dup);
                 self.emit_load_property(property)?;
@@ -511,6 +519,43 @@ impl Compiler {
         Ok(())
     }
 
+    /// Lowers a tagged template: the tag is called (as a method when it is a
+    /// member expression) with the strings array, whose `raw` property holds
+    /// the raw texts, followed by each substitution value.
+    pub(super) fn compile_tagged_template(
+        &mut self,
+        tag: &Expr,
+        quasis: &[String],
+        raws: &[String],
+        expressions: &[Expr],
+    ) -> Result<(), CompileError> {
+        let method = self.compile_callee(tag)?;
+        let count = u16::try_from(quasis.len())
+            .map_err(|_| error("template literal has too many parts"))?;
+        for quasi in quasis {
+            self.constant(Value::String(quasi.clone()))?;
+        }
+        self.chunk.emit(Instruction::NewArray(count));
+        self.chunk.emit(Instruction::Dup);
+        for raw in raws {
+            self.constant(Value::String(raw.clone()))?;
+        }
+        self.chunk.emit(Instruction::NewArray(count));
+        let raw = self.name_constant("raw")?;
+        self.chunk.emit(Instruction::StoreProperty(raw));
+        self.chunk.emit(Instruction::Pop);
+        let substitutions = self.compile_arguments(expressions)?;
+        let count = substitutions
+            .checked_add(1)
+            .ok_or_else(|| error("template literal has too many parts"))?;
+        self.chunk.emit(if method {
+            Instruction::CallMethod(count)
+        } else {
+            Instruction::Call(count)
+        });
+        Ok(())
+    }
+
     /// Lowers `new Callee(arguments)`.
     pub(super) fn compile_new(
         &mut self,
@@ -529,7 +574,10 @@ impl Compiler {
     }
 
     /// Builds an array from call arguments, one push or extend each.
-    fn compile_argument_array(&mut self, arguments: &[Expr]) -> Result<(), CompileError> {
+    pub(super) fn compile_argument_array(
+        &mut self,
+        arguments: &[Expr],
+    ) -> Result<(), CompileError> {
         let parts: Vec<_> = arguments.iter().map(Some).collect();
         self.compile_spread_array(&parts)
     }

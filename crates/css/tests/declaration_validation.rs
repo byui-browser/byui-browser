@@ -5,7 +5,7 @@ use html::parse_raw_html;
 
 /// Styles `html` with `css` and returns the computed `property` of `#t`.
 fn computed(html: &str, css: &str, property: &str) -> Option<String> {
-    let document = parse_raw_html(html.into());
+    let document = parse_raw_html(html);
     let styles: ComputedStyles = style_document(&document, &[parse_stylesheet(css)]);
     let node = document.get_element_by_id("t")?;
     styles.value_for(node, property).map(str::to_owned)
@@ -119,6 +119,14 @@ fn webkit_box_maps_to_flex_and_box_orient_to_flex_direction() {
     assert_eq!(
         sheet("div { -webkit-box-orient: horizontal }", "flex-direction").as_deref(),
         Some("row")
+    );
+    assert_eq!(
+        sheet("div { -webkit-align-items: center }", "align-items").as_deref(),
+        Some("center")
+    );
+    assert_eq!(
+        sheet("div { -webkit-box-align: start }", "align-items").as_deref(),
+        Some("flex-start")
     );
 }
 

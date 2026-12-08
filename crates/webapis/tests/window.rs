@@ -116,6 +116,30 @@ fn beforeunload_can_be_canceled_by_prevent_default_or_return_value() {
 }
 
 #[test]
+fn beforeunload_coerces_return_values_to_dom_strings() {
+    let mut realm = Realm::new();
+    let window =
+        webapis::register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    realm
+        .evaluate_script(
+            "var seen = null; window.onbeforeunload = event => { \
+             event.returnValue = true; seen = event.returnValue; };",
+        )
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+    assert_eq!(
+        realm.evaluate_script("seen === 'true'"),
+        Ok(Value::Boolean(true))
+    );
+
+    realm
+        .evaluate_script("window.onbeforeunload = () => false;")
+        .unwrap();
+    assert_eq!(dispatch_window_beforeunload(&window), Ok(false));
+}
+
+#[test]
 fn window_onkeydown_receives_keyboard_event_metadata_and_can_cancel() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();
@@ -152,9 +176,7 @@ fn window_onkeydown_receives_bubbling_events_from_the_focused_element() {
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html(
-            "<button id='target'></button>".to_owned(),
-        )),
+        Document::from_html_document(&html::parse_raw_html("<button id='target'></button>")),
     )
     .unwrap();
     let Some(Value::Object(window)) = realm.registered_global_value("window") else {
@@ -220,9 +242,7 @@ fn window_onkeyup_receives_bubbling_events_from_the_focused_element() {
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html(
-            "<button id='target'></button>".to_owned(),
-        )),
+        Document::from_html_document(&html::parse_raw_html("<button id='target'></button>")),
     )
     .unwrap();
     let Some(Value::Object(window)) = realm.registered_global_value("window") else {
@@ -273,7 +293,7 @@ fn input_event_constructor_exposes_input_events_defaults_and_dispatches_on_nodes
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>")),
     )
     .unwrap();
     assert_eq!(
@@ -306,7 +326,7 @@ fn custom_event_preserves_detail_and_dispatches_like_an_event() {
     register_window(&mut realm).unwrap();
     register_document(
         &mut realm,
-        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>".into())),
+        Document::from_html_document(&html::parse_raw_html("<main id='target'></main>")),
     )
     .unwrap();
 
@@ -567,7 +587,7 @@ fn window_self_returns_the_current_window_object() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("window.self() === window"),
+        realm.evaluate_script("window.self === window && window.window === window"),
         Ok(Value::Boolean(true))
     );
 }
@@ -578,7 +598,7 @@ fn global_self_aliases_window() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("self === window && self.self() === window"),
+        realm.evaluate_script("self === window && self.self === window"),
         Ok(Value::Boolean(true))
     );
 }
@@ -729,17 +749,6 @@ fn window_add_event_listener_supports_once_objects_and_abort_signals() {
 }
 
 #[test]
-fn window_self_accepts_extra_arguments_without_changing_the_result() {
-    let mut realm = Realm::new();
-    register_window(&mut realm).unwrap();
-
-    assert_eq!(
-        realm.evaluate_script("window.self(1, 'ignored') === window"),
-        Ok(Value::Boolean(true))
-    );
-}
-
-#[test]
 fn window_dispatch_event_runs_listeners_and_returns_cancellation_state() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();
@@ -774,7 +783,7 @@ fn window_dispatch_event_honors_once_and_abort_signal() {
 
     assert_eq!(
         realm.evaluate_script(
-            "var calls = 0; var controller = AbortController(); \
+            "var calls = 0; var controller = new AbortController(); \
              window.addEventListener('ready', () => calls++, {once: true}); \
              window.addEventListener('ready', () => calls += 10, {signal: controller.signal}); \
              controller.abort(); window.dispatchEvent(Event('ready')); window.dispatchEvent(Event('ready')); calls === 1"
@@ -789,7 +798,7 @@ fn window_navigator_returns_the_global_navigator_object() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("window.navigator() === navigator"),
+        realm.evaluate_script("window.navigator === navigator"),
         Ok(Value::Boolean(true))
     );
 }
@@ -800,18 +809,7 @@ fn window_navigator_returns_a_stable_object() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("window.navigator() === window.navigator()"),
-        Ok(Value::Boolean(true))
-    );
-}
-
-#[test]
-fn window_navigator_accepts_extra_arguments_without_changing_the_result() {
-    let mut realm = Realm::new();
-    register_window(&mut realm).unwrap();
-
-    assert_eq!(
-        realm.evaluate_script("window.navigator('ignored') === navigator"),
+        realm.evaluate_script("window.navigator === window.navigator"),
         Ok(Value::Boolean(true))
     );
 }

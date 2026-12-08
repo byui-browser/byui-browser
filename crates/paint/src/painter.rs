@@ -187,7 +187,8 @@ fn paint(
                         &layout_box.style.background_layers,
                         viewport,
                         CornerRadii::default(),
-                        scrolled(area),
+                        &|_| scrolled(area),
+                        false,
                     ));
                 }
                 _ => {
@@ -203,7 +204,11 @@ fn paint(
                         }
                     }
                     if visible(&layout_box.rect) {
-                        items.extend(decorations(scrolled(layout_box.rect), &layout_box.style));
+                        items.extend(decorations(
+                            scrolled(layout_box.rect),
+                            &layout_box.style,
+                            layout_box.padding,
+                        ));
                     }
                     if layout_box.select_arrow && visible(&layout_box.rect) {
                         // The arrow sits inside the borders, against the
@@ -229,7 +234,13 @@ fn paint(
                     }
                 }
                 if visible(&inline.rect) {
-                    items.extend(decorations(scrolled(inline.rect), &inline.style));
+                    // Inline fragments do not record their padding, so a
+                    // `content-box` background box is their padding box.
+                    items.extend(decorations(
+                        scrolled(inline.rect),
+                        &inline.style,
+                        layout::Edges::default(),
+                    ));
                 }
             }
             PaintItem::Text(text) => {
@@ -442,23 +453,37 @@ fn shadows(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<Shadow> {
 
 /// The background and borders of a box with border box `rect`, in paint
 /// order: a rounded ring when [`rounded_ring`] applies, otherwise the
-/// background color and layers followed by square border strips.
-fn decorations(rect: layout::Rect, style: &layout::BoxStyle) -> Vec<DisplayItem> {
+/// background color and layers followed by square border strips. `padding`
+/// is the box's used padding, which places `content-box` background layers.
+fn decorations(
+    rect: layout::Rect,
+    style: &layout::BoxStyle,
+    padding: layout::Edges,
+) -> Vec<DisplayItem> {
     if style.native_control_frame {
-        return decorations(rect, &native_frame(style));
+        return decorations(rect, &native_frame(style), padding);
     }
-    let mut items = if let Some(ring) = rounded_ring(rect, style) {
+    let boxes = |which: layout::BackgroundBox| which.of(rect, style.border_width, padding);
+    let mut items = if let Some(ring) = rounded_ring(rect, style, &boxes) {
         ring
     } else {
         let mut items = Vec::new();
         if let Some(color) = style.background_color {
-            items.push(background(rect, style, color.into()));
+            if style.background_color_clip == layout::BackgroundBox::BorderBox {
+                items.push(background(rect, style, color.into()));
+            } else {
+                items.push(DisplayItem::FillRect {
+                    rect: boxes(style.background_color_clip),
+                    color: color.into(),
+                });
+            }
         }
         items.extend(crate::background::layers(
             &style.background_layers,
             rect,
             style.border_radius.resolve(rect),
-            style.background_area(rect),
+            &boxes,
+            true,
         ));
         items.extend(borders(rect, style));
         items
@@ -530,11 +555,15 @@ fn native_frame(style: &layout::BoxStyle) -> layout::BoxStyle {
 /// Only applies when the box has a non-zero `border-radius`, an opaque
 /// background color or gradient, and the same opaque `solid` border on every side; other
 /// rounded borders return `None` and keep square strips.
-fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<DisplayItem>> {
+fn rounded_ring(
+    rect: layout::Rect,
+    style: &layout::BoxStyle,
+    boxes: &dyn Fn(layout::BackgroundBox) -> layout::Rect,
+) -> Option<Vec<DisplayItem>> {
     let radii = style.border_radius.resolve(rect);
     let background = style.background_color.filter(|color| color.a > 0);
     if background.is_none_or(|color| color.a != 255)
-        && !crate::background::is_opaque(&style.background_layers, style.background_area(rect))
+        && !crate::background::is_opaque(&style.background_layers, boxes)
     {
         return None;
     }
@@ -560,7 +589,11 @@ fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<Disp
     ]
     .iter()
     .all(|(width, line, side_color)| *width > 0.0 && *line == "solid" && *side_color == color);
-    if radii.is_zero() || !uniform || color.a != 255 {
+    if radii.is_zero()
+        || !uniform
+        || color.a != 255
+        || style.background_color_clip == layout::BackgroundBox::ContentBox
+    {
         return None;
     }
     let inner = style.background_area(rect);
@@ -594,11 +627,14 @@ fn rounded_ring(rect: layout::Rect, style: &layout::BoxStyle) -> Option<Vec<Disp
             }
         });
     }
+    // The ring's border hides whatever a layer would paint over the
+    // border, so every layer is clipped to the padding box here.
     items.extend(crate::background::layers(
         &style.background_layers,
         inner,
         inner_radii,
-        inner,
+        boxes,
+        false,
     ));
     Some(items)
 }
@@ -788,7 +824,7 @@ mod tests {
     }
 
     fn paint(html: &str, css: &str) -> DisplayList {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
         let tree = layout_document(
             &document,
@@ -800,6 +836,37 @@ mod tests {
             &TestFont,
         );
         paint_document(&tree)
+    }
+
+    #[test]
+    fn background_clip_bounds_the_background_color() {
+        let fills = |clip: &str| {
+            let list = paint(
+                "<body><div id=t></div></body>",
+                &format!(
+                    "body {{ margin: 0 }} #t {{ width: 20px; height: 10px; padding: 5px; \
+                     border: 2px dashed blue; background: red; background-clip: {clip} }}"
+                ),
+            );
+            let red = Color::from(css::parse_color("red").unwrap());
+            list.items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::FillRect { rect, color } if *color == red => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{:#?}", list.items))
+        };
+        assert_eq!(
+            (fills("border-box").x, fills("border-box").width),
+            (0.0, 34.0)
+        );
+        assert_eq!(
+            (fills("padding-box").x, fills("padding-box").width),
+            (2.0, 30.0)
+        );
+        let content = fills("content-box");
+        assert_eq!((content.x, content.y, content.width), (7.0, 7.0, 20.0));
     }
 
     #[test]
@@ -1151,6 +1218,7 @@ mod tests {
                 DisplayItem::Image { .. } => "image".to_owned(),
                 DisplayItem::BoxShadow { .. } => "shadow".to_owned(),
                 DisplayItem::LinearGradient { .. } => "gradient".to_owned(),
+                DisplayItem::BackgroundImage { .. } => "background image".to_owned(),
                 DisplayItem::StrokeLine { .. } => "line".to_owned(),
                 DisplayItem::Clip { .. } => "clip".to_owned(),
                 DisplayItem::BackdropBlur { .. } => "backdrop blur".to_owned(),
@@ -1212,9 +1280,8 @@ mod tests {
 
     #[test]
     fn scrolling_moves_content_up_and_keeps_the_canvas_on_screen() {
-        let document = html::parse_raw_html(
-            "<body><div id=\"a\">Top</div><div id=\"b\">Bottom</div></body>".to_owned(),
-        );
+        let document =
+            html::parse_raw_html("<body><div id=\"a\">Top</div><div id=\"b\">Bottom</div></body>");
         let styles = css::style_document(
             &document,
             &[css::parse_stylesheet(
@@ -1286,7 +1353,7 @@ mod text_background_tests {
         }
     }
     fn tree() -> LayoutTree {
-        let doc = html::parse_raw_html("<body><p>WiWi</p><p>lower</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p><p>lower</p></body>");
         let styles = css::style_document(&doc, &[]);
         layout_document(
             &doc,
@@ -1404,7 +1471,7 @@ mod image_tests {
     #[test]
     fn replaced_boxes_paint_their_picture_in_the_content_box_after_the_background() {
         let document = html::parse_raw_html(
-            "<body><img src=a.png><div style=height:300px></div><img src=b.png></body>".into(),
+            "<body><img src=a.png><div style=height:300px></div><img src=b.png></body>",
         );
         let styles = css::style_document(
             &document,

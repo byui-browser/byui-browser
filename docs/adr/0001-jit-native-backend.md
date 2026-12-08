@@ -39,8 +39,9 @@ pages, changing their protection, calling into them) somewhere.
 
 - The IR-to-image path, W^X lifecycle, invalidation, calling convention, and
   fallback behavior are in place and tested without `unsafe`.
-- There is no speedup yet: the portable image is not machine code, and the
-  `OptimizedBackend` adapter declines until VM step accounting is mapped
-  (see the `NativeBackend` docs).
+- The portable image is now connected to production execution through
+  `OptimizedBackend` (exact step and loop charging, code owned by the
+  artifact; see `crates/js/docs/jit-native-backend.md`). It runs at about VM
+  speed, so there is no speedup until a machine-code adapter exists.
 - Choosing among the candidates above is still open and needs this ADR
   approved.

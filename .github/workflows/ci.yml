@@ -150,10 +150,10 @@ jobs:
           command: check
 
   # Required status check for `main`. The branch ruleset requires the context
-  # "lint, test", so this aggregate gate keeps that name stable while the jobs
+  # "CI status", so this aggregate gate keeps that name stable while the jobs
   # above are free to change. Add new jobs to `needs` to make them blocking.
   gate:
-    name: lint, test
+    name: CI status
     runs-on: ubuntu-latest
     needs: [lint, test, audit]
     if: always()

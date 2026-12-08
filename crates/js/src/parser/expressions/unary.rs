@@ -30,6 +30,16 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
         });
     }
 
+    if parser.in_async && matches!(parser.peek(), Some(Token::Identifier(name)) if name == "await")
+    {
+        parser.advance();
+        return parser.nested("await expression", |parser| {
+            let (operand, depth) = parse(parser)?;
+            let depth = parser.node_depth(depth + 1, "await expression")?;
+            Ok((Expr::Await(Box::new(operand)), depth))
+        });
+    }
+
     if parser.peek() == Some(&Token::Delete) {
         parser.advance();
         return parser.nested("delete expression", |parser| {

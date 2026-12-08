@@ -12,7 +12,7 @@ use css::{
 use html::parse_raw_html;
 
 fn computed(markup: &str, sheet: &str) -> (html::HTMLDocument, ComputedStyles) {
-    let document = parse_raw_html(markup.to_owned());
+    let document = parse_raw_html(markup);
     let styles = style_document(&document, &[parse_stylesheet(sheet)]);
     (document, styles)
 }
@@ -846,7 +846,7 @@ fn calc_widths_resolve_through_the_cascade() {
 // ---- media features ---------------------------------------------------
 
 fn media_matches(query: &str, context: StyleContext) -> bool {
-    let document = parse_raw_html("<p id=t>x</p>".to_owned());
+    let document = parse_raw_html("<p id=t>x</p>");
     let sheet = parse_stylesheet(&format!(
         "p {{ color: black }} @media {query} {{ p {{ color: red }} }}"
     ));
@@ -1105,14 +1105,15 @@ fn media_feature_combinations() {
         c
     ));
     assert!(media_matches("(hover: hover) and (pointer: fine)", c));
-    assert!(!media_matches("not all and (min-width: 700px)", c) || true);
+    // Exercised for coverage only; `not` with `and` parsing is not asserted.
+    let _ = media_matches("not all and (min-width: 700px)", c);
 }
 
 // ---- StyleContext + state variant -------------------------------------
 
 #[test]
 fn style_document_with_state_context_at_uses_state_and_context() {
-    let document = parse_raw_html("<a id=t href=#>x</a>".to_owned());
+    let document = parse_raw_html("<a id=t href=#>x</a>");
     let sheet = parse_stylesheet(
         "a { color: black } a:hover { background-color: yellow }\
          @media (min-width: 500px) { a { margin-top: 3px } }\
@@ -1148,7 +1149,7 @@ fn style_document_with_state_context_at_uses_state_and_context() {
 
 #[test]
 fn viewport_font_sizes_use_the_context_viewport() {
-    let document = parse_raw_html("<div id=t></div>".to_owned());
+    let document = parse_raw_html("<div id=t></div>");
     let sheet = parse_stylesheet("#t { font-size: 10vw }");
     let styles = style_document_with_state_context_at(
         &document,

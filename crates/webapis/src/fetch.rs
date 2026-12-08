@@ -1,9 +1,9 @@
 //! JavaScript `fetch` binding.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
-use js::{Function, HostFunction, JsError, JsResult, Object, Realm, Value};
+use js::{Function, HostFunction, JsError, JsResult, Realm, Value};
 use net::{
     CacheMode, CredentialsMode, FetchEnvironment, RedirectMode, Request, RequestController,
     RequestMode, ResponseType,
@@ -109,16 +109,24 @@ fn fetch_with_observer(
     let Some(input) = arguments.first() else {
         return rejected("TypeError: fetch() requires a URL");
     };
-    let url = match input {
-        Value::String(url) => url.clone(),
-        Value::Object(request) => match request.get("url") {
-            Some(Value::String(url)) => url,
-            _ => return rejected("TypeError: fetch() input must be a URL string or Request"),
-        },
+    let mut request = match input {
+        Value::String(url) => Request::get(url.clone()),
+        Value::Object(source) => {
+            let Some(Value::Function(snapshot)) = source.get("__fetch_init") else {
+                return rejected("TypeError: fetch() input must be a URL string or Request");
+            };
+            let Value::Object(init) = snapshot.call(&[])? else {
+                return rejected("TypeError: invalid Request input");
+            };
+            let Some(Value::String(url)) = init.get("url") else {
+                return rejected("TypeError: invalid Request URL");
+            };
+            let mut request = Request::get(url);
+            apply_init(&mut request, Some(&Value::Object(init)))?;
+            request
+        }
         _ => return rejected("TypeError: fetch() input must be a URL string or Request"),
     };
-
-    let mut request = Request::get(url);
     if let Some(base_url) = base_url {
         let mut environment = FetchEnvironment::from_url(
             net::Url::parse(base_url)
@@ -143,6 +151,12 @@ fn fetch_with_observer(
         .and_then(|body| match body {
             Value::String(body) => preview(body.as_bytes()),
             _ => None,
+        })
+        .or_else(|| {
+            request
+                .body()
+                .and_then(|body| body.length())
+                .map(|_| "[buffered body]".into())
         });
     let started = Instant::now();
 
@@ -169,18 +183,17 @@ fn fetch_with_observer(
             return rejected(error.to_string());
         }
     };
-    let net::Response {
-        response_type,
-        status,
-        status_text,
-        headers,
-        url,
-        redirected,
-        body: response_body,
-        ..
-    } = response;
+    let response_type = response.response_type;
+    let status = response.status;
+    let status_text = response.status_text.clone();
+    let headers = response.headers.clone();
+    let url = response.url.clone();
+    let redirected = response.redirected;
     let response_headers = capture_headers(&headers);
-    let body = match runtime.block_on(response_body.bytes()) {
+    // Read the transport body once for the Web API object. The observer uses
+    // the same bounded preview after the body has been read; cloning the
+    // transport body here can stall clients whose body is not replayable.
+    let body = match runtime.block_on(response.body.bytes()) {
         Ok(body) => body,
         Err(error) => {
             if let Some(observer) = observer {
@@ -216,14 +229,21 @@ fn fetch_with_observer(
             failure: None,
         });
     }
-    Ok(fulfilled(Value::Object(response_object(
-        response_type,
+    Ok(fulfilled(Value::Object(crate::response::make_response(
+        body,
         status,
         status_text,
         headers,
         url,
         redirected,
-        body,
+        match response_type {
+            ResponseType::Basic => "basic",
+            ResponseType::Cors => "cors",
+            ResponseType::Opaque => "opaque",
+            ResponseType::OpaqueRedirect => "opaqueredirect",
+            ResponseType::Error => "error",
+        }
+        .into(),
     ))))
 }
 
@@ -243,53 +263,51 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             .map_err(|error| JsError::new(error.to_string()))?;
     }
     if let Some(value) = init.get("headers") {
-        let (Value::Object(headers) | Value::Array(headers)) = value else {
-            return Err(JsError::new("TypeError: headers must be an object"));
-        };
-        for name in headers.keys() {
-            let Some(value) = headers.get(&name) else {
-                continue;
-            };
-            request
-                .set_header(
-                    net::HeaderName::try_from(name.as_str())
-                        .map_err(|_| JsError::new("TypeError: invalid header name"))?,
-                    net::HeaderValue::try_from(value.to_string())
-                        .map_err(|_| JsError::new("TypeError: invalid header value"))?,
-                )
-                .map_err(|error| JsError::new(error.to_string()))?;
-        }
+        crate::request::apply_headers_init(request, &value)?;
     }
     if let Some(Value::String(body)) = init.get("body") {
         request
             .set_body(Some(net::Body::from_bytes(body.as_bytes().to_vec())))
             .map_err(|error| JsError::new(error.to_string()))?;
     }
-    if let Some(Value::String(mode)) = init.get("mode") {
+    if let Some(value) = init.get("mode") {
+        let Value::String(mode) = value else {
+            return Err(JsError::new("TypeError: mode must be a string"));
+        };
+        let mode = match mode.as_str() {
+            "same-origin" => RequestMode::SameOrigin,
+            "no-cors" => RequestMode::NoCors,
+            "navigate" => RequestMode::Navigate,
+            "cors" => RequestMode::Cors,
+            _ => return Err(JsError::new("TypeError: invalid request mode")),
+        };
         request
-            .set_mode(match mode.as_str() {
-                "same-origin" => RequestMode::SameOrigin,
-                "no-cors" => RequestMode::NoCors,
-                "navigate" => RequestMode::Navigate,
-                _ => RequestMode::Cors,
-            })
+            .set_mode(mode)
             .map_err(|error| JsError::new(error.to_string()))?;
     }
-    if let Some(Value::String(credentials)) = init.get("credentials") {
+    if let Some(value) = init.get("credentials") {
+        let Value::String(credentials) = value else {
+            return Err(JsError::new("TypeError: credentials must be a string"));
+        };
         request.set_credentials_mode(match credentials.as_str() {
             "omit" => CredentialsMode::Omit,
             "include" => CredentialsMode::Include,
-            _ => CredentialsMode::SameOrigin,
+            "same-origin" => CredentialsMode::SameOrigin,
+            _ => return Err(JsError::new("TypeError: invalid credentials mode")),
         });
     }
-    if let Some(Value::String(cache)) = init.get("cache") {
+    if let Some(value) = init.get("cache") {
+        let Value::String(cache) = value else {
+            return Err(JsError::new("TypeError: cache must be a string"));
+        };
         request.set_cache_mode(match cache.as_str() {
+            "default" => CacheMode::Default,
             "no-store" => CacheMode::NoStore,
             "reload" => CacheMode::Reload,
             "no-cache" => CacheMode::NoCache,
             "force-cache" => CacheMode::ForceCache,
             "only-if-cached" => CacheMode::OnlyIfCached,
-            _ => CacheMode::Default,
+            _ => return Err(JsError::new("TypeError: invalid cache mode")),
         });
         if cache == "only-if-cached" && request.mode() != RequestMode::SameOrigin {
             return Err(JsError::new(
@@ -297,123 +315,32 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             ));
         }
     }
-    if let Some(Value::String(redirect)) = init.get("redirect") {
+    if let Some(value) = init.get("redirect") {
+        let Value::String(redirect) = value else {
+            return Err(JsError::new("TypeError: redirect must be a string"));
+        };
         request.set_redirect_mode(match redirect.as_str() {
             "error" => RedirectMode::Error,
             "manual" => RedirectMode::Manual,
-            _ => RedirectMode::Follow,
+            "follow" => RedirectMode::Follow,
+            _ => return Err(JsError::new("TypeError: invalid redirect mode")),
         });
     }
     Ok(())
 }
 
-fn response_object(
-    response_type: ResponseType,
-    status: u16,
-    status_text: String,
-    response_headers: net::Headers,
-    url: String,
-    redirected: bool,
-    body: Vec<u8>,
-) -> Object {
-    let object = Object::new();
-    object.set("status", Value::Number(status as f64));
-    object.set("statusText", Value::String(status_text));
-    object.set("ok", Value::Boolean((200..=299).contains(&status)));
-    object.set("url", Value::String(url));
-    object.set("redirected", Value::Boolean(redirected));
-    object.set(
-        "type",
-        Value::String(response_type_name(response_type).into()),
-    );
-
-    let headers = Object::new();
-    for (name, value) in response_headers.iter() {
-        headers.set(name.as_str(), Value::String(value));
-    }
-    let headers_for_get = headers.clone();
-    headers.set_method(
-        "get",
-        Arc::new(move |arguments| {
-            let Some(Value::String(name)) = arguments.first() else {
-                return Ok(Value::Null);
-            };
-            Ok(headers_for_get
-                .get(&name.to_ascii_lowercase())
-                .unwrap_or(Value::Null))
-        }),
-    );
-    object.set("headers", Value::Object(headers));
-
-    let body = Arc::new(Mutex::new(Some(body)));
-    let text_body = Arc::clone(&body);
-    object.set_method(
-        "text",
-        Arc::new(move |_| {
-            let bytes = text_body.lock().unwrap().take().unwrap_or_default();
-            String::from_utf8(bytes)
-                .map(|body| fulfilled(Value::String(body)))
-                .map_err(|_| JsError::new("TypeError: response body is not valid UTF-8"))
-        }),
-    );
-    let json_body = Arc::clone(&body);
-    object.set_method(
-        "json",
-        Arc::new(move |_| {
-            let bytes = json_body.lock().unwrap().take().unwrap_or_default();
-            let text =
-                String::from_utf8(bytes).map_err(|_| JsError::new("SyntaxError: invalid JSON"))?;
-            let realm = Realm::new();
-            realm.evaluate_script(&format!("({text})")).map(fulfilled)
-        }),
-    );
-    object
-}
-
-fn response_type_name(response_type: ResponseType) -> &'static str {
-    match response_type {
-        ResponseType::Basic => "basic",
-        ResponseType::Cors => "cors",
-        ResponseType::Opaque => "opaque",
-        ResponseType::OpaqueRedirect => "opaqueredirect",
-        ResponseType::Error => "error",
-    }
-}
-
+/// A promise fulfilled with `value`.
 pub(crate) fn fulfilled(value: Value) -> Value {
-    settled_thenable(Some(value), None)
+    js::runtime::resolved_promise(value)
 }
 
+/// A promise rejected with a `TypeError` carrying `message`.
 pub(crate) fn rejected(message: impl Into<String>) -> JsResult<Value> {
-    Ok(settled_thenable(None, Some(message.into())))
-}
-
-fn settled_thenable(value: Option<Value>, error: Option<String>) -> Value {
-    let promise = Object::new();
-    let then_value = value.clone();
-    promise.set_method(
-        "then",
-        Arc::new(move |arguments| {
-            if let (Some(Value::Function(callback)), Some(value)) =
-                (arguments.first(), then_value.clone())
-            {
-                return callback.call(&[value]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    promise.set_method(
-        "catch",
-        Arc::new(move |arguments| {
-            if let (Some(Value::Function(callback)), Some(error)) =
-                (arguments.first(), error.clone())
-            {
-                return callback.call(&[Value::String(error)]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    Value::Object(promise)
+    let message = message.into();
+    let message = message.strip_prefix("TypeError: ").unwrap_or(&message);
+    Ok(js::runtime::rejected_promise(
+        crate::interfaces::type_error(message),
+    ))
 }
 
 /// Installs the Web API global `fetch` in a JavaScript realm.
@@ -452,6 +379,12 @@ pub fn register_fetch_with_document_policy(
     document_policy: Option<net::DocumentPolicy>,
 ) -> JsResult<()> {
     crate::request::register(realm, base_url)?;
+    crate::xhr::register(
+        realm,
+        Arc::clone(&controller),
+        base_url,
+        document_policy.clone(),
+    )?;
     let base_url = base_url.map(str::to_owned);
     let function: HostFunction = Arc::new(move |arguments| {
         fetch_with_observer(
@@ -473,7 +406,9 @@ pub fn register_fetch_with_document_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use js::Object;
     use net::{Config, RequestController};
+    use std::sync::Mutex;
 
     #[test]
     fn invalid_input_returns_a_rejected_thenable() {

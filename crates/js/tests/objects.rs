@@ -28,6 +28,7 @@ fn expression(source: &str) -> Expr {
 
 fn named(object: Expr, name: &str) -> Expr {
     Expr::Member {
+        position: Default::default(),
         object: Box::new(object),
         property: MemberProperty::Named(name.into()),
     }
@@ -101,6 +102,7 @@ fn parses_dot_and_computed_member_chains_left_to_right() {
         expression("a.b[c].d"),
         named(
             Expr::Member {
+                position: Default::default(),
                 object: Box::new(named(id("a"), "b")),
                 property: MemberProperty::Computed(Box::new(id("c"))),
             },
@@ -115,6 +117,7 @@ fn parses_member_calls_and_calls_on_members() {
         expression("console.log(1).x"),
         named(
             Expr::Call {
+                position: Default::default(),
                 callee: Box::new(named(id("console"), "log")),
                 arguments: vec![Expr::Number(1.0)],
             },
@@ -150,6 +153,7 @@ fn member_binds_tighter_than_unary_and_binary_operators() {
             }),
             operator: js::ast::BinaryOperator::Add,
             right: Box::new(Expr::Member {
+                position: Default::default(),
                 object: Box::new(id("c")),
                 property: MemberProperty::Computed(Box::new(Expr::Number(0.0))),
             }),
@@ -488,7 +492,6 @@ fn property_access_on_non_objects_is_a_runtime_error() {
     for (source, message) in [
         ("undefined.x", "Cannot read property `x` of undefined"),
         ("null.x", "Cannot read property `x` of null"),
-        ("true.x", "Cannot read property `x` of a boolean"),
         ("let n = null; n.x = 1", "Cannot set property `x` of null"),
         (
             "let s = 's'; s['x'] = 1",
@@ -499,7 +502,11 @@ fn property_access_on_non_objects_is_a_runtime_error() {
         assert_eq!(error.category, JsErrorCategory::Runtime, "{source}");
         assert_eq!(error.message, message, "{source}");
     }
-    assert_eq!(eval("function f() {} f.name"), Ok(Value::Undefined));
+    assert_eq!(eval("true.x"), Ok(Value::Undefined));
+    assert_eq!(
+        eval("function f() {} f.name"),
+        Ok(Value::String("f".into()))
+    );
     let error = eval("null.x = 1").unwrap_err();
     assert_eq!(error.context.as_deref(), Some("property assignment"));
 }

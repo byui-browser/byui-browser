@@ -28,6 +28,14 @@ built-in error page. Reload fetches the current address again, bypasses the
 response cache, and preserves history. Internal `byui://welcome` uses the
 embedded page provider, not HTTP or disk.
 
+When navigation replaces a live scripted document, the page session dispatches
+`window.unload` (including its microtask checkpoint) before the old session is
+dropped. Unload is best-effort: a listener error is logged, but the browser
+still discards the old JavaScript realm and cannot salvage it or roll back
+effects that happened before teardown. Switching tabs does not unload a page;
+only document replacement and the currently supported page-session teardown
+path do so.
+
 The address field is an editable shell surface: click it or press `Ctrl+L`,
 use normal text editing plus Backspace, press Enter to navigate, or Escape to
 restore the previous value. `Ctrl+R` triggers Reload. Submitted HTTP and HTTPS
@@ -134,8 +142,8 @@ audit knows:
   real page's; CSS and HTML probes render a small fixture through the real
   `css`, `layout`, and `paint` crates and compare display lists.
 - **observed** (orange): seen in this load, such as a failed `<script src>`, a
-  `type="application/ld+json"` block being run as JavaScript, or the error
-  that stopped the page's scripts.
+  skipped `type="module"` script, or the error that stopped the page's
+  scripts.
 - **by name** (yellow): an instance member such as `.forEach` matched by
   name, so the page might not actually be affected.
 - **documented** (gray): cannot be probed statically, but the engine documents

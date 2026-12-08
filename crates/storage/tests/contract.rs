@@ -2,13 +2,20 @@
 //!
 //! Run ignored tests with `cargo test -p storage -- --ignored` to see the backlog.
 
-use security::{Origin, StorageKey};
-use storage::{LocalStorage, OriginStorage};
+use std::sync::{Arc, RwLock};
+
+use common::ipc::{StorageRequest, StorageResponse};
+use security::{
+    Origin, RendererSecurityContext, StorageAuthorizationError, StorageKey, StoragePermission,
+    permissions::{PermissionKind, PermissionPolicy, PermissionState},
+};
+use storage::{LocalStorage, OriginStorage, StorageBackend, StorageError};
 
 mod support;
 
 use support::{
-    context_for, other_origin, persistent_storage, primary_origin, storage_key_for, test_directory,
+    context_for, other_origin, persistent_storage, primary_origin, quota_storage, storage_key_for,
+    test_directory,
 };
 
 #[test]
@@ -32,6 +39,80 @@ fn public_api_is_origin_scoped() {
 
     assert_eq!(storage.get_item(&first, "theme"), Some("dark"));
     assert_eq!(storage.get_item(&second, "theme"), None);
+}
+
+#[test]
+fn public_api_covers_key_lifecycle_and_key_names() {
+    let key = storage_key_for(primary_origin());
+    let context = context_for(&key);
+    let key = context.trusted_storage_key();
+    let mut storage = OriginStorage::new();
+
+    storage.set_item(&key, "theme", "dark");
+    storage.set_item(&key, "language", "en");
+    assert_eq!(storage.get_item(&key, "theme"), Some("dark"));
+    assert_eq!(storage.len(&key), 2);
+
+    let mut keys = StorageBackend::keys(&mut storage, &key).unwrap();
+    keys.sort();
+    assert_eq!(keys, vec!["language", "theme"]);
+
+    assert_eq!(storage.remove_item(&key, "theme"), Some("dark".into()));
+    assert_eq!(storage.get_item(&key, "theme"), None);
+    assert_eq!(storage.len(&key), 1);
+
+    storage.clear(&key);
+    assert!(storage.is_empty(&key));
+    assert!(StorageBackend::keys(&mut storage, &key).unwrap().is_empty());
+}
+
+#[test]
+fn public_contract_preserves_quota_error_category() {
+    let path = test_directory("contract-quota");
+    let key = storage_key_for(primary_origin());
+    let context = context_for(&key);
+    let key = context.trusted_storage_key();
+    let mut storage = quota_storage(&path);
+
+    let error = storage.write_item(&key, "long", "value").unwrap_err();
+    assert!(matches!(error, StorageError::QuotaExceeded { .. }));
+    assert_eq!(
+        StorageResponse::from(error),
+        StorageResponse::Error(common::ipc::StorageError::QuotaExceeded)
+    );
+}
+
+#[test]
+fn permission_policy_contract_fails_closed_after_revocation() {
+    let origin = primary_origin();
+    let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+    let context = RendererSecurityContext::new(origin.clone(), StoragePermission::Denied)
+        .with_permission_policy(Arc::clone(&policy));
+
+    assert_eq!(
+        context.permission_state(PermissionKind::Storage),
+        PermissionState::Denied
+    );
+    policy
+        .write()
+        .unwrap()
+        .grant(origin.clone(), PermissionKind::Storage);
+    assert!(context.can_read_storage());
+
+    policy
+        .write()
+        .unwrap()
+        .deny(origin.clone(), PermissionKind::Storage);
+    assert!(!context.can_read_storage());
+    assert_eq!(
+        context.authorize_storage_request(
+            &StorageRequest::GetItem {
+                key: "theme".into()
+            },
+            context.storage_key(),
+        ),
+        Err(StorageAuthorizationError::PermissionDenied)
+    );
 }
 
 #[test]
