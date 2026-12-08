@@ -959,19 +959,47 @@ impl Context<'_> {
             })
             .collect::<Vec<_>>();
         // Content-box minimum main sizes that shrinking never goes below.
+        //
+        // The automatic minimum (CSS Flexbox 1 §4.5) is the content size
+        // suggestion, capped by a definite main size (the specified size
+        // suggestion) and by the maximum main size. Scroll containers'
+        // automatic minimum is zero; `overflow: clip` alone keeps it.
         let minimums = list
             .iter()
             .map(|item| {
                 if column {
                     if item.style.min_height_auto {
-                        natural_content_height(item)
+                        if item.style.scroll_container {
+                            return 0.0;
+                        }
+                        let specified = item.style.content_height(Some(width), height);
+                        let maximum = item.style.content_height_for(
+                            item.style.max_height,
+                            Some(width),
+                            height,
+                        );
+                        [specified, maximum]
+                            .into_iter()
+                            .flatten()
+                            .fold(natural_content_height(item), f32::min)
+                            .max(0.0)
                     } else {
                         item.style
                             .content_height_for(item.style.min_height, Some(width), height)
                             .unwrap_or(0.0)
                     }
                 } else if item.style.min_width_auto {
-                    self.intrinsic_content_sizes(item).0
+                    if item.style.scroll_container {
+                        return 0.0;
+                    }
+                    let specified = item.style.content_width(Some(width));
+                    let maximum = item
+                        .style
+                        .content_width_for(item.style.max_width, Some(width));
+                    [specified, maximum]
+                        .into_iter()
+                        .flatten()
+                        .fold(self.intrinsic_content_sizes(item).0, f32::min)
                 } else {
                     item.style
                         .content_width_for(item.style.min_width, Some(width))
@@ -996,6 +1024,8 @@ impl Context<'_> {
             .collect::<Vec<_>>();
         // The hypothetical main size is the base size clamped by the min and
         // max main sizes (§9.2 step 3), and free space is measured from it.
+        // The flex base sizes before clamping, which shrinking scales by.
+        let flex_base = basis.clone();
         let basis = basis
             .into_iter()
             .zip(&minimums)
@@ -1051,22 +1081,24 @@ impl Context<'_> {
         let mut flex_lines: Vec<FlexLine> = Vec::new();
         for range in line_ranges {
             let gaps = main_gap * (range.len() - 1) as f32;
-            let outer: f32 = range.clone().map(hypothetical_outer).sum();
-            let grow: f32 = range.clone().map(|i| list[i].style.flex_grow).sum();
-            let free = available - gaps - outer;
-            let shrink: f32 = range
+            let extras: f32 = range
                 .clone()
-                .map(|i| list[i].style.flex_shrink * basis[i].max(0.0))
+                .map(|i| main_padding(list[i]) + main_margins(list[i]))
                 .sum();
-            for i in range.clone() {
-                let (item, base) = (list[i], basis[i]);
-                targets[i] = if free >= 0.0 && grow > 0.0 {
-                    (base + free * item.style.flex_grow / grow).min(maximums[i])
-                } else if free < 0.0 && shrink > 0.0 {
-                    (base + free * item.style.flex_shrink * base.max(0.0) / shrink).max(minimums[i])
-                } else {
-                    base
-                };
+            let items: Vec<FlexFactors> = range
+                .clone()
+                .map(|i| FlexFactors {
+                    base: flex_base[i],
+                    hypothetical: basis[i],
+                    grow: list[i].style.flex_grow,
+                    shrink: list[i].style.flex_shrink,
+                    min: minimums[i],
+                    max: maximums[i],
+                })
+                .collect();
+            let resolved = resolve_flexible_lengths(&items, available - gaps - extras);
+            for (i, size) in range.clone().zip(resolved) {
+                targets[i] = size;
             }
             let remaining = available
                 - gaps
@@ -1711,4 +1743,121 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         object_fit: style.object_fit,
         object_position: style.object_position,
     }
+}
+
+/// One flex item's sizes and factors for [`resolve_flexible_lengths`], all
+/// content-box main sizes in CSS pixels.
+#[derive(Debug, Clone, Copy)]
+struct FlexFactors {
+    /// The flex base size, before min/max clamping.
+    base: f32,
+    /// The hypothetical main size: `base` clamped by `min` and `max`.
+    hypothetical: f32,
+    grow: f32,
+    shrink: f32,
+    min: f32,
+    max: f32,
+}
+
+/// Resolves the main sizes of one flex line's items (CSS Flexbox 1 §9.7):
+/// free space is distributed by the grow or shrink factors, and items that
+/// a min or max size stops are frozen there while the rest of the space is
+/// distributed again among the others.
+///
+/// `available` is the space for the items' content boxes: the line's inner
+/// main size less gaps, padding, borders, and fixed margins.
+fn resolve_flexible_lengths(items: &[FlexFactors], available: f32) -> Vec<f32> {
+    let used: f32 = items.iter().map(|item| item.hypothetical).sum();
+    let growing = used < available;
+    let mut target: Vec<f32> = items.iter().map(|item| item.hypothetical).collect();
+    let mut frozen: Vec<bool> = items
+        .iter()
+        .map(|item| {
+            let factor = if growing { item.grow } else { item.shrink };
+            factor <= 0.0
+                || (growing && item.base > item.hypothetical)
+                || (!growing && item.base < item.hypothetical)
+        })
+        .collect();
+    let initial_free = available
+        - items
+            .iter()
+            .zip(&frozen)
+            .map(|(item, &frozen)| if frozen { item.hypothetical } else { item.base })
+            .sum::<f32>();
+    // Each pass freezes at least one item, so this ends.
+    for _ in 0..=items.len() {
+        if frozen.iter().all(|&frozen| frozen) {
+            break;
+        }
+        let mut free = available
+            - items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| if frozen[i] { target[i] } else { item.base })
+                .sum::<f32>();
+        let factors: f32 = items
+            .iter()
+            .zip(&frozen)
+            .filter(|(_, frozen)| !**frozen)
+            .map(|(item, _)| if growing { item.grow } else { item.shrink })
+            .sum();
+        // Factors summing below 1 take only that share of the space.
+        if factors < 1.0 {
+            let share = initial_free * factors;
+            if share.abs() < free.abs() {
+                free = share;
+            }
+        }
+        let scaled: f32 = items
+            .iter()
+            .zip(&frozen)
+            .filter(|(_, frozen)| !**frozen)
+            .map(|(item, _)| item.shrink * item.base.max(0.0))
+            .sum();
+        let mut violation = 0.0;
+        let mut clamped = vec![0_i8; items.len()];
+        for (i, item) in items.iter().enumerate() {
+            if frozen[i] {
+                continue;
+            }
+            let unclamped = if growing {
+                if factors > 0.0 {
+                    item.base + free * item.grow / factors
+                } else {
+                    item.base
+                }
+            } else if scaled > 0.0 {
+                item.base + free * item.shrink * item.base.max(0.0) / scaled
+            } else {
+                item.base
+            };
+            let size = unclamped.min(item.max).max(item.min).max(0.0);
+            clamped[i] = if size > unclamped {
+                1
+            } else if size < unclamped {
+                -1
+            } else {
+                0
+            };
+            violation += size - unclamped;
+            target[i] = size;
+        }
+        for i in 0..items.len() {
+            if frozen[i] {
+                continue;
+            }
+            frozen[i] = if violation == 0.0 {
+                true
+            } else if violation > 0.0 {
+                clamped[i] > 0
+            } else {
+                clamped[i] < 0
+            };
+        }
+        if violation.abs() < 1e-3 {
+            break;
+        }
+    }
+    target
 }

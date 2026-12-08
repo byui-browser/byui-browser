@@ -239,6 +239,25 @@ fn flex_shrink_respects_the_automatic_min_content_width() {
 }
 
 #[test]
+fn flex_automatic_minimum_is_capped_by_the_specified_width() {
+    // An icon wrapper with a fixed width keeps it even though its SVG child
+    // (100% wide, no natural size) has a 300px max-content width.
+    let (document, tree) = lay_out(
+        "<body><div id='row'><span id='icon'><svg viewBox='0 0 10 10'></svg></span>\
+         <span id='clip'>unbreakable</span></div></body>",
+        "body { margin: 0 } #row { display: flex; width: 100px }\
+         #icon { width: 20px; height: 20px } #icon svg { display: block; width: 100%; height: 100% }\
+         #clip { width: 200px; overflow: hidden }",
+        800.0,
+    );
+    let icon = box_for(&tree, &document, "icon");
+    assert_eq!(icon.rect.width, 20.0);
+    assert_eq!(icon.children[0].rect.width, 20.0);
+    // A clipping item may shrink below its content: 100 - 20 = 80.
+    assert_eq!(box_for(&tree, &document, "clip").rect.width, 80.0);
+}
+
+#[test]
 fn intrinsic_width_keywords_resolve_min_max_and_fit_content_sizes() {
     let (document, tree) = lay_out(
         "<body><div id='min'>one two</div><div id='max'>one two</div>\

@@ -774,6 +774,10 @@ pub(crate) struct ComputedStyle {
     pub clip_x: bool,
     /// Whether the used `overflow-y` clips descendants at the padding box.
     pub clip_y: bool,
+    /// Whether the box is a scroll container: `overflow` is `hidden`,
+    /// `scroll`, or `auto` on either axis (`clip` alone is not). A flex
+    /// item that is one has no content-based automatic minimum size.
+    pub scroll_container: bool,
     /// Whether `-webkit-overflow-scrolling: touch` requests its legacy
     /// stacking context behavior. Momentum scrolling itself requires touch
     /// input and a scroll container, neither of which layout models yet.
@@ -1123,6 +1127,7 @@ impl ComputedStyle {
             clip_overflow: false,
             clip_x: false,
             clip_y: false,
+            scroll_container: false,
             webkit_overflow_scrolling_touch: false,
             opacity: 1.0,
             backdrop_blur: 0.0,
@@ -1301,6 +1306,13 @@ impl ComputedStyle {
         style.ellipsis = get("text-overflow").is_some_and(|v| v.eq_ignore_ascii_case("ellipsis"));
         (style.clip_x, style.clip_y) = used_overflow(get("overflow-x"), get("overflow-y"));
         style.clip_overflow = style.clip_x;
+        style.scroll_container = [get("overflow-x"), get("overflow-y")].iter().any(|value| {
+            value.is_some_and(|value| {
+                ["hidden", "scroll", "auto", "overlay"]
+                    .iter()
+                    .any(|keyword| value.eq_ignore_ascii_case(keyword))
+            })
+        });
         style.webkit_overflow_scrolling_touch = get("-webkit-overflow-scrolling")
             .is_some_and(|value| value.eq_ignore_ascii_case("touch"));
         if let Some(value) = get("opacity") {
