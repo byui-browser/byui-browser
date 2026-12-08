@@ -1249,6 +1249,30 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             &format!("#t{{display:flex;height:100px}}#c{{{property}:center}}"),
             "#t{display:flex;height:100px}",
         )),
+        // Content distribution only shows with free space in the container.
+        "align-content" | "-webkit-align-content" => Some(differs(
+            &format!("#t{{display:grid;height:200px;{property}:center}}"),
+            "#t{display:grid;height:200px}",
+        )),
+        // Named areas only move items that name them.
+        "grid-template-areas" => Some(differs(
+            "#t{display:grid;grid-template-areas:'x y'}#d{grid-area:y}",
+            "#t{display:grid}#d{grid-area:y}",
+        )),
+        // The template shorthands need a rows / columns pair.
+        "grid-template" | "grid" => Some(differs(
+            &format!("#t{{display:grid;{property}:auto / 100px 100px}}"),
+            "#t{display:grid}",
+        )),
+        // End lines need a span (or line) to stretch the item over.
+        "grid-row-end" => Some(differs(
+            "#t{display:grid;grid-auto-rows:20px}#c{grid-row-end:span 2}",
+            "#t{display:grid;grid-auto-rows:20px}",
+        )),
+        "grid-column-end" => Some(differs(
+            "#t{display:grid;grid-template-columns:50px 50px 50px}#c{grid-column-end:span 2}",
+            "#t{display:grid;grid-template-columns:50px 50px 50px}",
+        )),
         // Shrinking only shows when items overflow the container and their
         // automatic minimum does not already stop them.
         "flex-shrink" | "-webkit-flex-shrink" => Some(differs(
@@ -1814,5 +1838,47 @@ mod tests {
         assert!(!has_unit("inherit", "in"));
         assert!(has_hex("#fff", &[3, 4]));
         assert!(!has_hex("#ffffff", &[3, 4]));
+    }
+
+    /// Every grid property and shorthand shows an effect, generically or
+    /// through a targeted probe.
+    #[test]
+    fn grid_properties_are_observed() {
+        let failing: Vec<&str> = [
+            "grid-template-columns",
+            "grid-template-rows",
+            "grid-template-areas",
+            "grid-template",
+            "grid",
+            "grid-auto-rows",
+            "grid-auto-columns",
+            "grid-auto-flow",
+            "grid-row-start",
+            "grid-row-end",
+            "grid-column-start",
+            "grid-column-end",
+            "grid-row",
+            "grid-column",
+            "grid-area",
+            "gap",
+            "row-gap",
+            "column-gap",
+            "grid-gap",
+            "grid-row-gap",
+            "grid-column-gap",
+            "justify-items",
+            "justify-self",
+            "align-items",
+            "align-self",
+            "justify-content",
+            "align-content",
+            "place-items",
+            "place-self",
+            "place-content",
+        ]
+        .into_iter()
+        .filter(|property| !property_has_effect(property, &[]))
+        .collect();
+        assert!(failing.is_empty(), "{failing:?}");
     }
 }
