@@ -58,6 +58,7 @@ pub(crate) mod promise;
 mod proxy;
 pub(crate) mod regexp;
 mod string_methods;
+mod weak_refs;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -226,6 +227,14 @@ pub(crate) fn with_host_this<T>(this: Value, body: impl FnOnce() -> T) -> T {
 /// call this is undefined; nested calls restore the previous receiver.
 pub fn host_this() -> Value {
     HOST_THIS.with(|slot| slot.borrow().clone())
+}
+
+/// The shared intrinsic prototype of the native error constructor `kind`
+/// (`"Error"`, `"TypeError"`, `"RangeError"`, ...), so host code can build
+/// error objects for which `instanceof TypeError` holds. Unknown names
+/// return `Error.prototype`.
+pub fn error_prototype(kind: &str) -> Object {
+    errors::kind_prototype(kind)
 }
 
 /// Writes `target[key] = value` the way a script does; see
@@ -657,6 +666,12 @@ impl Function {
             | FunctionKind::Host { properties, .. }
             | FunctionKind::Script { properties, .. } => Some(properties.clone()),
         }
+    }
+
+    /// Returns whether this is a host (Rust) function that is not the result
+    /// of `Function.prototype.bind`.
+    pub fn is_unbound_host(&self) -> bool {
+        matches!(&*self.0, FunctionKind::Host { bound: None, .. })
     }
 
     /// Returns whether this function was compiled for the bytecode VM.

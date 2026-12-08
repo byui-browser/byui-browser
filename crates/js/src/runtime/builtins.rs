@@ -173,6 +173,8 @@ const EXTRA_GLOBALS: &[&str] = &[
     "Proxy",
     "BigInt",
     "TextDecoder",
+    "WeakRef",
+    "FinalizationRegistry",
 ];
 
 fn extra_value(name: &str) -> Option<Value> {
@@ -188,6 +190,8 @@ fn extra_value(name: &str) -> Option<Value> {
         "Proxy" => super::proxy::proxy_constructor(),
         "BigInt" => super::proxy::bigint_function(),
         "TextDecoder" => text_decoder_constructor(),
+        "WeakRef" => super::weak_refs::weak_ref_constructor(),
+        "FinalizationRegistry" => super::weak_refs::finalization_registry_constructor(),
         _ => return None,
     }))
 }
@@ -533,8 +537,19 @@ fn index_argument(value: Option<&Value>, default: usize, length: usize) -> usize
 
 /// Well-known symbols that act as property keys, by name after `Symbol.`.
 /// [`super::conversions::to_property_key`] turns each into the key `@@name`.
-pub(crate) const KEYED_WELL_KNOWN_SYMBOLS: [&str; 6] = [
-    "iterator", "match", "matchAll", "replace", "search", "split",
+pub(crate) const KEYED_WELL_KNOWN_SYMBOLS: [&str; 12] = [
+    "iterator",
+    "match",
+    "matchAll",
+    "replace",
+    "search",
+    "split",
+    "asyncIterator",
+    "toStringTag",
+    "hasInstance",
+    "species",
+    "unscopables",
+    "isConcatSpreadable",
 ];
 
 // Well-known symbols share identity across constructors and realms.
