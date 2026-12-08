@@ -17,9 +17,10 @@ use super::osr::{LoopKey, LoopRecord, OsrArtifact, OsrEntry, OsrOutcome, OsrReje
 use super::profile::{FunctionCounters, ProfileSnapshot, RequestSink, TierUpRequest};
 use crate::bytecode::{Chunk, FunctionTemplate};
 use crate::{JsResult, Value};
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// How a function runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +210,38 @@ pub struct CompiledArtifact {
     pub validity: CodeValidity,
     /// The code this was built from. Held so the key stays unique.
     pub chunk: Arc<Chunk>,
+    /// Private storage for the [`OptimizedBackend`] (for example its
+    /// compiled code), so backend state lives exactly as long as the
+    /// artifact: when the engine drops or replaces the artifact, the data is
+    /// dropped with it. Engines leave it empty.
+    pub backend_data: BackendSlot,
+}
+
+/// A write-once cell a backend uses to keep per-artifact data. See
+/// [`CompiledArtifact::backend_data`].
+#[derive(Default)]
+pub struct BackendSlot(OnceLock<Box<dyn Any + Send + Sync>>);
+
+impl BackendSlot {
+    /// Returns the stored value, creating it with `init` on first use. At
+    /// most one `init` runs even with concurrent callers. Returns `None` if
+    /// a value of a different type was stored first (another backend).
+    pub fn get_or_init<T: Any + Send + Sync>(&self, init: impl FnOnce() -> T) -> Option<&T> {
+        self.0.get_or_init(|| Box::new(init())).downcast_ref::<T>()
+    }
+
+    /// Whether a value has been stored.
+    pub fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+impl fmt::Debug for BackendSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendSlot")
+            .field("set", &self.is_set())
+            .finish()
+    }
 }
 
 /// What the VM tells a backend about a call.
@@ -520,6 +553,7 @@ impl JitEngine {
                         ir,
                         validity: CodeValidity::new(),
                         chunk: Arc::clone(&template.chunk),
+                        backend_data: BackendSlot::default(),
                     });
                     state.entries.get_mut(&id).expect("present").state =
                         EntryState::Compiled(Arc::clone(&artifact));

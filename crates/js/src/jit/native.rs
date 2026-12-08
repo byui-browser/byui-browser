@@ -68,7 +68,8 @@
 //!   [`DeoptState`](super::DeoptState) is a follow-up and is not needed
 //!   while the subset is effect free.
 //! - **Budgets.** `fuel` bounds image instructions executed, so loops are
-//!   bounded. It is *not* the VM's step count; see [`NativeBackend`].
+//!   bounded. The VM-visible charge (steps and backward jumps) is counted
+//!   separately and reported by [`NativeCode::execute_charged`].
 //!
 //! # Supported instructions
 //!
@@ -83,7 +84,8 @@ use crate::Value;
 use crate::ast::{BinaryOperator, UnaryOperator};
 use crate::runtime::{binary, is_truthy, unary};
 use std::fmt;
-use std::sync::{PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// The largest code image, in bytes, the backend will emit. Larger functions
 /// fall back to the VM, which bounds memory per function.
@@ -149,6 +151,22 @@ pub enum BackendError {
     },
     /// The code was invalidated; it will never run again.
     Invalidated,
+    /// The host could not allocate memory for the image. Nothing was
+    /// emitted and nothing ran.
+    AllocationFailed {
+        /// Bytes requested.
+        needed: usize,
+    },
+    /// The backend's total code-memory budget (see
+    /// [`NativeBackend::with_memory_budget`]) has no room for the image.
+    OutOfCodeMemory {
+        /// Bytes the image needs.
+        needed: usize,
+        /// Bytes still available under the budget.
+        available: usize,
+    },
+    /// The crate was built without the `native-backend` feature.
+    FeatureDisabled,
 }
 
 impl fmt::Display for BackendError {
@@ -169,6 +187,16 @@ impl fmt::Display for BackendError {
                 write!(f, "cannot {operation} code memory while {state:?}")
             }
             Self::Invalidated => f.write_str("compiled code was invalidated"),
+            Self::AllocationFailed { needed } => {
+                write!(f, "could not allocate {needed} bytes for code")
+            }
+            Self::OutOfCodeMemory { needed, available } => write!(
+                f,
+                "code image needs {needed} bytes but only {available} remain in the code budget"
+            ),
+            Self::FeatureDisabled => {
+                f.write_str("built without the `native-backend` cargo feature")
+            }
         }
     }
 }
@@ -226,6 +254,9 @@ impl CodeMemory {
         if needed > MAX_CODE_BYTES {
             return Err(BackendError::CodeTooLarge { needed });
         }
+        self.bytes
+            .try_reserve(data.len())
+            .map_err(|_| BackendError::AllocationFailed { needed })?;
         self.bytes.extend_from_slice(data);
         Ok(())
     }
@@ -285,6 +316,33 @@ impl Drop for CodeMemory {
     }
 }
 
+/// The most VM work one compiled call may charge. See
+/// [`NativeCode::execute_charged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Most bytecode steps the call may charge.
+    pub steps: u64,
+    /// Most backward jumps the call may charge.
+    pub loop_iterations: u64,
+}
+
+impl Budget {
+    /// No limit.
+    pub const UNLIMITED: Self = Self {
+        steps: u64::MAX,
+        loop_iterations: u64::MAX,
+    };
+}
+
+/// What the VM would have charged for the work compiled code did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Charge {
+    /// Bytecode instructions executed.
+    pub steps: u64,
+    /// Backward jumps taken.
+    pub loop_iterations: u64,
+}
+
 /// Why compiled code handed the call back to the VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
@@ -297,6 +355,9 @@ pub enum ExitReason {
     OperatorError,
     /// The instruction `fuel` ran out.
     FuelExhausted,
+    /// The call would charge more steps or loop iterations than its
+    /// [`Budget`]. The VM re-runs it and raises the exact limit error.
+    BudgetExhausted,
     /// The image was malformed. Sealed images are immutable and produced by
     /// this module, so this indicates a backend bug and is never silently
     /// ignored.
@@ -334,6 +395,8 @@ mod op {
     pub const JUMP: u8 = 10;
     pub const BRANCH: u8 = 11;
     pub const RETURN: u8 = 12;
+    /// Charges a block's VM steps on entry: `steps: u32`.
+    pub const COST: u8 = 13;
 }
 
 const UNARY_OPS: [UnaryOperator; 6] = [
@@ -409,6 +472,33 @@ fn unsupported(offset: usize, what: &'static str) -> BackendError {
     BackendError::UnsupportedInstruction { offset, what }
 }
 
+/// The VM steps charged for running block `index` to its end, and the
+/// bytecode offset of its last instruction.
+///
+/// The VM charges one step per bytecode instruction. A block covers the
+/// reachable instructions from its start up to the next block's start, and
+/// `deopt_sites` has one entry for each of them (including ones lowering
+/// folded away, such as `Pop`), so counting sites is exactly the VM's charge.
+fn block_charge(function: &IrFunction, index: usize) -> (usize, usize) {
+    let start = function.blocks[index].start_offset;
+    let end = function
+        .blocks
+        .iter()
+        .map(|block| block.start_offset)
+        .filter(|offset| *offset > start)
+        .min()
+        .unwrap_or(usize::MAX);
+    let mut steps = 0;
+    let mut last = start;
+    for site in &function.deopt_sites {
+        if (start..end).contains(&site.bytecode_offset) {
+            steps += 1;
+            last = last.max(site.bytecode_offset);
+        }
+    }
+    (steps, last)
+}
+
 fn emit(function: &IrFunction) -> Result<(CodeMemory, Vec<(u32, usize)>), BackendError> {
     function.verify().map_err(BackendError::InvalidIr)?;
     let mut e = Emitter {
@@ -423,6 +513,9 @@ fn emit(function: &IrFunction) -> Result<(CodeMemory, Vec<(u32, usize)>), Backen
     for index in order {
         let block = &function.blocks[index];
         block_pc[index] = e.memory.len() as u32;
+        let (steps, last_offset) = block_charge(function, index);
+        e.start(op::COST, block.start_offset)?;
+        e.word(u32::try_from(steps).map_err(|_| BackendError::CodeTooLarge { needed: steps })?)?;
         for inst in &block.insts {
             let at = inst.bytecode_offset;
             let dst = inst.result.map_or(0, |value| value.0);
@@ -496,6 +589,10 @@ fn emit(function: &IrFunction) -> Result<(CodeMemory, Vec<(u32, usize)>), Backen
         match &block.terminator {
             Terminator::Jump(edge) => {
                 e.start(op::JUMP, block.start_offset)?;
+                // The VM charges one loop iteration for a jump that goes
+                // backward: its target is at or before the jump itself.
+                let backward = function.blocks[edge.target.0 as usize].start_offset <= last_offset;
+                e.byte(u8::from(backward))?;
                 e.edge(edge.target.0, &edge.args, params(edge.target.0))?;
             }
             Terminator::Branch {
@@ -560,6 +657,8 @@ pub struct NativeCode {
     slot_count: usize,
     local_count: usize,
     validity: CodeValidity,
+    /// Bytes held under the backend's memory budget.
+    reservation: Option<Reservation>,
 }
 
 impl NativeCode {
@@ -595,6 +694,9 @@ impl NativeCode {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .release();
+        if let Some(reservation) = &self.reservation {
+            reservation.give_back();
+        }
     }
 
     fn bytecode_offset(&self, pc: usize) -> usize {
@@ -612,6 +714,26 @@ impl NativeCode {
     /// Returns [`BackendError::Invalidated`] without running anything if the
     /// code (or the [`CodeValidity`] it was compiled with) was invalidated.
     pub fn execute(&self, args: &[Value], fuel: u64) -> Result<Exit, BackendError> {
+        self.execute_charged(args, fuel, Budget::UNLIMITED)
+            .map(|(exit, _)| exit)
+    }
+
+    /// Like [`NativeCode::execute`], but also reports what the VM would have
+    /// charged for the same call and refuses to charge more than `budget`.
+    ///
+    /// The charge counts VM bytecode steps and backward jumps, not image
+    /// instructions (that is `fuel`). On [`Exit::Return`] it is exactly what
+    /// the VM's baseline execution charges for the same arguments. On
+    /// [`Exit::Deopt`] it is only the work done before the exit; the VM
+    /// re-runs the whole call and charges for it itself, so the caller must
+    /// not apply it. Running past `budget` exits with
+    /// [`ExitReason::BudgetExhausted`] instead of overdrawing.
+    pub fn execute_charged(
+        &self,
+        args: &[Value],
+        fuel: u64,
+        budget: Budget,
+    ) -> Result<(Exit, Charge), BackendError> {
         // Hold the read lock for the whole call so invalidation cannot free
         // the image underneath it.
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
@@ -619,10 +741,19 @@ impl NativeCode {
             return Err(BackendError::Invalidated);
         }
         let code = memory.code()?;
-        Ok(self.run(code, args, fuel))
+        let mut charge = Charge::default();
+        let exit = self.run(code, args, fuel, budget, &mut charge);
+        Ok((exit, charge))
     }
 
-    fn run(&self, code: &[u8], args: &[Value], mut fuel: u64) -> Exit {
+    fn run(
+        &self,
+        code: &[u8],
+        args: &[Value],
+        mut fuel: u64,
+        budget: Budget,
+        charge: &mut Charge,
+    ) -> Exit {
         let mut slots = vec![Value::Undefined; self.slot_count];
         let mut locals: Vec<Option<Value>> = vec![None; self.local_count];
         let mut reader = Reader { code, pc: 0 };
@@ -704,7 +835,20 @@ impl NativeCode {
                         Err(_) => return self.exit(at, ExitReason::OperatorError),
                     }
                 }
+                op::COST => {
+                    let steps = u64::from(need!(reader.word(), at));
+                    charge.steps = charge.steps.saturating_add(steps);
+                    if charge.steps > budget.steps {
+                        return self.exit(at, ExitReason::BudgetExhausted);
+                    }
+                }
                 op::JUMP => {
+                    if need!(reader.byte(), at) != 0 {
+                        charge.loop_iterations += 1;
+                        if charge.loop_iterations > budget.loop_iterations {
+                            return self.exit(at, ExitReason::BudgetExhausted);
+                        }
+                    }
                     if !Self::take_edge(&mut reader, &mut slots) {
                         return self.exit(at, ExitReason::CorruptImage);
                     }
@@ -783,36 +927,200 @@ impl NativeCode {
     }
 }
 
+/// Bytes of code memory a backend may hold at once, shared by its clones.
+#[derive(Debug)]
+struct CodePool {
+    remaining: AtomicUsize,
+}
+
+impl CodePool {
+    fn reserve(self: &Arc<Self>, needed: usize) -> Result<Reservation, BackendError> {
+        let mut available = self.remaining.load(Ordering::Acquire);
+        loop {
+            if needed > available {
+                return Err(BackendError::OutOfCodeMemory { needed, available });
+            }
+            match self.remaining.compare_exchange_weak(
+                available,
+                available - needed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Reservation {
+                        pool: Arc::clone(self),
+                        held: AtomicUsize::new(needed),
+                    });
+                }
+                Err(now) => available = now,
+            }
+        }
+    }
+}
+
+/// Bytes taken from a [`CodePool`]; returned exactly once, on release or
+/// drop, whichever comes first.
+#[derive(Debug)]
+struct Reservation {
+    pool: Arc<CodePool>,
+    held: AtomicUsize,
+}
+
+impl Reservation {
+    fn give_back(&self) {
+        let held = self.held.swap(0, Ordering::AcqRel);
+        self.pool.remaining.fetch_add(held, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// Counters describing what a [`NativeBackend`] did, for tests and for
+/// diagnosing why native execution is not happening. Retrieve with
+/// [`NativeBackend::stats`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NativeStats {
+    /// Artifacts compiled to code images.
+    pub compiled: u64,
+    /// Artifacts the backend could not compile; each runs in the VM for
+    /// good. See [`NativeStats::last_failure`].
+    pub compile_failures: u64,
+    /// Calls that ran in compiled code and returned.
+    pub completed: u64,
+    /// Calls handed back to the VM because compiled code left early (an
+    /// object operand, an operator error, an uninitialized binding, or a
+    /// budget that would have been overdrawn).
+    pub deopted: u64,
+    /// Calls declined without running: no image, or invalidated code.
+    pub declined: u64,
+    /// The most recent reason a function could not be compiled.
+    pub last_failure: Option<BackendError>,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    compiled: AtomicU64,
+    compile_failures: AtomicU64,
+    completed: AtomicU64,
+    deopted: AtomicU64,
+    declined: AtomicU64,
+    last_failure: Mutex<Option<BackendError>>,
+}
+
+/// What a [`NativeBackend`] keeps in a [`CompiledArtifact`]: the image, or
+/// the reason there is none (so a function that cannot compile is not retried
+/// on every call).
+type Payload = Result<NativeCode, BackendError>;
+
 /// Compiles IR for one [`TargetArch`] and adapts it to the VM's
 /// [`OptimizedBackend`] seam.
+///
+/// # Production execution
+///
+/// Attach it with [`JitEngine::with_backend`](super::JitEngine::with_backend)
+/// (or let [`select_backend`](super::select_backend) choose). For each hot
+/// function the engine lowers, the backend compiles on the first call and
+/// keeps the [`NativeCode`] **inside the [`CompiledArtifact`]**, so the code
+/// lives exactly as long as the artifact: dropping or invalidating the
+/// artifact (see `docs/jit-vm-integration.md`) drops the image, which scrubs
+/// it and returns its bytes to the memory budget. Nothing can outlive or be
+/// looked up after its function.
+///
+/// Per call, [`OptimizedBackend::run`]:
+///
+/// 1. declines if the artifact is invalid or has no image;
+/// 2. runs the image with the VM's step and loop budgets, which it charges
+///    exactly (see [`NativeCode::execute_charged`]);
+/// 3. returns [`BackendOutcome::Completed`] with the value on success;
+/// 4. otherwise **declines**. Compiled code has no observable effects, so any
+///    early exit (a guard, an operator error, a budget that would have been
+///    overdrawn) leaves the VM to re-run the call from the start and raise
+///    the identical error or limit itself. Thrown values, host callbacks, and
+///    errors therefore never pass through native code.
 ///
 /// # Fallback
 ///
 /// [`NativeBackend::compile`] returns a [`BackendError`] for an unsupported
-/// instruction or target; the caller then keeps running the VM.
-/// As an [`OptimizedBackend`], this type **always declines**: the VM requires
-/// a backend to charge exactly the steps the VM would, and this image counts
-/// its own instructions, not bytecode steps. Wiring that accounting is a
-/// follow-up; declining is free and correct.
-#[derive(Debug, Clone, Copy)]
+/// instruction, target, an allocation failure, or an exhausted memory budget;
+/// the caller keeps running the VM.
+///
+/// # Thread safety
+///
+/// The backend is `Send + Sync` and cheap to clone; clones share one memory
+/// budget and one set of [`NativeStats`]. Images are immutable once sealed,
+/// and invalidation waits for running calls (see [`NativeCode::invalidate`]).
+#[derive(Debug, Clone)]
 pub struct NativeBackend {
     target: TargetArch,
+    pool: Arc<CodePool>,
+    counters: Arc<Counters>,
 }
 
 impl NativeBackend {
     /// Creates a backend for `target`, or
     /// [`BackendError::UnsupportedTarget`] if it cannot emit for it.
+    ///
+    /// Without the `native-backend` cargo feature this always returns
+    /// [`BackendError::FeatureDisabled`].
     pub fn new(target: TargetArch) -> Result<Self, BackendError> {
+        if !cfg!(feature = "native-backend") {
+            return Err(BackendError::FeatureDisabled);
+        }
         if target.is_supported() {
-            Ok(Self { target })
+            Ok(Self {
+                target,
+                pool: Arc::new(CodePool {
+                    remaining: AtomicUsize::new(usize::MAX),
+                }),
+                counters: Arc::new(Counters::default()),
+            })
         } else {
             Err(BackendError::UnsupportedTarget(target))
         }
     }
 
+    /// Limits the total bytes of code this backend (and its clones) holds at
+    /// once. A function whose image does not fit fails to compile with
+    /// [`BackendError::OutOfCodeMemory`] and runs in the VM; bytes return to
+    /// the budget when its code is dropped. Call before compiling anything.
+    #[must_use]
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.pool = Arc::new(CodePool {
+            remaining: AtomicUsize::new(bytes),
+        });
+        self
+    }
+
     /// The target this backend emits for.
     pub fn target(&self) -> TargetArch {
         self.target
+    }
+
+    /// Bytes still available under the memory budget (`usize::MAX` when
+    /// unlimited).
+    pub fn memory_available(&self) -> usize {
+        self.pool.remaining.load(Ordering::Acquire)
+    }
+
+    /// A snapshot of what the backend has done.
+    pub fn stats(&self) -> NativeStats {
+        let c = &self.counters;
+        NativeStats {
+            compiled: c.compiled.load(Ordering::Relaxed),
+            compile_failures: c.compile_failures.load(Ordering::Relaxed),
+            completed: c.completed.load(Ordering::Relaxed),
+            deopted: c.deopted.load(Ordering::Relaxed),
+            declined: c.declined.load(Ordering::Relaxed),
+            last_failure: c
+                .last_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
     }
 
     /// Compiles `function`. The code stops running when `validity` is
@@ -823,6 +1131,7 @@ impl NativeBackend {
         validity: CodeValidity,
     ) -> Result<NativeCode, BackendError> {
         let (memory, safe_points) = emit(function)?;
+        let reservation = self.pool.reserve(memory.len())?;
         Ok(NativeCode {
             name: function.name.clone(),
             target: self.target,
@@ -831,6 +1140,7 @@ impl NativeBackend {
             slot_count: function.value_count as usize,
             local_count: function.locals.len(),
             validity,
+            reservation: Some(reservation),
         })
     }
 
@@ -845,7 +1155,57 @@ impl NativeBackend {
 }
 
 impl OptimizedBackend for NativeBackend {
-    fn run(&self, _artifact: &CompiledArtifact, _request: &CallRequest<'_>) -> BackendOutcome {
-        BackendOutcome::Declined
+    fn run(&self, artifact: &CompiledArtifact, request: &CallRequest<'_>) -> BackendOutcome {
+        let counters = &self.counters;
+        let decline = || {
+            counters.declined.fetch_add(1, Ordering::Relaxed);
+            BackendOutcome::Declined
+        };
+        if !artifact.validity.is_valid() {
+            return decline();
+        }
+        let payload = artifact.backend_data.get_or_init(|| {
+            let built: Payload = self.compile_artifact(artifact);
+            match &built {
+                Ok(_) => {
+                    counters.compiled.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    log::debug!("`{}` stays in the VM: {error}", artifact.ir.name);
+                    *counters
+                        .last_failure
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(error.clone());
+                    counters.compile_failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            built
+        });
+        let Some(Ok(code)) = payload.map(|payload: &Payload| payload.as_ref()) else {
+            return decline();
+        };
+        // Every image instruction belongs to a block that charges at least
+        // one step, so this bounds the image work without changing results.
+        let fuel = request.steps_available.saturating_mul(3).saturating_add(16);
+        let budget = Budget {
+            steps: request.steps_available,
+            loop_iterations: request.loop_iterations_available,
+        };
+        match code.execute_charged(request.arguments, fuel, budget) {
+            Ok((Exit::Return(value), charge)) => {
+                counters.completed.fetch_add(1, Ordering::Relaxed);
+                BackendOutcome::Completed {
+                    result: Ok(value),
+                    steps: charge.steps,
+                    loop_iterations: charge.loop_iterations,
+                }
+            }
+            Ok((Exit::Deopt { reason, .. }, _)) => {
+                log::debug!("native `{}` handed back to the VM: {reason:?}", code.name());
+                counters.deopted.fetch_add(1, Ordering::Relaxed);
+                BackendOutcome::Declined
+            }
+            Err(_) => decline(),
+        }
     }
 }
