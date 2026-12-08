@@ -25,6 +25,7 @@ fn run(
                     url,
                     body,
                     policy: None,
+                    encoding: None,
                 }),
                 None => Err(LoadError::Status {
                     status: 404,
@@ -47,6 +48,7 @@ fn run(
                             url,
                             body,
                             policy: None,
+                            encoding: None,
                         }),
                         None => Err(LoadError::Status {
                             status: 404,

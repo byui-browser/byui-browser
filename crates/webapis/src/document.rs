@@ -20,6 +20,10 @@ use crate::event::{
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
 
+mod control_state;
+
+pub(crate) use control_state::{TextControlKind, set_script_textarea_value};
+
 fn is_value_mode_input(input_type: &str) -> bool {
     !matches!(
         input_type,
@@ -753,6 +757,9 @@ pub struct Document {
     /// Realm evaluator that host callbacks use so they see the same global
     /// environment as the page script that registered the document.
     pub(crate) event_evaluator: Option<ScriptEvaluator>,
+    /// Encoding, new-tab navigation, and text-control editing state; see
+    /// [`control_state`].
+    browsing: control_state::BrowsingState,
 }
 
 /// JavaScript objects that element bindings need to reach from a document:
@@ -811,6 +818,7 @@ impl Document {
             allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
+            browsing: control_state::BrowsingState::default(),
         }
     }
 
@@ -878,6 +886,7 @@ impl Document {
             allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
+            browsing: control_state::BrowsingState::default(),
         }
     }
 

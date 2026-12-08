@@ -54,7 +54,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
 }
 
 /// Focuses `node` and dispatches the corresponding focus transition events.
-pub(super) fn focus_node(document: &Arc<Mutex<Document>>, node: NodeID) -> JsResult<bool> {
+pub(crate) fn focus_node(document: &Arc<Mutex<Document>>, node: NodeID) -> JsResult<bool> {
     let (focusable, previous) = {
         let locked = document.lock().unwrap();
         (is_focusable(&locked, node), locked.focused_element())
@@ -100,7 +100,7 @@ pub(crate) fn blur_element(document: &Arc<Mutex<Document>>, node: NodeID) -> JsR
 }
 
 /// Reports whether `node` can take script focus.
-fn is_focusable(document: &Document, node: NodeID) -> bool {
+pub(crate) fn is_focusable(document: &Document, node: NodeID) -> bool {
     if !document.is_connected(node) {
         return false;
     }

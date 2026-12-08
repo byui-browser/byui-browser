@@ -50,6 +50,12 @@ pub(crate) struct TabState {
     /// CSS pointer and focus state (`:hover`, `:active`, `:focus`) for this
     /// tab's document; reset when another document is shown.
     pub selector_state: css::SelectorState,
+    /// The page's focused element and text-control caret, as its session
+    /// last reported them.
+    pub page_focus: crate::content::PageFocus,
+    /// A focused single-line field scrolled horizontally to keep its caret
+    /// visible, and the byte offset of the first character it shows.
+    pub control_scroll: Option<(html::NodeID, usize)>,
     /// Wall-clock origin of this document's CSS animation timeline, after its first layout.
     pub animation_clock: Option<Instant>,
     /// Next visible animation sample. Hidden tabs keep their clock without frame wakeups.
@@ -102,6 +108,8 @@ impl TabState {
             page_layout: None,
             page_layout_stale: false,
             selector_state: css::SelectorState::default(),
+            page_focus: crate::content::PageFocus::default(),
+            control_scroll: None,
             animation_clock: None,
             next_animation_frame: None,
             selection: None,

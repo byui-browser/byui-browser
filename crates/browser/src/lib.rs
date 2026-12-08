@@ -35,8 +35,12 @@ pub mod document_policy;
 mod document_security;
 pub mod fetch_capabilities;
 pub mod file_provider;
+mod input;
 mod load;
 pub mod refresh;
+
+pub use input::{KeyInput, KeyModifiers, KeyOutcome};
+pub use webapis::editing::TextControlState;
 mod storage_bridge;
 
 pub use storage_bridge::{
@@ -372,6 +376,11 @@ pub struct PageResources {
     /// One entry per `@font-face` rule whose font downloaded, in stylesheet
     /// order. Shared like [`Self::images`].
     pub fonts: Arc<[FontResource]>,
+    /// The character encoding label the document response declared in its
+    /// `Content-Type` `charset` (for example `"ISO-8859-1"`), which decoded
+    /// [`Page::html`]. `None` means UTF-8. Form submission encodes
+    /// `application/x-www-form-urlencoded` data with this encoding.
+    pub character_encoding: Option<String>,
 }
 
 /// A web font downloaded for an `@font-face` rule. The bytes are still in
@@ -717,6 +726,7 @@ impl BrowserRuntime {
                 scripts: None,
                 url: None,
                 document_policy: None,
+                character_encoding: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -757,6 +767,7 @@ impl BrowserRuntime {
                 scripts: None,
                 url: None,
                 document_policy: None,
+                character_encoding: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -848,6 +859,7 @@ impl BrowserRuntime {
                 scripts: Some(&page.scripts),
                 url: Some(&page.url),
                 document_policy: page.resources.document_policy.as_deref(),
+                character_encoding: page.resources.character_encoding.as_deref(),
             },
             navigate,
             console,
@@ -882,6 +894,7 @@ impl BrowserRuntime {
                 scripts: Some(&page.scripts),
                 url: Some(&page.url),
                 document_policy: page.resources.document_policy.as_deref(),
+                character_encoding: page.resources.character_encoding.as_deref(),
             },
             navigate,
             console,
@@ -991,6 +1004,9 @@ impl BrowserRuntime {
             document_policy::allows_inline(&policy, net::RequestDestination::Style),
             document_policy::allows_inline_attribute(&policy, net::RequestDestination::Style),
         );
+        if let Some(label) = input.character_encoding {
+            script_document.set_character_encoding(label);
+        }
         let document = Arc::new(Mutex::new(script_document));
         let mut realm = Realm::new();
         register_window_with_security_context(&mut realm, security_context.clone())?;
@@ -1020,6 +1036,12 @@ impl BrowserRuntime {
             let navigation_policy = policy.clone();
             Arc::new(move |url, behavior| navigate(navigation_policy.upgrade_url(url), behavior))
         };
+        // Links and forms that target a new tab bypass `Location`, so this
+        // document's `beforeunload` does not run for them.
+        document
+            .lock()
+            .unwrap()
+            .set_new_context_navigation(Arc::clone(&navigate));
         let location =
             register_location_with_navigation(&mut realm, document_url.clone(), navigate)?;
         register_shared_document_with_location(&mut realm, Arc::clone(&document), location)?;
@@ -1440,6 +1462,8 @@ struct PageInput<'a> {
     scripts: Option<&'a [String]>,
     url: Option<&'a str>,
     document_policy: Option<&'a net::DocumentPolicy>,
+    /// The response's declared character encoding label, if any.
+    character_encoding: Option<&'a str>,
 }
 
 /// Loads the welcome page and resolves its local stylesheet and script links.

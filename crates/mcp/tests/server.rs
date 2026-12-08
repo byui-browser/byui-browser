@@ -177,6 +177,8 @@ fn tools_list_describes_every_tool() {
         "find_elements",
         "get_links",
         "click",
+        "type_text",
+        "press_key",
         "evaluate_js",
         "get_console",
     ] {
@@ -347,6 +349,34 @@ fn element_targets_are_validated() {
         .unwrap();
     let clicked = client.ok("click", json!({ "node_id": node }));
     assert!(clicked.contains("<button id=\"go\">"), "{clicked}");
+}
+
+#[test]
+fn typing_into_a_search_field_and_submitting_navigates() {
+    let results = "<html><head><title>Results</title></head><body>Results page</body></html>";
+    let search = "<html><head><title>Search</title></head><body>\
+         <form action='/results'><input id='q' name='q'><input type='submit' name='go' \
+         value='Search'></form></body></html>";
+    let base = serve(&[("/", search), ("/results", results)]);
+    let mut client = Client::new();
+    client.ok("navigate", json!({ "url": format!("{base}/") }));
+    let typed = client.ok("type_text", json!({ "selector": "#q", "value": "rust" }));
+    assert!(typed.starts_with("Typed into"), "{typed}");
+    assert_eq!(
+        client.ok(
+            "evaluate_js",
+            json!({ "script": "document.getElementById('q').value" })
+        ),
+        "rust"
+    );
+    let submitted = client.ok("press_key", json!({ "key": "Enter" }));
+    assert!(
+        submitted.contains("results?q=rust&go=Search"),
+        "{submitted}"
+    );
+    assert!(submitted.contains("Title: Results"), "{submitted}");
+    let (_, is_error) = client.call("press_key", json!({ "key": "a", "modifiers": ["hyper"] }));
+    assert!(is_error);
 }
 
 #[test]

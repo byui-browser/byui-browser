@@ -3616,6 +3616,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "css",
+ "encoding_rs",
  "getrandom 0.3.4",
  "html",
  "js",

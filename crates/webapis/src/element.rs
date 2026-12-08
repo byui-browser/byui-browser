@@ -9,6 +9,7 @@ use crate::document::{Document, script_element_object};
 use crate::node_tree::NodeInput;
 
 // One submodule per Element API; each installs its members on the wrapper.
+mod activation;
 mod append;
 mod check_validity;
 mod children;
@@ -29,6 +30,7 @@ mod form;
 mod form_action;
 mod form_elements;
 mod form_enctype;
+pub(crate) mod form_submission;
 mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
@@ -51,6 +53,12 @@ mod query_selector;
 mod reset;
 mod select;
 mod select_selected_index;
+mod textarea;
+
+pub(crate) use activation::{
+    PreActivation, activate, activation_target, cancel_activation, pre_activate,
+};
+pub(crate) use focus::{blur_element, focus_node, is_focusable};
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -220,6 +228,8 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
     check_validity::install(&object, &element, &document);
+    form_submission::install(&object, &element, &document);
+    textarea::install(&object, &element, &document);
     form_elements::install(&object, &element, &document);
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
