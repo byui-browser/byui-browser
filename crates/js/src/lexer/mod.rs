@@ -324,7 +324,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
 /// Uses the same lexical rules and error tokens as [`tokenize`].
 pub fn tokenize_spanned(input: &str) -> Vec<SpannedToken> {
     let mut chars = input.char_indices().peekable();
-    let (tokens, _) = scan_tokens(input, &mut chars, 0, false, None);
+    let (tokens, _) = scan_tokens(input, &mut chars, 0, false, false, None);
 
     log::debug!(
         "tokenized {} bytes into {} tokens",
@@ -340,7 +340,9 @@ pub fn tokenize_spanned(input: &str) -> Vec<SpannedToken> {
 }
 
 /// Tokenizes `input` until a token would start at an offset for which
-/// `stop` returns `true`. Returns the tokens and that offset, or `None` when
+/// `stop` returns `true`. A `/` where the previous tokens suggest an operand
+/// is scanned as a regular expression literal; the parser corrects the
+/// guess when it expected an operator instead. Returns the tokens and that offset, or `None` when
 /// the end of input was reached first.
 ///
 /// Lexing is context-free outside template substitutions, so a caller that
@@ -350,7 +352,7 @@ pub(crate) fn tokenize_spanned_until(
     stop: &dyn Fn(usize) -> bool,
 ) -> (Vec<SpannedToken>, Option<usize>) {
     let mut chars = input.char_indices().peekable();
-    let (tokens, stopped) = scan_tokens(input, &mut chars, 0, false, Some(stop));
+    let (tokens, stopped) = scan_tokens(input, &mut chars, 0, false, true, Some(stop));
     let offset = stopped.then(|| chars.peek().map_or(input.len(), |(index, _)| *index));
     (tokens, offset)
 }
@@ -366,6 +368,7 @@ fn scan_tokens(
     chars: &mut Chars<'_>,
     nesting: usize,
     in_substitution: bool,
+    regex_goal: bool,
     stop: Option<&dyn Fn(usize) -> bool>,
 ) -> (Vec<SpannedToken>, bool) {
     let mut tokens = Vec::new();
@@ -405,7 +408,7 @@ fn scan_tokens(
             }
         }
 
-        let token = if in_substitution && ch == '/' && template_operand_expected(&tokens) {
+        let token = if regex_goal && ch == '/' && template_operand_expected(&tokens) {
             match regexp_literal(input, start) {
                 Ok((pattern, flags, end)) => {
                     while chars.peek().is_some_and(|(offset, _)| *offset < end) {
@@ -621,7 +624,7 @@ fn scan_template(input: &str, chars: &mut Chars<'_>, nesting: usize) -> Token {
                 quasis.push(std::mem::take(&mut current));
                 raws.push(raw(raw_start, index));
                 let source_start = chars.peek().map_or(input.len(), |(index, _)| *index);
-                let (inner, closed) = scan_tokens(input, chars, nesting + 1, true, None);
+                let (inner, closed) = scan_tokens(input, chars, nesting + 1, true, true, None);
                 if !closed {
                     return Token::Invalid("unterminated template literal".into());
                 }

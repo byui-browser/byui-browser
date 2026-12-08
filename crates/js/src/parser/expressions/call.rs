@@ -47,6 +47,10 @@ fn primary(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
             parser.expect(&Token::RightParen, "parenthesized expression")?;
             return Ok((expression, depth));
         }
+        Some(Token::Invalid(message)) => {
+            let message = message.clone();
+            return Err(parser.error(message, "expression"));
+        }
         _ => return Err(parser.error("Expected an expression", "expression")),
     };
     parser.advance();

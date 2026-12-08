@@ -400,6 +400,23 @@ impl Parser<'_> {
             .splice(position..keep, breaks);
     }
 
+    /// Replaces the regular expression literal at the current position,
+    /// which the lexer guessed, with the `/` or `/=` operator it starts with,
+    /// and re-lexes what follows.
+    fn relex_as_division(&mut self) {
+        let source = self.source.expect("source parser");
+        let start = self.offsets[self.position];
+        let (token, width) = if source[start + 1..].starts_with('=') {
+            (Token::SlashAssign, 2)
+        } else {
+            (Token::Divide, 1)
+        };
+        self.tokens.to_mut()[self.position] = token;
+        self.position += 1;
+        self.retokenize(start + width);
+        self.position -= 1;
+    }
+
     fn parse_regexp(&mut self) -> ParseResult<(Expr, usize)> {
         let (pattern, flags, end) = match self.peek() {
             Some(Token::RegExp { pattern, flags }) => (pattern.clone(), flags.clone(), None),

@@ -84,6 +84,10 @@ pub(super) fn parse(parser: &mut Parser<'_>, minimum_precedence: u8) -> ParseRes
                 consequent: Box::new(consequent),
                 alternate: Box::new(alternate),
             };
+        } else if matches!(parser.peek(), Some(Token::RegExp { .. })) && parser.source.is_some() {
+            // The lexer guessed a regular expression where a division is.
+            parser.relex_as_division();
+            continue;
         } else if let Some(operator) = parser.peek().and_then(binary_operator::from_token) {
             if operator.precedence() < minimum_precedence {
                 break;
