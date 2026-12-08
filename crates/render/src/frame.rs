@@ -56,9 +56,7 @@ mod tests {
             pixels: vec![255, 0, 0, 255, 0, 0, 255, 128],
         };
         let bytes = frame.encode_png().expect("png");
-        let decoded = image::load_from_memory(&bytes)
-            .expect("decode")
-            .to_rgba8();
+        let decoded = image::load_from_memory(&bytes).expect("decode").to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 1));
         assert_eq!(decoded.into_raw(), frame.pixels);
     }
