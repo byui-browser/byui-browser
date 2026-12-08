@@ -1141,6 +1141,15 @@ impl Context<'_> {
                 .clone()
                 .map(|i| main_padding(list[i]) + main_margins(list[i]))
                 .sum();
+            // A column with an indefinite height is as tall as its items'
+            // hypothetical sizes (CSS Flexbox 1 §9.2, §9.7), so there is no
+            // free space to grow into or shrink away: items keep their
+            // hypothetical sizes instead of shrinking toward zero.
+            let available = if column && height.is_none() {
+                gaps + range.clone().map(hypothetical_outer).sum::<f32>()
+            } else {
+                available
+            };
             let items: Vec<FlexFactors> = range
                 .clone()
                 .map(|i| FlexFactors {

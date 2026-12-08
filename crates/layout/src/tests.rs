@@ -285,6 +285,28 @@ fn flex_automatic_minimum_is_capped_by_the_specified_width() {
 }
 
 #[test]
+fn auto_height_columns_do_not_shrink_overflow_hidden_items() {
+    // Google's search suggestion rows: nested auto-height column flex
+    // containers whose items clip their overflow (automatic minimum 0).
+    let (document, tree) = lay_out(
+        "<body><div id=outer><div id=scroller><ul id=list><li id=row>\
+         <div id=content><div id=inner></div></div></li><li id=row2></li></ul></div></div></body>",
+        "body { margin: 0 } #outer { display: flex; flex-direction: column; overflow: hidden }\
+         #scroller { flex: auto; overflow-x: hidden; padding-bottom: 8px }\
+         #list { display: flex; flex-direction: column; margin: 0; padding: 0; row-gap: 2px }\
+         #row { display: flex; flex-direction: column; overflow: hidden }\
+         #row2 { overflow: hidden; height: 10px }\
+         #content { flex: auto; display: flex } #inner { height: 32px; width: 10px }",
+        400.0,
+    );
+    assert_eq!(box_for(&tree, &document, "row").rect.height, 32.0);
+    assert_eq!(box_for(&tree, &document, "row2").rect.height, 10.0);
+    assert_eq!(box_for(&tree, &document, "list").rect.height, 44.0);
+    assert_eq!(box_for(&tree, &document, "scroller").rect.height, 52.0);
+    assert_eq!(box_for(&tree, &document, "outer").rect.height, 52.0);
+}
+
+#[test]
 fn intrinsic_width_keywords_resolve_min_max_and_fit_content_sizes() {
     let (document, tree) = lay_out(
         "<body><div id='min'>one two</div><div id='max'>one two</div>\
