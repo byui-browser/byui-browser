@@ -40,6 +40,7 @@ mod load;
 pub mod refresh;
 mod scripts;
 mod storage_bridge;
+mod subresources;
 
 pub use input::{KeyInput, KeyModifiers, KeyOutcome};
 pub use webapis::editing::TextControlState;
@@ -382,6 +383,34 @@ pub struct PageResources {
     /// [`Page::html`]. `None` means UTF-8. Form submission encodes
     /// `application/x-www-form-urlencoded` data with this encoding.
     pub character_encoding: Option<String>,
+    /// The style sheet of each `<link rel="stylesheet">` and `<style>`
+    /// element the page loader read, in document order; the parts of
+    /// [`Page::stylesheets`] tied to their elements.
+    ///
+    /// When set, a page session decides which sheets apply from the live
+    /// document (scripts can add, remove, disable, or re-`media` them; see
+    /// [`PageSession::rendering_stylesheets`]) and fires `load`/`error` at
+    /// each link. `None`, as for hand-built pages, keeps
+    /// [`Page::stylesheets`] as the fixed list of sheets.
+    pub stylesheet_elements: Option<Arc<[ElementStylesheet]>>,
+}
+
+/// The style sheet the page loader read for one `<link rel="stylesheet">`
+/// or `<style>` element; see [`PageResources::stylesheet_elements`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementStylesheet {
+    /// The element's node index ([`html::NodeID::get`]) in a parse of
+    /// [`Page::html`].
+    pub node: usize,
+    /// A link's `href` attribute as written; `None` for `<style>`.
+    pub href: Option<String>,
+    /// The URL the sheet was finally served from (the document URL for
+    /// `<style>`); empty when it failed to load.
+    pub url: String,
+    /// The sheet's text in cascade order, imports first, with `url()`s
+    /// absolute; `None` when the link's sheet failed to load or was
+    /// blocked.
+    pub sources: Option<Vec<String>>,
 }
 
 /// A web font downloaded for an `@font-face` rule. The bytes are still in
@@ -728,6 +757,9 @@ impl BrowserRuntime {
                 url: None,
                 document_policy: None,
                 character_encoding: None,
+                stylesheets: None,
+                stylesheet_elements: None,
+                images: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -769,6 +801,9 @@ impl BrowserRuntime {
                 url: None,
                 document_policy: None,
                 character_encoding: None,
+                stylesheets: None,
+                stylesheet_elements: None,
+                images: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -869,6 +904,9 @@ impl BrowserRuntime {
                 url: Some(&page.url),
                 document_policy: page.resources.document_policy.as_deref(),
                 character_encoding: page.resources.character_encoding.as_deref(),
+                stylesheets: Some(&page.stylesheets),
+                stylesheet_elements: page.resources.stylesheet_elements.as_deref(),
+                images: Some(Arc::clone(&page.resources.images)),
             },
             navigate,
             console,
@@ -904,6 +942,9 @@ impl BrowserRuntime {
                 url: Some(&page.url),
                 document_policy: page.resources.document_policy.as_deref(),
                 character_encoding: page.resources.character_encoding.as_deref(),
+                stylesheets: Some(&page.stylesheets),
+                stylesheet_elements: page.resources.stylesheet_elements.as_deref(),
+                images: Some(Arc::clone(&page.resources.images)),
             },
             navigate,
             console,
@@ -1016,6 +1057,22 @@ impl BrowserRuntime {
         if let Some(label) = input.character_encoding {
             script_document.set_character_encoding(label);
         }
+        // Pages from the loader take their style sheets from the live
+        // document; others keep the sheets they were built with.
+        script_document.set_style_sheet_base_url(document_url.clone());
+        script_document.set_style_context(page_style_context(viewport, device_pixel_ratio));
+        let attached = match input.stylesheet_elements {
+            Some(elements) if !static_document => {
+                attach_stylesheets(&mut script_document, &html_document, elements)
+            }
+            _ => {
+                if let Some(sheets) = input.stylesheets {
+                    script_document.use_fixed_style_sheets(sheets.to_vec());
+                }
+                Vec::new()
+            }
+        };
+        let dynamic_styles = input.stylesheet_elements.is_some() && !static_document;
         let document = Arc::new(Mutex::new(script_document));
         let mut realm = Realm::new();
         register_window_with_security_context(&mut realm, security_context.clone())?;
@@ -1109,6 +1166,18 @@ impl BrowserRuntime {
         if !static_document {
             scripts.install(&document);
         }
+        let subresources = dynamic_styles.then(|| {
+            subresources::SubresourceLoader::new(subresources::SubresourceLoaderParts {
+                document: Arc::clone(&document),
+                lifecycle: lifecycle.clone(),
+                window: window.clone(),
+                controller: Arc::clone(&controller),
+                document_url: document_url.clone(),
+                policy: policy.clone(),
+                stylesheets: &attached,
+                page_images: input.images.clone().unwrap_or_default(),
+            })
+        });
 
         // HTML script ordering: parser-blocking scripts in document order,
         // then readyState "interactive" and deferred scripts, then
@@ -1171,14 +1240,30 @@ impl BrowserRuntime {
             run_parser_script(index, &mut initial_script_errors);
         }
         log::debug!("evaluated {} page scripts", order.len());
-        // Scripts inserted before `load` delay it until they have run.
+        // Scripts, style sheets, and images inserted before `load` delay it
+        // until they have run or loaded. Parser-inserted links and images
+        // fire their `load`/`error` events here, in document order.
         let load_deadline = std::time::Instant::now() + LOAD_EVENT_SCRIPT_TIMEOUT;
         loop {
             scripts.run_ready();
-            if !scripts.in_flight() || std::time::Instant::now() >= load_deadline {
+            if let Some(subresources) = &subresources {
+                subresources.run_ready();
+                subresources.reconcile();
+                subresources.run_ready();
+            }
+            let fetching = subresources
+                .as_ref()
+                .is_some_and(subresources::SubresourceLoader::in_flight);
+            let now = std::time::Instant::now();
+            if (!scripts.in_flight() && !fetching) || now >= load_deadline {
                 break;
             }
-            scripts.wait_for_download(load_deadline);
+            let wake = load_deadline.min(now + SCRIPT_DOWNLOAD_POLL);
+            if scripts.in_flight() {
+                scripts.wait_for_download(wake);
+            } else {
+                std::thread::sleep(wake - now);
+            }
         }
         lifecycle.set_ready_state(webapis::DocumentReadyState::Complete)?;
         webapis::run_window_microtasks(&window)?;
@@ -1196,6 +1281,7 @@ impl BrowserRuntime {
                 static_document,
                 document_policy: policy,
                 scripts,
+                subresources,
                 last_animation_frame: Mutex::new(None),
                 storage_context: storage_bridge::PageStorageContext::new(
                     security_context,
@@ -1227,6 +1313,9 @@ pub struct PageSession {
     storage_context: storage_bridge::PageStorageContext,
     /// Runs script elements that page scripts insert.
     scripts: scripts::ScriptLoader,
+    /// Fetches style sheet links and images scripts change, for pages
+    /// whose style sheets follow the live document.
+    subresources: Option<subresources::SubresourceLoader>,
     /// When `requestAnimationFrame` callbacks last ran.
     last_animation_frame: Mutex<Option<std::time::Instant>>,
 }
@@ -1268,6 +1357,28 @@ impl PageSession {
             (Ok(value), Ok(_)) => Ok(value),
             (Ok(_), Err(error)) => Err(error),
         }
+    }
+
+    /// The author style sheet sources the page should render with now, in
+    /// cascade order, or `None` when the page keeps the fixed
+    /// [`Page::stylesheets`] it was opened with.
+    ///
+    /// For pages from the page loader (those with
+    /// [`PageResources::stylesheet_elements`]) the list follows the live
+    /// document: `<style>` elements scripts add, remove, or edit, links
+    /// scripts insert (once fetched), changed `media`, `disabled`, and
+    /// `href`, CSSOM rule edits, and adopted constructed sheets. Sheets
+    /// limited by `media` come wrapped in an `@media` block, so render the
+    /// list with the viewport's [`css::StyleContext`]. Compare lists to find
+    /// out whether a task changed the page's styles.
+    pub fn rendering_stylesheets(&self) -> Option<Vec<String>> {
+        self.subresources.as_ref()?;
+        Some(
+            self.document
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .style_sheet_sources(),
+        )
     }
 
     /// Returns the current live document serialization after script mutations.
@@ -1345,6 +1456,14 @@ impl PageSession {
                 Value::Number(ratio),
             ]);
         }
+        {
+            let mut document = self
+                .document
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let context = page_style_context(Some(viewport), ratio);
+            document.set_style_context(context);
+        }
         if dimensions_changed && let Err(error) = webapis::dispatch_window_resize(&self.window) {
             log::warn!("could not dispatch window resize event: {error}");
         } else if dimensions_changed
@@ -1367,6 +1486,15 @@ impl PageSession {
         }
         self.window
             .update_replaceable_read_only("devicePixelRatio", Value::Number(device_pixel_ratio));
+        {
+            let mut document = self
+                .document
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut context = document.style_context();
+            context.device_pixel_ratio = device_pixel_ratio as f32;
+            document.set_style_context(context);
+        }
         let width = match self.window.get("innerWidth") {
             Some(Value::Number(width)) => width,
             _ => 0.0,
@@ -1533,6 +1661,10 @@ impl PageSession {
             return Ok(0);
         }
         let mut ran = self.scripts.run_ready();
+        if let Some(subresources) = &self.subresources {
+            subresources.reconcile();
+            ran += subresources.run_ready();
+        }
         ran += webapis::run_window_timers(&self.window)?;
         ran += webapis::run_window_messages(&self.window)?;
         let now = std::time::Instant::now();
@@ -1548,6 +1680,9 @@ impl PageSession {
         if ran > 0 {
             self.scripts.mark_markup_scripts_started();
         }
+        if let Some(subresources) = &self.subresources {
+            subresources.reconcile();
+        }
         Ok(ran)
     }
 
@@ -1562,11 +1697,23 @@ impl PageSession {
         if self.static_document {
             return None;
         }
+        // Notice links and images the last task changed.
+        if let Some(subresources) = &self.subresources {
+            subresources.reconcile();
+        }
         let now = std::time::Instant::now();
         let timer = webapis::window_next_timer_delay(&self.window).map(|delay| now + delay);
-        let scripts = if self.scripts.has_ready() {
+        let subresources_ready = self
+            .subresources
+            .as_ref()
+            .is_some_and(subresources::SubresourceLoader::has_ready);
+        let subresources_in_flight = self
+            .subresources
+            .as_ref()
+            .is_some_and(subresources::SubresourceLoader::in_flight);
+        let scripts = if self.scripts.has_ready() || subresources_ready {
             Some(now)
-        } else if self.scripts.in_flight() {
+        } else if self.scripts.in_flight() || subresources_in_flight {
             Some(now + SCRIPT_DOWNLOAD_POLL)
         } else {
             None
@@ -1600,7 +1747,8 @@ impl PageSession {
             let wake = deadline.min(end);
             if wake > now {
                 if self.scripts.in_flight() {
-                    self.scripts.wait_for_download(wake);
+                    self.scripts
+                        .wait_for_download(wake.min(now + SCRIPT_DOWNLOAD_POLL));
                 } else {
                     std::thread::sleep(wake - now);
                 }
@@ -1635,6 +1783,85 @@ struct PageInput<'a> {
     document_policy: Option<&'a net::DocumentPolicy>,
     /// The response's declared character encoding label, if any.
     character_encoding: Option<&'a str>,
+    /// [`Page::stylesheets`], the fixed sheets of a page without
+    /// `stylesheet_elements`.
+    stylesheets: Option<&'a [String]>,
+    /// [`PageResources::stylesheet_elements`].
+    stylesheet_elements: Option<&'a [ElementStylesheet]>,
+    /// [`PageResources::images`].
+    images: Option<Arc<[ImageResource]>>,
+}
+
+/// The style context a page is styled for in a `viewport` (CSS pixels,
+/// the CSS default when unknown) at `device_pixel_ratio`.
+fn page_style_context(
+    viewport: Option<ViewportSize>,
+    device_pixel_ratio: f64,
+) -> css::StyleContext {
+    let mut context = css::StyleContext {
+        device_pixel_ratio: device_pixel_ratio as f32,
+        ..css::StyleContext::default()
+    };
+    if let Some(viewport) = viewport.filter(|viewport| viewport.width > 0 && viewport.height > 0) {
+        context.viewport_width = viewport.width as f32;
+        context.viewport_height = viewport.height as f32;
+    }
+    context
+}
+
+/// Attaches the page loader's style sheets to their elements in `document`
+/// and returns the elements they belong to.
+///
+/// `elements` name nodes of the loader's parse of the same HTML, which
+/// matches `tree`. An entry whose node is not the expected `<link>` or
+/// `<style>` is matched to the next unclaimed element of that kind (and
+/// `href`) instead.
+fn attach_stylesheets<'a>(
+    document: &mut Document,
+    tree: &html::HTMLDocument,
+    elements: &'a [ElementStylesheet],
+) -> Vec<(html::NodeID, &'a ElementStylesheet)> {
+    let matches = |node: html::NodeID, sheet: &ElementStylesheet| {
+        let Some(html::NodeKind::Element(element)) = tree.get_node(node).map(html::Node::get_kind)
+        else {
+            return false;
+        };
+        match &sheet.href {
+            Some(href) => {
+                element.get_name() == "link"
+                    && attribute(element.get_attributes(), "href") == Some(href.as_str())
+            }
+            None => element.get_name() == "style",
+        }
+    };
+    let mut claimed = std::collections::HashSet::new();
+    let mut attached = Vec::with_capacity(elements.len());
+    for sheet in elements {
+        let expected = html::NodeID::new(sheet.node);
+        let node = if !claimed.contains(&expected) && matches(expected, sheet) {
+            Some(expected)
+        } else {
+            (0..tree.get_nodes_count())
+                .map(html::NodeID::new)
+                .find(|node| !claimed.contains(node) && matches(*node, sheet))
+        };
+        let Some(node) = node else {
+            log::warn!("no element for a loaded style sheet; it does not apply");
+            continue;
+        };
+        claimed.insert(node);
+        if let Some(sources) = &sheet.sources {
+            document.set_owned_style_sheet(
+                node,
+                webapis::OwnedStyleSheet {
+                    url: sheet.url.clone(),
+                    sources: sources.clone(),
+                },
+            );
+        }
+        attached.push((node, sheet));
+    }
+    attached
 }
 
 /// Loads the welcome page and resolves its local stylesheet and script links.

@@ -99,8 +99,20 @@ pub(crate) fn script_url_allowed(
     policy: &net::DocumentPolicy,
     url: &Url,
 ) -> bool {
+    subresource_allowed(document_url, policy, url, RequestDestination::Script)
+}
+
+/// Whether the document `policy` permits fetching `url` with request
+/// `destination` (such as a style sheet or image) for the document at
+/// `document_url`.
+pub(crate) fn subresource_allowed(
+    document_url: &Url,
+    policy: &net::DocumentPolicy,
+    url: &Url,
+    destination: RequestDestination,
+) -> bool {
     let mut request = net::Request::get(url.as_str());
-    request.set_destination(RequestDestination::Script);
+    request.set_destination(destination);
     let mut environment =
         net::FetchEnvironment::from_url(document_url.clone()).unwrap_or_else(|_| {
             net::FetchEnvironment {

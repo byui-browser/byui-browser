@@ -267,6 +267,66 @@ pub(crate) async fn fetch_script(
     .map(|fetched| fetched.body)
 }
 
+/// Fetches the style sheet at `url` for a `<link>` element of the document
+/// at `document_url`, applying that document's `policy`, then its
+/// `@import`s, relative to each sheet's URL.
+///
+/// Returns the sheet's final URL and its parts in cascade order (imports
+/// first) with `url()`s made absolute, as the page loader does for
+/// parser-inserted links. Fails on a non-2xx status or network error of the
+/// sheet itself; a failed import is skipped.
+pub(crate) async fn fetch_stylesheet(
+    controller: &RequestController,
+    url: Url,
+    document_url: &Url,
+    policy: net::DocumentPolicy,
+) -> Result<(Url, Vec<String>), LoadError> {
+    let fetch = |url: Url, destination: RequestDestination| {
+        let policy = policy.clone();
+        async move {
+            fetch_document(
+                controller,
+                url,
+                destination,
+                None,
+                Some(document_url),
+                false,
+                Some(policy),
+            )
+            .await
+        }
+    };
+    let sheet = fetch(url, RequestDestination::Style).await?;
+    let final_url = sheet.url.clone();
+    let timeline = Mutex::new(Vec::new());
+    let parts = expand_imports(&fetch, vec![(sheet.url, sheet.body, None)], &timeline)
+        .await
+        .into_iter()
+        .map(|(base, source, _)| absolute_css_urls(&source, &base))
+        .collect();
+    Ok((final_url, parts))
+}
+
+/// Fetches the image at `url` for an `<img>` element of the document at
+/// `document_url`, applying that document's `policy`. Fails on a non-2xx
+/// status or network error.
+pub(crate) async fn fetch_image(
+    controller: &RequestController,
+    url: Url,
+    document_url: &Url,
+    policy: net::DocumentPolicy,
+) -> Result<Vec<u8>, LoadError> {
+    fetch_bytes(
+        controller,
+        url,
+        Some(document_url),
+        RequestDestination::Image,
+        Some(policy),
+    )
+    .await
+    .map(|fetched| fetched.body)
+}
+
 /// Fetches `url` as raw bytes, failing on a non-2xx status.
 async fn fetch_bytes(
     controller: &RequestController,
@@ -490,6 +550,8 @@ where
     push_event(timeline, parse);
 
     let mut sheet_slots = Vec::new();
+    // The element and `href` behind each sheet slot.
+    let mut sheet_owners: Vec<(html::NodeID, Option<String>)> = Vec::new();
     let mut script_slots = Vec::new();
     let mut image_sources: Vec<String> = Vec::new();
     let nodes = (0..)
@@ -523,20 +585,24 @@ where
                         Slot::Remote(subresource_url(&main.url, href)),
                         media_condition(attribute(attributes, "media")),
                     ));
+                    sheet_owners.push((id, Some(href.to_owned())));
                 }
             }
-            "style" if attribute(attributes, "disabled").is_none() => sheet_slots.push((
-                Slot::Inline(
-                    if main.policy.as_ref().is_none_or(|policy| {
-                        crate::document_policy::allows_inline(policy, RequestDestination::Style)
-                    }) {
-                        inline()
-                    } else {
-                        String::new()
-                    },
-                ),
-                media_condition(attribute(attributes, "media")),
-            )),
+            "style" if attribute(attributes, "disabled").is_none() => {
+                sheet_slots.push((
+                    Slot::Inline(
+                        if main.policy.as_ref().is_none_or(|policy| {
+                            crate::document_policy::allows_inline(policy, RequestDestination::Style)
+                        }) {
+                            inline()
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    media_condition(attribute(attributes, "media")),
+                ));
+                sheet_owners.push((id, None));
+            }
             "video" if *element.get_namespace() == html::Namespace::Html => {
                 // A video's `poster` is the only picture it shows; layout
                 // looks it up by the trimmed attribute text, like `<img src>`.
@@ -594,14 +660,38 @@ where
         fetch_images(&fetch_bytes, &main.url, image_sources.clone(), timeline),
     )
     .await;
-    let stylesheets: Vec<LoadedSheet> = expand_imports(&fetch, stylesheets, timeline)
-        .await
-        .into_iter()
-        .map(|(base, source, media)| {
-            let source = absolute_css_urls(&source, &base);
-            (base, source, media)
-        })
-        .collect();
+    // Each element's sheet, its imports expanded before it and its url()s
+    // made absolute against the URL each part came from.
+    let mut elements = Vec::with_capacity(sheet_owners.len());
+    let mut flattened: Vec<LoadedSheet> = Vec::new();
+    for ((node, href), sheet) in sheet_owners.into_iter().zip(stylesheets) {
+        let Some(sheet) = sheet else {
+            elements.push(crate::ElementStylesheet {
+                node: node.get(),
+                href,
+                url: String::new(),
+                sources: None,
+            });
+            continue;
+        };
+        let url = sheet.0.to_string();
+        let parts: Vec<LoadedSheet> = expand_imports(&fetch, vec![sheet], timeline)
+            .await
+            .into_iter()
+            .map(|(base, source, media)| {
+                let source = absolute_css_urls(&source, &base);
+                (base, source, media)
+            })
+            .collect();
+        elements.push(crate::ElementStylesheet {
+            node: node.get(),
+            href,
+            url,
+            sources: Some(parts.iter().map(|(_, source, _)| source.clone()).collect()),
+        });
+        flattened.extend(parts);
+    }
+    let stylesheets = flattened;
     let wrapped: Vec<String> = stylesheets
         .iter()
         .map(|(_, source, media)| match media {
@@ -629,7 +719,11 @@ where
         fonts.len()
     );
     let stylesheets = wrapped;
-    let scripts = scripts.into_iter().map(|(_, source, _)| source).collect();
+    let scripts = scripts
+        .into_iter()
+        .flatten()
+        .map(|(_, source, _)| source)
+        .collect();
     log::info!(
         "page loaded: {} ({} ms)",
         main.url,
@@ -645,6 +739,7 @@ where
             images: images.into(),
             fonts: fonts.into(),
             character_encoding: main.encoding,
+            stylesheet_elements: (main.url.scheme() != "file").then(|| elements.into()),
         },
     })
 }
@@ -810,19 +905,7 @@ const MAX_BACKGROUND_IMAGES: usize = 64;
 /// from the sheet's directory (CSS Values 4 §4.5.1). `data:` URLs and
 /// fragment-only references are left alone.
 fn absolute_css_urls(source: &str, base: &Url) -> String {
-    if !source.to_ascii_lowercase().contains("url(") {
-        return source.to_owned();
-    }
-    css::rewrite_urls(source, |url| {
-        if url.starts_with('#')
-            || url
-                .get(..5)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-        {
-            return None;
-        }
-        base.join(url).ok().map(String::from)
-    })
+    webapis::absolutize_css_urls(source, base)
 }
 
 /// The `url()` background images the document's elements and their
@@ -959,20 +1042,10 @@ where
 type LoadedSheet = (Url, String, Option<String>);
 
 /// The media query list of a `media` attribute that restricts a stylesheet,
-/// or `None` when the sheet always applies.
-///
-/// An absent, blank, or `all` value applies everywhere. A value that could not
-/// be wrapped in an `@media` block (it holds `{`, `}` or `;`) is invalid and
-/// becomes `not all`, which matches nothing (Media Queries 4 3.1).
+/// or `None` when the sheet always applies; the same rule the live document
+/// applies (see [`webapis::stylesheet_media_condition`]).
 fn media_condition(media: Option<&str>) -> Option<String> {
-    let media = media?.trim();
-    if media.is_empty() || media.eq_ignore_ascii_case("all") {
-        None
-    } else if media.contains(['{', '}', ';']) {
-        Some("not all".to_owned())
-    } else {
-        Some(media.to_owned())
-    }
+    webapis::stylesheet_media_condition(media)
 }
 
 /// A stylesheet or script as found in the document, before fetching.
@@ -998,9 +1071,9 @@ pub(crate) fn subresource_url(base: &Url, reference: &str) -> Result<Url, String
 
 /// Fetches the remote slots concurrently and returns every source in slot
 /// order, paired with its URL: the final response URL for a fetched slot,
-/// `document` for inline ones. A failed slot is dropped, or kept as an empty
-/// string when `keep_gap` is set so scripts stay aligned with their
-/// `<script>` elements. Each download, successful or not, is appended to
+/// `document` for inline ones. A failed slot is `None`, or an empty string
+/// when `keep_gap` is set so scripts stay aligned with their `<script>`
+/// elements. Each download, successful or not, is appended to
 /// `timeline`.
 async fn resolve_slots<F, Fut>(
     fetch: &F,
@@ -1009,7 +1082,7 @@ async fn resolve_slots<F, Fut>(
     keep_gap: bool,
     document: &Url,
     timeline: &Mutex<Vec<TimelineEvent>>,
-) -> Vec<LoadedSheet>
+) -> Vec<Option<LoadedSheet>>
 where
     F: Fn(Url, RequestDestination) -> Fut,
     Fut: Future<Output = Result<Fetched, LoadError>>,
@@ -1052,9 +1125,7 @@ where
     .await;
     fetched
         .into_iter()
-        .filter_map(|source| {
-            source.or_else(|| keep_gap.then(|| (document.clone(), String::new(), None)))
-        })
+        .map(|source| source.or_else(|| keep_gap.then(|| (document.clone(), String::new(), None))))
         .collect()
 }
 
@@ -1951,6 +2022,25 @@ mod tests {
         // The failed script leaves an empty slot so indices match elements.
         assert_eq!(page.scripts, ["", "kept()"]);
         assert!(requested.contains(&"https://example.com/missing.css".to_owned()));
+        // Each sheet stays tied to its element, failures included.
+        let elements = page.resources.stylesheet_elements.unwrap();
+        let summary: Vec<_> = elements
+            .iter()
+            .map(|sheet| (sheet.href.as_deref(), sheet.sources.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Some("missing.css"), None),
+                (Some("ok.css"), Some(&["ok{}".to_owned()][..])),
+            ]
+        );
+        let tree = html::parse_raw_html(&page.html);
+        assert!(matches!(
+            tree.get_node(html::NodeID::new(elements[1].node))
+                .map(html::Node::get_kind),
+            Some(html::NodeKind::Element(element)) if element.get_name() == "link"
+        ));
     }
 
     #[test]
