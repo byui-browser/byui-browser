@@ -8,7 +8,7 @@
 //!
 //! The grid shorthands (`grid-template`, `grid`, `grid-row`, `grid-column`,
 //! `grid-area`, `gap`, and the `place-*` alignment shorthands) are expanded by
-//! [`expand_shorthand`], which [`crate::shorthands::expand`] calls.
+//! `expand_shorthand`, which [`crate::shorthands::expand`] calls.
 //!
 //! Limitations: `subgrid` (CSS Grid 2) and `masonry` (CSS Grid 3) track
 //! lists are rejected as invalid, so an earlier declaration applies instead,

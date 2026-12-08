@@ -4,17 +4,7 @@
 //! Native shells and automation clients report key presses with
 //! [`PageSession::press_key`]. The page sees `keydown` (targeting the
 //! focused element), and when no listener cancels it the browser performs
-//! the key's default action:
-//!
-//! | Key | Default action |
-//! | --- | --- |
-//! | printable text (no Ctrl/Cmd) | `keypress`, then insert into the focused text control |
-//! | Backspace / Delete | delete a character (Alt/Ctrl: a word; Cmd on macOS: to the line edge) |
-//! | Arrow keys, Home, End | move the caret; Shift extends the selection |
-//! | Ctrl/Cmd+A | select the focused text control's value |
-//! | Enter | `keypress`; implicit form submission in an `<input>`, a line break in a `<textarea>`, activation of a focused link or button |
-//! | Space | activation of a focused button, checkbox, or radio button |
-//! | Tab / Shift+Tab | sequential focus navigation |
+//! the key's default action, which [`PageSession::press_key`] lists.
 //!
 //! [`KeyOutcome::handled`] tells the shell that the page used the key, so it
 //! must not also run a browser shortcut (such as scrolling) for it.
@@ -119,7 +109,17 @@ pub struct KeyOutcome {
 impl PageSession {
     /// Delivers a key press: fires `keydown` at the focused element (or the
     /// Window), then performs the key's default action unless a listener
-    /// canceled it. See the [module documentation](self) for the actions.
+    /// canceled it:
+    ///
+    /// | Key | Default action |
+    /// | --- | --- |
+    /// | printable text (no Ctrl/Cmd) | `keypress`, then insert into the focused text control |
+    /// | Backspace / Delete | delete a character (Alt/Ctrl: a word; Cmd on macOS: to the line edge) |
+    /// | Arrow keys, Home, End | move the caret; Shift extends the selection |
+    /// | Ctrl/Cmd+A | select the focused text control's value |
+    /// | Enter | `keypress`; implicit form submission in an `<input>`, a line break in a `<textarea>`, activation of a focused link or button |
+    /// | Space | activation of a focused button, checkbox, or radio button |
+    /// | Tab / Shift+Tab | sequential focus navigation |
     ///
     /// Microtasks queued by listeners run before this returns.
     pub fn press_key(&self, input: &KeyInput) -> JsResult<KeyOutcome> {
