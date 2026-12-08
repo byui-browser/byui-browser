@@ -30,6 +30,7 @@ pub mod local_storage;
 mod location;
 mod node;
 mod node_tree;
+mod performance_timing;
 mod request;
 mod response;
 mod selection;

@@ -1222,6 +1222,7 @@ fn register_window_object(
         "timeOrigin",
         Value::Number(performance_clock.time_origin_timestamp_ms),
     );
+    crate::performance_timing::install(&performance, performance_clock.time_origin_timestamp_ms);
     window.set_read_only("performance", Value::Object(performance.clone()));
     // CSSOM View exposes scrollX as a readonly number. The renderer does not
     // yet have document horizontal scrolling, so the initial offset is zero.
