@@ -2,8 +2,13 @@
 //!
 //! Run ignored tests with `cargo test -p storage -- --ignored` to see the backlog.
 
-use common::ipc::StorageResponse;
-use security::{Origin, StorageKey};
+use std::sync::{Arc, RwLock};
+
+use common::ipc::{StorageRequest, StorageResponse};
+use security::{
+    Origin, RendererSecurityContext, StorageAuthorizationError, StorageKey, StoragePermission,
+    permissions::{PermissionKind, PermissionPolicy, PermissionState},
+};
 use storage::{LocalStorage, OriginStorage, StorageBackend, StorageError};
 
 mod support;
@@ -74,6 +79,39 @@ fn public_contract_preserves_quota_error_category() {
     assert_eq!(
         StorageResponse::from(error),
         StorageResponse::Error(common::ipc::StorageError::QuotaExceeded)
+    );
+}
+
+#[test]
+fn permission_policy_contract_fails_closed_after_revocation() {
+    let origin = primary_origin();
+    let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+    let context = RendererSecurityContext::new(origin.clone(), StoragePermission::Denied)
+        .with_permission_policy(Arc::clone(&policy));
+
+    assert_eq!(
+        context.permission_state(PermissionKind::Storage),
+        PermissionState::Denied
+    );
+    policy
+        .write()
+        .unwrap()
+        .grant(origin.clone(), PermissionKind::Storage);
+    assert!(context.can_read_storage());
+
+    policy
+        .write()
+        .unwrap()
+        .deny(origin.clone(), PermissionKind::Storage);
+    assert!(!context.can_read_storage());
+    assert_eq!(
+        context.authorize_storage_request(
+            &StorageRequest::GetItem {
+                key: "theme".into()
+            },
+            context.storage_key(),
+        ),
+        Err(StorageAuthorizationError::PermissionDenied)
     );
 }
 

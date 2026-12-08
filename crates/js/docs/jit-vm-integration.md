@@ -133,15 +133,16 @@ contract, rejections, and invalidation are in [jit-osr.md](jit-osr.md).
 
 ## Current limitations
 
-- No native backend exists yet. Tests use a small IR-executing backend to prove
-  the integration; production engines configured without a backend profile and
-  compile but always run baseline.
+- The production backend is the portable image in `jit::native`, selected
+  explicitly (see [jit-native-backend.md](jit-native-backend.md)). Engines
+  configured without a backend still profile and compile but always run
+  baseline. Tests also use small IR-executing backends to prove the integration.
 - Lowering rejects most functions today (globals, properties, closures), so
   they are cached as `Rejected` and run in the VM.
 - Mid-call deoptimization is wired for plain bytecode calls
   (`Instruction::Call` and its method forms). Constructor calls (`new`,
   `super(...)`) are not offered to the backend. The wiring is proven with a
-  test-only backend (`tests/jit_deopt_resume.rs`); no production native backend
-  uses it yet.
+  test-only backend (`tests/jit_deopt_resume.rs`); the production native backend
+  declines instead, since its subset has no effects to resume after.
 - Iterators cannot be represented in an exit, so a safe point may not be inside
   an iteration.

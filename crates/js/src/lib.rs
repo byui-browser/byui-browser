@@ -430,6 +430,35 @@ impl Realm {
         self.set_jit_engine(Some(engine));
     }
 
+    /// Chooses whether this realm's hot functions run compiled code, and
+    /// reports the outcome.
+    ///
+    /// `request` is explicit configuration (see [`jit::BackendRequest`];
+    /// [`jit::BackendRequest::from_env`] reads the documented
+    /// `BYUI_JS_BACKEND` switch). The returned [`jit::BackendReport`] says
+    /// which target is active or why none is, so an embedder can log
+    /// [`jit::BackendReport::diagnosis`]. An unavailable backend never fails
+    /// the realm: scripts keep running in the baseline VM.
+    ///
+    /// [`jit::BackendRequest::Disabled`] leaves the realm unchanged (a realm
+    /// with no engine keeps none; one with an engine keeps it and its
+    /// current backend). Otherwise the engine is replaced by one using the
+    /// current policy (or the default) and the selected backend, with an empty
+    /// cache. Call before running scripts.
+    pub fn set_jit_backend(&mut self, request: jit::BackendRequest) -> jit::BackendReport {
+        if request == jit::BackendRequest::Disabled {
+            let (_, report) = jit::select_backend(request);
+            return report;
+        }
+        let policy = self
+            .jit
+            .as_ref()
+            .map_or_else(jit::TierPolicy::default, jit::JitEngine::policy);
+        let (engine, report) = jit::JitEngine::with_requested_backend(policy, request);
+        self.set_jit_engine(Some(engine));
+        report
+    }
+
     /// The attached engine, if any.
     pub fn jit_engine(&self) -> Option<&jit::JitEngine> {
         self.jit.as_ref()

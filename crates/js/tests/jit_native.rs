@@ -1,3 +1,4 @@
+#![cfg(feature = "native-backend")]
 //! Tests for the memory-safe native code emission backend (issue #496).
 
 use js::ast::BinaryOperator;

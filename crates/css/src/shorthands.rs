@@ -135,6 +135,10 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             }];
         }
     }
+    // WebKit's 2009 flexbox syntax used both `-webkit-align-items` and the
+    // older `-webkit-box-align` spelling. Normalize both to the flexbox
+    // longhand consumed by layout so the aliases affect rendered geometry,
+    // rather than merely being retained as unknown declarations.
     if let Some(property) = declaration.property.strip_prefix("-webkit-") {
         let (property, value) = match property {
             "box-align" => ("align-items", legacy_box_align(&declaration.value)),

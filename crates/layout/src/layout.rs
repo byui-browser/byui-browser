@@ -38,12 +38,15 @@ pub(crate) struct Context<'a> {
 ///   (CSS Backgrounds 3 §2.11.2).
 ///
 /// `display:flex` and `display:inline-flex` (and the `-webkit-box` /
-/// `-webkit-flex` aliases) support `flex-direction:row|column`, `flex-wrap`,
+/// `-webkit-flex` aliases) support
+/// `flex-direction:row|row-reverse|column|column-reverse`, `flex-wrap`,
 /// `order`, `flex-basis`, `flex-grow`, `flex-shrink`, `gap`,
 /// `justify-content`, `align-content`, and `align-items` / `align-self`
-/// (`stretch`, `flex-start`/`start`, `flex-end`/`end`, `center`, and
-/// `baseline`; first-baseline alignment applies in rows and falls back to
-/// `flex-start` in columns). Reverse directions are not implemented.
+/// (`stretch`, `flex-start`/`start`, `flex-end`/`end`, `center`, their
+/// `safe`/`unsafe` forms, and first/last `baseline`; baseline alignment
+/// applies in rows and falls back to `flex-start` in columns). Anonymous
+/// flex items for mixed text and full baseline-sharing groups are not
+/// implemented.
 /// `display: grid` and `inline-grid` follow CSS Grid Layout 1: track lists
 /// with `fr`, `minmax()`, `fit-content()`, intrinsic sizes, `repeat()`
 /// (including `auto-fill` / `auto-fit`) and named lines, named areas,

@@ -1213,6 +1213,21 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
     // These properties need constraints, overflowing text, or keyframes to
     // demonstrate support. Generic values alone produce false negatives.
     let targeted = match property {
+        // Alignment only becomes observable when the flex container has
+        // spare cross-axis space. The shared fixture's content-sized #t
+        // otherwise makes center/end look identical to the default.
+        "align-items" => Some(differs(
+            "#t{display:flex;width:200px;height:100px;align-items:center}",
+            "#t{display:flex;width:200px;height:100px;align-items:flex-start}",
+        )),
+        "-webkit-align-items" => Some(differs(
+            "#t{display:flex;width:200px;height:100px;-webkit-align-items:center}",
+            "#t{display:flex;width:200px;height:100px;-webkit-align-items:flex-start}",
+        )),
+        "-webkit-box-align" => Some(differs(
+            "#t{display:-webkit-box;width:200px;height:100px;-webkit-box-align:center}",
+            "#t{display:-webkit-box;width:200px;height:100px;-webkit-box-align:start}",
+        )),
         // The shorthand currently applies its color component; image, repeat,
         // position, and sizing components are reported as separate gaps.
         "background" => Some(differs("#t{background:#ff0000}", "")),
@@ -1237,13 +1252,6 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
                 }
             ),
             "#t{background-image:linear-gradient(red,blue);background-size:10px 10px}",
-        )),
-        // Cross-axis alignment only shows when the line is taller than its
-        // items, so give the flex container a definite height. The prefixed
-        // aliases (`-webkit-box-align` included) take the same keywords.
-        "align-items" | "-webkit-align-items" | "-webkit-box-align" => Some(differs(
-            &format!("#t{{display:flex;height:100px;{property}:center}}"),
-            "#t{display:flex;height:100px}",
         )),
         "align-self" | "-webkit-align-self" => Some(differs(
             &format!("#t{{display:flex;height:100px}}#c{{{property}:center}}"),

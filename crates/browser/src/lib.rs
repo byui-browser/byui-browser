@@ -1097,6 +1097,14 @@ impl BrowserRuntime {
         let dynamic_styles = input.stylesheet_elements.is_some() && !static_document;
         let document = Arc::new(Mutex::new(script_document));
         let mut realm = Realm::new();
+        // Optimized execution is opt-in (BYUI_JS_BACKEND); scripts that
+        // cannot use it keep running in the VM, so the report is only logged.
+        log::debug!(
+            "{}",
+            realm
+                .set_jit_backend(js::jit::BackendRequest::from_env())
+                .diagnosis()
+        );
         register_window_with_security_context(&mut realm, security_context.clone())?;
         register_print(&mut realm, Arc::clone(&console))?;
         register_console(&mut realm, console)?;
