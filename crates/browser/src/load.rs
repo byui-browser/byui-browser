@@ -126,6 +126,13 @@ fn resource_request(url: &Url, document_url: Option<&Url>, is_main: bool) -> Req
             request.set_credentials_mode(net::CredentialsMode::Include);
             request.set_destination(net::RequestDestination::Document);
             request.set_initiator(net::InitiatorType::Document);
+            if document_url.is_none() {
+                // A direct browser-UI navigation (typed address, bookmark):
+                // user-initiated, reported as `Sec-Fetch-Site: none` and
+                // `Sec-Fetch-User: ?1` like Chrome.
+                request.set_browser_initiated(true);
+                request.set_user_activation(true);
+            }
         } else if document_url.is_some() && client.origin() == url.origin() {
             request.set_environment(environment);
         } else {
@@ -200,7 +207,15 @@ async fn fetch_document(
         &final_url,
         &response.headers,
     ));
-    let body = response.body.text().await?;
+    // Documents honor a BOM and `<meta charset>` as well as the
+    // Content-Type charset (Google's basic page is windows-1252).
+    let body = if destination == RequestDestination::Document {
+        let content_type = response.headers.get("content-type");
+        let bytes = response.body.bytes().await?;
+        net::html_encoding::decode_document(&bytes, content_type.as_deref())
+    } else {
+        response.body.text().await?
+    };
     log::debug!("fetched {final_url}: {} bytes", body.len());
     Ok(Fetched {
         url: final_url,

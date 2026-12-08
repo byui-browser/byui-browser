@@ -93,6 +93,13 @@ impl Request {
     pub fn has_user_activation(&self) -> bool {
         self.user_activation
     }
+    /// Returns whether the user started this request from browser UI (such
+    /// as an address typed in the toolbar) rather than a page.
+    ///
+    /// Fetch Metadata reports such navigations as `Sec-Fetch-Site: none`.
+    pub fn is_browser_initiated(&self) -> bool {
+        self.browser_initiated
+    }
     /// Returns whether service-worker interception remains enabled.
     pub(crate) fn service_workers_mode(&self) -> ServiceWorkersMode {
         self.service_workers

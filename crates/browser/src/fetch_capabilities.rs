@@ -2,7 +2,7 @@
 
 use net::{
     CachePartitionService, CookieService, InitiatorType, Request, RequestDestination, RequestError,
-    RequestMode, RequestPolicyService, ResponseInfo, ResponsePolicyService, ServiceWorkerDecision,
+    RequestPolicyService, ResponseInfo, ResponsePolicyService, ServiceWorkerDecision,
     ServiceWorkerRefusal, ServiceWorkerResponse, ServiceWorkerService, Url,
 };
 use security::{
@@ -217,9 +217,16 @@ impl BrowserFetchProfile {
 }
 
 impl Default for BrowserFetchProfile {
-    /// Returns the browser's default identity and English language preferences.
+    /// Returns the browser's Chrome-compatible identity
+    /// ([`common::USER_AGENT`]) and the user's language preference from the
+    /// environment ([`common::locale::user_accept_language`]).
+    ///
+    /// The identity must be the full Chrome-compatible string: these
+    /// generated headers replace the transport's default `User-Agent`, and a
+    /// bare product token such as `byui-browser/0.1` makes sites like Google
+    /// serve their legacy "basic HTML" pages.
     fn default() -> Self {
-        Self::new("byui-browser/0.1").with_accept_language("en-US,en;q=0.9")
+        Self::new(common::USER_AGENT).with_accept_language(common::locale::user_accept_language())
     }
 }
 
@@ -486,55 +493,19 @@ impl RequestPolicyService for BrowserFetchCapabilities {
         request: &Request,
         target: &Url,
     ) -> Result<net::Headers, RequestError> {
+        // Chrome-equivalent request identity: User-Agent and Accept-Language
+        // from the profile, then the low-entropy client hints, navigation
+        // upgrade signal, and Fetch Metadata that net computes per hop.
         let mut headers = net::Headers::generated_request_headers();
         headers.set_str("user-agent", &self.profile.user_agent)?;
         if let Some(accept_language) = &self.profile.accept_language {
             headers.set_str("accept-language", accept_language)?;
         }
-        headers.set_str("sec-fetch-dest", fetch_destination(request.destination()))?;
-        headers.set_str("sec-fetch-mode", fetch_mode(request.mode()))?;
-        headers.set_str("sec-fetch-site", fetch_site(request, target)?)?;
-        if request.mode() == RequestMode::Navigate && request.has_user_activation() {
-            headers.set_str("sec-fetch-user", "?1")?;
+        let metadata = net::fetch_metadata::request_headers(request, target)?;
+        for (name, value) in metadata.iter() {
+            headers.set_str(name.as_str(), &value)?;
         }
         Ok(headers)
-    }
-}
-
-fn fetch_destination(destination: RequestDestination) -> &'static str {
-    match destination {
-        RequestDestination::Document => "document",
-        RequestDestination::Image => "image",
-        RequestDestination::Script => "script",
-        RequestDestination::Style => "style",
-        RequestDestination::Font => "font",
-        RequestDestination::Worker => "worker",
-        RequestDestination::Audio => "audio",
-        RequestDestination::Video => "video",
-        RequestDestination::Empty | RequestDestination::Json | RequestDestination::Text => "empty",
-    }
-}
-
-fn fetch_mode(mode: RequestMode) -> &'static str {
-    match mode {
-        RequestMode::Navigate => "navigate",
-        RequestMode::Cors => "cors",
-        RequestMode::SameOrigin => "same-origin",
-        RequestMode::NoCors => "no-cors",
-    }
-}
-
-fn fetch_site(request: &Request, target: &Url) -> Result<&'static str, RequestError> {
-    let Some(origin) = request.environment().origin.as_ref() else {
-        return Ok("none");
-    };
-    let target_origin = net::Origin::from_url(target)?;
-    if origin.is_same_origin(&target_origin) {
-        Ok("same-origin")
-    } else if origin.is_same_site_url(target) {
-        Ok("same-site")
-    } else {
-        Ok("cross-site")
     }
 }
 
@@ -643,7 +614,7 @@ impl CachePartitionService for BrowserFetchCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use net::{FetchEnvironment, Headers, ResponseType, Url};
+    use net::{FetchEnvironment, Headers, RequestMode, ResponseType, Url};
     use security::fetch_policy::ConnectSource;
     use security::permissions::PermissionState;
 

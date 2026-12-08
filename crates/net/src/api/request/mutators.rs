@@ -118,6 +118,15 @@ impl Request {
     pub fn set_user_activation(&mut self, user_activation: bool) {
         self.user_activation = user_activation;
     }
+    /// Records whether the user started this request from browser UI, such
+    /// as an address typed in the toolbar or a bookmark, rather than a page.
+    ///
+    /// Only the browser's own navigation code may set this; page-initiated
+    /// navigations and script fetches must leave it `false`. It is
+    /// request-scoped and kept across redirects.
+    pub fn set_browser_initiated(&mut self, browser_initiated: bool) {
+        self.browser_initiated = browser_initiated;
+    }
     /// Sets whether service workers may intercept this request.
     pub fn set_service_workers_mode(&mut self, mode: ServiceWorkersMode) {
         self.service_workers = mode;
