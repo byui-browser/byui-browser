@@ -44,11 +44,14 @@ pub(crate) struct Context<'a> {
 /// (`stretch`, `flex-start`/`start`, `flex-end`/`end`, `center`, and
 /// `baseline`; first-baseline alignment applies in rows and falls back to
 /// `flex-start` in columns). Reverse directions are not implemented.
-/// Grid currently supports one column of items with explicit
-/// `grid-template-rows` length/percentage/`auto` tracks. Items start at their
-/// row's beginning but retain natural sizes. Columns, `repeat()`, flexible
-/// tracks, auto-placement beyond this single column, and item stretching are
-/// not implemented; unsupported grid placement falls back to source order.
+/// `display: grid` and `inline-grid` follow CSS Grid Layout 1: track lists
+/// with `fr`, `minmax()`, `fit-content()`, intrinsic sizes, `repeat()`
+/// (including `auto-fill` / `auto-fit`) and named lines, named areas,
+/// implicit tracks, sparse and `dense` auto-placement in either flow, line
+/// and span placement, gaps, box alignment, absolutely positioned items
+/// against their grid area, and the container's intrinsic sizes. See the
+/// `grid` module for the algorithm and its limitations (no baseline
+/// alignment, `subgrid`, or `masonry`).
 /// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
 ///   model with the automatic table layout algorithm: anonymous table boxes
 ///   for misplaced content, captions, header and footer groups, `colspan`

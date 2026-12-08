@@ -73,9 +73,15 @@ pub struct BoxStyle {
     /// inline box fragments, which transforms do not apply to. Resolve it
     /// with [`LayoutBox::transform_matrix`].
     pub transform: Option<crate::Transform>,
-    /// The `z-index` when it applies (positioned boxes and flex items) and
-    /// is not `auto`. Such a box creates a stacking context.
+    /// The `z-index` when it applies (positioned boxes, flex items, and
+    /// grid items) and is not `auto`. Such a box creates a stacking context.
     pub z_index: Option<i32>,
+    /// Whether the box paints atomically, as if it created a stacking
+    /// context, at its place among its siblings' block backgrounds: grid
+    /// items do (CSS Grid 1 §9.1), so overlapping items cover each other in
+    /// order-modified document order. Positioned descendants and stacking
+    /// contexts still join the enclosing stacking context.
+    pub paints_atomically: bool,
     /// Whether descendants are clipped horizontally at the padding box
     /// (`overflow-x` other than `visible`). Scrolling is not supported.
     pub clip_x: bool,
@@ -122,6 +128,7 @@ impl Default for BoxStyle {
             backdrop_blur: 0.0,
             transform: None,
             z_index: None,
+            paints_atomically: false,
             clip_x: false,
             clip_y: false,
             webkit_overflow_scrolling_touch: false,
@@ -864,6 +871,10 @@ impl Painter {
             floats.push((layout_box, clips));
             return;
         }
+        if layout_box.style.paints_atomically {
+            self.pseudo_stacking_context(layout_box, clips, out, entries);
+            return;
+        }
         out.push((
             PaintItem::BoxDecorations(layout_box),
             clips.for_box(layout_box.placement),
@@ -919,7 +930,10 @@ impl Painter {
             }
         }
         for child in &layout_box.children {
-            if child.placement == Placement::InFlow && !child.creates_stacking_context() {
+            if child.placement == Placement::InFlow
+                && !child.creates_stacking_context()
+                && !child.style.paints_atomically
+            {
                 let own = inside.for_box(child.placement);
                 self.inline_content(child, own, inside.inside(child), out, entries);
             }
