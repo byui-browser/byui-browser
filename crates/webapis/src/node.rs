@@ -190,15 +190,18 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
             Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
             Arc::new(move |_| match name {
                 "Document" => {
-                    let bindings = constructor_document
-                        .lock()
-                        .unwrap()
-                        .script_bindings()
-                        .unwrap();
+                    let (bindings, evaluator) = {
+                        let locked = constructor_document.lock().unwrap();
+                        (
+                            locked.script_bindings().unwrap(),
+                            locked.event_evaluator.clone(),
+                        )
+                    };
                     new_document(
                         &HTMLDocument::new(),
                         bindings,
                         Value::String("about:blank".into()),
+                        evaluator,
                     )
                 }
                 _ => Err(exception("TypeError", "Illegal constructor")),
@@ -323,6 +326,66 @@ pub(crate) fn event_target_prototype(realm: &mut Realm) -> JsResult<Object> {
     Ok(event_target)
 }
 
+/// Installs `document.implementation`, a `DOMImplementation` whose
+/// `createHTMLDocument(title)` makes a new, script-inert HTML document
+/// (`<!DOCTYPE html><html><head><title>…</title></head><body></body></html>`)
+/// sharing this realm's interfaces, as sanitizers and template parsers use.
+///
+/// Limitation: `createDocument()` makes an empty HTML document rather than
+/// an XML document, and `createDocumentType()` returns a plain object.
+fn install_implementation(document_object: &Object, document: &SharedDocument) {
+    let implementation = Object::new();
+    let create = |document: SharedDocument, html: bool| {
+        Arc::new(move |arguments: &[Value]| {
+            let (bindings, evaluator) = {
+                let locked = document.lock().unwrap();
+                (
+                    locked
+                        .script_bindings()
+                        .ok_or_else(|| exception("InvalidStateError", "no document bindings"))?,
+                    locked.event_evaluator.clone(),
+                )
+            };
+            let source = if html {
+                let title = match arguments.first() {
+                    None | Some(Value::Undefined) => String::new(),
+                    Some(title) => format!(
+                        "<title>{}</title>",
+                        title.to_string().replace('&', "&amp;").replace('<', "&lt;")
+                    ),
+                };
+                html::parse_raw_html(format!(
+                    "<!DOCTYPE html><html><head>{title}</head><body></body></html>"
+                ))
+            } else {
+                HTMLDocument::new()
+            };
+            new_document(
+                &source,
+                bindings,
+                Value::String("about:blank".into()),
+                evaluator,
+            )
+        }) as js::HostFunction
+    };
+    implementation.set_method("createHTMLDocument", create(document.clone(), true));
+    implementation.set_method("createDocument", create(document.clone(), false));
+    implementation.set_method(
+        "createDocumentType",
+        Arc::new(|arguments| {
+            let doctype = Object::new();
+            doctype.set(
+                "name",
+                Value::String(arguments.first().map(Value::to_string).unwrap_or_default()),
+            );
+            doctype.set("nodeType", Value::Number(10.0));
+            Ok(Value::Object(doctype))
+        }),
+    );
+    implementation.set_method("hasFeature", Arc::new(|_| Ok(Value::Boolean(true))));
+    document_object.set_read_only("implementation", Value::Object(implementation));
+}
+
 fn finish_registration(
     document: &SharedDocument,
     prototype: Object,
@@ -343,6 +406,7 @@ fn finish_registration(
         bindings.document.clone()
     };
     install(&object, root, document);
+    install_implementation(&object, document);
     // CharacterData creation is needed to exercise Node behavior on detached nodes.
     for (name, comment) in [("createTextNode", false), ("createComment", true)] {
         let document = document.clone();
@@ -1929,7 +1993,8 @@ fn clone_node(node: &Handle, deep: bool) -> JsResult<Value> {
                 _ => None,
             })
             .unwrap_or(Value::String("about:blank".into()));
-        return new_document(&target, original_bindings, href);
+        let evaluator = node.document.lock().unwrap().event_evaluator.clone();
+        return new_document(&target, original_bindings, href, evaluator);
     }
     let id = {
         let mut document = node.document.lock().unwrap();
@@ -2032,10 +2097,14 @@ fn lookup_prefix(source: &HTMLDocument, id: NodeID, namespace: Option<&str>) -> 
     None
 }
 
+/// Creates a new document object for `source` that shares the interface
+/// prototypes of `original`. Its listeners run with `evaluator`, the
+/// creating realm's, so they see that realm's globals.
 fn new_document(
     source: &HTMLDocument,
     original: crate::document::ScriptBindings,
     href: Value,
+    evaluator: Option<js::ScriptEvaluator>,
 ) -> JsResult<Value> {
     let document = Arc::new(Mutex::new(Document::from_html_document(source)));
     let mut realm = Realm::new();
@@ -2043,6 +2112,10 @@ fn new_document(
     location.set("href", href);
     crate::document::register_shared_document(&mut realm, document.clone(), Some(location))?;
     let mut locked = document.lock().unwrap();
+    if let Some(evaluator) = evaluator {
+        locked.event_target.lock().unwrap().evaluator = Some(evaluator.clone());
+        locked.event_evaluator = Some(evaluator);
+    }
     let bindings = locked.script_bindings.as_mut().unwrap();
     bindings.node_prototype = original.node_prototype;
     bindings.node_list_prototype = original.node_list_prototype;
@@ -2053,4 +2126,35 @@ fn new_document(
         .document
         .set_prototype(Some(bindings.document_prototype.clone()));
     Ok(Value::Object(bindings.document.clone()))
+}
+
+#[cfg(test)]
+mod implementation_tests {
+    use std::sync::{Arc, Mutex};
+
+    use js::{Realm, Value};
+
+    #[test]
+    fn create_html_document_builds_an_inert_document_with_shared_interfaces() {
+        let mut realm = Realm::new();
+        crate::register_window_with_url(&mut realm, "https://example.test/").unwrap();
+        let document = crate::Document::from_html_document(&html::parse_raw_html("<p></p>"));
+        crate::register_shared_document_with_location(
+            &mut realm,
+            Arc::new(Mutex::new(document)),
+            js::Object::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            realm.evaluate_script(
+                "var d = document.implementation.createHTMLDocument('t');\
+                 var style = d.createElement('style'); d.head.appendChild(style);\
+                 var seen = 0; style.addEventListener('x', function () { seen = typeof document; });\
+                 style.dispatchEvent(new Event('x'));\
+                 [d.title, d.body instanceof HTMLBodyElement, style instanceof HTMLStyleElement,\
+                  seen, document.implementation.hasFeature()].join()"
+            ),
+            Ok(Value::String("t,true,true,object,true".into()))
+        );
+    }
 }

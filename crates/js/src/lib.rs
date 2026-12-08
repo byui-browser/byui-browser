@@ -593,9 +593,7 @@ impl Realm {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         log::debug!("evaluating script ({} bytes)", source.len());
         let result = parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
+            .map_err(|error| syntax_error(&error, name))
             .and_then(|program| {
                 evaluate_realm_program(
                     &self.globals,
@@ -619,9 +617,7 @@ impl Realm {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         log::debug!("evaluating script ({} bytes)", source.len());
         let result = parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
+            .map_err(|error| syntax_error(&error, None))
             .and_then(|program| {
                 evaluate_realm_program(
                     &self.globals,
@@ -661,9 +657,7 @@ impl ScriptEvaluator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
+            .map_err(|error| syntax_error(&error, name))
             .and_then(|program| {
                 evaluate_realm_program(
                     &self.globals,
@@ -686,9 +680,7 @@ impl ScriptEvaluator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
+            .map_err(|error| syntax_error(&error, None))
             .and_then(|program| {
                 evaluate_realm_program(
                     &self.globals,
@@ -727,9 +719,7 @@ impl ScriptEvaluator {
         name: Option<&str>,
     ) -> JsResult<Value> {
         let result = parse(source)
-            .map_err(|error| {
-                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
-            })
+            .map_err(|error| syntax_error(&error, name))
             .and_then(|program| {
                 let vm = Arc::new(std::sync::Mutex::new(Vm::new()));
                 evaluate_realm_program(
@@ -784,7 +774,12 @@ impl ScriptEvaluator {
                 self.globals.clone(),
             )
         } else {
-            function.call_with_this(this_value, arguments)
+            // Host and bound functions may call back into script (a bound
+            // listener's target, a forwarder's method): keep this realm
+            // current so those callbacks see its globals.
+            runtime::intrinsics::with_globals(Some(self.globals.clone()), || {
+                function.call_with_this(this_value, arguments)
+            })
         }
     }
 }
@@ -873,6 +868,23 @@ pub fn eval_with_limits(source: &str, limits: runtime::ExecutionLimits) -> JsRes
 /// global state as host callbacks and only fall back for unsupported syntax.
 pub fn eval_with_mode(source: &str, mode: ExecutionMode) -> JsResult<Value> {
     eval_with_mode_and_limits(source, mode, runtime::ExecutionLimits::default())
+}
+
+/// Converts a parse failure into a syntax [`JsError`] located at the
+/// failing token of the script named `name`.
+fn syntax_error(error: &parser::ParseError, name: Option<&str>) -> JsError {
+    let mut result =
+        JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script");
+    if let (Some(line), Some(column)) = (error.line, error.column) {
+        let saturate = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        result.location = Some(bytecode::SourceLocation {
+            offset: saturate(error.offset.unwrap_or(0)),
+            line: saturate(line),
+            column: saturate(column),
+        });
+        result.script = name.map(Arc::from);
+    }
+    result
 }
 
 /// The text of a script being evaluated and the name it is reported under.

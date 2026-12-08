@@ -1,5 +1,5 @@
 use super::super::{ParseResult, Parser};
-use crate::ast::{Expr, Statement, VarKind};
+use crate::ast::{Expr, MemberProperty, Position, Statement, VarKind};
 use crate::lexer::Token;
 
 pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<Statement> {
@@ -55,6 +55,102 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<Statement> {
 }
 
 fn parse_for(parser: &mut Parser<'_>) -> ParseResult<Statement> {
+    let is_await = parser.in_async
+        && matches!(parser.peek(), Some(Token::Identifier(name)) if name == "await");
+    if is_await {
+        parser.advance();
+    }
+    let statement = parse_for_head(parser)?;
+    if !is_await {
+        return Ok(statement);
+    }
+    match statement {
+        Statement::ForOf {
+            kind,
+            name,
+            iterable,
+            body,
+        } => Ok(lower_for_await(kind, name, iterable, *body)),
+        _ => Err(parser.error("`for await` requires an `of` loop", "for await statement")),
+    }
+}
+
+/// Lowers `for await (kind name of iterable) body` to a loop over the
+/// iterable's async iterator (or its sync iterator when it has none):
+///
+/// ```text
+/// { let %src = iterable;
+///   let %it = %src[Symbol.asyncIterator] ? %src[Symbol.asyncIterator]()
+///                                        : %src[Symbol.iterator]();
+///   while (true) { let %step = await %it.next(); if (%step.done) break;
+///                  kind name = await %step.value; body } }
+/// ```
+///
+/// Limitation: leaving the loop early does not call the iterator's
+/// `return()`, and a label on the statement labels the enclosing block, so
+/// `continue label` does not target it.
+fn lower_for_await(kind: VarKind, name: String, iterable: Expr, body: Statement) -> Statement {
+    const SOURCE: &str = "%for-await-source";
+    const ITERATOR: &str = "%for-await-iterator";
+    const STEP: &str = "%for-await-step";
+    let identifier = |name: &str| Box::new(Expr::Identifier(name.to_owned()));
+    let member = |object: Box<Expr>, property: MemberProperty| Expr::Member {
+        object,
+        property,
+        position: Position::UNKNOWN,
+    };
+    let symbol = |name: &str| {
+        MemberProperty::Computed(Box::new(member(
+            identifier("Symbol"),
+            MemberProperty::Named(name.to_owned()),
+        )))
+    };
+    let call = |callee: Expr| Expr::Call {
+        callee: Box::new(callee),
+        arguments: Vec::new(),
+        position: Position::UNKNOWN,
+    };
+    let iterator = Expr::Conditional {
+        test: Box::new(member(identifier(SOURCE), symbol("asyncIterator"))),
+        consequent: Box::new(call(member(identifier(SOURCE), symbol("asyncIterator")))),
+        alternate: Box::new(call(member(identifier(SOURCE), symbol("iterator")))),
+    };
+    let step = Expr::Await(Box::new(call(member(
+        identifier(ITERATOR),
+        MemberProperty::Named("next".into()),
+    ))));
+    let declare = |kind, name: &str, init| Statement::VariableDeclaration {
+        kind,
+        name: name.to_owned(),
+        init: Some(init),
+    };
+    Statement::Block(vec![
+        declare(VarKind::Let, SOURCE, iterable),
+        declare(VarKind::Let, ITERATOR, iterator),
+        Statement::While {
+            condition: Expr::Boolean(true),
+            body: Box::new(Statement::Block(vec![
+                declare(VarKind::Let, STEP, step),
+                Statement::If {
+                    condition: member(identifier(STEP), MemberProperty::Named("done".into())),
+                    then_branch: Box::new(Statement::Break(None)),
+                    else_branch: None,
+                },
+                declare(
+                    kind,
+                    &name,
+                    Expr::Await(Box::new(member(
+                        identifier(STEP),
+                        MemberProperty::Named("value".into()),
+                    ))),
+                ),
+                body,
+            ])),
+        },
+    ])
+}
+
+fn parse_for_head(parser: &mut Parser<'_>) -> ParseResult<Statement> {
     parser.expect(&Token::LeftParen, "for statement")?;
     let init = if parser.consume(&Token::Semicolon) {
         None

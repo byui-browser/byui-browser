@@ -317,7 +317,7 @@ pub fn add_event_listener(document: &Document, arguments: &[Value]) -> JsResult<
 }
 
 pub(crate) fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef {
-    match node {
+    let target = match node {
         None => document.event_target.clone(),
         Some(node) => {
             let mut targets = document
@@ -329,7 +329,16 @@ pub(crate) fn event_target_for(document: &Document, node: Option<NodeID>) -> Eve
                 .or_insert_with(|| Arc::new(Mutex::new(EventTarget::default())))
                 .clone()
         }
+    };
+    // Listeners must run with the realm's globals visible, whichever path
+    // created the target.
+    if let Some(evaluator) = &document.event_evaluator {
+        let mut locked = lock_event_target(&target);
+        if locked.evaluator.is_none() {
+            locked.evaluator = Some(evaluator.clone());
+        }
     }
+    target
 }
 
 /// Registers a listener on an arbitrary EventTarget.
@@ -576,7 +585,7 @@ fn invoke_listeners(
             Value::Boolean(listener.passive.unwrap_or(false)),
         );
         if let Err(error) = invoke_event_listener(evaluator, &listener.callback, event) {
-            log::warn!("{event_type} listener threw: {error}");
+            log::warn!("{event_type} listener threw: {}", error.describe());
         }
         event.set("__passiveListener", Value::Boolean(false));
     }

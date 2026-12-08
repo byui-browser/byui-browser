@@ -361,7 +361,7 @@ fn drain_microtasks(queue: &Arc<Mutex<MicrotaskQueue>>, evaluator: &js::ScriptEv
             break;
         };
         if let Err(error) = evaluator.call(&callback, &[]) {
-            log::warn!("window microtask callback threw: {error}");
+            log::warn!("window microtask callback threw: {}", error.describe());
         }
         completed += 1;
     }
@@ -723,7 +723,7 @@ fn invoke_message(window: &Object, event_target: &EventTargetRef, data: Value, o
             },
         );
         if let Err(error) = result {
-            log::warn!("message event handler threw: {error}");
+            log::warn!("message event handler threw: {}", error.describe());
         }
     }
     event.set("eventPhase", Value::Number(0.0));
@@ -935,7 +935,7 @@ fn dispatch_media_query_change(list: &Object, matches: bool, evaluator: &js::Scr
             _ => Ok(Value::Undefined),
         };
         if let Err(error) = result {
-            log::warn!("MediaQueryList change listener threw: {error}");
+            log::warn!("MediaQueryList change listener threw: {}", error.describe());
         }
     }
 }
@@ -2201,7 +2201,7 @@ fn register_window_object(
                     Value::Undefined,
                     &[Value::Number(timestamp)],
                 ) {
-                    log::warn!("requestAnimationFrame callback threw: {error}");
+                    log::warn!("requestAnimationFrame callback threw: {}", error.describe());
                 }
                 fired += 1;
                 drain_microtasks(&microtasks_for_animation, &evaluator_for_animation);
@@ -2277,7 +2277,12 @@ fn register_window_object(
                 };
                 nesting_context.store(previous_nesting, Ordering::Release);
                 if let Err(error) = result {
-                    log::warn!("window timer callback threw: {error}");
+                    log::warn!("window timer callback threw: {}", error.describe());
+                    // An exception escaping a timer callback is reported
+                    // like any uncaught script error.
+                    if let Value::Object(window) = &timer_this {
+                        let _ = crate::event::report_window_error(window, &error, "");
+                    }
                 }
                 fired += 1;
                 drain_microtasks(&microtasks_for_timer, &evaluator_for_timers);

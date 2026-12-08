@@ -334,19 +334,21 @@ mod tests {
         );
     }
 
+    // The prototypes are process-wide, so this patches a method no other
+    // test calls, and restores it.
     #[test]
     fn patched_event_methods_apply_to_every_event() {
         let mut realm = Realm::new();
         super::register(&mut realm).unwrap();
         assert_eq!(
             realm.evaluate_script(
-                "var seen = 0; var original = Event.prototype.preventDefault;\
-                 Event.prototype.preventDefault = function () { seen++; return original.call(this); };\
-                 var e = new MouseEvent('click', {cancelable: true}); e.preventDefault();\
-                 Event.prototype.preventDefault = original;\
-                 seen + ':' + e.defaultPrevented"
+                "var original = Event.prototype.composedPath;\
+                 Event.prototype.composedPath = function () { return ['patched'].concat(original.call(this)); };\
+                 var e = new MouseEvent('click', {cancelable: true});\
+                 var path = e.composedPath(); Event.prototype.composedPath = original;\
+                 path.length + ':' + path[0]"
             ),
-            Ok(Value::String("1:true".into()))
+            Ok(Value::String("1:patched".into()))
         );
     }
 }

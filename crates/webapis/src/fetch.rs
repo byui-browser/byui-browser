@@ -406,6 +406,7 @@ pub fn register_fetch_with_document_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use js::Object;
     use net::{Config, RequestController};
     use std::sync::Mutex;
 

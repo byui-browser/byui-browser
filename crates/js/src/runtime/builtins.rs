@@ -72,6 +72,34 @@ fn reflect_namespace() -> Object {
         }),
     );
     reflect.set_method(
+        "apply",
+        Arc::new(|args| {
+            let Some(Value::Function(target)) = args.first() else {
+                return Err(super::intrinsics::type_error(
+                    "Reflect.apply target is not a function",
+                ));
+            };
+            let this = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let arguments: Vec<Value> = match args.get(2) {
+                Some(Value::Array(list) | Value::Object(list)) => {
+                    let length = match list.get("length") {
+                        Some(Value::Number(length)) if length > 0.0 => length as usize,
+                        _ => 0,
+                    };
+                    (0..length)
+                        .map(|index| list.get(&index.to_string()).unwrap_or(Value::Undefined))
+                        .collect()
+                }
+                _ => {
+                    return Err(super::intrinsics::type_error(
+                        "Reflect.apply argumentsList must be an array-like object",
+                    ));
+                }
+            };
+            super::intrinsics::call_function(target, this, &arguments)
+        }),
+    );
+    reflect.set_method(
         "construct",
         Arc::new(|args| {
             let Some(Value::Function(constructor)) = args.first() else {

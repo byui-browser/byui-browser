@@ -205,7 +205,7 @@ impl Performance {
                 Value::Object(object.clone()),
                 &[list, Value::Object(object)],
             ) {
-                log::warn!("PerformanceObserver callback threw: {error}");
+                log::warn!("PerformanceObserver callback threw: {}", error.describe());
             }
         }
     }

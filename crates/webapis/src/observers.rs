@@ -321,7 +321,7 @@ impl Registry {
                 Value::Object(object.clone()),
                 &[interfaces::array(records), Value::Object(object)],
             ) {
-                log::warn!("MutationObserver callback threw: {error}");
+                log::warn!("MutationObserver callback threw: {}", error.describe());
             }
         }
         delivered
@@ -607,7 +607,7 @@ impl GeometryContext {
             Value::Object(object.clone()),
             &[interfaces::array(entries), Value::Object(object.clone())],
         ) {
-            log::warn!("observer callback threw: {error}");
+            log::warn!("observer callback threw: {}", error.describe());
         }
     }
 

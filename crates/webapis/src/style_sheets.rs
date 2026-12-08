@@ -989,6 +989,7 @@ impl DeclarationBlock for RuleDeclarations {
 /// `text` when the object was made.
 fn rule_object(document: &SharedDocument, key: SheetKey, path: Vec<usize>, text: &str) -> Object {
     let rule = Object::new();
+    crate::cssom_interfaces::adopt_rule(&rule, rule_type(text));
     rule.set_read_only("type", Value::Number(rule_type(text)));
     rule.set_read_only("parentRule", Value::Null);
     let declarations = Arc::new(RuleDeclarations {
@@ -1187,6 +1188,7 @@ pub(crate) fn sheet_object(document: &SharedDocument, key: SheetKey) -> Object {
         return object.clone();
     }
     let sheet = Object::new();
+    crate::cssom_interfaces::adopt_sheet(&sheet);
     sheet.set_read_only("type", Value::String("text/css".into()));
     sheet.set_read_only("parentStyleSheet", Value::Null);
     sheet.set_read_only("ownerRule", Value::Null);
@@ -1506,7 +1508,7 @@ pub(crate) fn install_document(
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
         window.set("CSSStyleSheet", Value::Function(constructor));
     }
-    Ok(())
+    crate::cssom_interfaces::register(realm)
 }
 
 #[cfg(test)]

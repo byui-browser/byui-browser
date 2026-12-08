@@ -14,6 +14,7 @@ mod base64;
 mod browsing_context;
 mod console;
 mod crypto;
+mod cssom_interfaces;
 mod custom_elements;
 mod document;
 mod document_lifecycle;
