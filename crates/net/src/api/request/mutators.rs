@@ -53,6 +53,11 @@ impl Request {
     pub fn set_header(&mut self, name: HeaderName, value: HeaderValue) -> Result<(), RequestError> {
         self.headers.insert(name, value)
     }
+
+    /// Removes all caller-controlled values for a request header.
+    pub fn delete_header(&mut self, name: &str) -> Result<(), RequestError> {
+        self.headers.delete(name)
+    }
     /// Changes request mode and applies the corresponding request-header guard.
     pub fn set_mode(&mut self, mode: RequestMode) -> Result<(), RequestError> {
         if mode == RequestMode::NoCors

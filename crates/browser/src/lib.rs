@@ -1327,6 +1327,19 @@ impl PageSession {
         result
     }
 
+    /// Fires this document's trusted `window` `unload` event before its
+    /// session is discarded.
+    ///
+    /// The event is delivered at most once for this session, and its
+    /// microtasks are drained before the method returns. A browser integration
+    /// should call this during document replacement or tab teardown, then
+    /// discard the session regardless of a listener error; this engine does
+    /// not provide a way to salvage the JavaScript realm or roll back effects
+    /// after teardown begins.
+    pub fn dispatch_unload(&self) -> JsResult<()> {
+        webapis::dispatch_window_unload(&self.window)
+    }
+
     /// Fires a trusted native `keydown` event on this page's Window.
     ///
     /// The returned value is `false` when a handler called `preventDefault()`
