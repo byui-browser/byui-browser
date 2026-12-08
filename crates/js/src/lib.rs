@@ -142,12 +142,13 @@ impl JsError {
     ///
     /// A thrown value is returned unchanged. Any other catchable error
     /// becomes a new object with a string `name` (`"Error"` for runtime
-    /// errors, `"HostError"` for host errors) and a string `message`.
+    /// errors, `"HostError"` for host errors) and a string `message`, which
+    /// inherits from `Error.prototype` so `e instanceof Error` holds.
     pub fn into_caught_value(self) -> Value {
         if let Some(value) = self.thrown {
             return value;
         }
-        let object = Object::new();
+        let object = Object::with_prototype(Some(runtime::errors::kind_prototype("Error")));
         let name = match self.category {
             JsErrorCategory::Host => "HostError",
             _ => "Error",
@@ -758,6 +759,30 @@ fn evaluate_realm_program(
     globals: &runtime::GlobalState,
     vm: &Arc<std::sync::Mutex<Vm>>,
     program: &Program,
+    source: &str,
+    limits: runtime::ExecutionLimits,
+    this_value: Value,
+    this_enabled: bool,
+) -> JsResult<Value> {
+    let result = evaluate_realm_program_once(
+        globals,
+        vm,
+        program,
+        source,
+        limits,
+        this_value,
+        this_enabled,
+    );
+    // Promise jobs queued without a host microtask queue run before the
+    // script's evaluation returns, in the realm that queued them.
+    runtime::promise::run_pending_jobs();
+    result
+}
+
+fn evaluate_realm_program_once(
+    globals: &runtime::GlobalState,
+    vm: &Arc<std::sync::Mutex<Vm>>,
+    program: &Program,
     _source: &str,
     limits: runtime::ExecutionLimits,
     this_value: Value,
@@ -801,10 +826,20 @@ pub fn eval_with_mode_and_limits(
     let program = parse(source).map_err(|error| {
         JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
     })?;
+    let result = eval_program(&program, mode, limits);
+    runtime::promise::run_pending_jobs();
+    result
+}
+
+fn eval_program(
+    program: &Program,
+    mode: ExecutionMode,
+    limits: runtime::ExecutionLimits,
+) -> JsResult<Value> {
     if mode == ExecutionMode::Interpreter {
-        return runtime::evaluate_program_with_limits(&program, limits);
+        return runtime::evaluate_program_with_limits(program, limits);
     }
-    match bytecode::compile(&program) {
+    match bytecode::compile(program) {
         Ok(chunk) => Vm::new().execute_with_limits(&chunk, limits),
         Err(error) if error.is_limit() => Err(JsError::with_context(
             JsErrorCategory::Limit,
@@ -812,7 +847,7 @@ pub fn eval_with_mode_and_limits(
             "bytecode compilation",
         )),
         Err(error) if mode == ExecutionMode::Automatic && error.is_unsupported() => {
-            runtime::evaluate_program_with_limits(&program, limits)
+            runtime::evaluate_program_with_limits(program, limits)
         }
         Err(error) => Err(JsError::with_context(
             JsErrorCategory::Runtime,

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod alert;
+mod base64;
 mod console;
 mod crypto;
 mod custom_elements;

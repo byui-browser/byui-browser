@@ -2285,6 +2285,8 @@ fn register_window_object(
         realm.register_global_value("setTimeout", timeout)?;
     }
 
+    crate::base64::install(&window);
+
     let microtasks_for_queue = Arc::clone(&microtasks);
     window.set_method(
         "queueMicrotask",
@@ -3005,6 +3007,14 @@ fn register_window_object(
             .get("setInterval")
             .expect("setInterval should be installed on Window"),
     )?;
+    for name in ["btoa", "atob"] {
+        realm.register_global_value(
+            name,
+            window
+                .get(name)
+                .expect("base64 helpers should be installed on Window"),
+        )?;
+    }
     realm.register_global_value(
         "queueMicrotask",
         window
