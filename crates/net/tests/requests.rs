@@ -1117,6 +1117,7 @@ fn policy_metadata_without_client_origin_still_requires_browser_authorization() 
             document_url: net::Url::parse("https://client.test/").unwrap(),
             content_security_policies: vec!["default-src 'none'".into()],
             block_external_network: false,
+            reporting_endpoints: Vec::new(),
         }),
         ..FetchEnvironment::default()
     });
