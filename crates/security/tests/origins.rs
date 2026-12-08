@@ -18,6 +18,31 @@ fn url_components_outside_the_origin_do_not_change_identity() {
 }
 
 #[test]
+fn http_origins_use_networking_compatible_tuple_identity() {
+    let serialized = Origin::parse("HTTPS://EXAMPLE.test/path?query#fragment").unwrap();
+    let explicit_default = Origin::parse("https://example.test:443/other").unwrap();
+    let non_default = Origin::parse("https://example.test:8443/other").unwrap();
+
+    assert_eq!(serialized.scheme(), "https");
+    assert_eq!(serialized.host(), "example.test");
+    assert_eq!(serialized.effective_port(), Some(443));
+    assert!(same_origin(&serialized, &explicit_default));
+    assert!(!same_origin(&serialized, &non_default));
+}
+
+#[test]
+fn credentials_do_not_create_a_second_http_origin() {
+    let with_credentials = Origin::parse("https://user:secret@example.test/account").unwrap();
+    let without_credentials = Origin::parse("https://example.test/settings").unwrap();
+
+    assert!(same_origin(&with_credentials, &without_credentials));
+    assert_eq!(
+        with_credentials.ascii_serialization(),
+        "https://example.test"
+    );
+}
+
+#[test]
 fn default_ports_are_normalized_and_nondefault_ports_are_preserved() {
     for (scheme, default_port) in [
         ("http", 80),
