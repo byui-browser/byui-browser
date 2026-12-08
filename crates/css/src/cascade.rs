@@ -896,6 +896,11 @@ fn compute(
             None if property == "color" => {
                 properties.insert(property.to_owned(), initial_color.to_owned());
             }
+            // A missing `font-size` falls back to the parent's below, so
+            // `initial` needs its initial value spelled out.
+            None if property == "font-size" => {
+                properties.insert(property.to_owned(), "medium".to_owned());
+            }
             None => {
                 properties.remove(property);
             }

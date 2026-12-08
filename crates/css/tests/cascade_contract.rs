@@ -169,6 +169,18 @@ fn unicode_values_do_not_interrupt_style_computation() {
 }
 
 #[test]
+fn font_size_initial_resets_to_medium_instead_of_inheriting() {
+    let document = parse_raw_html(
+        "<div id='parent' style='font-size: 30px'><p id='child' style='font-size: initial'>Hi</p></div>",
+    );
+    let styles = style_document(&document, &[]);
+    assert_eq!(
+        value(&styles, &document, "child", "font-size").as_deref(),
+        Some("16px")
+    );
+}
+
+#[test]
 fn resolves_css_wide_keywords() {
     let document = parse_raw_html(
         "<div id='parent' style='color: red; margin-left: 5px'><p id='child' style='color: initial; margin-left: inherit'>Hello</p></div>",
