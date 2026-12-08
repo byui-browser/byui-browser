@@ -134,7 +134,8 @@ impl Compiler<'_> {
             live: self.live,
             scopes: outer_scope,
             continue_scopes: loop_scope + 1,
-            continue_target: loop_start,
+            // `continue` goes through the per-iteration scope reset.
+            continue_target: usize::MAX,
             breaks: Vec::new(),
             continues: Vec::new(),
             iterator: true,

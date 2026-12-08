@@ -438,6 +438,49 @@ fn callbacks_of_built_ins_see_top_level_bindings() {
 }
 
 #[test]
+fn continue_in_for_of_starts_a_fresh_constant_binding() {
+    assert_text(&[
+        (
+            "var s = 0; for (const a of [1, 2, 3]) { if (a == 2) continue; s += a; } s",
+            "4",
+        ),
+        (
+            "var s = 0; loop: for (const a of [1, 2, 3]) { switch (a) { case 2: continue loop; case 3: break loop; } s += a; } s",
+            "1",
+        ),
+        (
+            "var s = ''; for (const k in {a: 1, b: 2}) { if (k == 'a') continue; s += k; } s",
+            "b",
+        ),
+    ]);
+}
+
+#[test]
+fn more_destructuring_and_class_forms() {
+    assert_text(&[
+        (
+            "function f({a = 1, b} = {}, [c] = [3]) { return a + (b || 0) + c; } f() + f({b: 2}, [5])",
+            "12",
+        ),
+        (
+            "var arr = []; for (var [i, j] = [0, 10]; i < 3; i++) arr.push(i + j); '' + arr",
+            "10,11,12",
+        ),
+        (
+            "class P { static #count = 0; static inc() { return ++P.#count; } } P.inc(); P.inc()",
+            "2",
+        ),
+        ("blk: { var n = 1; break blk; n = 2; } n", "1"),
+        (
+            "function* t() { try { yield 1; } finally { yield 2; } } '' + [...t()]",
+            "1,2",
+        ),
+        ("var { [`k${1}`]: v } = { k1: 9 }; v", "9"),
+        ("try { null.x; } catch { 'caught' }", "caught"),
+    ]);
+}
+
+#[test]
 fn regular_expressions_and_division_are_told_apart() {
     assert_text(&[
         ("var a = 8; a / 2 / 2", "2"),
