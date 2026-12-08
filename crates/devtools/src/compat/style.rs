@@ -720,7 +720,7 @@ const SELECTORS: &[SelectorProbe] = &[
     SelectorProbe {
         uses: &["[=]"],
         feature: "Attribute equals ([attr=value])",
-        check: || selects("[id=\"c\"]", "c"),
+        check: || selects("#t > [id=\"c\"]", "c"),
     },
     SelectorProbe {
         uses: &["[~=]"],
@@ -1249,6 +1249,36 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             &format!("#t{{display:flex;height:100px}}#c{{{property}:center}}"),
             "#t{display:flex;height:100px}",
         )),
+        // Shrinking only shows when items overflow the container and their
+        // automatic minimum does not already stop them.
+        "flex-shrink" | "-webkit-flex-shrink" => Some(differs(
+            &format!(
+                "#t{{display:flex;width:100px}}#c,#d{{width:100px;min-width:0}}#c{{{property}:0}}"
+            ),
+            "#t{display:flex;width:100px}#c,#d{width:100px;min-width:0}",
+        )),
+        // Wrapping needs items that do not fit on one line.
+        "flex-wrap" | "-webkit-flex-wrap" => Some(differs(
+            &format!("#t{{display:flex;width:100px;{property}:wrap}}#c,#d{{width:80px}}"),
+            "#t{display:flex;width:100px}#c,#d{width:80px}",
+        )),
+        // Outline longhands need a visible outline to change.
+        "outline-color" => Some(differs(
+            "#t{outline:2px solid;outline-color:#ff0000}",
+            "#t{outline:2px solid}",
+        )),
+        "outline-width" => Some(differs(
+            "#t{outline-style:solid;outline-width:6px}",
+            "#t{outline-style:solid;outline-width:1px}",
+        )),
+        // The painting area only differs from the border box with padding.
+        "background-clip" | "-webkit-background-clip" => Some(differs(
+            &format!("#t{{padding:10px;{property}:content-box}}"),
+            "#t{padding:10px}",
+        )),
+        // Fitting needs a replaced element with a picture.
+        "object-fit" => Some(super::pictures::object_fit_paints()),
+        "object-position" => Some(super::pictures::object_position_paints()),
         // The origin only matters for a box that is transformed.
         "transform-origin" | "-webkit-transform-origin" | "-ms-transform-origin" => Some(differs(
             &format!("#t{{transform:scale(.5);{property}:left 0}}"),
@@ -1714,6 +1744,39 @@ mod tests {
     #[test]
     fn border_right_width_probe_uses_visible_border_style() {
         assert!(property_has_effect("border-right-width", &[]));
+    }
+
+    #[test]
+    fn targeted_probes_observe_flex_outline_clip_and_fit_properties() {
+        for property in [
+            "flex-shrink",
+            "flex-wrap",
+            "outline-color",
+            "outline-width",
+            "background-clip",
+            "object-fit",
+            "object-position",
+        ] {
+            assert!(property_has_effect(property, &[]), "{property}");
+        }
+    }
+
+    #[test]
+    fn attribute_equals_probe_outranks_the_fixture_id_rule() {
+        let probe = SELECTORS
+            .iter()
+            .find(|probe| probe.uses.contains(&"[=]"))
+            .expect("[=] probe");
+        assert_eq!((probe.check)(), Outcome::Works);
+    }
+
+    #[test]
+    fn initial_value_probe_works() {
+        let probe = VALUE_FEATURES
+            .iter()
+            .find(|probe| probe.name == "initial")
+            .expect("initial probe");
+        assert_eq!((probe.check)(), Outcome::Works);
     }
 
     #[test]
