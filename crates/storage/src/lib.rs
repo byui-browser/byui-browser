@@ -15,6 +15,13 @@
 //! than panicking or returning another origin's data. The IPC conversion at the
 //! storage boundary intentionally hides record and filesystem details while
 //! preserving quota failures as a distinct error.
+//!
+//! The renderer receives a storage handle, not a filesystem root. The browser
+//! integration layer must choose the root and own the [`PersistentOriginStorage`]
+//! lifecycle; this crate does not change another team's renderer or UI code to
+//! enforce that architectural boundary. [`OriginStorage`] is the session-scoped
+//! in-memory implementation, while [`SharedStorage`] serializes backend access
+//! for multiple bindings. Failed publishes restore the prior in-memory area.
 
 #![forbid(unsafe_code)]
 

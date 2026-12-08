@@ -5,6 +5,20 @@
 //! The current browser runs renderers in process. These capability and policy
 //! checks do not provide native OS sandboxing or process isolation. Any new
 //! capability (file access, device APIs, etc.) must be reviewed by this team.
+//!
+//! ## URL-origin boundary
+//!
+//! For HTTP(S) documents, [`Origin::parse`] uses the shared `url::Url` origin
+//! algorithm to derive the same tuple that Networking uses for request
+//! origins: normalized scheme, host, and effective port. Paths, queries,
+//! fragments, and credentials are not part of that tuple. This keeps Security
+//! from maintaining a second URL normalization rule.
+//!
+//! Security also handles document URLs outside Networking's HTTP(S) request
+//! boundary. `file:`, `data:`, `about:`, and other unsupported document URLs
+//! receive fresh opaque identities, while hostful internal `byui:` URLs remain
+//! tuple origins. Those cases are intentionally documented here rather than
+//! treated as Networking request origins.
 
 #![forbid(unsafe_code)]
 
@@ -162,11 +176,11 @@ impl Origin {
 
     /// Extracts a normalized tuple or unique opaque origin from an absolute URL.
     ///
-    /// Uses the URL parser's normalization and origin rules, including default
-    /// ports, IPv6, and tuple origins inherited by `blob:` URLs. Hostful `byui:`
-    /// URLs also receive tuple origins for internal browser documents. Other
-    /// valid URLs, including `file:`, `data:`, and `about:`, receive a fresh
-    /// opaque origin on every call; a caller handling inherited document
+    /// Uses `url::Url`'s normalization and origin rules, including default
+    /// ports, IPv6, and tuple origins inherited by `blob:` URLs. Hostful
+    /// `byui:` URLs also receive tuple origins for internal browser documents.
+    /// Other valid URLs, including `file:`, `data:`, and `about:`, receive a
+    /// fresh opaque origin on every call; a caller handling inherited document
     /// origins must instead clone the creator's existing origin.
     ///
     /// Returns [`SecurityError::InvalidOrigin`] for malformed or relative URLs.
