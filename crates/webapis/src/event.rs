@@ -951,8 +951,76 @@ fn dispatch_click_at_in(
     options.set("cancelable", Value::Boolean(true));
     let event = event_constructor(&[Value::String("click".into()), Value::Object(options)])?;
     let target_node = element.node;
-    let target = element_object(element, target_document);
-    dispatch_event_at(document, Some(target_node), &target, &[event])
+    let target = element_object(element.clone(), Arc::clone(&target_document));
+    let result = dispatch_event_at(document, Some(target_node), &target, &[event])?;
+    if matches!(result, Value::Boolean(true)) {
+        follow_link(&target_document, &element, &target)?;
+    }
+    Ok(result)
+}
+
+/// Runs the HTML activation default action for a same-context hyperlink.
+///
+/// Navigation is sent through the document's registered `Location` object so
+/// the browser-owned `LocationNavigate` callback remains the single command
+/// path for both script and user navigation. `_top` and `_parent` resolve to
+/// this crate's only browsing context. New named or auxiliary browsing
+/// contexts are not modeled.
+fn follow_link(
+    target_document: &Arc<Mutex<Document>>,
+    element: &Element,
+    target: &Object,
+) -> JsResult<()> {
+    let document = target_document.lock().unwrap().clone();
+    if element.namespace != html::Namespace::Html
+        || !matches!(element.local_name.as_str(), "a" | "area")
+    {
+        return Ok(());
+    }
+    // Activation behavior observes the hyperlink after click listeners have
+    // run. The original element is only used for its stable node identity.
+    let element = document
+        .element_snapshot(element.node)
+        .unwrap_or_else(|| element.clone());
+    let Some(raw_href) = element.get_attribute("href") else {
+        return Ok(());
+    };
+    let target_name = element
+        .get_attribute("target")
+        .unwrap_or("_self")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(target_name.as_str(), "" | "_self" | "_top" | "_parent") {
+        return Ok(());
+    }
+    let Some(Value::String(href)) = target.get("href") else {
+        return Ok(());
+    };
+    if href.is_empty() {
+        return Ok(());
+    }
+    if raw_href
+        .get(..11)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+    {
+        // The runtime can execute javascript URLs in the page realm. A
+        // string completion would replace the document in a full browser;
+        // document replacement is intentionally unsupported here.
+        let source = &raw_href[11..];
+        if let Some(evaluator) = document.event_evaluator.as_ref()
+            && let Err(error) = evaluator.evaluate_script(source)
+        {
+            log::warn!("javascript URL execution failed: {error}");
+        }
+        return Ok(());
+    }
+    let Some(bindings) = document.script_bindings() else {
+        return Ok(());
+    };
+    let Some(Value::Object(location)) = bindings.document.get("location") else {
+        return Ok(());
+    };
+    location.set_property("href", Value::String(href))
 }
 
 fn nearest_element(document: &Document, node: NodeID) -> Option<Element> {
@@ -994,7 +1062,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_document_add_event_listener_to_javascript() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let document = Document::from_html_document(&html_document);
         let target = document.event_target.clone();
         let mut realm = Realm::new();
@@ -1012,7 +1080,7 @@ mod tests {
     #[test]
     fn dispatch_click_invokes_a_document_listener() {
         let sink = Arc::new(TestAlert::default());
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let document = Document::from_html_document(&html_document);
         let retained = document.clone();
         let mut realm = Realm::new();
@@ -1032,7 +1100,7 @@ mod tests {
 
     #[test]
     fn javascript_event_dispatch_invokes_callbacks_and_remove_works() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -1052,7 +1120,7 @@ mod tests {
     #[test]
     fn element_events_capture_target_and_bubble_to_document_ancestors() {
         let html_document =
-            parse_raw_html("<main id='container'><button id='button'></button></main>".to_owned());
+            parse_raw_html("<main id='container'><button id='button'></button></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -1076,7 +1144,7 @@ mod tests {
 
     #[test]
     fn user_click_on_element_text_targets_the_element_and_bubbles() {
-        let html_document = parse_raw_html("<main><button id='btn'>Go</button></main>".to_owned());
+        let html_document = parse_raw_html("<main><button id='btn'>Go</button></main>");
         let button = html_document.get_element_by_id("btn").unwrap();
         let text = html_document.get_node(button).unwrap().get_children()[0];
         let document = Document::from_html_document(&html_document);
@@ -1101,7 +1169,7 @@ mod tests {
 
     #[test]
     fn abort_controller_removes_a_signal_bound_listener() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 

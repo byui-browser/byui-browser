@@ -36,13 +36,13 @@ impl<'attribute> ClassList<'attribute> {
     }
 
     /// Returns the number of classes.
-    pub fn length(&mut self) -> usize {
+    pub fn get_length(&mut self) -> usize {
         self.sync_classes();
         self.stored_classes.len()
     }
 
     /// Returns the class at `index`, or `None` when the index is out of range.
-    pub fn item(&mut self, index: usize) -> Option<String> {
+    pub fn get_item(&mut self, index: usize) -> Option<String> {
         self.sync_classes();
         self.stored_classes.get(index).cloned()
     }
@@ -54,7 +54,7 @@ impl<'attribute> ClassList<'attribute> {
     }
 
     /// Returns the serialized `class` attribute value.
-    pub fn value(&self) -> String {
+    pub fn get_value(&self) -> String {
         self.class_attribute.get_value().clone()
     }
 

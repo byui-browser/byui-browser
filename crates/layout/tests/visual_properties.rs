@@ -179,6 +179,21 @@ fn border_left_color_paints_only_the_left_side() {
 }
 
 #[test]
+fn transparent_border_shorthand_keeps_its_width_and_bottom_color_shows() {
+    // `border: ... transparent` used to be dropped as invalid, so the box had
+    // no border and `border-bottom-color` had nothing to paint. The content
+    // box ends at y = 20, so red at y = 26 is the 4px bottom border.
+    let frame = render(
+        "<div></div>",
+        "div { width: 20px; height: 20px; border: 4px solid transparent;
+               border-bottom-color: red }",
+    );
+    assert_pixel(&frame, 14, 26, RED);
+    assert_pixel(&frame, 14, 1, WHITE);
+    assert_pixel(&frame, 1, 14, WHITE);
+}
+
+#[test]
 fn font_shorthand_sets_size_line_height_weight_and_style() {
     let (_, tree) = lay_out(
         "<p>Hi</p>",

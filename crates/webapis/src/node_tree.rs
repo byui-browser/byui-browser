@@ -583,7 +583,7 @@ mod tests {
     use super::*;
 
     fn document(markup: &str) -> Document {
-        Document::from_html_document(&parse_raw_html(markup.to_owned()))
+        Document::from_html_document(&parse_raw_html(markup))
     }
 
     fn id(document: &Document, id: &str) -> NodeID {
