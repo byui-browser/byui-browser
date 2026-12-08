@@ -99,8 +99,12 @@ fn decoded_images(page: &Page) -> Arc<ImageStore> {
         return Arc::clone(store);
     }
     let mut store = ImageStore::new();
-    for image in resources.iter() {
-        if !store.insert_encoded(ImageKey::Src(image.src.clone()), &image.bytes) {
+    let encoded: Vec<(ImageKey, &[u8])> = resources
+        .iter()
+        .map(|image| (ImageKey::Src(image.src.clone()), image.bytes.as_ref()))
+        .collect();
+    for (image, decoded) in resources.iter().zip(store.insert_encoded_batch(&encoded)) {
+        if !decoded {
             log::warn!(
                 "image {} could not be decoded; it shows as broken",
                 image.url
@@ -494,19 +498,24 @@ impl PageLayout {
                 (has_tabindex || naturally_focusable).then(|| NodeID::new(index))
             })
             .collect();
-        let stylesheets: Vec<_> = live_stylesheets
+        // Style sheets are independent of each other, so they are parsed on
+        // the worker threads; the events keep the sheets' order.
+        let sources: Vec<(usize, &String)> = live_stylesheets
             .unwrap_or(&page.stylesheets)
             .iter()
             .enumerate()
-            .map(|(index, source)| {
-                let label = format!("Parse stylesheet {}", index + 1);
-                let (sheet, event) = TimelineEvent::measure(EventCategory::Parse, label, || {
-                    css::parse_stylesheet(source)
-                });
-                timeline.push(event);
-                sheet
-            })
             .collect();
+        let parsed = common::parallel::map(&sources, |(index, source)| {
+            let label = format!("Parse stylesheet {}", index + 1);
+            TimelineEvent::measure(EventCategory::Parse, label, || {
+                css::parse_stylesheet(source)
+            })
+        });
+        let mut stylesheets = Vec::with_capacity(parsed.len());
+        for (sheet, event) in parsed {
+            timeline.push(event);
+            stylesheets.push(sheet);
+        }
         let (mut images, event) =
             TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
                 (*decoded_images(page)).clone()

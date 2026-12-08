@@ -107,15 +107,17 @@ impl ImageStore {
                 log::debug!("could not style inline <svg> content (node {id:?}): {error:?}");
             }
         }
+        // Parsing is spread over the worker threads (`insert_svg_batch`).
+        let svgs: Vec<(ImageKey, String)> = roots
+            .into_iter()
+            .filter_map(|id| Some((ImageKey::InlineSvg(id), styled.outer_html(id)?)))
+            .collect();
         let mut parsed = 0;
-        for id in roots {
-            let Some(markup) = styled.outer_html(id) else {
-                continue;
-            };
-            if self.insert_svg(ImageKey::InlineSvg(id), &markup) {
+        for ((key, _), stored) in svgs.iter().zip(self.insert_svg_batch(&svgs)) {
+            if stored {
                 parsed += 1;
             } else {
-                log::warn!("inline <svg> (node {id:?}) could not be parsed; it paints nothing");
+                log::warn!("inline <svg> ({key:?}) could not be parsed; it paints nothing");
             }
         }
         parsed

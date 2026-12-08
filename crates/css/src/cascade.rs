@@ -4,7 +4,7 @@
 //! which rules an element is tested against lives in [`crate::rule_index`].
 
 use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
-use crate::computed::{ComputedStyles, PseudoElement, computed_style};
+use crate::computed::{ComputedStyles, PseudoElement};
 use crate::matching::{ElementTree, SelectorState, attribute};
 use crate::parser::parse_declarations;
 use crate::rule_index::{CompiledDeclaration, CompiledSheet, RuleIndex, compile_declarations};
@@ -115,7 +115,10 @@ pub(crate) struct CascadeStats {
 ///
 /// Cost: each stylesheet is compiled once per call, and each element is only
 /// tested against rules filed under its ID, classes, attribute names, and tag
-/// (plus rules with no such key), not against every rule.
+/// (plus rules with no such key), not against every rule. Elements at the
+/// same tree depth are styled at the same time on the browser's worker
+/// threads ([`common::parallel`]); the result does not depend on how many
+/// there are.
 pub fn style_document(dom: &Dom, stylesheets: &[Stylesheet]) -> ComputedStyles {
     style_document_with_context(dom, stylesheets, StyleContext::default())
 }
@@ -235,26 +238,150 @@ fn style_document_with_stats_context(
     }
     let keyframes = KeyframesRegistry::new(stylesheets);
     let time = time.as_secs_f64();
-    let mut running_animations = 0;
     let tree = ElementTree::new(dom, state);
+    let initial_color = initial_color_value();
+    let run = CascadeRun {
+        dom,
+        index: &index,
+        tree: &tree,
+        keyframes: &keyframes,
+        time,
+        context,
+        initial_color: &initial_color,
+    };
+
+    // An element's computed style needs its parent's, and nothing else from
+    // other elements, so elements at the same depth are styled in parallel,
+    // one depth after another. Each entry is an element's node index and the
+    // node index of the parent it inherits from.
+    let nodes = dom.get_nodes();
+    let mut depths: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut levels: Vec<Vec<(usize, Option<usize>)>> = Vec::new();
+    for (node_index, node) in nodes.iter().enumerate() {
+        if !matches!(node.get_kind(), NodeKind::Element(_)) {
+            continue;
+        }
+        // Inherit only from an element earlier in the arena; anything else
+        // is treated as having no parent.
+        let parent = node
+            .get_parent()
+            .map(|parent| parent.get())
+            .filter(|&parent| parent < node_index && depths[parent].is_some());
+        let depth = match parent.and_then(|parent| depths[parent]) {
+            Some(parent_depth) => parent_depth + 1,
+            // The first element is the root: its font size is the `rem`
+            // unit for every other element, so it is styled alone, first.
+            None if levels.is_empty() => 0,
+            None => 1,
+        };
+        depths[node_index] = Some(depth);
+        if levels.len() <= depth {
+            levels.resize_with(depth + 1, Vec::new);
+        }
+        levels[depth].push((node_index, parent));
+    }
+
+    let mut styled: Vec<Option<StyledElement>> = Vec::new();
+    styled.resize_with(nodes.len(), || None);
+    let mut root_font_size = None;
+    for level in &levels {
+        let results = common::parallel::map_init(level, Vec::new, |candidates, &(node, parent)| {
+            let parent = parent
+                .and_then(|parent| styled[parent].as_ref())
+                .map(|parent| parent.declarations.as_slice());
+            run.style_element(node, parent, root_font_size, candidates)
+        });
+        for (&(node, _), result) in level.iter().zip(results) {
+            if root_font_size.is_none() {
+                root_font_size = Some(result.font_size);
+            }
+            styled[node] = Some(result);
+        }
+    }
+
     let mut stats = CascadeStats {
         indexed_selectors: index.rules.len(),
         ..CascadeStats::default()
     };
-
+    let mut running_animations = 0;
     let mut computed: Vec<(NodeID, Vec<Declaration>)> = Vec::new();
     let mut pseudo: Vec<((NodeID, PseudoElement), Vec<Declaration>)> = Vec::new();
-    let mut root_font_size = None;
-    let mut candidates = Vec::new();
-    let initial_color = initial_color_value();
-    for (node_index, node) in dom.get_nodes().iter().enumerate() {
-        let NodeKind::Element(element) = node.get_kind() else {
+    for (node_index, element) in styled.into_iter().enumerate() {
+        let Some(element) = element else {
             continue;
         };
         stats.elements += 1;
-        let parent = node
-            .get_parent()
-            .and_then(|parent| computed_style(&computed, parent));
+        stats.selectors_checked += element.selectors_checked;
+        stats.selectors_matched += element.selectors_matched;
+        stats.declarations_applied += element.declarations_applied;
+        running_animations += element.running_animations;
+        for (which, declarations) in element.pseudo {
+            pseudo.push(((NodeID::new(node_index), which), declarations));
+        }
+        computed.push((NodeID::new(node_index), element.declarations));
+    }
+    log::debug!(
+        "styled document: {} elements, {} indexed selectors, {} selector checks ({} matched), \
+         {} longhand declarations considered, {running_animations} running animations",
+        stats.elements,
+        stats.indexed_selectors,
+        stats.selectors_checked,
+        stats.selectors_matched,
+        stats.declarations_applied
+    );
+    (
+        ComputedStyles::new(computed, pseudo, running_animations),
+        stats,
+    )
+}
+
+/// What every element of one cascade run is styled against.
+struct CascadeRun<'a> {
+    dom: &'a Dom,
+    index: &'a RuleIndex<'a>,
+    tree: &'a ElementTree<'a>,
+    keyframes: &'a KeyframesRegistry,
+    /// Seconds since the origin of the document timeline.
+    time: f64,
+    context: StyleContext,
+    initial_color: &'a str,
+}
+
+/// One element's result from [`CascadeRun::style_element`].
+struct StyledElement {
+    /// Computed declarations, sorted by property.
+    declarations: Vec<Declaration>,
+    /// Computed font size in CSS pixels.
+    font_size: f32,
+    /// Computed declarations of the `::before` and `::after` pseudo-elements
+    /// that rules matched, in that order.
+    pseudo: Vec<(PseudoElement, Vec<Declaration>)>,
+    /// Animations on this element that were delayed or playing.
+    running_animations: usize,
+    selectors_checked: usize,
+    selectors_matched: usize,
+    declarations_applied: usize,
+}
+
+impl CascadeRun<'_> {
+    /// Cascades and computes the style of the element at `node_index`.
+    ///
+    /// `parent` is the computed style it inherits from. `root_font_size` is
+    /// `None` only for the root element, whose own font size it is.
+    /// `candidates` is scratch space. Reads nothing that styling another
+    /// element writes, so elements with styled parents can run concurrently.
+    fn style_element(
+        &self,
+        node_index: usize,
+        parent: Option<&[Declaration]>,
+        root_font_size: Option<f32>,
+        candidates: &mut Vec<u32>,
+    ) -> StyledElement {
+        let NodeKind::Element(element) = self.dom.get_nodes()[node_index].get_kind() else {
+            unreachable!("only elements are styled");
+        };
+        let mut stats = CascadeStats::default();
+        let mut running_animations = 0;
 
         // Inline declarations must outlive `cascaded`, which borrows them.
         let inline: Vec<CompiledDeclaration> = match attribute(element, "style") {
@@ -267,7 +394,8 @@ fn style_document_with_stats_context(
 
         // Presentational hints (HTML §15.1) are author-level declarations
         // with zero specificity that precede every author style sheet.
-        let hint_text = crate::presentational::presentational_hints(dom, NodeID::new(node_index));
+        let hint_text =
+            crate::presentational::presentational_hints(self.dom, NodeID::new(node_index));
         let hints: Vec<CompiledDeclaration> = if hint_text.is_empty() {
             Vec::new()
         } else {
@@ -292,11 +420,11 @@ fn style_document_with_stats_context(
         }
         let mut before = HashMap::<&str, (CascadePriority, &str)>::new();
         let mut after = HashMap::<&str, (CascadePriority, &str)>::new();
-        index.candidates(element, &mut candidates);
-        for &candidate in &candidates {
-            let indexed = &index.rules[candidate as usize];
+        self.index.candidates(element, candidates);
+        for &candidate in candidates.iter() {
+            let indexed = &self.index.rules[candidate as usize];
             stats.selectors_checked += 1;
-            if !tree.matches(&indexed.rule.selector, node_index) {
+            if !self.tree.matches(&indexed.rule.selector, node_index) {
                 continue;
             }
             stats.selectors_matched += 1;
@@ -362,19 +490,19 @@ fn style_document_with_stats_context(
             .filter(|(_, (priority, _))| priority.level >= AUTHOR_IMPORTANT)
             .map(|(property, _)| *property)
             .collect();
-        let parent_declarations = parent.map(Vec::as_slice);
+        let parent_declarations = parent;
         let root_size = root_font_size.unwrap_or(values::MEDIUM_FONT_SIZE);
         let (mut declarations, font_size) = compute(
             parent_declarations,
             cascaded,
-            &initial_color,
+            self.initial_color,
             root_size,
-            context,
+            self.context,
             |properties, parent_font_size| {
                 running_animations += apply_animations(
-                    &keyframes,
+                    self.keyframes,
                     properties,
-                    time,
+                    self.time,
                     &ElementContext {
                         parent: parent_declarations,
                         parent_font_size,
@@ -392,11 +520,10 @@ fn style_document_with_stats_context(
                 value: author_styled,
             });
         }
-        if root_font_size.is_none() {
-            root_font_size = Some(font_size);
-        }
-        // A pseudo-element inherits from its originating element.
-        let root_size = root_font_size.unwrap_or(values::MEDIUM_FONT_SIZE);
+        // A pseudo-element inherits from its originating element. The root
+        // element's own font size is the root size for its pseudo-elements.
+        let root_size = root_font_size.unwrap_or(font_size);
+        let mut pseudo = Vec::new();
         for (which, declared) in [
             (PseudoElement::Before, before),
             (PseudoElement::After, after),
@@ -408,28 +535,23 @@ fn style_document_with_stats_context(
             let (pseudo_declarations, _) = compute(
                 Some(&declarations),
                 declared,
-                &initial_color,
+                self.initial_color,
                 root_size,
-                context,
+                self.context,
                 |_, _| {},
             );
-            pseudo.push(((NodeID::new(node_index), which), pseudo_declarations));
+            pseudo.push((which, pseudo_declarations));
         }
-        computed.push((NodeID::new(node_index), declarations));
+        StyledElement {
+            declarations,
+            font_size,
+            pseudo,
+            running_animations,
+            selectors_checked: stats.selectors_checked,
+            selectors_matched: stats.selectors_matched,
+            declarations_applied: stats.declarations_applied,
+        }
     }
-    log::debug!(
-        "styled document: {} elements, {} indexed selectors, {} selector checks ({} matched), \
-         {} longhand declarations considered, {running_animations} running animations",
-        stats.elements,
-        stats.indexed_selectors,
-        stats.selectors_checked,
-        stats.selectors_matched,
-        stats.declarations_applied
-    );
-    (
-        ComputedStyles::new(computed, pseudo, running_animations),
-        stats,
-    )
 }
 
 fn expand_stylesheet(sheet: &Stylesheet, context: StyleContext) -> Stylesheet {
