@@ -224,6 +224,7 @@ impl Compiler<'_> {
                     live: self.live,
                     scopes: self.scopes.len(),
                     breaks: Vec::new(),
+                    keeps_values: true,
                 });
                 let produced = self.compile_statement(body, is_completion)?;
                 let Some(Control::Breakable { breaks, .. }) = self.control.pop() else {
@@ -254,9 +255,12 @@ impl Compiler<'_> {
         for case in cases {
             self.hoist_functions(&case.consequent)?;
         }
+        // The switch's completion value sits beneath the discriminant; each
+        // case body that runs replaces it.
+        self.constant(crate::Value::Undefined)?;
+        self.live += 1;
         self.compile_expression(discriminant)?;
         let mut entries = Vec::with_capacity(cases.len());
-        let mut default_jump = None;
         for case in cases {
             if let Some(test) = &case.test {
                 self.chunk.emit(Instruction::Dup);
@@ -266,64 +270,43 @@ impl Compiler<'_> {
                 let no_match = self.emit_placeholder(Instruction::JumpIfFalse(usize::MAX))?;
                 self.chunk.emit(Instruction::Pop);
                 self.chunk.emit(Instruction::Pop);
-                let matched = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
-                let next_test = self.chunk.current_offset();
+                entries.push(Some(self.emit_placeholder(Instruction::Jump(usize::MAX))?));
+                self.patch(no_match)?;
                 self.chunk.emit(Instruction::Pop);
-                self.patch_to(no_match, next_test)?;
-                entries.push(matched);
             } else {
-                default_jump = Some(self.emit_placeholder(Instruction::Jump(usize::MAX))?);
+                entries.push(None);
             }
         }
+        // No case matched: drop the discriminant and run `default`, if any.
         self.chunk.emit(Instruction::Pop);
-        let default_cleanup = self.chunk.current_offset();
-        let default_dispatch = if default_jump.is_some() {
-            Some(self.emit_placeholder(Instruction::Jump(usize::MAX))?)
-        } else {
-            self.constant(crate::Value::Undefined)?;
-            None
-        };
-        let no_case = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
-        let switch_live = self.live;
+        let fallback = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
         self.control.push(Control::Breakable {
             label: label.map(str::to_owned),
-            live: switch_live,
+            live: self.live,
             scopes: self.scopes.len(),
             breaks: Vec::new(),
+            keeps_values: false,
         });
-        let mut targets = Vec::with_capacity(cases.len());
-        for (index, case) in cases.iter().enumerate() {
+        let mut default_target = None;
+        for (case, entry) in cases.iter().zip(&entries) {
             let target = self.chunk.current_offset();
-            targets.push(target);
-            if let Some(jump) = entries.get(index) {
-                self.patch_to(*jump, target)?;
+            match entry {
+                Some(jump) => self.patch_to(*jump, target)?,
+                None => default_target = Some(target),
             }
-            let produced = self.compile_sequence(&case.consequent, true)?;
-            if produced && index + 1 < cases.len() {
-                self.chunk.emit(Instruction::Swap);
-                self.chunk.emit(Instruction::Pop);
-            }
+            self.compile_sequence(&case.consequent, true)?;
+            self.chunk.emit(Instruction::Swap);
+            self.chunk.emit(Instruction::Pop);
         }
         let end = self.chunk.current_offset();
-        self.patch(no_case)?;
-        if let Some(jump) = default_jump {
-            let default_target = cases
-                .iter()
-                .position(|case| case.test.is_none())
-                .and_then(|index| targets.get(index).copied())
-                .ok_or_else(|| internal("switch default target is missing"))?;
-            self.patch_to(jump, default_cleanup)?;
-            self.patch_to(
-                default_dispatch.expect("default dispatch exists"),
-                default_target,
-            )?;
-        }
+        self.patch_to(fallback, default_target.unwrap_or(end))?;
         let Some(Control::Breakable { breaks, .. }) = self.control.pop() else {
             return Err(internal("switch entry is missing"));
         };
         for jump in breaks {
             self.patch_to(jump, end)?;
         }
+        self.live -= 1;
         self.chunk.code[enter] = Instruction::EnterScope(self.scopes[scope].slots);
         self.chunk.emit(Instruction::ExitScope);
         self.scopes.pop();
@@ -587,9 +570,12 @@ impl Compiler<'_> {
                     continue_target,
                     ..
                 } => (live, scopes, continue_scopes, continue_target, false),
-                Control::Breakable { live, scopes, .. } if is_break => {
-                    (live, scopes, usize::MAX, usize::MAX, true)
-                }
+                Control::Breakable {
+                    live,
+                    scopes,
+                    keeps_values,
+                    ..
+                } if is_break => (live, scopes, usize::MAX, usize::MAX, keeps_values),
                 _ => return Err(internal("continue target is not a loop")),
             };
         let end_scopes = if is_break { scopes } else { continue_scopes };
@@ -599,7 +585,29 @@ impl Compiler<'_> {
                 self.chunk.emit(Instruction::IteratorEnd);
             }
         }
-        self.unwind(
+        let saved_live = self.live;
+        let switch_break = is_break
+            && matches!(
+                self.control[index],
+                Control::Breakable {
+                    keeps_values: false,
+                    ..
+                }
+            );
+        if switch_break
+            && self.live > live
+            && !self.control[index + 1..]
+                .iter()
+                .any(|entry| matches!(entry, Control::Handler { .. }))
+        {
+            // The value produced so far becomes the switch's completion.
+            for _ in live..self.live {
+                self.chunk.emit(Instruction::Swap);
+                self.chunk.emit(Instruction::Pop);
+            }
+            self.live = live;
+        }
+        let unwound = self.unwind(
             index + 1,
             if preserve_completion {
                 None
@@ -607,7 +615,9 @@ impl Compiler<'_> {
                 Some(live)
             },
             Some(end_scopes),
-        )?;
+        );
+        self.live = saved_live;
+        unwound?;
         if is_break {
             let jump = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
             match &mut self.control[index] {

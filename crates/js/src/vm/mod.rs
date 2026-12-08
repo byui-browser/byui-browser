@@ -1732,10 +1732,23 @@ impl Vm {
                 .parent()
                 .cloned()
                 .ok_or_else(|| JsError::runtime("derived class has no parent"))?;
-            template = function
-                .template()
-                .cloned()
-                .ok_or_else(|| JsError::runtime("parent class is not a bytecode function"))?;
+            let Some(parent) = function.template().cloned() else {
+                // A host constructor at the root of the chain builds the
+                // instance, which takes `new_target`'s prototype.
+                let instance = function.construct(&arguments)?;
+                if let Value::Object(object) | Value::Array(object) = &instance {
+                    object.set_prototype(prototype_of(&new_target));
+                }
+                if mode == ReturnMode::SuperCall {
+                    if self.frame.this.is_some() {
+                        return Err(JsError::new("Super constructor may only be called once"));
+                    }
+                    self.frame.this = Some(instance.clone());
+                }
+                self.push(instance);
+                return Ok(false);
+            };
+            template = parent;
         }
         if !template.kind.is_constructor() {
             return Err(not_a_constructor(&Value::Function(function)));

@@ -215,6 +215,9 @@ enum Control {
         scopes: usize,
         /// Break jumps.
         breaks: Vec<usize>,
+        /// Whether `break` keeps the values pushed inside the statement (a
+        /// labeled statement) or discards them down to `live` (a switch).
+        keeps_values: bool,
     },
     /// An active runtime exception handler.
     Handler {
