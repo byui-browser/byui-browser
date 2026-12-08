@@ -93,7 +93,12 @@ const STEP_LIMIT_EXCEEDED: &str = "Script exceeded the evaluation step limit";
 /// statement or expression. This stops scripts such as `while (true) {}`
 /// from hanging the engine thread. It is a stand-in for a time-based or
 /// host-controlled interrupt, which does not exist yet.
-pub const DEFAULT_STEP_LIMIT: u64 = 10_000_000;
+///
+/// Real pages need far more than a few million steps for one task: the
+/// JavaScript challenge Google Search serves before its results runs a
+/// bytecode interpreter that takes 10-20 million steps, so the limit leaves
+/// an order of magnitude of headroom (roughly a second or two of work).
+pub const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
 
 /// Default maximum number of nested script-function calls.
 pub const DEFAULT_CALL_DEPTH_LIMIT: u64 = 1_024;
