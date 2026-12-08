@@ -127,6 +127,10 @@ pub enum Instruction {
     /// Pushes the call argument at this position, or `undefined` when the
     /// caller passed fewer arguments.
     LoadArgument(u16),
+    /// Pushes the running function's arguments as an array-like value with
+    /// indexed elements and a `length` property. Arrow functions inherit this
+    /// binding lexically and therefore do not emit this instruction.
+    LoadArguments,
     /// Reads a binding captured by the running function.
     LoadCapture {
         /// Capture index.

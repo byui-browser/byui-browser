@@ -88,7 +88,7 @@ fn arena_nodes_are_connected_with_stable_ids() {
 
 #[test]
 fn parses_simple_fixture_into_typed_nodes_and_queries() {
-    let document = parse_raw_html(SIMPLE_HTML.to_owned());
+    let document = parse_raw_html(SIMPLE_HTML);
     assert_eq!(document.query("html").len(), 1);
     assert_eq!(document.query("meta").len(), 2);
     let viewport = document
@@ -119,7 +119,7 @@ fn parses_simple_fixture_into_typed_nodes_and_queries() {
 
 #[test]
 fn tokenizes_tags_text_doctypes_and_comments() {
-    let document = parse_raw_html("<!doctype html><!-- note --><p>hi</p>".to_owned());
+    let document = parse_raw_html("<!doctype html><!-- note --><p>hi</p>");
     assert!(document.get_nodes().iter().any(
         |node| matches!(node.get_kind(), NodeKind::Doctype(doctype) if doctype.get_name().as_deref() == Some("html"))
     ));
@@ -139,7 +139,7 @@ fn tokenizes_tags_text_doctypes_and_comments() {
 
 #[test]
 fn builds_legacy_tree_without_pushing_void_elements() {
-    let document = parse_raw_html("<p>before<br>after</p><p>next</p>".to_owned());
+    let document = parse_raw_html("<p>before<br>after</p><p>next</p>");
     let paragraphs = document
         .get_nodes()
         .iter()
@@ -180,7 +180,7 @@ fn script_and_style_contents_are_raw_text() {
     let source = "<script>for(;b<d;){x=a&amp;&&b>c}</script>\
                   <style>a>b{content:\"</p>\"}</style>\
                   <p>after</p>";
-    let document = parse_raw_html(source.to_owned());
+    let document = parse_raw_html(source);
     assert_eq!(
         first_text(&document, "script").as_deref(),
         Some("for(;b<d;){x=a&amp;&&b>c}")
@@ -202,14 +202,14 @@ fn script_and_style_contents_are_raw_text() {
 
 #[test]
 fn raw_text_end_tags_match_case_insensitively_and_need_a_delimiter() {
-    let document = parse_raw_html("<SCRIPT>a='</scripts>'</ScRiPt ><b>x</b>".to_owned());
+    let document = parse_raw_html("<SCRIPT>a='</scripts>'</ScRiPt ><b>x</b>");
     assert_eq!(
         first_text(&document, "script").as_deref(),
         Some("a='</scripts>'")
     );
     assert_eq!(first_text(&document, "b").as_deref(), Some("x"));
     // Without an end tag the text runs to the end of the input.
-    let unterminated = parse_raw_html("<script>if (a<b) {".to_owned());
+    let unterminated = parse_raw_html("<script>if (a<b) {");
     assert_eq!(
         first_text(&unterminated, "script").as_deref(),
         Some("if (a<b) {")
@@ -218,8 +218,7 @@ fn raw_text_end_tags_match_case_insensitively_and_need_a_delimiter() {
 
 #[test]
 fn title_and_textarea_decode_character_references_but_hold_no_markup() {
-    let document =
-        parse_raw_html("<title>A &amp; <b>B</b></title><textarea>1 &lt; 2</textarea>".to_owned());
+    let document = parse_raw_html("<title>A &amp; <b>B</b></title><textarea>1 &lt; 2</textarea>");
     assert_eq!(
         first_text(&document, "title").as_deref(),
         Some("A & <b>B</b>")
@@ -230,7 +229,7 @@ fn title_and_textarea_decode_character_references_but_hold_no_markup() {
 
 #[test]
 fn comments_end_at_the_first_double_dash_close() {
-    let document = parse_raw_html("<!-- a > b --><p>c</p>".to_owned());
+    let document = parse_raw_html("<!-- a > b --><p>c</p>");
     assert!(
         document
             .get_nodes()
@@ -242,7 +241,7 @@ fn comments_end_at_the_first_double_dash_close() {
 
 #[test]
 fn quoted_attribute_values_may_contain_greater_than_signs() {
-    let document = parse_raw_html("<a title=\"x > y\" href='/?a>b'>link</a>".to_owned());
+    let document = parse_raw_html("<a title=\"x > y\" href='/?a>b'>link</a>");
     let link = first_element(&document, "a").unwrap();
     let NodeKind::Element(element) = document.get_node(link).unwrap().get_kind() else {
         panic!("link is an element");
@@ -261,7 +260,7 @@ fn quoted_attribute_values_may_contain_greater_than_signs() {
 
 #[test]
 fn less_than_signs_that_cannot_start_a_tag_are_text() {
-    let document = parse_raw_html("<p>a<3 and b < c</p>".to_owned());
+    let document = parse_raw_html("<p>a<3 and b < c</p>");
     assert_eq!(first_text(&document, "p").as_deref(), Some("a<3 and b < c"));
     let paragraph = first_element(&document, "p").unwrap();
     assert_eq!(
@@ -273,16 +272,12 @@ fn less_than_signs_that_cannot_start_a_tag_are_text() {
 
 #[test]
 fn malformed_legacy_input_does_not_panic() {
-    assert!(
-        !parse_raw_html("<div><p>unclosed".to_owned())
-            .get_nodes()
-            .is_empty()
-    );
+    assert!(!parse_raw_html("<div><p>unclosed").get_nodes().is_empty());
 }
 #[test]
 fn valid_fixture_has_expected_arena_shape_and_text() {
     assert_eq!(VALID_HTML.lines().count(), 100);
-    let document = parse_raw_html(VALID_HTML.to_owned());
+    let document = parse_raw_html(VALID_HTML);
     let body_id = document.get_element_by_id("page").expect("body id");
     let html_id = document.get_nodes()[body_id.get()]
         .get_parent()
@@ -303,9 +298,8 @@ fn valid_fixture_has_expected_arena_shape_and_text() {
 
 #[test]
 fn get_element_by_id_returns_the_first_matching_descendant_in_tree_order() {
-    let document = parse_raw_html(
-        "<div id='duplicate'><span id='target'></span></div><p id='target'></p>".to_owned(),
-    );
+    let document =
+        parse_raw_html("<div id='duplicate'><span id='target'></span></div><p id='target'></p>");
 
     let first_target = document
         .get_element_by_id("target")
@@ -318,7 +312,7 @@ fn get_element_by_id_returns_the_first_matching_descendant_in_tree_order() {
 
 #[test]
 fn get_element_by_id_matches_exactly_and_ignores_detached_nodes() {
-    let mut document = parse_raw_html("<div id='target'></div>".to_owned());
+    let mut document = parse_raw_html("<div id='target'></div>");
     let detached = document.push_node(NodeKind::Element(ElementData::new(
         "span".into(),
         Namespace::Html,
@@ -336,32 +330,32 @@ fn get_element_by_id_matches_exactly_and_ignores_detached_nodes() {
 
 #[test]
 fn get_element_by_id_accepts_an_empty_id() {
-    let document = parse_raw_html("<div id=''></div>".to_owned());
+    let document = parse_raw_html("<div id=''></div>");
 
     assert_eq!(document.get_element_by_id(""), Some(html::NodeID::new(1)));
 }
 
 #[test]
 fn class_list_exposes_the_class_attribute_as_an_ordered_set() {
-    let mut document = parse_raw_html("<div class='  card card featured\t'></div>".to_owned());
+    let mut document = parse_raw_html("<div class='  card card featured\t'></div>");
     let element = html::NodeID::new(1);
     let mut class_list = document.class_list(element).expect("element class list");
 
-    assert_eq!(class_list.length(), 2);
-    assert_eq!(class_list.item(0), Some("card".to_owned()));
-    assert_eq!(class_list.item(2), None);
+    assert_eq!(class_list.get_length(), 2);
+    assert_eq!(class_list.get_item(0), Some("card".to_owned()));
+    assert_eq!(class_list.get_item(2), None);
     assert!(class_list.contains("featured"));
-    assert_eq!(class_list.value(), "  card card featured\t");
+    assert_eq!(class_list.get_value(), "  card card featured\t");
 
     class_list.add(&["selected", "card"]).unwrap();
-    assert_eq!(class_list.value(), "card featured selected");
+    assert_eq!(class_list.get_value(), "card featured selected");
     class_list.remove(&["featured"]).unwrap();
-    assert_eq!(class_list.value(), "card selected");
+    assert_eq!(class_list.get_value(), "card selected");
 }
 
 #[test]
 fn class_list_mutations_update_the_element_attribute() {
-    let mut document = parse_raw_html("<div class='card'></div>".to_owned());
+    let mut document = parse_raw_html("<div class='card'></div>");
     let element = html::NodeID::new(1);
 
     {
@@ -388,21 +382,20 @@ fn class_list_mutations_update_the_element_attribute() {
 
 #[test]
 fn class_list_validates_all_tokens_before_mutating() {
-    let mut document = parse_raw_html("<div class='card'></div>".to_owned());
+    let mut document = parse_raw_html("<div class='card'></div>");
     let mut class_list = document.class_list(html::NodeID::new(1)).unwrap();
 
     assert_eq!(
         class_list.add(&["valid", "has space"]),
         Err(html::DomError::InvalidClass)
     );
-    assert_eq!(class_list.value(), "card");
+    assert_eq!(class_list.get_value(), "card");
     assert_eq!(class_list.remove(&[""]), Err(html::DomError::Syntax));
 }
 
 #[test]
 fn remove_detaches_a_node_but_preserves_its_subtree() {
-    let mut document =
-        parse_raw_html("<section><span id='target'>text</span></section><p></p>".to_owned());
+    let mut document = parse_raw_html("<section><span id='target'>text</span></section><p></p>");
     let section = html::NodeID::new(1);
     let span = document.get_element_by_id("target").expect("target");
     let text = document
@@ -422,7 +415,7 @@ fn remove_detaches_a_node_but_preserves_its_subtree() {
 
 #[test]
 fn remove_of_detached_or_root_nodes_is_a_no_op() {
-    let mut document = parse_raw_html("<div></div>".to_owned());
+    let mut document = parse_raw_html("<div></div>");
     let detached = document.push_node(NodeKind::Comment("detached".into()));
     let children_before = document.get_nodes()[document.get_root().get()]
         .get_children()
@@ -440,7 +433,7 @@ fn remove_of_detached_or_root_nodes_is_a_no_op() {
 
 #[test]
 fn parses_attributes_and_boolean_attributes_as_ordered_values() {
-    let document = parse_raw_html("<input disabled class='field' data-count=3>".to_owned());
+    let document = parse_raw_html("<input disabled class='field' data-count=3>");
     let input = document.query("input").pop().expect("input");
     let NodeKind::Element(element) = input.get_kind() else {
         panic!("expected an input element");
@@ -473,8 +466,7 @@ fn parses_attributes_and_boolean_attributes_as_ordered_values() {
 
 #[test]
 fn parse_5_nested_children_finds_the_text_node() {
-    let document =
-        parse_raw_html("<div><div><div><div><div>Hello</div></div></div></div></div>".to_owned());
+    let document = parse_raw_html("<div><div><div><div><div>Hello</div></div></div></div></div>");
 
     let text_nodes = document
         .get_nodes()
@@ -514,7 +506,7 @@ fn handles_empty_input_and_text_without_markup() {
         NodeKind::Document
     ));
 
-    let text = parse_raw_html("plain text < and > signs".to_owned());
+    let text = parse_raw_html("plain text < and > signs");
     assert_eq!(text.text_content(*text.get_root()), None);
 }
 
@@ -552,7 +544,7 @@ fn text_content_matches_dom_node_type_rules() {
 
 #[test]
 fn handles_unclosed_tags_and_mismatched_closing_tags() {
-    let document = parse_raw_html("<div><p>first</div><p>second".to_owned());
+    let document = parse_raw_html("<div><p>first</div><p>second");
     let paragraphs = document.query("p");
     assert_eq!(paragraphs.len(), 2);
     let first_id = document
@@ -573,7 +565,7 @@ fn handles_unclosed_tags_and_mismatched_closing_tags() {
 
 #[test]
 fn preserves_void_element_siblings_and_does_not_push_void_nodes() {
-    let document = parse_raw_html("<p>before<br>after<img src=x>tail</p>".to_owned());
+    let document = parse_raw_html("<p>before<br>after<img src=x>tail</p>");
     let paragraph = document.query("p").pop().expect("paragraph");
     let paragraph_id = document
         .get_nodes()
@@ -607,10 +599,10 @@ fn preserves_void_element_siblings_and_does_not_push_void_nodes() {
 
 #[test]
 fn keeps_incomplete_tag_text_and_unterminated_attribute_values() {
-    let incomplete = parse_raw_html("hello <p".to_owned());
+    let incomplete = parse_raw_html("hello <p");
     assert_eq!(incomplete.text_content(*incomplete.get_root()), None);
 
-    let attributes = parse_raw_html("<input value='unfinished>".to_owned());
+    let attributes = parse_raw_html("<input value='unfinished>");
     let input = attributes.query("input").pop().expect("input");
     assert!(matches!(
         input.get_kind(),
@@ -624,8 +616,7 @@ fn keeps_incomplete_tag_text_and_unterminated_attribute_values() {
 #[test]
 fn extracts_inline_script_sources_in_document_order() {
     let document = parse_raw_html(
-        "<script>print()</script><div><script>fetch('https://example.com')</script></div>"
-            .to_owned(),
+        "<script>print()</script><div><script>fetch('https://example.com')</script></div>",
     );
 
     assert_eq!(
@@ -637,8 +628,7 @@ fn extracts_inline_script_sources_in_document_order() {
 #[test]
 fn outer_html_serializes_one_subtree_including_the_node() {
     let document = parse_raw_html(
-        "<p>before</p><svg id=s viewBox='0 0 1 1'><path d='M0 0'/><text>a &amp; b</text></svg>"
-            .to_owned(),
+        "<p>before</p><svg id=s viewBox='0 0 1 1'><path d='M0 0'/><text>a &amp; b</text></svg>",
     );
     let svg = document.get_element_by_id("s").expect("svg element");
     assert_eq!(
@@ -674,14 +664,14 @@ fn shape(document: &HTMLDocument, id: NodeID) -> String {
 
 #[test]
 fn table_rows_and_cells_get_implied_row_groups_and_rows() {
-    let document = parse_raw_html("<table><tr><td>a<td>b<tr><th>c</table>".to_owned());
+    let document = parse_raw_html("<table><tr><td>a<td>b<tr><th>c</table>");
     let table = first_element(&document, "table").unwrap();
     assert_eq!(
         shape(&document, table),
         "table(tbody(tr(td(#text) td(#text)) tr(th(#text))))"
     );
     // A cell directly in a table gets both a row group and a row.
-    let document = parse_raw_html("<table><td>x</td></table>".to_owned());
+    let document = parse_raw_html("<table><td>x</td></table>");
     let table = first_element(&document, "table").unwrap();
     assert_eq!(shape(&document, table), "table(tbody(tr(td(#text))))");
 }
@@ -689,7 +679,7 @@ fn table_rows_and_cells_get_implied_row_groups_and_rows() {
 #[test]
 fn row_groups_close_the_previous_group_but_nested_tables_stay_separate() {
     let document = parse_raw_html(
-        "<table><thead><tr><td>h<tbody><tr><td><table><tr><td>in</table>out</table>".to_owned(),
+        "<table><thead><tr><td>h<tbody><tr><td><table><tr><td>in</table>out</table>",
     );
     let table = first_element(&document, "table").unwrap();
     assert_eq!(
@@ -700,7 +690,7 @@ fn row_groups_close_the_previous_group_but_nested_tables_stay_separate() {
 
 #[test]
 fn block_starts_close_an_open_paragraph_and_list_items_close_siblings() {
-    let document = parse_raw_html("<p>one<div>two</div><p>three<p>four".to_owned());
+    let document = parse_raw_html("<p>one<div>two</div><p>three<p>four");
     let root = *document.get_root();
     let paragraphs: Vec<_> = document
         .get_nodes()
@@ -710,16 +700,16 @@ fn block_starts_close_an_open_paragraph_and_list_items_close_siblings() {
     assert_eq!(paragraphs.len(), 3);
     assert!(paragraphs.iter().all(|p| p.get_parent() == Some(root)));
 
-    let document = parse_raw_html("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>".to_owned());
+    let document = parse_raw_html("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>");
     let list = first_element(&document, "ul").unwrap();
     assert_eq!(
         shape(&document, list),
         "ul(li(#text) li(#text ul(li(#text))) li(#text))"
     );
-    let document = parse_raw_html("<dl><dt>t<dd>d<dt>u</dl>".to_owned());
+    let document = parse_raw_html("<dl><dt>t<dd>d<dt>u</dl>");
     let list = first_element(&document, "dl").unwrap();
     assert_eq!(shape(&document, list), "dl(dt(#text) dd(#text) dt(#text))");
-    let document = parse_raw_html("<select><option>a<option>b</select>".to_owned());
+    let document = parse_raw_html("<select><option>a<option>b</select>");
     let select = first_element(&document, "select").unwrap();
     assert_eq!(
         shape(&document, select),
@@ -729,7 +719,7 @@ fn block_starts_close_an_open_paragraph_and_list_items_close_siblings() {
 
 #[test]
 fn a_paragraph_inside_a_button_or_cell_is_not_closed_from_outside_it() {
-    let document = parse_raw_html("<p><button><div>x</div></button></p>".to_owned());
+    let document = parse_raw_html("<p><button><div>x</div></button></p>");
     let paragraph = first_element(&document, "p").unwrap();
     assert_eq!(shape(&document, paragraph), "p(button(div(#text)))");
 }

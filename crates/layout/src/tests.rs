@@ -31,7 +31,7 @@ impl FontMetrics for TestFont {
 const LINE: f32 = 19.2;
 
 fn lay_out(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-    let document = html::parse_raw_html(html.to_owned());
+    let document = html::parse_raw_html(html);
     let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
     let tree = layout_document(
         &document,
@@ -355,6 +355,33 @@ fn display_contents_boxes_children_in_the_parent() {
         800.0,
     );
     assert_eq!(box_for(&tree, &document, "body").children.len(), 2);
+}
+
+#[test]
+fn grid_template_rows_places_items_at_fixed_and_percentage_row_starts() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+        "#grid { display:grid; height:200px; grid-template-rows:40px 25%; row-gap:5px } #grid > div { height:10px }",
+        300.0,
+    );
+    let a = box_for(&tree, &document, "a");
+    let b = box_for(&tree, &document, "b");
+    let c = box_for(&tree, &document, "c");
+    assert_eq!(a.rect.y, 0.0);
+    assert_eq!(b.rect.y, 45.0);
+    assert_eq!(c.rect.y, 100.0);
+}
+
+#[test]
+fn grid_justify_items_positions_narrow_items_in_the_implicit_column() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id='start'><div id='a'></div></div><div id='center'><div id='b'></div></div><div id='end'><div id='c'></div></div></body>",
+        "#start,#center,#end { display:grid; width:200px } #start { justify-items:start } #center { justify-items:center } #end { justify-items:end } #start > div,#center > div,#end > div { width:40px; height:10px }",
+        300.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.x, 0.0);
+    assert_close(box_for(&tree, &document, "b").rect.x, 80.0);
+    assert_close(box_for(&tree, &document, "c").rect.x, 160.0);
 }
 
 #[test]
@@ -768,7 +795,7 @@ mod images {
     }
 
     fn lay_out_images(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
         let tree = layout_document_with_images(
             &document,
@@ -950,9 +977,8 @@ mod fonts {
 
     #[test]
     fn text_is_measured_with_the_face_selected_from_font_properties() {
-        let document = html::parse_raw_html(
-            "<body><p id=p>ab<span>cd</span></p><p id=q>ab</p></body>".to_owned(),
-        );
+        let document =
+            html::parse_raw_html("<body><p id=p>ab<span>cd</span></p><p id=q>ab</p></body>");
         let styles = css::style_document(
             &document,
             &[css::parse_stylesheet(

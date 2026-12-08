@@ -25,21 +25,32 @@ mod first_child;
 #[cfg(test)]
 mod first_element_child;
 mod focus;
+mod form;
 mod form_action;
+mod form_elements;
+mod form_enctype;
+mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+mod input;
+mod input_type;
 #[cfg(test)]
 mod last_element_child;
+mod link;
 mod matches;
 #[cfg(test)]
 mod node_type;
+mod options;
 #[cfg(test)]
 mod parent_element;
 #[cfg(test)]
 mod parent_node;
 mod prepend;
 mod query_selector;
+mod reset;
+mod select;
+mod select_selected_index;
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -169,33 +180,39 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
         }),
     );
     let remove_document = document.clone();
-    let remove_target = object.clone();
+    let is_select = element.namespace == Namespace::Html && element.local_name == "select";
     object.set_method(
         "remove",
-        Arc::new(move |_| {
-            let was_connected = remove_document.lock().unwrap().is_connected(node);
-            let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
-            remove_document.lock().unwrap().remove(node);
-            if was_connected {
-                invoke_lifecycle_callback(
-                    &remove_target,
-                    "disconnectedCallback",
-                    evaluator.as_ref(),
-                );
+        Arc::new(move |arguments| {
+            if is_select && !arguments.is_empty() {
+                let index = select_remove_index(arguments.first().unwrap());
+                if index >= 0
+                    && let Some(option) = options::option_nodes(&remove_document, node)
+                        .get(index as usize)
+                        .copied()
+                {
+                    crate::node::remove_node(&remove_document, option);
+                }
+                return Ok(Value::Undefined);
             }
+            crate::node::remove_node(&remove_document, node);
             Ok(Value::Undefined)
         }),
     );
     define_element_properties(&object, &element, &document);
+    form_enctype::install(&object, &element, &document);
     define_tree_methods(&object, node, &document);
     append::install(&object, &element, &document);
     children::install(&object, &element, &document);
+    options::install(&object, &element, &document);
     class_list::install(&object, &element, &document);
     class_name::install(&object, &element, &document);
     closest::install(&object, &element, &document);
     dataset::install(&object, &element, &document);
     focus::install(&object, &element, &document);
+    form::install(&object, &element, &document);
     form_action::install(&object, &element, &document);
+    form_target::install(&object, &element, &document);
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
@@ -203,8 +220,36 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
     check_validity::install(&object, &element, &document);
+    form_elements::install(&object, &element, &document);
+    input::install(&object, &element, &document);
+    input_type::install(&object, &element, &document);
+    link::install(&object, &element, &document);
+    reset::install(&object, &element, &document);
+    select_selected_index::install(&object, &element, &document);
+    select::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
+}
+
+/// Converts an argument using Web IDL's signed 32-bit `long` conversion.
+fn select_remove_index(value: &Value) -> i32 {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::Boolean(value) => f64::from(u8::from(*value)),
+        Value::String(value) => value.trim().parse::<f64>().unwrap_or(f64::NAN),
+        Value::Null => 0.0,
+        Value::Undefined => f64::NAN,
+        _ => value.to_string().trim().parse::<f64>().unwrap_or(f64::NAN),
+    };
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
+    if modulo >= 2_147_483_648.0 {
+        (modulo - 4_294_967_296.0) as i32
+    } else {
+        modulo as i32
+    }
 }
 
 /// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`,
@@ -752,7 +797,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_element_get_attribute_to_javascript() {
-        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -773,8 +818,7 @@ mod tests {
     #[test]
     fn element_style_exposes_inline_css2_declarations_as_camel_case_properties() {
         let html_document = parse_raw_html(
-            "<main id='app' style='color: red; background-color: blue; color: green; broken'></main>"
-                .to_owned(),
+            "<main id='app' style='color: red; background-color: blue; color: green; broken'></main>",
         );
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
@@ -801,7 +845,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_element_set_attribute_to_javascript() {
-        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -827,7 +871,7 @@ mod tests {
 
     #[test]
     fn javascript_can_create_and_append_an_element_to_the_document_tree() {
-        let html_document = parse_raw_html("<main id='root'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='root'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -840,9 +884,86 @@ mod tests {
     }
 
     #[test]
+    fn select_remove_without_an_argument_removes_the_select_element() {
+        let mut realm =
+            realm_with("<main id='root'><select id='choice'><option>A</option></select></main>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(); document.getElementById('choice') === null && document.getElementById('root').children.length === 0",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_with_an_index_removes_only_that_option() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='first'>A</option><optgroup><option id='second'>B</option></optgroup><option id='third'>C</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(1); document.getElementById('first') !== null && document.getElementById('second') === null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "select.remove(99); document.getElementById('first') !== null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_converts_long_indices_and_options_remove_uses_same_path() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='a'>A</option><option id='b'>B</option><option id='c'>C</option><option id='d'>D</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); s.remove(true); s.remove(Infinity); s.remove(-4294967295); s.options.remove(0); s.options.length === 0 && document.getElementById('a') === null && document.getElementById('b') === null && document.getElementById('c') === null && document.getElementById('d') === null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_options_skip_non_option_subtrees_and_nested_optgroups() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); var direct = document.createElement('option'); direct.id = 'direct'; s.appendChild(direct); var group = document.createElement('optgroup'); var grouped = document.createElement('option'); grouped.id = 'grouped'; group.appendChild(grouped); var nestedGroup = document.createElement('optgroup'); var nested = document.createElement('option'); nested.id = 'nested'; nestedGroup.appendChild(nested); group.appendChild(nestedGroup); s.appendChild(group); var list = document.createElement('datalist'); var listed = document.createElement('option'); listed.id = 'listed'; list.appendChild(listed); s.appendChild(list); var innerSelect = document.createElement('select'); var inner = document.createElement('option'); inner.id = 'inner'; innerSelect.appendChild(inner); s.appendChild(innerSelect); s.options.length === 2 && s.options[0] === direct && s.options[1] === grouped",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_notifies_lifecycle_for_removed_option_descendants() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var log = ''; class XChild { disconnectedCallback() { log += 'out;'; } } customElements.define('x-child', XChild); var s = document.getElementById('choice'); var option = document.createElement('option'); var child = document.createElement('x-child'); option.appendChild(child); s.appendChild(option); s.remove(0); log === 'out;'",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
     fn element_get_attribute_matches_html_names_case_insensitively() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<main id='app' data-state='ready' data-state='first'></main>".to_owned(),
+            "<main id='app' data-state='ready' data-state='first'></main>",
         ));
         let element = document.get_element_by_id("app").expect("app element");
 
@@ -873,7 +994,7 @@ mod tests {
         let mut realm = Realm::new();
         register_document(
             &mut realm,
-            Document::from_html_document(&parse_raw_html(markup.to_owned())),
+            Document::from_html_document(&parse_raw_html(markup)),
         )
         .unwrap();
         realm

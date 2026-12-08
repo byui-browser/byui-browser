@@ -1,6 +1,6 @@
 //! Errors exposed by the networking client.
 
-use crate::HeaderGuard;
+use crate::{HeaderGuard, ServiceWorkerRefusal};
 
 /// Stable categories returned by browser-owned Fetch scheme providers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,20 +30,21 @@ pub enum ProviderErrorKind {
 /// the request before retrying; a one-shot request body can still be unusable
 /// if an earlier attempt consumed it. `Transport` and `Aborted` can also occur
 /// while a response body is being streamed. In that case the stream is spent.
-/// `CorsDenied`, `SameOriginViolation`, and `RedirectFailure` occur after
+/// `CorsDenied`, `SameOriginViolation`, `CrossOriginResourcePolicyDenied`,
+/// `MimeTypeBlocked`, and `RedirectFailure` occur after
 /// internal headers but before public exposure; the internal body is dropped.
 /// A retry always requires a new request and a replayable request body.
 ///
 /// | Variants | Recovery and body effect |
 /// | --- | --- |
 /// | `Initialization` | Fix client configuration; no request or response body exists. |
-/// | `InvalidUrl`, `InvalidOrigin`, `InvalidMethod`, `ForbiddenMethod`, `NoCorsMethod`, `ForbiddenHeader`, `InvalidHeaderName`, `InvalidHeaderValue`, `ImmutableHeaders`, `InvalidHeaderGuardTransition`, `BodyNotAllowed`, `StreamingBodyRequiresDuplex`, `KeepaliveBodyTooLarge`, `UnsupportedScheme`, `UnsupportedFeature`, `MissingProvider`, `Provider`, `InvalidResponse` | Correct the request, provider, or response metadata; no body is exposed by this failed attempt. |
+/// | `InvalidUrl`, `InvalidOrigin`, `InvalidMethod`, `ForbiddenMethod`, `NoCorsMethod`, `ForbiddenHeader`, `InvalidHeaderName`, `InvalidHeaderValue`, `ImmutableHeaders`, `InvalidHeaderGuardTransition`, `BodyNotAllowed`, `StreamingBodyRequiresDuplex`, `KeepaliveBodyTooLarge`, `ContentSecurityPolicyDenied`, `MixedContentBlocked`, `UnsupportedScheme`, `UnsupportedFeature`, `MissingProvider`, `Provider`, `InvalidResponse` | Correct the request, provider, or response metadata; no body is exposed by this failed attempt. |
 /// | `SchedulerClosed` | Use a live controller; the request body was not sent. |
 /// | `NetworkError` | A cache-only miss; retry after cache state changes or choose another cache mode. No body was consumed. |
 /// | `BodyAlreadyConsumed` | The request body was spent by a prior attempt; create a fresh body. |
 /// | `BodyNotCloneable` | Clone before disturbing the body, or use a replayable source. The original body remains authoritative. |
 /// | `BodyDecode`, `BodyJson`, `BodyFormData` | The body was read but could not be decoded or parsed; retry with a fresh response body. |
-/// | `CorsDenied`, `SameOriginViolation`, `RedirectFailure` | Internal headers arrived; the internal response body is discarded. The request body may have been sent. |
+/// | `CorsDenied`, `SameOriginViolation`, `CrossOriginResourcePolicyDenied`, `MimeTypeBlocked`, `RedirectFailure` | Internal headers arrived; the internal response body is discarded. The request body may have been sent. |
 /// | `Transport`, `Aborted` | May occur before public headers or during streaming. The request body may have been sent; a delivered response stream is spent. |
 #[derive(Clone, Debug)]
 pub enum RequestError {
@@ -59,6 +60,23 @@ pub enum RequestError {
     CorsDenied,
     /// Same-origin mode rejected a cross-origin result before exposure.
     SameOriginViolation,
+    /// Browser-owned Content Security Policy denied the request before side effects.
+    ContentSecurityPolicyDenied,
+    /// An HTTPS client requested active HTTP content before side effects.
+    MixedContentBlocked,
+    /// `Cross-Origin-Resource-Policy` denied the response before exposure.
+    CrossOriginResourcePolicyDenied,
+    /// `X-Content-Type-Options: nosniff` rejected the response MIME type.
+    MimeTypeBlocked,
+    /// Subresource Integrity metadata is malformed or uses no supported digest.
+    IntegrityMetadata,
+    /// No supported Subresource Integrity digest matched the complete response body.
+    IntegrityMismatch,
+    /// The response body exceeded the configured Subresource Integrity buffer limit.
+    IntegrityBodyTooLarge {
+        /// Maximum verified body size, in bytes.
+        limit: usize,
+    },
     /// A redirect could not be processed under the selected redirect mode.
     RedirectFailure,
     /// A request selected a capability without an installed provider.
@@ -72,6 +90,8 @@ pub enum RequestError {
         /// Stable failure category that callers may match.
         kind: ProviderErrorKind,
     },
+    /// A matching service worker refused the request before network work.
+    ServiceWorkerRefused(ServiceWorkerRefusal),
     /// The URL uses a scheme unsupported by the HTTP transport.
     UnsupportedScheme(String),
     /// A provider or transport adapter returned invalid response metadata.
@@ -137,11 +157,32 @@ impl std::fmt::Display for RequestError {
             Self::Initialization(error) => write!(f, "HTTP client initialization failed: {error}"),
             Self::CorsDenied => f.write_str("CORS check denied the response"),
             Self::SameOriginViolation => f.write_str("Same-origin request crossed origins"),
+            Self::ContentSecurityPolicyDenied => {
+                f.write_str("Content Security Policy denied the request")
+            }
+            Self::MixedContentBlocked => f.write_str("Active mixed content was blocked"),
+            Self::CrossOriginResourcePolicyDenied => {
+                f.write_str("Cross-Origin-Resource-Policy denied the response")
+            }
+            Self::MimeTypeBlocked => {
+                f.write_str("X-Content-Type-Options blocked the response MIME type")
+            }
+            Self::IntegrityMetadata => f.write_str("Subresource Integrity metadata is invalid"),
+            Self::IntegrityMismatch => f.write_str("Subresource Integrity digest did not match"),
+            Self::IntegrityBodyTooLarge { limit } => {
+                write!(
+                    f,
+                    "Response body exceeds Subresource Integrity limit of {limit} bytes"
+                )
+            }
             Self::RedirectFailure => f.write_str("Redirect could not be processed"),
             Self::UnsupportedFeature(feature) => write!(f, "Unsupported Fetch feature: {feature}"),
             Self::MissingProvider(provider) => write!(f, "Missing Fetch provider: {provider}"),
             Self::Provider { provider, kind } => {
                 write!(f, "Fetch provider {provider} failed: {kind:?}")
+            }
+            Self::ServiceWorkerRefused(refusal) => {
+                write!(f, "Service worker refused the request: {refusal:?}")
             }
             Self::UnsupportedScheme(scheme) => write!(f, "Unsupported URL scheme: {scheme}"),
             Self::InvalidResponse(response) => write!(f, "Invalid response: {response}"),

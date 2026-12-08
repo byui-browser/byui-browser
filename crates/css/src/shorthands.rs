@@ -240,7 +240,15 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     }
     if matches!(
         declaration.property.as_str(),
-        "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+        "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-block-start"
+            | "border-block-end"
     ) {
         return expand_border(declaration);
     }
@@ -661,7 +669,11 @@ fn expand_border(declaration: &Declaration) -> Vec<Declaration> {
                 || crate::values::parse_length(&lower).is_some_and(|v| v.value >= 0.0)
             {
                 0
-            } else if lower == "currentcolor" || crate::parse_color(token).is_some() {
+            } else if matches!(lower.as_str(), "currentcolor" | "transparent")
+                || crate::parse_color(token).is_some()
+            {
+                // `parse_color` rejects `transparent`, but it is a valid
+                // <color>; layout resolves it to a zero-alpha border color.
                 2
             } else {
                 return Vec::new();
@@ -949,6 +961,26 @@ mod tests {
     }
 
     #[test]
+    fn logical_border_shorthand_expands_to_logical_longhands() {
+        assert_eq!(
+            expanded("border-inline-end", "2px solid red"),
+            [
+                ("border-inline-end-width".into(), "2px".into()),
+                ("border-inline-end-style".into(), "solid".into()),
+                ("border-inline-end-color".into(), "red".into()),
+            ]
+        );
+        assert_eq!(
+            expanded("border-inline-end", "none"),
+            [
+                ("border-inline-end-width".into(), "medium".into()),
+                ("border-inline-end-style".into(), "none".into()),
+                ("border-inline-end-color".into(), "currentcolor".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn supported_css_property_shorthands_expand_to_longhands() {
         assert_eq!(
             expanded("background", "url(image.png) center red"),
@@ -1109,5 +1141,18 @@ mod border_tests {
         assert!(expand_value("border", "2% solid").is_empty());
         assert_eq!(expand_value("border", "inherit")[11].value, "inherit");
         assert_eq!(expand_value("border-color", "red blue")[3].value, "blue");
+    }
+
+    #[test]
+    fn border_shorthand_accepts_transparent_as_its_color() {
+        let result = expand_value("border", "4px solid transparent");
+        assert_eq!(result.len(), 12);
+        assert_eq!(result[0].value, "4px");
+        assert_eq!(result[1].value, "solid");
+        assert_eq!(result[2].value, "transparent");
+        assert_eq!(
+            expand_value("border-bottom", "TRANSPARENT 1px solid")[2].value,
+            "TRANSPARENT"
+        );
     }
 }

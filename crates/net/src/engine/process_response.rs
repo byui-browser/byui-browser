@@ -72,7 +72,7 @@ impl RequestController {
     }
 
     /// Converts and finalizes a scheme-owned resource through the common path.
-    pub(crate) fn finalize_scheme_resource(
+    pub(crate) async fn finalize_scheme_resource(
         &self,
         request: &Request,
         resource: crate::api::providers::SchemeResource,
@@ -80,11 +80,40 @@ impl RequestController {
     ) -> Result<crate::api::response::Response, RequestError> {
         let mut response = InternalResponse::from_scheme_resource(resource, request, scheme)?;
         self.finalize_response(request, &mut response, ResponseFinalization::Standard)?;
+        self.verify_response_integrity(request, &mut response)
+            .await?;
+        Ok(response.expose())
+    }
+
+    /// Finalizes a worker-produced response without HTTP transport side effects.
+    ///
+    /// Worker responses use the ordinary response-policy, filtering, and body
+    /// lifecycle path, but do not participate in this controller's HTTP cache
+    /// or cookie processing.
+    pub(crate) async fn finalize_service_worker_response(
+        &self,
+        request: &Request,
+        worker_response: crate::ServiceWorkerResponse,
+    ) -> Result<crate::api::response::Response, RequestError> {
+        let mut response =
+            InternalResponse::from_service_worker_response(worker_response, request)?;
+        self.finalize_response(request, &mut response, ResponseFinalization::Standard)?;
+        self.verify_response_integrity(request, &mut response)
+            .await?;
+        if let Ok(url) = reqwest::Url::parse(request.active_url()) {
+            self.observe(
+                request,
+                crate::NetworkPhase::ResponseFinalized,
+                &url,
+                Some(response.status.as_u16()),
+                false,
+            );
+        }
         Ok(response.expose())
     }
 
     /// Gives approved HTTP response side effects to browser-owned services.
-    fn process_response_cookies(
+    pub(crate) fn process_response_cookies(
         &self,
         request: &Request,
         url: &reqwest::Url,

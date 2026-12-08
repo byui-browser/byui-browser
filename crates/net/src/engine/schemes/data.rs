@@ -44,6 +44,7 @@ impl RequestController {
             },
         };
         self.finalize_scheme_resource(&request, resource, crate::policy::FetchScheme::Data)
+            .await
     }
 }
 

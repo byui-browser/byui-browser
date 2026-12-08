@@ -361,8 +361,7 @@ impl ElementsPanel {
             self.message = Some("HTML exceeds the basic inspector's 1 MiB limit");
             return;
         }
-        let Ok(document) = std::panic::catch_unwind(|| html::parse_raw_html(html.to_owned()))
-        else {
+        let Ok(document) = std::panic::catch_unwind(|| html::parse_raw_html(html)) else {
             self.message = Some("Could not parse loaded HTML");
             return;
         };

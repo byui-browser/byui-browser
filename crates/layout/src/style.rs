@@ -783,6 +783,9 @@ pub(crate) struct ComputedStyle {
     ///
     /// [`StyleMap`]: crate::box_tree::StyleMap
     pub opacity: f32,
+    /// Blur radius for the supported `backdrop-filter: blur(<px>)` subset.
+    /// Zero represents `none`; other filter functions and units are ignored.
+    pub backdrop_blur: f32,
     /// The computed `z-index`; `None` for `auto`.
     pub z_index: Option<i32>,
     /// Whether the element is a flex item, for which `z-index` applies
@@ -918,6 +921,14 @@ pub(crate) struct ComputedStyle {
     /// The gap between flex items in a row container or between lines in a
     /// column container, in CSS pixels (`column-gap`, or the last `gap` value).
     pub column_gap: f32,
+    /// Explicit grid row tracks. Fixed lengths, percentages, `calc()` linear
+    /// values, and `auto` are supported; intrinsic and flexible tracks are
+    /// treated as `auto`.
+    pub grid_template_rows: Vec<Dimension>,
+    /// Grid item alignment in the inline axis for the supported one-column
+    /// grid subset. `normal` and `stretch` retain the item's flow width;
+    /// start/left, center, and end/right position a narrower item in its area.
+    pub grid_justify_items: String,
     /// Whether a flex container breaks items onto multiple lines
     /// (`flex-wrap: wrap` or `wrap-reverse`).
     pub flex_wrap: bool,
@@ -995,6 +1006,28 @@ fn parse_opacity(value: &str) -> Option<f32> {
         None => value.parse::<f32>().ok()?,
     };
     opacity.is_finite().then(|| opacity.clamp(0.0, 1.0))
+}
+
+/// Parses the supported `backdrop-filter` subset: `none` or `blur(<px>)`.
+/// Returns `None` for unsupported functions, units, or malformed values.
+fn parse_backdrop_blur(value: &str) -> Option<f32> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    let open = value.find('(')?;
+    if !value[..open].trim().eq_ignore_ascii_case("blur") {
+        return None;
+    }
+    let inner = value[open + 1..].strip_suffix(')')?.trim();
+    let unit_start = inner.len().checked_sub(2)?;
+    let number = inner.get(..unit_start)?;
+    let unit = inner.get(unit_start..)?;
+    if !unit.eq_ignore_ascii_case("px") {
+        return None;
+    }
+    let length = number.trim().parse::<f32>().ok()?;
+    (length.is_finite() && length >= 0.0).then_some(length)
 }
 
 /// Parses a `content` value into the text a generated box holds.
@@ -1092,6 +1125,7 @@ impl ComputedStyle {
             clip_y: false,
             webkit_overflow_scrolling_touch: false,
             opacity: 1.0,
+            backdrop_blur: 0.0,
             z_index: None,
             flex_item: false,
             transform: None,
@@ -1162,6 +1196,8 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             row_gap: 0.0,
             column_gap: 0.0,
+            grid_template_rows: Vec::new(),
+            grid_justify_items: "normal".to_owned(),
             flex_wrap: false,
             flex_wrap_reverse: false,
             flex_align_content: "normal".to_owned(),
@@ -1273,6 +1309,11 @@ impl ComputedStyle {
                 None if is_css_wide_keyword(value) => {}
                 None => log::debug!("ignoring invalid opacity value {value:?}; using 1"),
             }
+        }
+        if let Some(value) = get("backdrop-filter")
+            && let Some(blur) = parse_backdrop_blur(value)
+        {
+            style.backdrop_blur = blur;
         }
         if let Some(value) = get("z-index") {
             match value.parse::<i32>() {
@@ -1640,29 +1681,32 @@ impl ComputedStyle {
             Some(parsed)
         };
         style.flex_basis = dimension("flex-basis", true, false).unwrap_or(Dimension::Auto);
-        if let Some(value) = get("transform") {
-            match crate::transform::parse_transform(value, &context) {
-                Some(functions) if functions.is_empty() => {}
-                Some(functions) => {
-                    let origin = get("transform-origin")
-                        .and_then(|origin| {
-                            let parsed =
-                                crate::transform::parse_transform_origin(origin, &context);
-                            if parsed.is_none() && !is_css_wide_keyword(origin) {
-                                log::debug!(
-                                    "ignoring invalid transform-origin value {origin:?}; using center"
-                                );
-                            }
-                            parsed
-                        })
-                        .unwrap_or((LengthPercentage::Percent(50.0), LengthPercentage::Percent(50.0)));
-                    style.transform = Some(crate::Transform {
-                        functions: functions.into(),
-                        origin,
-                    });
-                }
-                None if is_css_wide_keyword(value) => {}
-                None => log::debug!("ignoring invalid transform value {value:?}; using none"),
+        if get("transform").is_some() || get("rotate").is_some() {
+            let rotate = get("rotate")
+                .and_then(crate::transform::parse_rotate)
+                .unwrap_or_default();
+            let transform = get("transform")
+                .and_then(|value| crate::transform::parse_transform(value, &context))
+                .unwrap_or_default();
+            if !rotate.is_empty() || !transform.is_empty() {
+                let origin = get("transform-origin")
+                    .and_then(|origin| {
+                        let parsed = crate::transform::parse_transform_origin(origin, &context);
+                        if parsed.is_none() && !is_css_wide_keyword(origin) {
+                            log::debug!(
+                                "ignoring invalid transform-origin value {origin:?}; using center"
+                            );
+                        }
+                        parsed
+                    })
+                    .unwrap_or((
+                        LengthPercentage::Percent(50.0),
+                        LengthPercentage::Percent(50.0),
+                    ));
+                style.transform = Some(crate::Transform {
+                    functions: rotate.into_iter().chain(transform).collect(),
+                    origin,
+                });
             }
         }
         let side = |prefix: &str, allow_auto: bool, allow_negative: bool| {
@@ -1829,6 +1873,55 @@ impl ComputedStyle {
             .and_then(gap_length)
             .or(gap_column)
             .unwrap_or(0.0);
+        style.grid_template_rows = get("grid-template-rows")
+            .map(|value| {
+                value
+                    .split_ascii_whitespace()
+                    .map(|track| {
+                        if track.eq_ignore_ascii_case("auto") {
+                            return Dimension::Auto;
+                        }
+                        if track.eq_ignore_ascii_case("min-content")
+                            || track.eq_ignore_ascii_case("max-content")
+                        {
+                            return Dimension::Auto;
+                        }
+                        if track.ends_with("fr") || track.eq_ignore_ascii_case("subgrid") {
+                            return Dimension::Auto;
+                        }
+                        if ["calc(", "min(", "max(", "clamp("].iter().any(|name| {
+                            track
+                                .get(..name.len())
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                        }) {
+                            if let Some(expr) = css::values::parse_calc_expression(track, &context)
+                                && let Some((px, percent)) = expr.as_linear()
+                            {
+                                return Dimension::Calc { px, percent };
+                            }
+                            return Dimension::Auto;
+                        }
+                        match parse_percentage(track) {
+                            Some(percent) => Dimension::Percent(percent),
+                            None => parse_length(track)
+                                .map(|length| length.to_px(&context))
+                                .filter(|px| px.is_finite() && *px >= 0.0)
+                                .map(Dimension::Px)
+                                .unwrap_or(Dimension::Auto),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        style.grid_justify_items = get("justify-items")
+            .filter(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "normal" | "stretch" | "start" | "end" | "center" | "left" | "right"
+                )
+            })
+            .unwrap_or("normal")
+            .to_ascii_lowercase();
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
                 Some(sizing) => style.box_sizing = sizing,
@@ -2027,6 +2120,19 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn justify_items_parses_supported_alignment_keywords() {
+        for value in [
+            "normal", "stretch", "start", "end", "center", "left", "right",
+        ] {
+            assert_eq!(style(&[("justify-items", value)]).grid_justify_items, value);
+        }
+        assert_eq!(
+            style(&[("justify-items", "bogus")]).grid_justify_items,
+            "normal"
+        );
     }
 
     #[test]

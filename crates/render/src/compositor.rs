@@ -146,6 +146,7 @@ fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
                 inner.map(|rect| transform.map_or(rect, |matrix| matrix.bounds(rect)))
             }
             paint::DisplayItem::EndLayer | paint::DisplayItem::Clip { .. } => None,
+            paint::DisplayItem::BackdropBlur { rect, .. } => Some(*rect),
             paint::DisplayItem::FillRect { rect, .. }
             | paint::DisplayItem::FillRoundedRect { rect, .. }
             | paint::DisplayItem::LinearGradient { rect, .. }
@@ -202,6 +203,7 @@ fn translate_item(item: &paint::DisplayItem, dx: f32, dy: f32) -> paint::Display
     match &mut item {
         paint::DisplayItem::FillRect { rect, .. }
         | paint::DisplayItem::FillRoundedRect { rect, .. }
+        | paint::DisplayItem::BackdropBlur { rect, .. }
         | paint::DisplayItem::BoxShadow { rect, .. }
         | paint::DisplayItem::Image { rect, .. } => *rect = rect.translate(dx, dy),
         paint::DisplayItem::LinearGradient { rect, tile, .. } => {
@@ -825,8 +827,72 @@ impl Compositor {
                         }
                     });
                 }
+                paint::DisplayItem::BackdropBlur { rect, blur } => {
+                    let rect = rect.translate(dx, dy);
+                    self.blur_backdrop(canvas, rect, *blur * scale, scale);
+                }
                 _ if dx == 0.0 && dy == 0.0 => self.draw_item(canvas, item, fonts, images, scale),
                 _ => self.draw_item(canvas, &translate_item(item, dx, dy), fonts, images, scale),
+            }
+        }
+    }
+
+    /// Applies a bounded square-kernel approximation of `backdrop-filter: blur()`
+    /// to the existing pixels inside `rect`. The sample radius is capped at 24
+    /// device pixels. The clipped region is replaced with averages from the
+    /// unchanged backdrop, so siblings behind the box contribute to the effect.
+    fn blur_backdrop(&self, canvas: &mut Canvas, rect: paint::Rect, blur: f32, scale: f32) {
+        let edge = |value: f32, limit: u32| (value * scale).round().clamp(0.0, limit as f32) as u32;
+        let left = edge(rect.x, canvas.width);
+        let top = edge(rect.y, canvas.height);
+        let right = edge(rect.right(), canvas.width);
+        let bottom = edge(rect.bottom(), canvas.height);
+        if right <= left || bottom <= top {
+            return;
+        }
+        let radius = (blur.max(0.0) * scale * 0.5).ceil().clamp(0.0, 24.0) as i32;
+        if radius == 0 {
+            return;
+        }
+        let source = canvas.pixels.clone();
+        let bounds = canvas.clip.unwrap_or(PixelBounds {
+            left: 0,
+            top: 0,
+            right: canvas.width,
+            bottom: canvas.height,
+        });
+        let (left, top, right, bottom) = (
+            left.max(bounds.left),
+            top.max(bounds.top),
+            right.min(bounds.right),
+            bottom.min(bounds.bottom),
+        );
+        for y in top..bottom {
+            for x in left..right {
+                let mut sums = [0u64; 4];
+                let mut count = 0u64;
+                for sy in
+                    (y as i32 - radius).max(0)..=(y as i32 + radius).min(canvas.height as i32 - 1)
+                {
+                    for sx in (x as i32 - radius).max(0)
+                        ..=(x as i32 + radius).min(canvas.width as i32 - 1)
+                    {
+                        if !PixelBounds::allows(canvas.clip, sx as u32, sy as u32) {
+                            continue;
+                        }
+                        let offset = (sy as usize * canvas.width as usize + sx as usize) * 4;
+                        for channel in 0..4 {
+                            sums[channel] += u64::from(source[offset + channel]);
+                        }
+                        count += 1;
+                    }
+                }
+                let offset = (y as usize * canvas.width as usize + x as usize) * 4;
+                for (channel, sum) in sums.into_iter().enumerate() {
+                    if let Some(average) = sum.checked_div(count) {
+                        canvas.pixels[offset + channel] = average as u8;
+                    }
+                }
             }
         }
     }
@@ -1132,6 +1198,7 @@ impl Compositor {
                 None => log::trace!("no image store to draw {image:?}"),
             },
             paint::DisplayItem::Clip { .. }
+            | paint::DisplayItem::BackdropBlur { .. }
             | paint::DisplayItem::BeginLayer { .. }
             | paint::DisplayItem::EndLayer => {}
         }
@@ -1429,6 +1496,57 @@ fn erfc(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backdrop_blur_averages_existing_pixels_inside_its_region() {
+        let red = paint::Color {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let blue = paint::Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255,
+        };
+        let list = paint::DisplayList {
+            items: vec![
+                paint::DisplayItem::FillRect {
+                    rect: paint::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 4.0,
+                        height: 4.0,
+                    },
+                    color: red,
+                },
+                paint::DisplayItem::FillRect {
+                    rect: paint::Rect {
+                        x: 4.0,
+                        y: 0.0,
+                        width: 4.0,
+                        height: 4.0,
+                    },
+                    color: blue,
+                },
+                paint::DisplayItem::BackdropBlur {
+                    rect: paint::Rect {
+                        x: 3.0,
+                        y: 0.0,
+                        width: 3.0,
+                        height: 4.0,
+                    },
+                    blur: 2.0,
+                },
+            ],
+        };
+        let frame = Compositor::new(8, 4).compose_paint(&list);
+        let offset = (frame.width as usize + 4) * 4;
+        assert_eq!(&frame.pixels[offset..offset + 3], &[85, 0, 170]);
+        assert_eq!(frame.pixels[(frame.width as usize + 7) * 4 + 2], 255);
+    }
 
     #[test]
     fn empty_list_yields_cleared_frame_of_viewport_size() {

@@ -21,7 +21,7 @@ impl FontMetrics for TestFont {
 
 #[test]
 fn block_children_stack_vertically() {
-    let document = html::parse_raw_html("<div><p>One</p><p>Two</p></div>".into());
+    let document = html::parse_raw_html("<div><p>One</p><p>Two</p></div>");
     let styles = css::style_document(&document, &[]);
     let tree = layout_document(
         &document,

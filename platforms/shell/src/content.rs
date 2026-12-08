@@ -555,7 +555,7 @@ impl PageLayout {
             None => {
                 let (document, event) =
                     TimelineEvent::measure(EventCategory::Parse, "Parse HTML", || {
-                        html::parse_raw_html(page.html.to_owned())
+                        html::parse_raw_html(&page.html)
                     });
                 timeline.push(event);
                 document
@@ -1130,7 +1130,7 @@ pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument) + Send + Sync>;
 enum PageCommand {
     Unload,
     Load {
-        page: Page,
+        page: Box<Page>,
         console: Arc<dyn ConsoleSink>,
         alert_sink: Arc<dyn AlertSink>,
         runtime: BrowserRuntime,
@@ -1217,7 +1217,8 @@ pub(crate) struct PageEvents {
 }
 
 impl PageEvents {
-    /// Drops the old document session after navigation; switching tabs never unloads it.
+    /// Dispatches `window.unload`, then drops the old document session after
+    /// navigation or tab teardown; switching tabs never unloads it.
     pub(crate) fn unload(&self) {
         if self.commands.send(PageCommand::Unload).is_err() {
             log::debug!("page session already stopped");
@@ -1326,7 +1327,7 @@ impl PageEvents {
         if self
             .commands
             .send(PageCommand::Load {
-                page: page.clone(),
+                page: Box::new(page.clone()),
                 console,
                 alert_sink,
                 runtime,
@@ -1629,7 +1630,7 @@ fn report_dom_change(
 }
 
 fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<Option<String>>) {
-    let mut session = None;
+    let mut session: Option<browser::PageSession> = None;
     // The tree the shell lays out and who to tell when scripts change it.
     let mut shown: Option<html::HTMLDocument> = None;
     let mut watcher: Option<DomChanged> = None;
@@ -1644,6 +1645,11 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
     while let Ok(command) = commands.recv() {
         match command {
             PageCommand::Unload => {
+                if let Some(session) = &session
+                    && let Err(error) = session.dispatch_unload()
+                {
+                    log::warn!("page unload failed; discarding the document anyway: {error}");
+                }
                 session = None;
                 shown = None;
                 watcher = None;
@@ -1687,7 +1693,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             .initial_script_errors()
                             .first()
                             .map(ToString::to_string);
-                        shown = Some(html::parse_raw_html(page.html.clone()));
+                        shown = Some(html::parse_raw_html(&page.html));
                         report_dom_change(&loaded, &mut shown, watcher.as_ref());
                         session = Some(loaded);
                         set_script_error(script_error, error);
@@ -2147,6 +2153,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unloading_a_page_dispatches_window_unload_before_discarding_session() {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<main></main>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec![
+                "window.onunload = function () { alert('unloaded'); throw 'unload failure'; };"
+                    .into(),
+            ],
+            resources: Default::default(),
+        };
+        let (alerts, received) = std::sync::mpsc::channel();
+        struct RecordingAlert(std::sync::mpsc::Sender<String>);
+        impl AlertSink for RecordingAlert {
+            fn alert(&self, message: &str) {
+                let _ = self.0.send(message.to_owned());
+            }
+        }
+        events.load(&page, Arc::new(RecordingAlert(alerts)), test_runtime(), 1.0);
+        let settled = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            settled
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("1".into())
+        );
+
+        events.unload();
+        assert_eq!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "unloaded"
+        );
+        let after = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            after
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Err("no page is loaded".into())
+        );
+    }
+
     /// Loads `script` into a fresh session for `https://storage.example/`
     /// and waits until the session has run it.
     fn storage_page(script: &str) -> PageEvents {
@@ -2392,7 +2443,7 @@ mod tests {
             "/System/Library/Fonts/Helvetica.ttc",
         ])
         .expect("macOS page font");
-        let doc = html::parse_raw_html("<body><p>WiWi</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p></body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -2478,7 +2529,7 @@ mod tests {
                 }
             }
         }
-        let doc = html::parse_raw_html("<body>WiWi</body>".into());
+        let doc = html::parse_raw_html("<body>WiWi</body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -2964,7 +3015,7 @@ mod tests {
         let page = browser::welcome_page();
         let (width, height) = (1280, 800);
         let layout = PageLayout::new(&page, width, height);
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let blue = parsed
             .get_element_by_id("pick-blue")
             .expect("welcome page has #pick-blue");
@@ -3083,6 +3134,7 @@ mod tests {
             stylesheets: vec!["body { margin: 0 } img, svg { display: block }".into()],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 images: vec![
                     browser::ImageResource {
                         src: "square.svg".into(),
@@ -3148,6 +3200,7 @@ mod tests {
             ],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![font("Web", &data), font("Bad", b"not a font")].into(),
                 ..Default::default()
             },
@@ -3207,7 +3260,7 @@ mod tests {
         let scrolled = render_page(&layout, 160, 120, 1.0, 400.0).unwrap();
         assert_eq!(pixel(&scrolled, 10, 60), [0, 0, 255, 255]);
 
-        let document = html::parse_raw_html(page.html.clone());
+        let document = html::parse_raw_html(&page.html);
         let bottom = document.get_element_by_id("bottom").unwrap();
         let top_node = document.get_element_by_id("top").unwrap();
         assert_eq!(layout.hit_test(10.0, 60.0, 0.0), Some(top_node));
@@ -3500,6 +3553,7 @@ mod tests {
             stylesheets: vec!["body, p { margin: 0 } .web { font-family: Web } @keyframes grow { from { height: 0px } to { height: 40px } } #spacer { animation: grow 1s linear forwards }".into()],
             scripts: vec![],
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![browser::FontResource { family: "Web".into(), weight: (400,400), italic: false,
                     url: "https://font.test/web.ttf".into(), bytes: bytes.into() }].into(),
                 ..Default::default()
@@ -3651,7 +3705,7 @@ mod tests {
             "loading without script changes reports nothing"
         );
 
-        let target = html::parse_raw_html(page.html.clone())
+        let target = html::parse_raw_html(&page.html)
             .get_element_by_id("box")
             .expect("#box");
         events.click(Some(target));
@@ -3669,7 +3723,7 @@ mod tests {
     #[test]
     fn layout_uses_the_live_document_when_given() {
         let page = toggling_page();
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let target = parsed.get_element_by_id("box").expect("#box");
         let state = css::SelectorState::default();
         let original =

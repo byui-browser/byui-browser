@@ -53,6 +53,11 @@ impl Request {
     pub fn set_header(&mut self, name: HeaderName, value: HeaderValue) -> Result<(), RequestError> {
         self.headers.insert(name, value)
     }
+
+    /// Removes all caller-controlled values for a request header.
+    pub fn delete_header(&mut self, name: &str) -> Result<(), RequestError> {
+        self.headers.delete(name)
+    }
     /// Changes request mode and applies the corresponding request-header guard.
     pub fn set_mode(&mut self, mode: RequestMode) -> Result<(), RequestError> {
         if mode == RequestMode::NoCors
@@ -105,6 +110,14 @@ impl Request {
     pub fn set_destination(&mut self, destination: RequestDestination) {
         self.destination = destination;
     }
+    /// Records whether a user activation initiated this request.
+    ///
+    /// Browser-owned generated-header policy uses this value for navigation
+    /// metadata. Callers should set it only from a trusted input or navigation
+    /// event rather than script-controlled request data.
+    pub fn set_user_activation(&mut self, user_activation: bool) {
+        self.user_activation = user_activation;
+    }
     /// Sets whether service workers may intercept this request.
     pub fn set_service_workers_mode(&mut self, mode: ServiceWorkersMode) {
         self.service_workers = mode;
@@ -113,7 +126,12 @@ impl Request {
     pub fn set_initiator(&mut self, initiator: InitiatorType) {
         self.initiator = initiator;
     }
-    /// Sets optional subresource integrity metadata.
+    /// Sets optional Subresource Integrity metadata.
+    ///
+    /// The supported slice accepts whitespace-separated `sha256`, `sha384`,
+    /// and `sha512` digests encoded with standard base64. A request with this
+    /// metadata buffers and verifies its complete response body before
+    /// exposure, subject to [`crate::Config::max_integrity_body_size`].
     pub fn set_integrity(&mut self, integrity: Option<String>) {
         self.integrity = integrity;
     }

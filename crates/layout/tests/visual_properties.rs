@@ -179,6 +179,21 @@ fn border_left_color_paints_only_the_left_side() {
 }
 
 #[test]
+fn transparent_border_shorthand_keeps_its_width_and_bottom_color_shows() {
+    // `border: ... transparent` used to be dropped as invalid, so the box had
+    // no border and `border-bottom-color` had nothing to paint. The content
+    // box ends at y = 20, so red at y = 26 is the 4px bottom border.
+    let frame = render(
+        "<div></div>",
+        "div { width: 20px; height: 20px; border: 4px solid transparent;
+               border-bottom-color: red }",
+    );
+    assert_pixel(&frame, 14, 26, RED);
+    assert_pixel(&frame, 14, 1, WHITE);
+    assert_pixel(&frame, 1, 14, WHITE);
+}
+
+#[test]
 fn font_shorthand_sets_size_line_height_weight_and_style() {
     let (_, tree) = lay_out(
         "<p>Hi</p>",
@@ -359,6 +374,18 @@ fn transform_moves_scales_and_rotates_without_affecting_layout() {
     let percent = render(html, &css("transform: translateX(100%)"));
     assert_pixel(&percent, 30, 10, RED);
     assert_pixel(&percent, 10, 10, WHITE);
+}
+
+#[test]
+fn individual_rotate_renders_like_transform_rotation() {
+    let html = "<div id=t></div>";
+    let base = "#t { width: 20px; height: 20px; background-color: red;";
+    let individual = render(html, &format!("{base} rotate: 45deg }}"));
+    let transform = render(html, &format!("{base} transform: rotate(45deg) }}"));
+    assert_eq!(individual, transform);
+
+    let none = render(html, &format!("{base} rotate: none }}"));
+    assert_pixel(&none, 1, 1, RED);
 }
 
 #[test]

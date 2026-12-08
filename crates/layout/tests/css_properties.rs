@@ -116,7 +116,7 @@ fn text_overflow_ellipsis_reaches_paint_with_a_clip() {
 
 #[test]
 fn animated_minimum_height_changes_layout_and_paint() {
-    let doc = html::parse_raw_html("<html><body><div id='a'></div></body></html>".to_owned());
+    let doc = html::parse_raw_html("<html><body><div id='a'></div></body></html>");
     let sheets = [css::parse_stylesheet(
         "body { margin:0 } @keyframes grow { from { min-height:20px } to { min-height:100px } } #a { background-color:red; animation:grow 2s linear forwards }",
     )];

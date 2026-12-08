@@ -18,7 +18,8 @@ use security::{
     permissions::{PermissionKind, PermissionPolicy},
 };
 use storage::{
-    OriginStorage, PersistentOriginStorage, SharedStorage, StorageError, shared_storage,
+    NetworkPartitionStore, OriginStorage, PersistentOriginStorage, SharedStorage, StorageError,
+    shared_storage,
 };
 use webapis::local_storage::register_local_storage_with_url;
 use webapis::session_storage::register_session_storage;
@@ -26,10 +27,12 @@ use webapis::{
     AlertSink, ConsoleSink, Document, LocationNavigate, ViewportSize, dispatch_window_keydown,
     dispatch_window_keyup, register_alert, register_console, register_location_with_navigation,
     register_print, register_shared_document_with_location, register_window_with_security_context,
-    register_window_with_url_device_pixel_ratio_and_viewport, report_window_error,
+    report_window_error,
 };
 
 pub mod byui_provider;
+pub mod document_policy;
+mod document_security;
 pub mod fetch_capabilities;
 pub mod file_provider;
 mod load;
@@ -227,10 +230,11 @@ impl FileAccessConfiguration {
 /// function does not infer roots from process state. Local-file navigations
 /// must be created through [`FileAccessConfiguration::navigation_request`],
 /// not by setting [`net::RequestMode::Navigate`] on an ordinary request.
-/// Browser services use a conservative no-cookie, no-worker default and
-/// permit requests carrying browser client context. This standalone constructor
-/// owns an isolated cookie jar; use [`BrowserRuntime::request_controller`] for
-/// controllers that must share a browser session's cookies across navigations.
+/// Browser services use isolated session cookies and service-worker
+/// registrations, and permit requests carrying browser client context. This
+/// standalone constructor owns isolated session state; use
+/// [`BrowserRuntime::request_controller`] for controllers that must share a
+/// browser session across navigations.
 pub fn request_controller(file_access: Option<FileAccessConfiguration>) -> Arc<RequestController> {
     request_controller_with_observer(file_access, None)
 }
@@ -262,6 +266,8 @@ pub fn request_controller_with_observer_and_policy(
         observer,
         permission_policy,
         Arc::new(Mutex::new(CookieJar::new())),
+        fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+        NetworkPartitionStore::in_memory(),
         None,
     )
 }
@@ -273,6 +279,8 @@ fn request_controller_with_cookie_jar(
     observer: Option<Arc<dyn net::NetworkObserver>>,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
+    service_workers: fetch_capabilities::BrowserServiceWorkerStore,
+    network_partitions: NetworkPartitionStore,
     client_hints: Option<Arc<net::ClientHints>>,
 ) -> Arc<RequestController> {
     let mut providers = SchemeProviders::new().with_page(byui_provider::provider());
@@ -298,7 +306,9 @@ fn request_controller_with_cookie_jar(
             "browser-default",
             permission_policy,
             cookies,
-        ),
+        )
+        .with_service_worker_store(service_workers)
+        .with_network_partition_store(network_partitions),
     );
     let builder = RequestController::builder(net::Config::default())
         .with_browser_capabilities(capabilities)
@@ -344,13 +354,16 @@ pub struct Page {
     pub resources: PageResources,
 }
 
-/// Subresources of a [`Page`] other than its stylesheets and scripts:
-/// images and web fonts.
+/// Downloaded images and web fonts plus the browser-owned response policy for
+/// a [`Page`]. Stylesheets and scripts are stored directly on the page.
 ///
 /// Pages built by hand (tests, built-in pages) use
 /// `PageResources::default()`, which holds nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageResources {
+    /// Browser-owned response policy carried into subresource and script requests.
+    /// Hand-built pages without response headers may leave this unset.
+    pub document_policy: Option<Arc<net::DocumentPolicy>>,
     /// One entry per distinct `<img src>` that downloaded successfully, in
     /// document order. The list is shared, so cloning a page does not copy
     /// image data, and shells can recognize the same page's images by
@@ -511,6 +524,8 @@ pub struct BrowserRuntime {
     storage: SharedStorage,
     permission_policy: Arc<RwLock<PermissionPolicy>>,
     cookies: Arc<Mutex<CookieJar>>,
+    service_workers: fetch_capabilities::BrowserServiceWorkerStore,
+    network_partitions: NetworkPartitionStore,
 }
 
 impl BrowserRuntime {
@@ -527,11 +542,20 @@ impl BrowserRuntime {
                 root.display()
             );
         })?;
+        let network_partitions = NetworkPartitionStore::open(root.join("network-partitions"))
+            .inspect_err(|error| {
+                log::error!(
+                    "network partition storage initialization failed in {}: {error}",
+                    root.display()
+                );
+            })?;
         log::info!("runtime opened: data directory {}", root.display());
         Ok(Self {
             storage: shared_storage(storage),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
+            service_workers: fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+            network_partitions,
         })
     }
 
@@ -543,6 +567,8 @@ impl BrowserRuntime {
             storage: shared_storage(OriginStorage::new()),
             permission_policy: Arc::new(RwLock::new(PermissionPolicy::new())),
             cookies: Arc::new(Mutex::new(CookieJar::new())),
+            service_workers: fetch_capabilities::BrowserServiceWorkerStore::new("browser-default"),
+            network_partitions: NetworkPartitionStore::in_memory(),
         }
     }
 
@@ -569,6 +595,8 @@ impl BrowserRuntime {
             observer,
             self.permission_policy(),
             Arc::clone(&self.cookies),
+            self.service_workers(),
+            self.network_partitions.clone(),
             None,
         )
     }
@@ -585,6 +613,8 @@ impl BrowserRuntime {
             observer,
             self.permission_policy(),
             Arc::clone(&self.cookies),
+            self.service_workers(),
+            self.network_partitions.clone(),
             client_hints,
         )
     }
@@ -639,6 +669,16 @@ impl BrowserRuntime {
         Arc::clone(&self.permission_policy)
     }
 
+    /// Returns the session's browser-owned service-worker registrations.
+    ///
+    /// Controllers created from this runtime share the returned store, so a
+    /// registration, deactivation, or removal affects future requests from
+    /// every session controller.
+    #[must_use]
+    pub fn service_workers(&self) -> fetch_capabilities::BrowserServiceWorkerStore {
+        self.service_workers.clone()
+    }
+
     /// Creates a renderer security context using this runtime's shared
     /// permission policy. Existing contexts observe subsequent policy changes
     /// on each operation without changing their document identity.
@@ -676,6 +716,7 @@ impl BrowserRuntime {
                 html_source,
                 scripts: None,
                 url: None,
+                document_policy: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -715,6 +756,7 @@ impl BrowserRuntime {
                 html_source,
                 scripts: None,
                 url: None,
+                document_policy: None,
             },
             Arc::new(|_, _| {}),
             console,
@@ -805,6 +847,7 @@ impl BrowserRuntime {
                 html_source: &page.html,
                 scripts: Some(&page.scripts),
                 url: Some(&page.url),
+                document_policy: page.resources.document_policy.as_deref(),
             },
             navigate,
             console,
@@ -838,6 +881,7 @@ impl BrowserRuntime {
                 html_source: &page.html,
                 scripts: Some(&page.scripts),
                 url: Some(&page.url),
+                document_policy: page.resources.document_policy.as_deref(),
             },
             navigate,
             console,
@@ -927,35 +971,57 @@ impl BrowserRuntime {
     ) -> JsResult<BootedPage> {
         let security_context = security_context.with_permission_policy(self.permission_policy());
         log::trace!("booting page: {} bytes of html", input.html_source.len());
-        let html_document = html::parse_raw_html(input.html_source.to_owned());
+        let initial_url = input
+            .url
+            .filter(|url| !url.is_empty())
+            .unwrap_or("about:blank");
+        let document_url = net::Url::parse(initial_url)
+            .unwrap_or_else(|_| net::Url::parse("about:blank").expect("valid about:blank URL"));
+        let policy = input.document_policy.cloned().unwrap_or_else(|| {
+            document_policy::policy_from_headers(&document_url, &net::Headers::new())
+        });
+        let static_document = document_url.scheme() == "file";
+        let source =
+            document_security::sanitize_html(input.html_source, &document_url, Some(&policy));
+        let html_document = html::parse_raw_html(source);
         // Scripts and this session share one document, so the shell can lay
         // out what scripts changed.
-        let document = Arc::new(Mutex::new(Document::from_html_document(&html_document)));
+        let mut script_document = Document::from_html_document(&html_document);
+        script_document.set_inline_style_policy(
+            document_policy::allows_inline(&policy, net::RequestDestination::Style),
+            document_policy::allows_inline_attribute(&policy, net::RequestDestination::Style),
+        );
+        let document = Arc::new(Mutex::new(script_document));
         let mut realm = Realm::new();
         register_window_with_security_context(&mut realm, security_context.clone())?;
         register_print(&mut realm, Arc::clone(&console))?;
         register_console(&mut realm, console)?;
         register_alert(&mut realm, alert_sink)?;
-        let initial_url = input
-            .url
-            .filter(|url| !url.is_empty())
-            .unwrap_or("about:blank");
-        let window = register_window_with_url_device_pixel_ratio_and_viewport(
+        let window = webapis::register_window_with_document_policy(
             &mut realm,
             initial_url,
             device_pixel_ratio,
             viewport,
+            document_policy::allows_eval(&policy),
         )?;
-        webapis::register_fetch_with_url_and_observer(
+        webapis::register_fetch_with_document_policy(
             &mut realm,
             controller,
             Some(initial_url),
             fetch_observer,
+            Some(policy.clone()),
         )?;
-        let document_url = net::Url::parse(initial_url)
-            .unwrap_or_else(|_| net::Url::parse("about:blank").expect("valid about:blank URL"));
         // Installs the live `Location` accessor on the window registered above.
-        let location = register_location_with_navigation(&mut realm, document_url, navigate)?;
+        let navigate: LocationNavigate = if static_document {
+            Arc::new(|_, _| {
+                log::debug!("static local document navigation denied");
+            })
+        } else {
+            let navigation_policy = policy.clone();
+            Arc::new(move |url, behavior| navigate(navigation_policy.upgrade_url(url), behavior))
+        };
+        let location =
+            register_location_with_navigation(&mut realm, document_url.clone(), navigate)?;
         register_shared_document_with_location(&mut realm, Arc::clone(&document), location)?;
         register_local_storage_with_url(
             &mut realm,
@@ -966,9 +1032,57 @@ impl BrowserRuntime {
         register_session_storage(&mut realm, security_context.clone())?;
 
         // Without caller-supplied sources only inline script text is available.
-        let sources = match input.scripts {
-            Some(scripts) => scripts.to_vec(),
-            None => html_document.script_sources(),
+        let sources = if static_document {
+            Vec::new()
+        } else {
+            let sources = match input.scripts {
+                Some(scripts) => scripts.to_vec(),
+                None => html_document.script_sources(),
+            };
+            if input.document_policy.is_some() {
+                // Revalidate source identity at the execution boundary as well
+                // as at load time, including hand-built Page values.
+                let scripts: Vec<_> = html_document
+                    .get_nodes()
+                    .iter()
+                    .filter_map(|node| {
+                        let html::NodeKind::Element(element) = node.get_kind() else {
+                            return None;
+                        };
+                        (element.get_name().eq_ignore_ascii_case("script"))
+                            .then(|| attribute(element.get_attributes(), "src").map(str::to_owned))
+                    })
+                    .collect();
+                sources
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, source)| {
+                        let allowed = match scripts.get(index) {
+                            Some(Some(src)) => document_url.join(src).is_ok_and(|url| {
+                                let mut request = Request::get(url.as_str());
+                                request.set_destination(net::RequestDestination::Script);
+                                let mut environment =
+                                    net::FetchEnvironment::from_url(document_url.clone())
+                                        .unwrap_or_else(|_| net::FetchEnvironment {
+                                            base_url: Some(document_url.clone()),
+                                            ..net::FetchEnvironment::default()
+                                        });
+                                environment.document_policy = Some(policy.clone());
+                                request.set_environment(environment);
+                                document_policy::check_request(&request).is_ok()
+                            }),
+                            Some(None) => document_policy::allows_inline(
+                                &policy,
+                                net::RequestDestination::Script,
+                            ),
+                            None => false,
+                        };
+                        if allowed { source } else { String::new() }
+                    })
+                    .collect()
+            } else {
+                sources
+            }
         };
         log::debug!("evaluating {} page scripts", sources.len());
         let mut results = Vec::with_capacity(sources.len());
@@ -1003,6 +1117,8 @@ impl BrowserRuntime {
                 document,
                 source_url: initial_url.to_owned(),
                 initial_script_errors,
+                static_document,
+                document_policy: policy,
                 storage_context: storage_bridge::PageStorageContext::new(
                     security_context,
                     Arc::clone(&self.cookies),
@@ -1028,6 +1144,8 @@ pub struct PageSession {
     document: Arc<Mutex<Document>>,
     source_url: String,
     initial_script_errors: Vec<js::JsError>,
+    static_document: bool,
+    document_policy: net::DocumentPolicy,
     storage_context: storage_bridge::PageStorageContext,
 }
 
@@ -1049,8 +1167,14 @@ impl PageSession {
     ///
     /// The checkpoint runs even when the script returns an error, matching
     /// the event-loop rule that a completed script task is followed by a
-    /// microtask checkpoint.
+    /// microtask checkpoint. Static local-file documents reject evaluation
+    /// before executing any code or checkpoints.
     pub fn evaluate_script(&self, source: &str) -> JsResult<Value> {
+        if self.static_document {
+            return Err(js::JsError::runtime(
+                "script execution is denied for static local documents",
+            ));
+        }
         let result = self.realm.evaluate_script(source);
         let checkpoint = webapis::run_window_microtasks(&self.window);
         let hashchange_checkpoint = webapis::run_window_hashchange_events(&self.window);
@@ -1066,7 +1190,7 @@ impl PageSession {
 
     /// Returns the current live document serialization after script mutations.
     pub fn document_html(&self) -> String {
-        self.document.lock().unwrap().inner_html()
+        self.live_document().inner_html()
     }
 
     /// Returns a copy of the live HTML tree, including script DOM changes.
@@ -1075,12 +1199,19 @@ impl PageSession {
     /// shell can lay out this tree and keep hit testing against it. Compare
     /// copies to find out whether a script task changed the DOM.
     pub fn live_document(&self) -> html::HTMLDocument {
-        self.document
+        let mut document = self
+            .document
             .lock()
             .unwrap()
             .html_document()
             .cloned()
-            .unwrap_or_else(html::HTMLDocument::new)
+            .unwrap_or_else(html::HTMLDocument::new);
+        document_security::sanitize_document(
+            &mut document,
+            &self.document_policy.document_url,
+            Some(&self.document_policy),
+        );
+        document
     }
 
     /// Updates the viewport's vertical scroll offset exposed as
@@ -1196,6 +1327,19 @@ impl PageSession {
         result
     }
 
+    /// Fires this document's trusted `window` `unload` event before its
+    /// session is discarded.
+    ///
+    /// The event is delivered at most once for this session, and its
+    /// microtasks are drained before the method returns. A browser integration
+    /// should call this during document replacement or tab teardown, then
+    /// discard the session regardless of a listener error; this engine does
+    /// not provide a way to salvage the JavaScript realm or roll back effects
+    /// after teardown begins.
+    pub fn dispatch_unload(&self) -> JsResult<()> {
+        webapis::dispatch_window_unload(&self.window)
+    }
+
     /// Fires a trusted native `keydown` event on this page's Window.
     ///
     /// The returned value is `false` when a handler called `preventDefault()`
@@ -1295,6 +1439,7 @@ struct PageInput<'a> {
     html_source: &'a str,
     scripts: Option<&'a [String]>,
     url: Option<&'a str>,
+    document_policy: Option<&'a net::DocumentPolicy>,
 }
 
 /// Loads the welcome page and resolves its local stylesheet and script links.

@@ -68,14 +68,15 @@ pub use api::{
         SchemeProviders, SchemeResource,
     },
     request::{
-        CacheMode, CredentialsMode, FetchContext, FetchEnvironment, InitiatorType,
+        CacheMode, CredentialsMode, DocumentPolicy, FetchContext, FetchEnvironment, InitiatorType,
         NetworkPartitionKey, Origin, RedirectMode, Referrer, ReferrerPolicy, Request,
         RequestDestination, RequestDuplex, RequestMode, RequestPriority, ServiceWorkersMode,
     },
     response::{Response, ResponseType},
     services::{
         CachePartitionService, CookieService, RequestPolicyService, ResponseInfo,
-        ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerService,
+        ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerRefusal, ServiceWorkerResponse,
+        ServiceWorkerService,
     },
 };
 pub use engine::{RequestController, RequestControllerBuilder};

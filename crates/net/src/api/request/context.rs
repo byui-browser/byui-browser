@@ -4,6 +4,47 @@ use crate::api::error::RequestError;
 
 use super::{NetworkPartitionKey, Origin};
 
+/// Browser-owned security policy inherited by document subresources and scripts.
+///
+/// Callers must preserve this metadata across redirects and JavaScript fetches.
+/// CSP source parsing belongs to the browser policy service; the network layer
+/// only applies the explicit insecure-request upgrade before URL authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DocumentPolicy {
+    /// Final URL of the document that supplied this policy.
+    pub document_url: Url,
+    /// Enforced CSP policies, intersected rather than merged as source lists.
+    pub content_security_policies: Vec<String>,
+    /// Denies external HTTP(S) access, including local static documents.
+    pub block_external_network: bool,
+}
+
+impl DocumentPolicy {
+    /// Applies CSP `upgrade-insecure-requests` before per-hop authorization.
+    ///
+    /// HTTP becomes HTTPS; explicit port 80 becomes the HTTPS default. Other
+    /// ports are retained. This also applies to redirects and never falls back
+    /// to the insecure URL after a transport failure.
+    #[must_use]
+    pub fn upgrade_url(&self, mut target: Url) -> Url {
+        let upgrade = self.content_security_policies.iter().any(|policy| {
+            policy.split(';').any(|directive| {
+                directive
+                    .split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("upgrade-insecure-requests"))
+            })
+        });
+        if upgrade && target.scheme() == "http" {
+            let _ = target.set_scheme("https");
+            if target.port() == Some(80) {
+                let _ = target.set_port(None);
+            }
+        }
+        target
+    }
+}
+
 /// Client environment used to resolve URLs and derive request origin/referrer state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FetchEnvironment {
@@ -15,6 +56,8 @@ pub struct FetchEnvironment {
     pub referrer: Option<Url>,
     /// Top-level site key used to partition cookies, caches, and connection state.
     pub network_partition_key: Option<NetworkPartitionKey>,
+    /// Browser-owned document security policy; web request options cannot replace it.
+    pub document_policy: Option<DocumentPolicy>,
 }
 
 impl FetchEnvironment {
@@ -26,6 +69,7 @@ impl FetchEnvironment {
             origin: Some(origin.clone()),
             referrer: Some(url),
             network_partition_key: Some(NetworkPartitionKey::new(origin)),
+            document_policy: None,
         })
     }
 }

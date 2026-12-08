@@ -93,7 +93,7 @@ pub(crate) fn attribute<'e>(element: &'e html::ElementData, name: &str) -> Optio
 
 impl PageMap {
     pub fn new(page: &super::PageSources<'_>) -> Self {
-        let document = html::parse_raw_html(page.html.to_owned());
+        let document = html::parse_raw_html(page.html);
         let mut scripts = Vec::new();
         let mut sheets = Vec::new();
         let mut inline_styles = Vec::new();

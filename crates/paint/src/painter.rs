@@ -191,6 +191,12 @@ fn paint(
                     ));
                 }
                 _ => {
+                    if layout_box.style.backdrop_blur > 0.0 && visible(&layout_box.rect) {
+                        items.push(DisplayItem::BackdropBlur {
+                            rect: scrolled(layout_box.rect),
+                            blur: layout_box.style.backdrop_blur,
+                        });
+                    }
                     for shadow in shadows(layout_box.rect, &layout_box.style) {
                         if visible(&shadow.bounds()) {
                             items.push(shadow.item(scroll_y));
@@ -782,7 +788,7 @@ mod tests {
     }
 
     fn paint(html: &str, css: &str) -> DisplayList {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
         let tree = layout_document(
             &document,
@@ -1147,6 +1153,7 @@ mod tests {
                 DisplayItem::LinearGradient { .. } => "gradient".to_owned(),
                 DisplayItem::StrokeLine { .. } => "line".to_owned(),
                 DisplayItem::Clip { .. } => "clip".to_owned(),
+                DisplayItem::BackdropBlur { .. } => "backdrop blur".to_owned(),
                 DisplayItem::BeginLayer { .. } => "layer".to_owned(),
                 DisplayItem::EndLayer => "end layer".to_owned(),
             })
@@ -1205,9 +1212,8 @@ mod tests {
 
     #[test]
     fn scrolling_moves_content_up_and_keeps_the_canvas_on_screen() {
-        let document = html::parse_raw_html(
-            "<body><div id=\"a\">Top</div><div id=\"b\">Bottom</div></body>".to_owned(),
-        );
+        let document =
+            html::parse_raw_html("<body><div id=\"a\">Top</div><div id=\"b\">Bottom</div></body>");
         let styles = css::style_document(
             &document,
             &[css::parse_stylesheet(
@@ -1279,7 +1285,7 @@ mod text_background_tests {
         }
     }
     fn tree() -> LayoutTree {
-        let doc = html::parse_raw_html("<body><p>WiWi</p><p>lower</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p><p>lower</p></body>");
         let styles = css::style_document(&doc, &[]);
         layout_document(
             &doc,
@@ -1397,7 +1403,7 @@ mod image_tests {
     #[test]
     fn replaced_boxes_paint_their_picture_in_the_content_box_after_the_background() {
         let document = html::parse_raw_html(
-            "<body><img src=a.png><div style=height:300px></div><img src=b.png></body>".into(),
+            "<body><img src=a.png><div style=height:300px></div><img src=b.png></body>",
         );
         let styles = css::style_document(
             &document,
