@@ -1991,7 +1991,7 @@ mod tests {
     #[test]
     fn inline_style_policy_blocks_existing_and_dynamic_dom_styles() {
         let mut document = Document::from_html_document(&parse_raw_html(
-            "<main id='root'><style>#target { color: red; }</style><p id='target' style='color: green'>text</p></main>".into(),
+            "<main id='root'><style>#target { color: red; }</style><p id='target' style='color: green'>text</p></main>",
         ));
         document.set_inline_style_policy(false, false);
         assert_eq!(document, document.clone());
@@ -2005,8 +2005,7 @@ mod tests {
     #[test]
     fn style_element_and_attribute_permissions_are_independent() {
         let mut document = Document::from_html_document(&parse_raw_html(
-            "<main id='root'><style>#target { color: red; }</style><p id='target'>text</p></main>"
-                .into(),
+            "<main id='root'><style>#target { color: red; }</style><p id='target'>text</p></main>",
         ));
         document.set_inline_style_policy(false, true);
         let mut realm = Realm::new();

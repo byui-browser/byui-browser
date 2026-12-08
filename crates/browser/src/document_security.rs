@@ -19,7 +19,7 @@ pub(crate) fn sanitize_html(source: &str, url: &Url, policy: Option<&DocumentPol
     {
         return source.to_owned();
     }
-    let mut document = html::parse_raw_html(source.to_owned());
+    let mut document = html::parse_raw_html(source);
     sanitize_document(&mut document, url, policy);
     document.inner_html()
 }

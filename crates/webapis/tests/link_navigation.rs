@@ -28,7 +28,7 @@ fn setup(markup: &str) -> (Realm, Arc<Mutex<Document>>, NavigationLog) {
         value => panic!("unexpected location: {value:?}"),
     };
     let document = Arc::new(Mutex::new(Document::from_html_document(&parse_raw_html(
-        markup.into(),
+        markup,
     ))));
     register_shared_document_with_location(&mut realm, Arc::clone(&document), location).unwrap();
     (realm, document, navigations)
