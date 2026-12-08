@@ -34,6 +34,11 @@ pub(crate) fn is_valid_value(property: &str, value: &str) -> bool {
         return true;
     }
     let one_of = |keywords: &[&str]| keywords.contains(&lower.as_str());
+    // Area and line names are case-sensitive, so the grid parsers see the
+    // value as written.
+    if let Some(valid) = crate::grid::validate_longhand(property, value) {
+        return valid;
+    }
     match property {
         "display" => valid_display(&lower),
         "position" => one_of(&[

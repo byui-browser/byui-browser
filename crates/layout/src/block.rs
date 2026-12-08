@@ -416,6 +416,24 @@ impl Context<'_> {
                         .flatten()
                 }),
         };
+        // A definite height is clamped by `max-height` and `min-height`
+        // before children resolve percentages against it (CSS 2.2 §10.7).
+        let specified_height = specified_height.map(|height| {
+            if matches!(block.contents, BlockContents::Replaced(_)) {
+                return height;
+            }
+            height
+                .min(
+                    style
+                        .content_height_for(style.max_height, basis, cb.height)
+                        .unwrap_or(f32::INFINITY),
+                )
+                .max(
+                    style
+                        .content_height_for(style.min_height, basis, cb.height)
+                        .unwrap_or(0.0),
+                )
+        });
 
         let edges = FlowEdges {
             collapse_top: !block.establishes_bfc && padding.top == 0.0,
@@ -478,8 +496,24 @@ impl Context<'_> {
                             &mut children,
                         )
                     }
+                } else if crate::grid::is_grid(style) {
+                    // Like a flex container's, a grid container's margins
+                    // collapse with its parent's (CSS Grid 1 §3).
+                    FlowResult {
+                        margin_top: edges.own_top,
+                        margin_bottom: edges.own_bottom,
+                        ..self.layout_grid(
+                            list,
+                            content_width,
+                            specified_height,
+                            grid_height_bounds(style, basis, cb.height),
+                            style.padding.map(|v| v.resolve_or_zero(basis)),
+                            style,
+                            &mut children,
+                        )
+                    }
                 } else {
-                    let mut flow = self.layout_flow(
+                    self.layout_flow(
                         list,
                         content_width,
                         specified_height,
@@ -487,25 +521,27 @@ impl Context<'_> {
                         edges,
                         &mut children,
                         &mut floats,
-                    );
-                    if matches!(
-                        style.display,
-                        crate::style::Display::Box {
-                            inside: crate::style::DisplayInside::Grid,
-                            ..
-                        }
-                    ) {
-                        self.apply_grid_rows(
-                            &mut flow,
-                            &mut children,
-                            &style.grid_template_rows,
-                            style.row_gap,
-                            specified_height,
-                            content_width,
-                            &style.grid_justify_items,
-                        );
-                    }
-                    flow
+                    )
+                }
+            }
+            // A grid container whose content is only inline-level wraps it
+            // in one anonymous grid item (CSS Grid 1 §6).
+            BlockContents::Inlines(items) if crate::grid::is_grid(style) => {
+                let list: Vec<BlockBox> = crate::grid::anonymous_item(items, &block.style)
+                    .into_iter()
+                    .collect();
+                FlowResult {
+                    margin_top: edges.own_top,
+                    margin_bottom: edges.own_bottom,
+                    ..self.layout_grid(
+                        &list,
+                        content_width,
+                        specified_height,
+                        grid_height_bounds(style, basis, cb.height),
+                        style.padding.map(|v| v.resolve_or_zero(basis)),
+                        style,
+                        &mut children,
+                    )
                 }
             }
             BlockContents::Inlines(items) if block.is_drop_down() => {
@@ -888,52 +924,6 @@ impl Context<'_> {
     /// Absolutely positioned children are not flex items; their static
     /// position is the container's content-box origin. `float` does not apply
     /// to flex items, so floated children are laid out as ordinary items.
-    /// Applies the supported one-column grid row sizing to boxes laid out by
-    /// ordinary flow. The implicit single column can place narrower items at
-    /// its start, center, or end; item stretching and column placement are not
-    /// modeled.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_grid_rows(
-        &self,
-        flow: &mut FlowResult,
-        children: &mut [LayoutBox],
-        tracks: &[Dimension],
-        row_gap: f32,
-        definite_height: Option<f32>,
-        column_width: f32,
-        justify_items: &str,
-    ) {
-        if tracks.is_empty() && matches!(justify_items, "normal" | "stretch") {
-            return;
-        }
-        let row_count = tracks.len().max(children.len());
-        let mut y = 0.0;
-        for row in 0..row_count {
-            if let Some(child) = children.get_mut(row) {
-                child.rect.y = y;
-                let free_space = column_width - child.rect.width;
-                let offset = match justify_items {
-                    "center" => free_space / 2.0,
-                    "end" | "right" => free_space,
-                    _ => 0.0,
-                };
-                // Keep oversized items at the column start.
-                child.rect.x += offset.max(0.0);
-            }
-            let natural_height = children.get(row).map_or(0.0, |child| child.rect.height);
-            let track = tracks.get(row).copied().unwrap_or(Dimension::Auto);
-            let track_height = track
-                .resolve(definite_height)
-                .filter(|height| height.is_finite() && *height >= 0.0)
-                .unwrap_or(natural_height);
-            y += track_height;
-            if row + 1 < row_count {
-                y += row_gap;
-            }
-        }
-        flow.height = y;
-    }
-
     fn layout_flex(
         &self,
         list: &[BlockBox],
@@ -1546,6 +1536,15 @@ impl Context<'_> {
                 }
             );
         match &block.contents {
+            BlockContents::Blocks(list) if crate::grid::is_grid(&block.style) => {
+                self.grid_intrinsic_sizes(list, &block.style)
+            }
+            BlockContents::Inlines(items) if crate::grid::is_grid(&block.style) => {
+                let list: Vec<BlockBox> = crate::grid::anonymous_item(items, &block.style)
+                    .into_iter()
+                    .collect();
+                self.grid_intrinsic_sizes(&list, &block.style)
+            }
             // A single-line row flex container places its items side by
             // side, so its intrinsic widths are the sums of theirs plus the
             // gaps (CSS Flexbox 1 §9.9.1).
@@ -1578,7 +1577,19 @@ impl Context<'_> {
                 // Percentages and `auto` resolve against an indefinite
                 // containing block when measuring intrinsic sizes.
                 let width = replaced.used_size(&block.style, None, None).0;
-                (width, width)
+                // A percentage `max-width` makes the box compressible: its
+                // min-content contribution is zero (CSS Sizing 3 §5.2.2), so a
+                // shrinking container scales it. Percentage widths are not
+                // treated so yet, which keeps fixed-size icon wrappers in flex
+                // rows at their width.
+                let relative = |size: Dimension| {
+                    matches!(
+                        size,
+                        Dimension::Percent(_) | Dimension::Calc { .. } | Dimension::Expr(_)
+                    )
+                };
+                let compressible = relative(block.style.max_width);
+                (if compressible { 0.0 } else { width }, width)
             }
         }
     }
@@ -1696,19 +1707,34 @@ impl FlowEdges {
     }
 }
 
-struct FlowResult {
+/// The result of laying out a block container's contents.
+pub(crate) struct FlowResult {
     /// Height of the content from its top edge to the last child's bottom
     /// border edge, plus that child's margin when it does not collapse
     /// through the bottom.
-    height: f32,
-    margin_top: CollapsibleMargin,
-    margin_bottom: CollapsibleMargin,
+    pub height: f32,
+    pub margin_top: CollapsibleMargin,
+    pub margin_bottom: CollapsibleMargin,
     /// Whether any in-flow child or line box keeps margins from collapsing
     /// through the container.
-    has_content: bool,
+    pub has_content: bool,
     /// Absolutely positioned boxes found in the content, relative to the
     /// content-box origin.
-    absolutes: Vec<PendingAbsolute>,
+    pub absolutes: Vec<PendingAbsolute>,
+}
+
+/// A grid container's definite minimum and maximum content heights, which
+/// bound its rows when its own height is `auto`.
+fn grid_height_bounds(
+    style: &ComputedStyle,
+    basis: Option<f32>,
+    cb_height: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    let min = style
+        .content_height_for(style.min_height, basis, cb_height)
+        .filter(|min| *min > 0.0);
+    let max = style.content_height_for(style.max_height, basis, cb_height);
+    (min, max)
 }
 
 /// The fragment placement for a box with `style`.
@@ -1798,6 +1824,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         z_index: style
             .z_index
             .filter(|_| style.is_positioned() || style.flex_item),
+        paints_atomically: style.grid_item,
         clip_x: style.clip_x,
         clip_y: style.clip_y,
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,

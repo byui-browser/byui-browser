@@ -265,13 +265,15 @@ fn apply_tree_context(
         let style = Rc::make_mut(style);
         (style.clip_x, style.clip_y, style.clip_overflow) = (false, false, false);
     }
-    // (node, alpha inherited from inline ancestors, parent is a flex/grid container)
-    let mut stack = vec![(root, 1.0_f32, false)];
-    while let Some((node, inherited, flex_parent)) = stack.pop() {
-        let mut passed = (inherited, flex_parent);
+    // (node, alpha inherited from inline ancestors, parent is a flex/grid
+    // container, parent is a grid container)
+    let mut stack = vec![(root, 1.0_f32, false, false)];
+    while let Some((node, inherited, flex_parent, grid_parent)) = stack.pop() {
+        let mut passed = (inherited, flex_parent, grid_parent);
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
             style.flex_item = flex_parent;
+            style.grid_item = grid_parent;
             // Flex and grid items are blockified (CSS Display 3 §2.7): an
             // inline-block or inline child becomes a block-level item of its
             // own rather than part of an anonymous inline run.
@@ -287,18 +289,19 @@ fn apply_tree_context(
             }
             passed = match style.display {
                 // Children of `display: contents` are boxed as the parent's.
-                Display::Contents => (inherited, flex_parent),
+                Display::Contents => (inherited, flex_parent, grid_parent),
                 Display::Box { inside, .. } => (
                     alpha,
                     matches!(inside, DisplayInside::Flex | DisplayInside::Grid),
+                    inside == DisplayInside::Grid,
                 ),
-                Display::None => (alpha, false),
+                Display::None => (alpha, false, false),
             };
             child_alpha.insert(node.get(), passed.0);
         }
         if let Some(element) = document.get_node(node) {
             for child in element.get_children().iter().rev() {
-                stack.push((*child, passed.0, passed.1));
+                stack.push((*child, passed.0, passed.1, passed.2));
             }
         }
     }
@@ -383,6 +386,13 @@ impl StyleMap {
                     owner.display,
                     Display::Box {
                         inside: DisplayInside::Flex | DisplayInside::Grid,
+                        ..
+                    }
+                );
+                style.grid_item = matches!(
+                    owner.display,
+                    Display::Box {
+                        inside: DisplayInside::Grid,
                         ..
                     }
                 );
@@ -1436,7 +1446,7 @@ fn split_inlines_around(
 ///
 /// `white-space` is not supported yet, so all text uses `normal`, which
 /// collapses spaces, tabs, and segment breaks.
-fn is_collapsible_whitespace(item: &InlineItem) -> bool {
+pub(crate) fn is_collapsible_whitespace(item: &InlineItem) -> bool {
     match item {
         InlineItem::Text { text, .. } => text.chars().all(is_document_white_space),
         _ => false,

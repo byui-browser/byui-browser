@@ -5,7 +5,8 @@
 //! colors, `text-align`, `line-height`, `border-*-radius`, `box-shadow`,
 //! `position`, `float`, the inset properties (`top`, `right`, `bottom`,
 //! `left`), and the flex subset (`flex-direction`, `flex-grow`, `flex-shrink`,
-//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). Other properties use their initial values. A
+//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`), and the
+//! grid properties ([`crate::grid::GridStyle`]). Other properties use their initial values. A
 //! missing or unparsable value falls back to the initial value. Lengths are
 //! resolved to CSS pixels here; percentages are kept because they resolve
 //! against the containing block during layout.
@@ -137,7 +138,8 @@ impl Display {
             | "ruby-text"
             | "ruby-base-container"
             | "ruby-text-container" => Some(inline(DisplayInside::Flow)),
-            "inline-block" | "inline-grid" => Some(inline(DisplayInside::FlowRoot)),
+            "inline-block" => Some(inline(DisplayInside::FlowRoot)),
+            "inline-grid" => Some(inline(DisplayInside::Grid)),
             "inline-table" => Some(inline(DisplayInside::Table)),
             "inline-flex" => Some(inline(DisplayInside::Flex)),
             "flex" => Some(block(DisplayInside::Flex)),
@@ -149,9 +151,6 @@ impl Display {
             _ => None,
         };
         if single.is_some() {
-            if matches!(value.as_str(), "grid" | "inline-grid") {
-                log::trace!("display: {value} is not implemented; laying out as flow-root");
-            }
             return single;
         }
         let mut outside = None;
@@ -403,7 +402,7 @@ pub(crate) enum Dimension {
 /// one. Interning keeps [`Dimension`] `Copy` while bounding the memory used to
 /// the number of distinct `min()`/`max()`/`clamp()` expressions seen, not the
 /// number of restyles.
-fn intern_calc(expr: css::values::CalcExpr) -> &'static css::values::CalcExpr {
+pub(crate) fn intern_calc(expr: css::values::CalcExpr) -> &'static css::values::CalcExpr {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static INTERNED: OnceLock<Mutex<HashMap<String, &'static css::values::CalcExpr>>> =
@@ -795,6 +794,9 @@ pub(crate) struct ComputedStyle {
     /// Whether the element is a flex item, for which `z-index` applies
     /// without positioning. Set by the style map, which knows the parent.
     pub flex_item: bool,
+    /// Whether the element is a grid item, which paints atomically like an
+    /// inline-block (CSS Grid 1 §9.1). Set by the style map.
+    pub grid_item: bool,
     /// The computed `transform` and `transform-origin`; `None` for `none`.
     pub transform: Option<crate::Transform>,
     pub nowrap: bool,
@@ -928,14 +930,9 @@ pub(crate) struct ComputedStyle {
     /// The gap between flex items in a row container or between lines in a
     /// column container, in CSS pixels (`column-gap`, or the last `gap` value).
     pub column_gap: f32,
-    /// Explicit grid row tracks. Fixed lengths, percentages, `calc()` linear
-    /// values, and `auto` are supported; intrinsic and flexible tracks are
-    /// treated as `auto`.
-    pub grid_template_rows: Vec<Dimension>,
-    /// Grid item alignment in the inline axis for the supported one-column
-    /// grid subset. `normal` and `stretch` retain the item's flow width;
-    /// start/left, center, and end/right position a narrower item in its area.
-    pub grid_justify_items: String,
+    /// The grid container and grid item properties (templates, placement,
+    /// gaps as percentages, and box alignment); see [`crate::grid`].
+    pub grid: Rc<crate::grid::GridStyle>,
     /// Whether a flex container breaks items onto multiple lines
     /// (`flex-wrap: wrap` or `wrap-reverse`).
     pub flex_wrap: bool,
@@ -1136,6 +1133,7 @@ impl ComputedStyle {
             backdrop_blur: 0.0,
             z_index: None,
             flex_item: false,
+            grid_item: false,
             transform: None,
             nowrap: parent.is_some_and(|p| p.nowrap),
             word_break: parent.map_or_else(|| "normal".into(), |p| p.word_break.clone()),
@@ -1205,8 +1203,7 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             row_gap: 0.0,
             column_gap: 0.0,
-            grid_template_rows: Vec::new(),
-            grid_justify_items: "normal".to_owned(),
+            grid: crate::grid::GridStyle::shared_default(),
             flex_wrap: false,
             flex_wrap_reverse: false,
             flex_align_content: "normal".to_owned(),
@@ -1889,55 +1886,7 @@ impl ComputedStyle {
             .and_then(gap_length)
             .or(gap_column)
             .unwrap_or(0.0);
-        style.grid_template_rows = get("grid-template-rows")
-            .map(|value| {
-                value
-                    .split_ascii_whitespace()
-                    .map(|track| {
-                        if track.eq_ignore_ascii_case("auto") {
-                            return Dimension::Auto;
-                        }
-                        if track.eq_ignore_ascii_case("min-content")
-                            || track.eq_ignore_ascii_case("max-content")
-                        {
-                            return Dimension::Auto;
-                        }
-                        if track.ends_with("fr") || track.eq_ignore_ascii_case("subgrid") {
-                            return Dimension::Auto;
-                        }
-                        if ["calc(", "min(", "max(", "clamp("].iter().any(|name| {
-                            track
-                                .get(..name.len())
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
-                        }) {
-                            if let Some(expr) = css::values::parse_calc_expression(track, &context)
-                                && let Some((px, percent)) = expr.as_linear()
-                            {
-                                return Dimension::Calc { px, percent };
-                            }
-                            return Dimension::Auto;
-                        }
-                        match parse_percentage(track) {
-                            Some(percent) => Dimension::Percent(percent),
-                            None => parse_length(track)
-                                .map(|length| length.to_px(&context))
-                                .filter(|px| px.is_finite() && *px >= 0.0)
-                                .map(Dimension::Px)
-                                .unwrap_or(Dimension::Auto),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        style.grid_justify_items = get("justify-items")
-            .filter(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "normal" | "stretch" | "start" | "end" | "center" | "left" | "right"
-                )
-            })
-            .unwrap_or("normal")
-            .to_ascii_lowercase();
+        style.grid = crate::grid::GridStyle::from_declarations(get, &context);
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
                 Some(sizing) => style.box_sizing = sizing,
@@ -2150,10 +2099,10 @@ mod tests {
         for value in [
             "normal", "stretch", "start", "end", "center", "left", "right",
         ] {
-            assert_eq!(style(&[("justify-items", value)]).grid_justify_items, value);
+            assert_eq!(style(&[("justify-items", value)]).grid.justify_items, value);
         }
         assert_eq!(
-            style(&[("justify-items", "bogus")]).grid_justify_items,
+            style(&[("justify-items", "bogus")]).grid.justify_items,
             "normal"
         );
     }
