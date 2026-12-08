@@ -4,7 +4,7 @@
 use html::{HTMLDocument, Namespace, NodeID, NodeKind, parse_raw_html};
 
 fn parse(source: &str) -> HTMLDocument {
-    parse_raw_html(source.to_owned())
+    parse_raw_html(source)
 }
 
 fn first_element(document: &HTMLDocument, name: &str) -> Option<NodeID> {

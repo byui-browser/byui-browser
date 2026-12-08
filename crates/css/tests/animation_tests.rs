@@ -18,7 +18,7 @@ fn parses_keyframes_and_animation_rules() {
 
 #[test]
 fn samples_a_public_animation_through_the_cascade() {
-    let document = parse_raw_html("<div id='target' class='box'></div>".into());
+    let document = parse_raw_html("<div id='target' class='box'></div>");
     let sheet = parse_stylesheet(
         "@keyframes fade { from { opacity: 0; } to { opacity: 1; } } .box { animation: fade 1s linear; }",
     );
