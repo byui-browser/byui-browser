@@ -112,6 +112,36 @@ pub struct ImageStore {
     scaled: Mutex<HashMap<(ImageKey, u32, u32), Arc<Bitmap>>>,
 }
 
+/// Decodes the image file `bytes` stored under `key` (used for logging), or
+/// `None` when it is not a supported image. See
+/// [`ImageStore::insert_encoded`].
+fn decode_picture(key: &ImageKey, bytes: &[u8]) -> Option<Picture> {
+    if looks_like_svg(bytes) {
+        return parse_svg(bytes).map(|tree| Picture::Svg(Box::new(tree)));
+    }
+    match image::load_from_memory(bytes) {
+        Ok(decoded) => {
+            let rgba = decoded.into_rgba8();
+            Some(Picture::Bitmap(Bitmap {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            }))
+        }
+        Err(error) => {
+            log::debug!("image {key:?} ({} bytes) not decoded: {error}", bytes.len());
+            None
+        }
+    }
+}
+
+/// Parses the serialized markup of an inline `<svg>` element, or `None` when
+/// it does not parse. See [`ImageStore::insert_svg`].
+fn inline_svg_picture(markup: &str) -> Option<Picture> {
+    let markup = xml_from_html_svg(markup);
+    parse_svg(markup.as_bytes()).map(|tree| Picture::Svg(Box::new(tree)))
+}
+
 impl ImageStore {
     /// An empty store.
     pub fn new() -> Self {
@@ -126,25 +156,38 @@ impl ImageStore {
     /// leading bytes. Returns `false`, storing nothing, when `bytes` is not a
     /// supported image.
     pub fn insert_encoded(&mut self, key: ImageKey, bytes: &[u8]) -> bool {
-        let picture = if looks_like_svg(bytes) {
-            parse_svg(bytes).map(|tree| Picture::Svg(Box::new(tree)))
-        } else {
-            match image::load_from_memory(bytes) {
-                Ok(decoded) => {
-                    let rgba = decoded.into_rgba8();
-                    Some(Picture::Bitmap(Bitmap {
-                        width: rgba.width(),
-                        height: rgba.height(),
-                        rgba: rgba.into_raw(),
-                    }))
-                }
-                Err(error) => {
-                    log::debug!("image {key:?} ({} bytes) not decoded: {error}", bytes.len());
-                    None
-                }
-            }
-        };
+        let picture = decode_picture(&key, bytes);
         self.store(key, picture)
+    }
+
+    /// Decodes several image files like [`Self::insert_encoded`], spreading
+    /// the decoding over the browser's worker threads
+    /// ([`common::parallel`]), and stores them in the order given, so a later
+    /// entry replaces an earlier one with the same key.
+    ///
+    /// Each entry is a key and the file's bytes. Returns, for each entry in
+    /// order, whether it was decoded and stored.
+    pub fn insert_encoded_batch(&mut self, images: &[(ImageKey, &[u8])]) -> Vec<bool> {
+        let pictures = common::parallel::map(images, |(key, bytes)| decode_picture(key, bytes));
+        images
+            .iter()
+            .zip(pictures)
+            .map(|((key, _), picture)| self.store(key.clone(), picture))
+            .collect()
+    }
+
+    /// Parses several inline `<svg>` elements like [`Self::insert_svg`],
+    /// spreading the parsing over the browser's worker threads
+    /// ([`common::parallel`]), and stores them in the order given.
+    ///
+    /// Each entry is a key and the element's serialized markup. Returns, for
+    /// each entry in order, whether it was parsed and stored.
+    pub fn insert_svg_batch(&mut self, svgs: &[(ImageKey, String)]) -> Vec<bool> {
+        let pictures = common::parallel::map(svgs, |(_, markup)| inline_svg_picture(markup));
+        svgs.iter()
+            .zip(pictures)
+            .map(|((key, _), picture)| self.store(key.clone(), picture))
+            .collect()
     }
 
     /// Parses SVG `markup` produced by serializing an HTML document's inline
@@ -157,8 +200,7 @@ impl ImageStore {
     /// element does not, and replaces `&nbsp;`. Returns `false`, storing
     /// nothing, when the markup still does not parse.
     pub fn insert_svg(&mut self, key: ImageKey, markup: &str) -> bool {
-        let markup = xml_from_html_svg(markup);
-        let picture = parse_svg(markup.as_bytes()).map(|tree| Picture::Svg(Box::new(tree)));
+        let picture = inline_svg_picture(markup);
         self.store(key, picture)
     }
 
@@ -624,6 +666,32 @@ pub(crate) mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .expect("PNG encodes");
         bytes.into_inner()
+    }
+
+    #[test]
+    fn batches_decode_like_single_inserts_and_report_each_entry() {
+        let (red, blue) = (png(2, 3, [255, 0, 0, 255]), png(5, 4, [0, 0, 255, 255]));
+        let mut store = ImageStore::new();
+        let stored = store.insert_encoded_batch(&[
+            (key("a"), red.as_slice()),
+            (key("broken"), b"not an image".as_slice()),
+            (key("b"), blue.as_slice()),
+            // A later entry with the same key wins.
+            (key("a"), blue.as_slice()),
+        ]);
+        assert_eq!(stored, [true, false, true, true]);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.natural_size(&key("a")), Some((5.0, 4.0)));
+        assert_eq!(store.natural_size(&key("b")), Some((5.0, 4.0)));
+        assert!(!store.contains(&key("broken")));
+
+        let svg = r#"<svg width="30" height="20"><rect width="30" height="20"/></svg>"#;
+        let stored = store.insert_svg_batch(&[
+            (key("svg"), svg.to_owned()),
+            (key("bad"), "<svg".to_owned()),
+        ]);
+        assert_eq!(stored, [true, false]);
+        assert_eq!(store.natural_size(&key("svg")), Some((30.0, 20.0)));
     }
 
     fn key(name: &str) -> ImageKey {
