@@ -326,6 +326,12 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             _ => return Err(JsError::new("TypeError: invalid redirect mode")),
         });
     }
+    if let Some(value) = init.get("signal") {
+        request.set_signal(
+            crate::abort::network_signal(&value)
+                .ok_or_else(|| JsError::new("TypeError: signal must be an AbortSignal"))?,
+        );
+    }
     Ok(())
 }
 

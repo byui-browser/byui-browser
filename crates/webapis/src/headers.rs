@@ -5,6 +5,47 @@ use std::sync::{Arc, Mutex};
 use js::{Function, JsError, JsResult, Object, Realm, Value};
 use net::Headers as HeaderList;
 
+fn iterator(items: Vec<Value>) -> Value {
+    let iterator = Object::new();
+    let position = Arc::new(Mutex::new(0_usize));
+    iterator.set_method(
+        "next",
+        Arc::new(move |_| {
+            let mut position = position.lock().unwrap();
+            let result = Object::new();
+            match items.get(*position) {
+                Some(value) => {
+                    result.set("value", value.clone());
+                    result.set("done", Value::Boolean(false));
+                    *position += 1;
+                }
+                None => {
+                    result.set("value", Value::Undefined);
+                    result.set("done", Value::Boolean(true));
+                }
+            }
+            Ok(Value::Object(result))
+        }),
+    );
+    let this_iterator = iterator.downgrade();
+    iterator.set_method(
+        "@@iterator",
+        Arc::new(move |_| {
+            Ok(this_iterator
+                .upgrade()
+                .map_or(Value::Undefined, Value::Object))
+        }),
+    );
+    Value::Object(iterator)
+}
+
+fn pair(name: &str, value: &str) -> Value {
+    crate::interfaces::array(vec![
+        Value::String(name.to_owned()),
+        Value::String(value.to_owned()),
+    ])
+}
+
 fn build(arguments: &[Value]) -> JsResult<Value> {
     let mut headers = HeaderList::new();
     if let Some(init) = arguments.first() {
@@ -38,11 +79,15 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
                 }
             }
             Value::Object(object) => {
-                for name in object.keys() {
-                    if let Some(value) = object.get(&name) {
-                        headers
-                            .append_str(&name, &value.to_string())
-                            .map_err(|error| JsError::runtime(error.to_string()))?;
+                if let Some(source) = object.internal::<Mutex<HeaderList>>() {
+                    headers = source.lock().unwrap().clone();
+                } else {
+                    for name in object.keys() {
+                        if let Some(value) = object.get(&name) {
+                            headers
+                                .append_str(&name, &value.to_string())
+                                .map_err(|error| JsError::runtime(error.to_string()))?;
+                        }
                     }
                 }
             }
@@ -55,6 +100,7 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
     }
     let headers = Arc::new(Mutex::new(headers));
     let object = Object::new();
+    object.set_internal(Arc::clone(&headers));
     for (method, operation) in [
         ("append", 0),
         ("set", 1),
@@ -113,21 +159,47 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
             let Some(Value::Function(callback)) = args.first() else {
                 return Err(JsError::runtime("Headers.forEach() requires a callback"));
             };
+            let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             let entries = headers_for_entries
                 .lock()
                 .unwrap()
                 .iter()
                 .collect::<Vec<_>>();
             for (name, value) in entries {
-                callback.call(&[
-                    Value::String(value),
-                    Value::String(name.to_string()),
-                    Value::Object(for_each_this.clone()),
-                ])?;
+                callback.call_with_this(
+                    this_arg.clone(),
+                    &[
+                        Value::String(value),
+                        Value::String(name.to_string()),
+                        Value::Object(for_each_this.clone()),
+                    ],
+                )?;
             }
             Ok(Value::Undefined)
         }),
     );
+    for (name, kind) in [("entries", 0_u8), ("keys", 1), ("values", 2)] {
+        let headers = object
+            .internal::<Mutex<HeaderList>>()
+            .expect("Headers state was just installed");
+        let method: js::HostFunction = Arc::new(move |_| {
+            let entries = headers.lock().unwrap().iter().collect::<Vec<_>>();
+            Ok(iterator(
+                entries
+                    .iter()
+                    .map(|(name, value)| match kind {
+                        0 => pair(name.as_str(), value),
+                        1 => Value::String(name.to_string()),
+                        _ => Value::String(value.clone()),
+                    })
+                    .collect(),
+            ))
+        });
+        object.set_method(name, Arc::clone(&method));
+        if name == "entries" {
+            object.set_method("@@iterator", method);
+        }
+    }
     crate::interfaces::adopt(&object, &crate::interfaces::shared_prototype("Headers"));
     Ok(Value::Object(object))
 }

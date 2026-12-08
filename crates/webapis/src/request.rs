@@ -1,4 +1,12 @@
 //! JavaScript Fetch `Request` binding.
+//!
+//! The `headers` attribute is a read-only Web IDL attribute whose returned
+//! `Headers` object remains live: mutating it updates the request's header
+//! list, and repeated reads return the same object.
+//!
+//! The engine does not yet provide a JavaScript `ReadableStream`, so the
+//! `Request.body` attribute is exposed as `null`. Buffered request bodies remain supported through the
+//! consumption methods (`text()`, `json()`, and `arrayBuffer()`).
 
 use std::sync::{Arc, Mutex};
 
@@ -7,9 +15,20 @@ use net::{CacheMode, CredentialsMode, RedirectMode, Request as NetRequest, Reque
 
 use crate::fetch::{apply_init, fulfilled, rejected};
 
+/// Native state retained by a JavaScript `Request` for its `headers` getter.
+struct RequestState {
+    headers: Object,
+}
+
 /// Registers the JavaScript `Request` constructor and its `window` alias.
 pub(crate) fn register(realm: &mut Realm, base_url: Option<&str>) -> JsResult<()> {
     let base_url = base_url.map(str::to_owned);
+    let default_signal = {
+        let signal = Object::new();
+        signal.set("aborted", Value::Boolean(false));
+        signal.set("reason", Value::Undefined);
+        Value::Object(signal)
+    };
     let constructor = Function::from_host_constructor(
         "Request",
         Arc::new(|_| {
@@ -17,13 +36,31 @@ pub(crate) fn register(realm: &mut Realm, base_url: Option<&str>) -> JsResult<()
                 "TypeError: Request constructor requires 'new'",
             ))
         }),
-        Arc::new(move |arguments| build(arguments, base_url.as_deref())),
+        Arc::new(move |arguments| build(arguments, base_url.as_deref(), &default_signal)),
     );
     let prototype = crate::interfaces::shared_prototype("Request");
     crate::interfaces::attach(&constructor, &prototype);
     crate::interfaces::declare_methods(
         &prototype,
         &["clone", "arrayBuffer", "blob", "formData", "json", "text"],
+    );
+    crate::interfaces::declare_receiver_accessor(
+        &prototype,
+        "headers",
+        Some(Function::from_host(
+            "get headers",
+            Arc::new(|_| {
+                let this = js::runtime::host_this();
+                let Value::Object(request) = this else {
+                    return Err(crate::interfaces::illegal_invocation());
+                };
+                request
+                    .internal::<RequestState>()
+                    .map(|state| Value::Object(state.headers.clone()))
+                    .ok_or_else(crate::interfaces::illegal_invocation)
+            }),
+        )),
+        None,
     );
     realm.register_global_value("Request", Value::Function(constructor.clone()))?;
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
@@ -32,12 +69,12 @@ pub(crate) fn register(realm: &mut Realm, base_url: Option<&str>) -> JsResult<()
     Ok(())
 }
 
-fn build(arguments: &[Value], base_url: Option<&str>) -> JsResult<Value> {
+fn build(arguments: &[Value], base_url: Option<&str>, default_signal: &Value) -> JsResult<Value> {
     let input = arguments
         .first()
         .ok_or_else(|| JsError::new("TypeError: Request constructor requires a URL or Request"))?;
-    let (mut request, input_body) = match input {
-        Value::String(url) => (NetRequest::get(resolve_url(url, base_url)?), None),
+    let (mut request, input_body, input_signal) = match input {
+        Value::String(url) => (NetRequest::get(resolve_url(url, base_url)?), None, None),
         Value::Object(source) => {
             let url = source
                 .get("url")
@@ -61,7 +98,7 @@ fn build(arguments: &[Value], base_url: Option<&str>) -> JsResult<Value> {
                     _ => None,
                 })
                 .transpose()?;
-            (request, body)
+            (request, body, source.get("signal"))
         }
         _ => {
             return Err(JsError::new(
@@ -74,19 +111,35 @@ fn build(arguments: &[Value], base_url: Option<&str>) -> JsResult<Value> {
             .set_body(Some(net::Body::from_bytes(body.into_bytes())))
             .map_err(|error| JsError::new(error.to_string()))?;
     }
+    let signal = arguments
+        .get(1)
+        .and_then(|value| match value {
+            Value::Object(init) => init.get("signal"),
+            _ => None,
+        })
+        .or(input_signal)
+        .unwrap_or_else(|| default_signal.clone());
     apply_init(&mut request, arguments.get(1))?;
-    Ok(Value::Object(request_object(request)))
+    if let Some(network_signal) = crate::abort::network_signal(&signal) {
+        request.set_signal(network_signal);
+    }
+    Ok(Value::Object(request_object(request, signal)))
 }
 
 fn resolve_url(url: &str, base_url: Option<&str>) -> JsResult<String> {
     if let Ok(parsed) = net::Url::parse(url) {
-        return Ok(parsed.to_string());
+        return Ok(normalize_url(parsed));
     }
     let base = base_url.ok_or_else(|| JsError::new("TypeError: Invalid URL"))?;
     let base = net::Url::parse(base).map_err(|error| JsError::new(error.to_string()))?;
     base.join(url)
-        .map(|url| url.to_string())
+        .map(normalize_url)
         .map_err(|error| JsError::new(format!("TypeError: Invalid URL: {error}")))
+}
+
+fn normalize_url(mut url: net::Url) -> String {
+    url.set_fragment(None);
+    url.to_string()
 }
 
 fn copy_headers(request: &mut NetRequest, headers: &Object) -> JsResult<()> {
@@ -154,15 +207,22 @@ pub(crate) fn apply_headers_init(request: &mut NetRequest, value: &Value) -> JsR
     }
 }
 
-pub(crate) fn request_object(request: NetRequest) -> Object {
+pub(crate) fn request_object(request: NetRequest, signal: Value) -> Object {
     let request = Arc::new(Mutex::new(request));
     let body_used = Arc::new(Mutex::new(false));
     let object = Object::new();
     let request_snapshot = request.lock().unwrap();
-    object.set("url", Value::String(request_snapshot.url().to_owned()));
-    object.set(
+    object.set_read_only("url", Value::String(request_snapshot.url().to_owned()));
+    // Fetch exposes `method` as a read-only Web IDL attribute. Keep the
+    // normalized method supplied by the network request and prevent script
+    // assignment from changing the request used by fetch().
+    object.define_accessor(
         "method",
-        Value::String(request_snapshot.method().to_string()),
+        {
+            let method = request_snapshot.method().to_string();
+            Arc::new(move || Ok(Value::String(method.clone())))
+        },
+        None,
     );
     object.set(
         "destination",
@@ -185,20 +245,14 @@ pub(crate) fn request_object(request: NetRequest) -> Object {
     );
     object.set("integrity", Value::String(String::new()));
     object.set("keepalive", Value::Boolean(false));
-    // The engine has no ReadableStream value. A non-null marker preserves the
-    // observable distinction between a null body and a supported buffered body.
-    object.set(
-        "body",
-        if request_snapshot.body().is_some() {
-            Value::Object(Object::new())
-        } else {
-            Value::Null
-        },
-    );
-    object.set(
-        "headers",
-        Value::Object(headers_object(Arc::clone(&request))),
-    );
+    object.set_read_only("signal", signal.clone());
+    // The engine has no ReadableStream value yet. Keep the Web IDL attribute
+    // read-only and document the limitation instead of returning a value that
+    // is not a ReadableStream.
+    object.set_read_only("body", Value::Null);
+    object.set_internal(Arc::new(RequestState {
+        headers: headers_object(Arc::clone(&request)),
+    }));
 
     let body_copy_request = Arc::clone(&request);
     let body_copy_used = Arc::clone(&body_used);
@@ -226,6 +280,7 @@ pub(crate) fn request_object(request: NetRequest) -> Object {
     );
     let fetch_request = Arc::clone(&request);
     let fetch_used = Arc::clone(&body_used);
+    let fetch_signal = signal.clone();
     object.set_method(
         "__fetch_init",
         Arc::new(move |_| {
@@ -245,6 +300,7 @@ pub(crate) fn request_object(request: NetRequest) -> Object {
                 None
             };
             let snapshot = request_init_object(&request, body_bytes.as_deref())?;
+            snapshot.set("signal", fetch_signal.clone());
             if body_bytes.is_some() {
                 request
                     .set_body(None)
@@ -256,6 +312,7 @@ pub(crate) fn request_object(request: NetRequest) -> Object {
     );
     let clone_request = Arc::clone(&request);
     let clone_body_used = Arc::clone(&body_used);
+    let clone_signal = signal;
     object.set_method(
         "clone",
         Arc::new(move |_| {
@@ -267,7 +324,7 @@ pub(crate) fn request_object(request: NetRequest) -> Object {
                 .unwrap()
                 .try_clone()
                 .map_err(|error| JsError::new(error.to_string()))?;
-            Ok(Value::Object(request_object(request)))
+            Ok(Value::Object(request_object(request, clone_signal.clone())))
         }),
     );
     let body_used_property = object.clone();
@@ -514,4 +571,54 @@ fn redirect(mode: RedirectMode) -> &'static str {
 }
 fn destination(_destination: net::RequestDestination) -> &'static str {
     ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_is_a_live_prototype_attribute() {
+        let mut realm = Realm::new();
+        register(&mut realm, None).unwrap();
+
+        let mut network_request = NetRequest::get("https://example.test/");
+        network_request
+            .set_header(
+                net::HeaderName::try_from("x-test").unwrap(),
+                net::HeaderValue::try_from("initial").unwrap(),
+            )
+            .unwrap();
+        let Value::Object(request) =
+            Value::Object(request_object(network_request, Value::Undefined))
+        else {
+            panic!("Request constructor did not return an object");
+        };
+
+        assert!(request.get_own("headers").is_none());
+        let Value::Object(headers) = request.get("headers").expect("headers getter") else {
+            panic!("Request.headers was not an object");
+        };
+        let Value::Function(append) = headers.get("append").expect("Headers.append") else {
+            panic!("Headers.append was not a function");
+        };
+        append
+            .call(&[
+                Value::String("X-Test".into()),
+                Value::String("added".into()),
+            ])
+            .unwrap();
+
+        let Value::Function(get) = headers.get("get").expect("Headers.get") else {
+            panic!("Headers.get was not a function");
+        };
+        assert_eq!(
+            get.call(&[Value::String("x-test".into())]).unwrap(),
+            Value::String("initial, added".into())
+        );
+        let Value::Object(headers_again) = request.get("headers").unwrap() else {
+            panic!("Request.headers was not an object on the second read");
+        };
+        assert_eq!(headers, headers_again);
+    }
 }
