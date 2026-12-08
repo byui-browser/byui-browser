@@ -525,11 +525,9 @@ impl Context<'_> {
                 }
             }
             // A grid container whose content is only inline-level wraps it
-            // in one anonymous grid item (CSS Grid 1 §6).
+            // in anonymous grid items (CSS Grid 1 §6).
             BlockContents::Inlines(items) if crate::grid::is_grid(style) => {
-                let list: Vec<BlockBox> = crate::grid::anonymous_item(items, &block.style)
-                    .into_iter()
-                    .collect();
+                let list = crate::grid::anonymous_items(items, &block.style);
                 FlowResult {
                     margin_top: edges.own_top,
                     margin_bottom: edges.own_bottom,
@@ -1554,9 +1552,7 @@ impl Context<'_> {
                 self.grid_intrinsic_sizes(list, &block.style)
             }
             BlockContents::Inlines(items) if crate::grid::is_grid(&block.style) => {
-                let list: Vec<BlockBox> = crate::grid::anonymous_item(items, &block.style)
-                    .into_iter()
-                    .collect();
+                let list = crate::grid::anonymous_items(items, &block.style);
                 self.grid_intrinsic_sizes(&list, &block.style)
             }
             // A single-line row flex container places its items side by

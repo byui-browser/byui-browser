@@ -416,3 +416,84 @@ fn default_none_keeps_live_computed_styles_blocked_after_dom_mutations() {
     );
     assert_eq!(server.requests(), ["/live-style"]);
 }
+
+#[test]
+fn navigate_to_and_sandbox_gate_location_navigation() {
+    let server = Server::new(|_| {
+        HashMap::from([
+            (
+                "/navigation-allowed",
+                Reply::new(
+                    "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts allow-top-navigation; navigate-to 'self'; script-src 'unsafe-inline'\r\n",
+                    "<script>location.href = '/permitted'</script>",
+                ),
+            ),
+            (
+                "/navigation-blocked",
+                Reply::new(
+                    "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts; navigate-to 'self'; script-src 'unsafe-inline'\r\n",
+                    "<script>location.href = '/blocked'</script>",
+                ),
+            ),
+        ])
+    });
+    let runtime = BrowserRuntime::in_memory();
+    let navigations = Arc::new(Mutex::new(Vec::new()));
+    for (path, expected) in [
+        ("navigation-allowed", vec!["/permitted"]),
+        ("navigation-blocked", Vec::new()),
+    ] {
+        let page = server.load(&runtime, path);
+        navigations.lock().unwrap().clear();
+        let observed = Arc::clone(&navigations);
+        let _session = runtime
+            .open_page_with_navigation(
+                &page,
+                Arc::new(Quiet),
+                Arc::new(Quiet),
+                runtime.request_controller(None),
+                runtime.security_context_for_url(&page.url),
+                Arc::new(move |url, _| observed.lock().unwrap().push(url.path().to_owned())),
+            )
+            .unwrap();
+        assert_eq!(navigations.lock().unwrap().as_slice(), expected);
+    }
+}
+
+#[test]
+fn require_sri_for_blocks_missing_metadata_and_uses_valid_metadata() {
+    let server = Server::new(|_| {
+        HashMap::from([
+            (
+                "/sri-missing",
+                Reply::new(
+                    "Content-Type: text/html\r\nContent-Security-Policy: require-sri-for script style\r\n",
+                    "<link rel='stylesheet' href='/missing.css'><script src='/missing.js'></script>",
+                ),
+            ),
+            (
+                "/sri-valid",
+                Reply::new(
+                    "Content-Type: text/html\r\nContent-Security-Policy: require-sri-for script style\r\n",
+                    "<link rel='stylesheet' href='/valid.css' integrity='sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='><script src='/valid.js' integrity='sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='></script>",
+                ),
+            ),
+            ("/valid.css", Reply::new("Content-Type: text/css\r\n", "")),
+            (
+                "/valid.js",
+                Reply::new("Content-Type: text/javascript\r\n", ""),
+            ),
+        ])
+    });
+    let runtime = BrowserRuntime::in_memory();
+    let missing = server.load(&runtime, "sri-missing");
+    assert!(missing.stylesheets.is_empty());
+    assert_eq!(missing.scripts, [""]);
+    let valid = server.load(&runtime, "sri-valid");
+    assert_eq!(valid.stylesheets, [""]);
+    assert_eq!(valid.scripts, [""]);
+    assert_eq!(
+        server.requests(),
+        ["/sri-missing", "/sri-valid", "/valid.css", "/valid.js"]
+    );
+}

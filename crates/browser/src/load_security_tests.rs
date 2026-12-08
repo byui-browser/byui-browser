@@ -9,9 +9,10 @@ fn local_html_never_discovers_or_downloads_active_or_network_resources() {
     let timeline = Mutex::new(Vec::new());
     let page = tokio::runtime::Runtime::new().unwrap().block_on(load_page_with(
         "file:///selected/document.html",
-        |url, destination| {
+        |url, destination, integrity| {
             calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(destination, RequestDestination::Document);
+            assert!(integrity.is_none());
             async move { Ok(Fetched {
                 policy: Some(crate::document_policy::policy_from_headers(&url, &net::Headers::new())),
                 encoding: None,
@@ -45,7 +46,7 @@ fn load_with_csp(body: &str, csp: &str, subresources: &[(&str, &str)]) -> (Page,
         .unwrap()
         .block_on(load_page_with(
             "https://app.test/",
-            |url: Url, destination| {
+            |url: Url, destination, _integrity| {
                 requested.lock().unwrap().push(url.to_string());
                 let body = if destination == RequestDestination::Document {
                     Some(body.to_owned())

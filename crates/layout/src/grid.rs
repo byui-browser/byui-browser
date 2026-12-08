@@ -2161,10 +2161,16 @@ impl Context<'_> {
         height: Option<f32>,
     ) -> BlockResult {
         let cb = ContainingBlock::new(area_width, area_height);
-        if width.is_none() && height.is_none() {
+        // A grid item establishes an independent formatting context (CSS
+        // Grid 1 §6.1), so its children's margins and floats stay inside it.
+        if width.is_none() && height.is_none() && source.establishes_bfc {
             return self.layout_block_level(source, cb, None);
         }
         let mut item = source.clone();
+        item.establishes_bfc = true;
+        if width.is_none() && height.is_none() {
+            return self.layout_block_level(&item, cb, None);
+        }
         let mut computed = (*item.style).clone();
         if computed.box_sizing == BoxSizing::BorderBox {
             if width.is_none()
@@ -2211,9 +2217,37 @@ fn in_flow_items(list: &[BlockBox]) -> Vec<&BlockBox> {
     items
 }
 
-/// The anonymous grid item wrapping a grid container's inline content, or
-/// `None` when the content is only collapsible white space.
-pub(crate) fn anonymous_item(
+/// The grid items of a grid container whose content is only inline-level:
+/// each run of inline content that is not only collapsible white space is
+/// wrapped in an anonymous grid item (CSS Grid 1 §6). A broken image's `alt`
+/// text stands for the image element, so it is an item of its own.
+pub(crate) fn anonymous_items(
+    items: &[crate::box_tree::InlineItem],
+    style: &Rc<ComputedStyle>,
+) -> Vec<BlockBox> {
+    let mut list = Vec::new();
+    let mut run = Vec::new();
+    for item in items {
+        if let crate::box_tree::InlineItem::Text {
+            node,
+            element: Some(element),
+            ..
+        } = item
+            && element == node
+        {
+            list.extend(anonymous_item(&std::mem::take(&mut run), style));
+            list.extend(anonymous_item(std::slice::from_ref(item), style));
+        } else {
+            run.push(item.clone());
+        }
+    }
+    list.extend(anonymous_item(&run, style));
+    list
+}
+
+/// The anonymous grid item wrapping one run of a grid container's inline
+/// content, or `None` when the run is only collapsible white space.
+fn anonymous_item(
     items: &[crate::box_tree::InlineItem],
     style: &Rc<ComputedStyle>,
 ) -> Option<BlockBox> {

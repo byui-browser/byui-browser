@@ -1122,7 +1122,14 @@ impl BrowserRuntime {
             })
         } else {
             let navigation_policy = policy.clone();
-            Arc::new(move |url, behavior| navigate(navigation_policy.upgrade_url(url), behavior))
+            Arc::new(move |url, behavior| {
+                let url = navigation_policy.upgrade_url(url);
+                if document_policy::allows_navigation(&navigation_policy, &url) {
+                    navigate(url, behavior);
+                } else {
+                    log::debug!("CSP navigation denied: {url}");
+                }
+            })
         };
         // Links and forms that target a new tab bypass `Location`, so this
         // document's `beforeunload` does not run for them.
