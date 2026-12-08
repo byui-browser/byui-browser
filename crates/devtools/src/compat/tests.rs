@@ -483,6 +483,19 @@ fn interaction_and_text_quality_limitations_are_reported_precisely() {
     }
 }
 
+/// `border-bottom-color` only shows on a box that has a bottom border, so the
+/// generic probe (which never adds a visible one) used to report it as having
+/// no effect.
+#[test]
+fn border_bottom_color_is_not_flagged_as_missing() {
+    let report = audit("", &[".a {border-bottom-color:#1a1a1a}"], &[], None);
+    assert!(
+        !has(&report, Area::CssProperty, "border-bottom-color"),
+        "{:?}",
+        report.findings
+    );
+}
+
 #[test]
 fn logical_sizing_and_clear_properties_are_not_flagged_as_missing() {
     let report = audit(
