@@ -447,14 +447,10 @@ fn script_errors_alerts_and_failed_loads_are_reported() {
     assert!(console.contains("[alert] hello"), "{console}");
     assert!(console.contains("[error]"), "{console}");
 
-    let (text, is_error) = client.call("navigate", json!({ "url": format!("{base}/missing") }));
-    assert!(is_error && text.contains("404"), "{text}");
-    // The previous page is still open.
-    assert!(
-        client
-            .ok("get_page_info", json!({}))
-            .contains("Title: Broken")
-    );
+    // Like other browsers, the page a server sends with an error status is
+    // shown instead of a built-in error page.
+    let text = client.ok("navigate", json!({ "url": format!("{base}/missing") }));
+    assert!(text.contains("Not found"), "{text}");
 }
 
 #[test]
