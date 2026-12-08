@@ -32,17 +32,16 @@ pub(crate) struct Context<'a> {
 /// - Canvas background propagation from the root element or `body`
 ///   (CSS Backgrounds 3 §2.11.2).
 ///
-/// `display:flex` and `display:inline-flex` use a single-line flex subset with
-/// `flex-direction:row|column`, `flex-basis`, `flex-grow`, `flex-shrink`, and
-/// `gap`. Main-axis free-space distribution and `align-items` start, center,
-/// and end placement are supported for definite cross sizes. Wrapping, full
-/// baseline/stretch alignment, and anonymous flex items for mixed text are
-/// not implemented.
-/// Grid currently supports one column of items with explicit
-/// `grid-template-rows` length/percentage/`auto` tracks. Items start at their
-/// row's beginning but retain natural sizes. Columns, `repeat()`, flexible
-/// tracks, auto-placement beyond this single column, and item stretching are
-/// not implemented; unsupported grid placement falls back to source order.
+/// `display:flex` and `display:inline-flex` use a flex subset with
+/// `flex-direction:row|row-reverse|column|column-reverse`, wrapping, `flex-basis`, `flex-grow`,
+/// `flex-shrink`, and `gap`. Main-axis free-space distribution and
+/// `align-items` start, center, end, stretch, safe/unsafe, and first/last
+/// baseline placement are supported for definite cross sizes, including
+/// per-line placement in wrapped containers. Anonymous flex items for mixed
+/// text, full baseline-sharing groups, and complete flex sizing constraints
+/// are not implemented.
+/// Grid modes are preserved distinctly in computed display values, but still
+/// use ordinary flow layout.
 /// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
 ///   model with the automatic table layout algorithm: anonymous table boxes
 ///   for misplaced content, captions, header and footer groups, `colspan`

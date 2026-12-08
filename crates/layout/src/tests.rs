@@ -162,6 +162,39 @@ fn webkit_flexbox_aliases_place_items_on_both_axes() {
 }
 
 #[test]
+fn webkit_alignment_aliases_work_with_legacy_box_display() {
+    let (document, tree) = lay_out(
+        "<body><div id='center'><div id='center-item'></div></div>\
+         <div id='end'><div id='end-item'></div></div></body>",
+        "body { margin: 0 } \
+         #center, #end { display: -webkit-box; width: 200px; height: 100px } \
+         #center { -webkit-align-items: center; -webkit-box-pack: center } \
+         #end { -webkit-box-align: end; -webkit-box-pack: end } \
+         #center-item, #end-item { width: 50px; height: 20px }",
+        300.0,
+    );
+    let center = box_for(&tree, &document, "center-item");
+    let end = box_for(&tree, &document, "end-item");
+    assert_close(center.rect.x, 75.0);
+    assert_close(center.rect.y, 40.0);
+    assert_close(end.rect.x, 150.0);
+    assert_close(end.rect.y, 180.0);
+}
+
+#[test]
+fn webkit_box_align_stretch_reaches_flex_cross_sizing() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='item'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; width: 200px; height: 100px; \
+         -webkit-box-align: stretch } #item { width: 50px }",
+        300.0,
+    );
+    let item = box_for(&tree, &document, "item");
+    assert_close(item.rect.width, 50.0);
+    assert_close(item.rect.height, 100.0);
+}
+
+#[test]
 fn flex_basis_overrides_the_main_size_before_growth() {
     let (document, tree) = lay_out(
         "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",

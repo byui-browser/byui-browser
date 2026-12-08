@@ -120,6 +120,14 @@ fn webkit_box_maps_to_flex_and_box_orient_to_flex_direction() {
         sheet("div { -webkit-box-orient: horizontal }", "flex-direction").as_deref(),
         Some("row")
     );
+    assert_eq!(
+        sheet("div { -webkit-align-items: center }", "align-items").as_deref(),
+        Some("center")
+    );
+    assert_eq!(
+        sheet("div { -webkit-box-align: start }", "align-items").as_deref(),
+        Some("flex-start")
+    );
 }
 
 #[test]

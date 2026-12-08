@@ -6,6 +6,7 @@
 
 use crate::box_tree::{BlockBox, BlockContents};
 use crate::control::SELECT_ARROW_ROOM;
+use crate::inline::{first_baseline, last_baseline};
 use crate::layout::Context;
 use std::sync::Arc;
 
@@ -108,9 +109,14 @@ impl Context<'_> {
     ) -> BlockResult {
         let style = &block.style;
         let basis = Some(cb.width);
-        let padding = style.outer_edges(basis).horizontal();
-        let margin_left = style.margin.left.resolve(basis);
-        let margin_right = style.margin.right.resolve(basis);
+        let edge_basis = if style.writing_mode_vertical {
+            cb.height
+        } else {
+            basis
+        };
+        let padding = style.outer_edges(edge_basis).horizontal();
+        let margin_left = style.margin.left.resolve(edge_basis);
+        let margin_right = style.margin.right.resolve(edge_basis);
         let used_width = match &block.contents {
             // A replaced box's width is never `auto` by now (CSS 2.2
             // §10.3.4): it comes from its natural size or ratio.
@@ -376,9 +382,14 @@ impl Context<'_> {
         };
         let style = &block.style;
         let basis = Some(cb.width);
-        let padding = style.outer_edges(basis);
-        let margin_top = style.margin.top.resolve_or_zero(basis);
-        let margin_bottom = style.margin.bottom.resolve_or_zero(basis);
+        let edge_basis = if style.writing_mode_vertical {
+            cb.height
+        } else {
+            basis
+        };
+        let padding = style.outer_edges(edge_basis);
+        let margin_top = style.margin.top.resolve_or_zero(edge_basis);
+        let margin_bottom = style.margin.bottom.resolve_or_zero(edge_basis);
         // Percentage heights resolve only against a definite containing block
         // height; otherwise they behave as `auto` (CSS 2.2 §10.5).
         let control = self.control_size(block, basis, cb.height);
@@ -655,7 +666,7 @@ impl Context<'_> {
                     bottom: margin_bottom,
                     left: margin_left,
                 },
-                padding: style.padding.map(|v| v.resolve_or_zero(basis)),
+                padding: style.padding.map(|v| v.resolve_or_zero(edge_basis)),
                 style: control_box_style(block, style),
                 placement: placement(style),
                 children,
@@ -817,9 +828,8 @@ impl Context<'_> {
     /// Lays out a flex container's items in row or column direction, in
     /// `order`-modified document order. `flex-wrap` breaks items into lines
     /// (a column wraps only with a definite height) and `align-content`
-    /// distributes the lines. Baseline alignment and `row-reverse` /
-    /// `column-reverse` are not implemented; `wrap-reverse` is limited to
-    /// stacking lines from the cross end and mirroring start/end alignment.
+    /// distributes the lines. Baseline alignment is supported for the first
+    /// and last line baselines; `wrap-reverse` mirrors cross-axis line order.
     ///
     /// Absolutely positioned children are not flex items; their static
     /// position is the container's content-box origin. `float` does not apply
@@ -856,10 +866,42 @@ impl Context<'_> {
                 absolutes,
             };
         }
-        let column = style.flex_column;
+        // A row follows the inline axis, which is physical vertical in a
+        // vertical writing mode; a column follows the horizontal block axis.
+        let column = if style.writing_mode_vertical && !style.flex_column {
+            true
+        } else if style.writing_mode_vertical && style.flex_column {
+            false
+        } else {
+            style.flex_column
+        };
+        let main_reverse = style.flex_main_reverse
+            ^ (style.writing_mode_vertical && style.flex_column && style.writing_mode_vertical_rl)
+            ^ (style.writing_mode_vertical && !style.flex_column && style.direction_rtl);
+        // Reverse the physical cross axis for RTL columns and for the inline
+        // direction of vertical-writing columns.
+        let cross_reverse = if style.writing_mode_vertical {
+            if style.flex_column {
+                style.direction_rtl
+            } else {
+                style.writing_mode_vertical_rl
+            }
+        } else {
+            column && style.direction_rtl
+        };
+        let cross_available = if column { width } else { height.unwrap_or(0.0) };
         let available = if column { height.unwrap_or(0.0) } else { width };
+        // Percentages on margins and padding resolve against the containing
+        // block's inline size. In vertical writing modes that is its physical
+        // height, not its physical width. This basis is only for box edges;
+        // the physical `width` property still resolves against width.
+        let edge_basis = if style.writing_mode_vertical {
+            height
+        } else {
+            Some(width)
+        };
         // The gap between items on a line, and the gap between lines.
-        let (main_gap, cross_gap) = if column {
+        let (main_gap, cross_gap) = if style.flex_column {
             (style.row_gap, style.column_gap)
         } else {
             (style.column_gap, style.row_gap)
@@ -867,7 +909,7 @@ impl Context<'_> {
         // Each item's main-axis padding: free space is what is left after
         // the items' outer sizes, not just their content sizes.
         let main_padding = |item: &BlockBox| {
-            let padding = item.style.outer_edges(Some(width));
+            let padding = item.style.outer_edges(edge_basis);
             if column {
                 padding.vertical()
             } else {
@@ -962,17 +1004,20 @@ impl Context<'_> {
             } else {
                 (margin.left, margin.right)
             };
-            start.resolve_or_zero(Some(width)) + end.resolve_or_zero(Some(width))
+            start.resolve_or_zero(edge_basis) + end.resolve_or_zero(edge_basis)
         };
         // `auto` margins on the main axis share positive free space, which
         // then leaves nothing for `justify-content` (§8.1).
         let main_auto = |item: &BlockBox| {
             let margin = item.style.margin;
-            let (start, end) = if column {
+            let (mut start, mut end) = if column {
                 (margin.top, margin.bottom)
             } else {
                 (margin.left, margin.right)
             };
+            if main_reverse {
+                std::mem::swap(&mut start, &mut end);
+            }
             (start == Dimension::Auto, end == Dimension::Auto)
         };
         let hypothetical_outer =
@@ -1066,8 +1111,8 @@ impl Context<'_> {
             style.content_height(Some(width), height)
         };
         // Each item's `align-self`, defaulting to the container's
-        // `align-items`; `normal` and `baseline` act as `stretch` and
-        // `flex-start` (baseline alignment is not implemented).
+        // `align-items`; `normal` acts as `stretch`. Baseline alignment is
+        // resolved from the first line baseline of each item below.
         let alignment = |item: &BlockBox| -> &'static str {
             let own = item.style.flex_align_self.as_str();
             let value = if own == "auto" {
@@ -1077,18 +1122,52 @@ impl Context<'_> {
             };
             match value {
                 "center" => "center",
+                "safe center" => "safe-center",
+                "unsafe center" => "center",
                 "flex-end" | "end" | "self-end" => "flex-end",
-                "flex-start" | "start" | "self-start" | "baseline" => "flex-start",
+                "safe flex-end" | "safe end" => "safe-flex-end",
+                "unsafe flex-end" | "unsafe end" => "flex-end",
+                "safe start" | "unsafe start" | "safe self-start" | "unsafe self-start" => {
+                    "flex-start"
+                }
+                "safe self-end" | "unsafe self-end" => {
+                    if cross_reverse && column {
+                        "flex-start"
+                    } else {
+                        "flex-end"
+                    }
+                }
+                "left" if column && !cross_reverse => "flex-start",
+                "right" if column && !cross_reverse => "flex-end",
+                "left" if column && cross_reverse => "flex-end",
+                "right" if column && cross_reverse => "flex-start",
+                "baseline" if !column => "baseline",
+                "first baseline" if !column => "first-baseline",
+                "last baseline" if !column => "last-baseline",
+                "flex-start" | "start" | "self-start" => "flex-start",
                 _ => "stretch",
             }
         };
+        // A flex item without an in-flow line box (for example a replaced or
+        // empty item) synthesizes its baseline at its bottom border edge.
+        let item_baseline = |result: &BlockResult, last: bool| {
+            let baseline = if last {
+                last_baseline(&result.fragment)
+            } else {
+                first_baseline(&result.fragment)
+            };
+            baseline.unwrap_or(result.fragment.rect.height)
+        };
         let cross_auto = |item: &BlockBox| {
             let margin = item.style.margin;
-            let (start, end) = if column {
+            let (mut start, mut end) = if column {
                 (margin.left, margin.right)
             } else {
                 (margin.top, margin.bottom)
             };
+            if cross_reverse {
+                std::mem::swap(&mut start, &mut end);
+            }
             (start == Dimension::Auto, end == Dimension::Auto)
         };
 
@@ -1098,10 +1177,10 @@ impl Context<'_> {
         let used_margins = |item: &BlockBox| {
             let margin = item.style.margin;
             crate::Edges {
-                top: margin.top.resolve_or_zero(Some(width)),
-                right: margin.right.resolve_or_zero(Some(width)),
-                bottom: margin.bottom.resolve_or_zero(Some(width)),
-                left: margin.left.resolve_or_zero(Some(width)),
+                top: margin.top.resolve_or_zero(edge_basis),
+                right: margin.right.resolve_or_zero(edge_basis),
+                bottom: margin.bottom.resolve_or_zero(edge_basis),
+                left: margin.left.resolve_or_zero(edge_basis),
             }
         };
         // Lays an item out at its main size `target` (a content size) and,
@@ -1109,6 +1188,16 @@ impl Context<'_> {
         let lay_out_item = |source: &BlockBox, target: f32, cross_size: Option<f32>| {
             let mut item = source.clone();
             let mut computed = (*item.style).clone();
+            // Resolve edge percentages against the writing-mode-aware inline
+            // basis before ordinary block layout consumes this flex item.
+            // Auto margins stay auto so flex distribution can consume them.
+            computed.padding = computed
+                .padding
+                .map(|value| Dimension::Px(value.resolve_or_zero(edge_basis)));
+            computed.margin = computed.margin.map(|value| match value {
+                Dimension::Auto => Dimension::Auto,
+                value => Dimension::Px(value.resolve_or_zero(edge_basis)),
+            });
             // `target` is a content size, whatever the item's `box-sizing`.
             // Convert the cross size to a content size too before switching
             // the item to `content-box`, so a border-box cross size keeps
@@ -1138,7 +1227,7 @@ impl Context<'_> {
             let item_width = if column {
                 width
             } else {
-                target + item.style.outer_edges(Some(width)).horizontal()
+                target + item.style.outer_edges(edge_basis).horizontal()
             };
             self.layout_block_level(&item, ContainingBlock::new(item_width, height), None)
         };
@@ -1159,9 +1248,9 @@ impl Context<'_> {
                         || cross_auto(item) != (false, false))
                     && !matches!(item.contents, BlockContents::Replaced(_));
                 let cross_size = shrink_cross.then(|| {
-                    let margins = item.style.margin.left.resolve_or_zero(Some(width))
-                        + item.style.margin.right.resolve_or_zero(Some(width));
-                    let edges = item.style.outer_edges(Some(width)).horizontal();
+                    let margins = item.style.margin.left.resolve_or_zero(edge_basis)
+                        + item.style.margin.right.resolve_or_zero(edge_basis);
+                    let edges = item.style.outer_edges(edge_basis).horizontal();
                     let (min_content, max_content) = self.intrinsic_content_sizes(item);
                     max_content
                         .min((width - margins - edges).max(0.0))
@@ -1190,6 +1279,34 @@ impl Context<'_> {
                 Some(cross) if !wraps => cross,
                 _ => content,
             };
+            // Baseline-aligned items form a baseline-sharing group. The line
+            // must reserve the largest distance above the shared baseline and
+            // the largest distance below it; using only the tallest item can
+            // clip an item whose baseline is higher but whose descent is
+            // larger.
+            if !column {
+                let (above, below) = line
+                    .range
+                    .clone()
+                    .filter(|&i| {
+                        matches!(
+                            alignment(list[i]),
+                            "baseline" | "first-baseline" | "last-baseline"
+                        )
+                    })
+                    .map(|i| {
+                        let result = &results[i];
+                        let baseline = item_baseline(result, alignment(list[i]) == "last-baseline");
+                        (baseline, (result.fragment.rect.height - baseline).max(0.0))
+                    })
+                    .fold(
+                        (0.0_f32, 0.0_f32),
+                        |(above, below), (item_above, item_below)| {
+                            (above.max(item_above), below.max(item_below))
+                        },
+                    );
+                line.cross = line.cross.max(above + below);
+            }
         }
         // `align-content` distributes a multi-line container's free cross
         // space between its lines (§9.4 step 15, CSS Box Alignment 3 §5).
@@ -1227,36 +1344,35 @@ impl Context<'_> {
         for line in &mut flex_lines {
             line.cross += cross_grow;
         }
-        // In a row (or a wrapping column), `stretch` items with an `auto`
-        // cross size and no `auto` cross margins become as large as their
-        // line (§9.4 step 11).
-        if !column || wraps {
-            for line in &flex_lines {
-                for i in line.range.clone() {
-                    let item = list[i];
-                    let cross_property = if column {
-                        item.style.width
-                    } else {
-                        item.style.height
-                    };
-                    if alignment(item) != "stretch"
-                        || cross_property != Dimension::Auto
-                        || cross_auto(item) != (false, false)
-                    {
-                        continue;
-                    }
-                    let margin = used_margins(item);
-                    let edges = item.style.outer_edges(Some(width));
-                    let rect = results[i].fragment.rect;
-                    let (margins, edges, current) = if column {
-                        (margin.horizontal(), edges.horizontal(), rect.width)
-                    } else {
-                        (margin.vertical(), edges.vertical(), rect.height)
-                    };
-                    let stretched = (line.cross - margins - edges).max(0.0);
-                    if (current - edges - stretched).abs() > 0.01 {
-                        results[i] = lay_out_item(item, targets[i], Some(stretched));
-                    }
+        // `stretch` items with an `auto` cross size and no `auto` cross
+        // margins become as large as their line (§9.4 step 11). This applies
+        // to both row and column flex directions; column flex items must not
+        // rely on ordinary block auto-width resolution for this behavior.
+        for line in &flex_lines {
+            for i in line.range.clone() {
+                let item = list[i];
+                let cross_property = if column {
+                    item.style.width
+                } else {
+                    item.style.height
+                };
+                if alignment(item) != "stretch"
+                    || cross_property != Dimension::Auto
+                    || cross_auto(item) != (false, false)
+                {
+                    continue;
+                }
+                let margin = used_margins(item);
+                let edges = item.style.outer_edges(edge_basis);
+                let rect = results[i].fragment.rect;
+                let (margins, edges, current) = if column {
+                    (margin.horizontal(), edges.horizontal(), rect.width)
+                } else {
+                    (margin.vertical(), edges.vertical(), rect.height)
+                };
+                let stretched = (line.cross - margins - edges).max(0.0);
+                if (current - edges - stretched).abs() > 0.01 {
+                    results[i] = lay_out_item(item, targets[i], Some(stretched));
                 }
             }
         }
@@ -1274,6 +1390,35 @@ impl Context<'_> {
         for line_index in line_order {
             let line = &flex_lines[line_index];
             let line_cross = line.cross;
+            let line_cursor = if cross_reverse {
+                cross_available - cross_cursor - line_cross
+            } else {
+                cross_cursor
+            };
+            let first_baseline_target = line
+                .range
+                .clone()
+                .filter(|&i| matches!(alignment(list[i]), "baseline" | "first-baseline"))
+                .filter_map(|i| {
+                    results[i]
+                        .as_ref()
+                        .map(|result| item_baseline(result, false))
+                })
+                .fold(None, |current, value| {
+                    Some(current.map_or(value, |current: f32| current.max(value)))
+                });
+            let last_baseline_target = line
+                .range
+                .clone()
+                .filter(|&i| alignment(list[i]) == "last-baseline")
+                .filter_map(|i| {
+                    results[i]
+                        .as_ref()
+                        .and_then(|result| last_baseline(&result.fragment))
+                })
+                .fold(None, |current, value| {
+                    Some(current.map_or(value, |current: f32| current.max(value)))
+                });
             let mut cursor = line.leading;
             let last = line.range.end - 1;
             for i in line.range.clone() {
@@ -1295,7 +1440,18 @@ impl Context<'_> {
                 let cross_free = line_cross - outer_cross;
                 let aligned = match (alignment(item), reverse) {
                     ("center", _) => cross_free / 2.0,
-                    ("flex-end", false) | (_, true) if alignment(item) != "flex-end" => {
+                    ("safe-center", _) => (cross_free / 2.0).max(0.0),
+                    ("baseline" | "first-baseline", _) => first_baseline_target
+                        .map(|target| target - item_baseline(&result, false))
+                        .unwrap_or(0.0),
+                    ("last-baseline", _) => last_baseline_target
+                        .map(|target| target - item_baseline(&result, true))
+                        .unwrap_or(0.0),
+                    ("safe-flex-end", false) if cross_free > 0.0 => cross_free,
+                    ("safe-flex-end", _) => 0.0,
+                    ("flex-end", false) | (_, true)
+                        if alignment(item) != "flex-end" && alignment(item) != "safe-flex-end" =>
+                    {
                         if reverse {
                             cross_free
                         } else {
@@ -1305,18 +1461,27 @@ impl Context<'_> {
                     ("flex-end", false) => cross_free,
                     _ => 0.0,
                 };
-                let cross_offset = match cross_auto(item) {
+                let logical_offset = match cross_auto(item) {
                     (true, true) => cross_free.max(0.0) / 2.0,
                     (true, false) => cross_free.max(0.0),
                     (false, true) => 0.0,
                     (false, false) => aligned,
-                } + cross_margin_start
-                    + cross_cursor;
+                };
+                let cross_offset = if cross_reverse {
+                    line_cross - outer_cross - logical_offset + cross_margin_start + line_cursor
+                } else {
+                    logical_offset + cross_margin_start + line_cursor
+                };
                 let (start_auto, end_auto) = main_auto(item);
                 let before = if start_auto { line.auto_share } else { 0.0 };
                 let after = if end_auto { line.auto_share } else { 0.0 };
                 let (mut fragment, nested) = if column {
-                    let placed = result.place(cross_offset, cursor + before + margin.top);
+                    let main_position = if main_reverse {
+                        available - cursor - before - margin.bottom - size.height
+                    } else {
+                        cursor + before + margin.top
+                    };
+                    let placed = result.place(cross_offset, main_position);
                     cursor += before
                         + size.height
                         + margin.vertical()
@@ -1325,7 +1490,12 @@ impl Context<'_> {
                         + distributed_gap;
                     placed
                 } else {
-                    let placed = result.place(cursor + before + margin.left, cross_offset);
+                    let main_position = if main_reverse {
+                        available - cursor - before - margin.right - size.width
+                    } else {
+                        cursor + before + margin.left
+                    };
+                    let placed = result.place(main_position, cross_offset);
                     cursor += before
                         + size.width
                         + margin.horizontal()
@@ -1370,7 +1540,12 @@ impl Context<'_> {
         if crate::table::is_table(block) {
             return self.table_intrinsic_sizes(block);
         }
-        let row_flex = !block.style.flex_column
+        let physical_column = if block.style.writing_mode_vertical {
+            !block.style.flex_column
+        } else {
+            block.style.flex_column
+        };
+        let row_flex = !physical_column
             && matches!(
                 block.style.display,
                 crate::style::Display::Box {
