@@ -1112,58 +1112,15 @@ impl App {
         self.tab.chrome.can_go_forward = self.tab.browser_state.can_go_forward();
     }
 
-    fn request_devtools(&self) {
+    fn request_devtools(&mut self) {
         if let Some(proxy) = &self.proxy {
             let _ = proxy.send_event(UserEvent::OpenDevtools {
                 tab: self.tab.id,
                 document: self.tab.document_id,
             });
+        } else {
+            self.toggle_elements();
         }
-    }
-
-    fn open_devtools_window(&mut self, event_loop: &ActiveEventLoop) {
-        self.ensure_devtools_panel();
-        if let Some(window) = &self.devtools_window {
-            window.request_redraw();
-            return;
-        }
-        let attributes = Window::default_attributes()
-            .with_title("BYUI Browser DevTools")
-            .with_inner_size(LogicalSize::new(900.0, 620.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 360.0));
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
-            Err(error) => {
-                log::error!("failed to create DevTools window: {error}");
-                return;
-            }
-        };
-        let context = softbuffer::Context::new(window.clone()).unwrap_or_else(|error| {
-            log::error!("failed to create DevTools drawing context: {error}");
-            panic!("failed to create DevTools drawing context: {error}");
-        });
-        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap_or_else(|error| {
-            log::error!("failed to create DevTools window surface: {error}");
-            panic!("failed to create DevTools window surface: {error}");
-        });
-        let live_html = self.tab.page_events.snapshot_html();
-        let html = live_html
-            .as_deref()
-            .filter(|html| !html.is_empty())
-            .or_else(|| self.tab.loaded_page.as_ref().map(|page| page.html.as_str()));
-        let mut panel = ElementsPanel::new(html);
-        sync_devtools_panel(
-            &mut panel,
-            &self.tab.network_log,
-            &self.tab.console,
-            &self.tab.performance,
-        );
-        self.tab.devtools_panel = Some(panel);
-        self.devtools_cursor = None;
-        self.devtools_surface = Some(surface);
-        self.devtools_window = Some(window.clone());
-        log::info!("DevTools window opened");
-        window.request_redraw();
     }
 
     fn close_devtools_window(&mut self) {
@@ -2465,6 +2422,14 @@ impl App {
         self.page_press = false;
         self.frame_key = None;
         self.redraw();
+    }
+
+    fn toggle_elements(&mut self) {
+        if self.tab.elements.is_some() {
+            self.close_elements();
+        } else {
+            self.show_elements();
+        }
     }
 
     /// Opens the dock (if needed) on the Compatibility tab and audits the
@@ -4368,7 +4333,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::OpenDevtools { tab, document } => {
                 if self
@@ -4376,7 +4341,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .is_some_and(|state| state.document_id == document)
                 {
                     self.switch_tab(tab);
-                    self.open_devtools_window(event_loop);
+                    self.toggle_elements();
                 }
             }
             event => self.handle_user_event(event),
@@ -5378,6 +5343,18 @@ mod tests {
         assert!(app.tab.elements.is_some());
         assert!(app.tab.loaded_page.is_none());
         app.key_pressed(&Key::Named(NamedKey::Escape));
+        assert!(app.tab.elements.is_none());
+    }
+
+    #[test]
+    fn devtools_shortcut_toggles_the_inspector_dock() {
+        let mut app = app();
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+        app.key_pressed(&Key::Character("h".into()));
+        assert!(app.tab.elements.is_some());
+
+        app.key_pressed(&Key::Character("h".into()));
         assert!(app.tab.elements.is_none());
     }
 
