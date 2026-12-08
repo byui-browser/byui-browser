@@ -447,3 +447,59 @@ fn svg_paint_properties_inherit_into_inline_svg() {
     assert_eq!(get("path", "stroke-width").as_deref(), Some("2"));
     assert_eq!(get("path", "color").as_deref(), Some("#9aa0a6"));
 }
+
+/// Elements at the same depth are styled concurrently. Every one of many
+/// siblings and their children must still inherit from its own parent,
+/// resolve `rem` against the root, count its animation, and come back in
+/// document order.
+#[test]
+fn wide_documents_inherit_per_parent_and_keep_document_order() {
+    let groups = 300;
+    let mut markup = String::from("<html><body>");
+    for group in 0..groups {
+        markup.push_str(&format!(
+            "<section id='s{group}' style='color: rgb({}, 0, 0); font-size: {}px'>\
+             <p id='p{group}' class='spin'><b id='b{group}'>x</b></p></section>",
+            group % 256,
+            10 + group % 7
+        ));
+    }
+    markup.push_str("</body></html>");
+    let document = html::parse_raw_html(&markup);
+    let sheet = css::parse_stylesheet(
+        "html { font-size: 20px } p { font-size: 2em } \
+         p::before { content: 'x'; font-size: 1rem } \
+         @keyframes turn { from { opacity: 0 } to { opacity: 1 } } \
+         .spin { animation: turn 10s linear }",
+    );
+    let styles = css::style_document_at(&document, &[sheet], std::time::Duration::from_secs(5));
+    assert_eq!(styles.running_animations, groups);
+    for group in 0..groups {
+        let node = |prefix: &str| {
+            document
+                .get_element_by_id(&format!("{prefix}{group}"))
+                .expect("element exists")
+        };
+        let color = format!("rgb({}, 0, 0)", group % 256);
+        let size = 2 * (10 + group % 7);
+        assert_eq!(
+            styles.value_for(node("b"), "color"),
+            styles.value_for(node("s"), "color"),
+            "group {group} inherits {color}"
+        );
+        assert_eq!(
+            styles.value_for(node("b"), "font-size"),
+            Some(format!("{size}px").as_str())
+        );
+        assert_eq!(styles.value_for(node("p"), "opacity"), Some("0.5"));
+        assert_eq!(
+            styles
+                .pseudo_declarations_for(node("p"), css::PseudoElement::Before)
+                .and_then(|declarations| declarations
+                    .iter()
+                    .find(|declaration| declaration.property == "font-size"))
+                .map(|declaration| declaration.value.as_str()),
+            Some("20px")
+        );
+    }
+}
