@@ -46,6 +46,10 @@ pub(crate) const CSS_WIDE_KEYWORDS: [&str; 5] =
 /// Properties 1 §4.4); the cascade maps those to physical sides. The `-webkit-`, `-ms-`,
 /// `-moz-`, and `-o-` prefixed `transform` and `transform-origin` map to the
 /// standard properties.
+/// The grid shorthands (`grid`, `grid-template`, `grid-row`, `grid-column`,
+/// `grid-area`), `gap` and its legacy `grid-gap` / `grid-row-gap` /
+/// `grid-column-gap` spellings, and the `place-items`, `place-content`, and
+/// `place-self` alignment shorthands expand as [`crate::grid`] describes.
 /// `outline` expands width, style, and color. `text-decoration` currently
 /// expands its line component; style, thickness, and explicit color are not
 /// interpreted.
@@ -151,6 +155,11 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             property: property.to_owned(),
             value,
         });
+    }
+    if let Some(longhands) =
+        crate::grid::expand_shorthand(&declaration.property, &declaration.value)
+    {
+        return longhands;
     }
     if declaration.property == "display" {
         return vec![Declaration {
