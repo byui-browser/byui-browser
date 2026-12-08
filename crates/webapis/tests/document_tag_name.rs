@@ -3,15 +3,8 @@
 use js::{Realm, Value};
 use webapis::{Document, register_document};
 
-fn realm(markup: &str) -> Realm {
-    let mut realm = Realm::new();
-    register_document(
-        &mut realm,
-        Document::from_html_document(&html::parse_raw_html(markup)),
-    )
-    .unwrap();
-    realm
-}
+mod common;
+use common::realm;
 
 #[test]
 fn document_lookup_includes_root_and_preserves_tree_order_and_identity() {
