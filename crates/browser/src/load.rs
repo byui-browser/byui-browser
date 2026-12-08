@@ -178,13 +178,14 @@ fn attach_policy(
 /// Fetches `url` as text with the request `destination`, failing on a
 /// non-2xx status.
 ///
-/// `on_request`, when given, receives the request's ID before it is sent so a
-/// caller can match the request's network events (such as redirects).
+/// `prepare`, when given, sees the request before it is sent, so a caller
+/// can record its ID to match its network events (such as redirects) or add
+/// element metadata such as a script nonce.
 async fn fetch_document(
     controller: &RequestController,
     url: Url,
     destination: RequestDestination,
-    on_request: Option<&(dyn Fn(u64) + Sync)>,
+    prepare: Option<&(dyn Fn(&mut Request) + Sync)>,
     document_url: Option<&Url>,
     is_main: bool,
     policy: Option<net::DocumentPolicy>,
@@ -193,16 +194,22 @@ async fn fetch_document(
     let mut request = resource_request(&url, document_url, is_main);
     request.set_destination(destination);
     attach_policy(&mut request, document_url, policy, destination);
-    if let Some(on_request) = on_request {
-        on_request(request.id());
+    if let Some(prepare) = prepare {
+        prepare(&mut request);
     }
     let response = controller.fetch(request).await?;
     log::debug!("GET {url} -> {}", response.status);
-    if !(200..300).contains(&response.status) {
-        return Err(LoadError::Status {
-            status: response.status,
-            status_text: response.status_text,
-        });
+    // Like other browsers, a navigation shows the page a server sends with
+    // a client or server error status (such as a 404 page or a 429 "unusual
+    // traffic" page); only an empty error body becomes a load error.
+    let error_document =
+        is_main && destination == RequestDestination::Document && response.status >= 400;
+    let status_error = LoadError::Status {
+        status: response.status,
+        status_text: response.status_text.clone(),
+    };
+    if !(200..300).contains(&response.status) && !error_document {
+        return Err(status_error);
     }
     // The response URL is empty for filtered responses; keep the request URL.
     let final_url = Url::parse(&response.url).unwrap_or(url);
@@ -225,6 +232,9 @@ async fn fetch_document(
         (response.body.text().await?, encoding)
     };
     log::debug!("fetched {final_url}: {} bytes", body.len());
+    if error_document && body.trim().is_empty() {
+        return Err(status_error);
+    }
     Ok(Fetched {
         url: final_url,
         body,
@@ -247,18 +257,22 @@ fn declared_charset(headers: &net::Headers) -> Option<String> {
 
 /// Fetches the classic script at `url` for a script element that a page
 /// script inserted into the document whose URL is `document_url`, applying
-/// that document's `policy`. Fails on a non-2xx status or network error.
+/// that document's `policy`. `nonce` is the element's `nonce`, which a
+/// `'nonce-…'` source of the policy may authorize. Fails on a non-2xx status
+/// or network error.
 pub(crate) async fn fetch_script(
     controller: &RequestController,
     url: Url,
     document_url: &Url,
     policy: net::DocumentPolicy,
+    nonce: Option<String>,
 ) -> Result<String, LoadError> {
+    let attach_nonce = move |request: &mut Request| request.set_cryptographic_nonce(nonce.clone());
     fetch_document(
         controller,
         url,
         RequestDestination::Script,
-        None,
+        Some(&attach_nonce),
         Some(document_url),
         false,
         Some(policy),
@@ -435,6 +449,12 @@ async fn load_page_observed_from(
     let main_pending = std::sync::atomic::AtomicBool::new(true);
     let document_url: Mutex<Option<Url>> = Mutex::new(None);
     let document_policy: Mutex<Option<net::DocumentPolicy>> = Mutex::new(None);
+    let report_main = |request: &mut Request| {
+        if let Some(on_main_request) = on_main_request {
+            on_main_request(request.id());
+        }
+    };
+    let report_main: &(dyn Fn(&mut Request) + Sync) = &report_main;
     let result = load_page_with(
         address,
         |url, destination| {
@@ -451,7 +471,7 @@ async fn load_page_observed_from(
                     controller,
                     url,
                     destination,
-                    on_main_request.filter(|_| is_main),
+                    is_main.then_some(report_main),
                     if is_main {
                         initiating_document
                     } else {
@@ -620,12 +640,26 @@ where
             }
             "script" => script_slots.push((
                 match attribute(attributes, "src") {
-                    Some(src) => Slot::Remote(subresource_url(&main.url, src)),
+                    Some(src) => Slot::Remote(subresource_url(&main.url, src).and_then(|url| {
+                        if main.policy.as_ref().is_none_or(|policy| {
+                            crate::document_policy::allows_parser_inserted_script(
+                                policy,
+                                attribute(attributes, "nonce"),
+                            )
+                        }) {
+                            Ok(url)
+                        } else {
+                            Err(format!(
+                                "{url} is a parser-inserted script without a matching \
+                                 nonce under 'strict-dynamic'"
+                            ))
+                        }
+                    })),
                     None => Slot::Inline(
                         if main.policy.as_ref().is_none_or(|policy| {
-                            crate::document_policy::allows_inline(
+                            crate::document_policy::allows_inline_script(
                                 policy,
-                                RequestDestination::Script,
+                                attribute(attributes, "nonce"),
                             )
                         }) {
                             inline()

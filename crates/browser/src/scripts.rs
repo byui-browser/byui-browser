@@ -93,13 +93,17 @@ pub(crate) fn script_kind(type_attribute: Option<&str>, language: Option<&str>) 
 }
 
 /// Whether the document `policy` permits a classic script fetched from
-/// `url` for the document at `document_url`.
+/// `url` for the document at `document_url`, for an element whose `nonce`
+/// is `nonce`.
 pub(crate) fn script_url_allowed(
     document_url: &Url,
     policy: &net::DocumentPolicy,
     url: &Url,
+    nonce: Option<&str>,
 ) -> bool {
-    subresource_allowed(document_url, policy, url, RequestDestination::Script)
+    let mut request = policy_request(document_url, policy, url, RequestDestination::Script);
+    request.set_cryptographic_nonce(nonce.map(str::to_owned));
+    crate::document_policy::check_request(&request).is_ok()
 }
 
 /// Whether the document `policy` permits fetching `url` with request
@@ -111,6 +115,18 @@ pub(crate) fn subresource_allowed(
     url: &Url,
     destination: RequestDestination,
 ) -> bool {
+    crate::document_policy::check_request(&policy_request(document_url, policy, url, destination))
+        .is_ok()
+}
+
+/// A request for `url` from the document at `document_url` under `policy`,
+/// for checking with [`crate::document_policy::check_request`].
+fn policy_request(
+    document_url: &Url,
+    policy: &net::DocumentPolicy,
+    url: &Url,
+    destination: RequestDestination,
+) -> net::Request {
     let mut request = net::Request::get(url.as_str());
     request.set_destination(destination);
     let mut environment =
@@ -122,7 +138,7 @@ pub(crate) fn subresource_allowed(
         });
     environment.document_policy = Some(policy.clone());
     request.set_environment(environment);
-    crate::document_policy::check_request(&request).is_ok()
+    request
 }
 
 /// One inserted external script waiting to download or to run.
@@ -439,14 +455,18 @@ fn script_inserted(shared: &Arc<LoaderShared>, element: &Object, node: NodeID) {
         ScriptKind::Data => return,
     }
     let src = property("src").or_else(|| attribute("src").map(str::to_owned));
+    // The `nonce` IDL attribute, or the content attribute it reflects.
+    let nonce = property("nonce")
+        .filter(|nonce| !nonce.is_empty())
+        .or_else(|| attribute("nonce").map(str::to_owned));
     match src {
         Some(src) => {
             let ordered = matches!(element.get("async"), Some(Value::Boolean(false)))
                 && attribute("async").is_none();
-            fetch_inserted_script(shared, element, node, &src, ordered);
+            fetch_inserted_script(shared, element, node, &src, ordered, nonce);
         }
         None => {
-            if !crate::document_policy::allows_inline(&shared.policy, RequestDestination::Script) {
+            if !crate::document_policy::allows_inline_script(&shared.policy, nonce.as_deref()) {
                 log::debug!("inserted inline script blocked by document policy");
                 return;
             }
@@ -475,12 +495,13 @@ fn fetch_inserted_script(
     node: NodeID,
     src: &str,
     ordered: bool,
+    nonce: Option<String>,
 ) {
     let url = if src.trim().is_empty() {
         Err("the script's src is empty".to_owned())
     } else {
         crate::load::subresource_url(&shared.document_url, src.trim()).and_then(|url| {
-            if script_url_allowed(&shared.document_url, &shared.policy, &url) {
+            if script_url_allowed(&shared.document_url, &shared.policy, &url, nonce.as_deref()) {
                 Ok(url)
             } else {
                 Err(format!("{url} is blocked by the document policy"))
@@ -523,6 +544,7 @@ fn fetch_inserted_script(
                         url.clone(),
                         &document_url,
                         policy,
+                        nonce,
                     ))
                     .map_err(|error| format!("{url}: {error}")),
                 Err(error) => Err(format!("could not start the network runtime: {error}")),

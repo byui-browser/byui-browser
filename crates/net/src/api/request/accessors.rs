@@ -112,6 +112,14 @@ impl Request {
     pub(crate) fn integrity(&self) -> Option<&str> {
         self.integrity.as_deref()
     }
+    /// Returns the request's cryptographic nonce metadata: the `nonce` of the
+    /// element that started it, such as a `<script nonce>`, or `None`.
+    ///
+    /// Content Security Policy checks compare it with the policy's
+    /// `'nonce-…'` sources.
+    pub fn cryptographic_nonce(&self) -> Option<&str> {
+        self.cryptographic_nonce.as_deref()
+    }
     /// Returns whether Fetch keepalive lifetime was requested.
     pub(crate) fn keepalive(&self) -> bool {
         self.keepalive

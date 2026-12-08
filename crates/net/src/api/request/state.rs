@@ -26,6 +26,7 @@ pub struct Request {
     pub(super) service_workers: ServiceWorkersMode,
     pub(super) initiator: InitiatorType,
     pub(super) integrity: Option<String>,
+    pub(super) cryptographic_nonce: Option<String>,
     pub(super) keepalive: bool,
     pub(super) priority: RequestPriority,
     pub(super) duplex: Option<RequestDuplex>,

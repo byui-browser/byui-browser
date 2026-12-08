@@ -144,6 +144,15 @@ impl Request {
     pub fn set_integrity(&mut self, integrity: Option<String>) {
         self.integrity = integrity;
     }
+    /// Sets the cryptographic nonce metadata (Fetch §2.2.5): the `nonce`
+    /// attribute value of the element that started this request, such as a
+    /// `<script nonce>`. `None` or an empty string means no nonce.
+    ///
+    /// The value is never sent over the network; Content Security Policy
+    /// checks compare it with the policy's `'nonce-…'` sources.
+    pub fn set_cryptographic_nonce(&mut self, nonce: Option<String>) {
+        self.cryptographic_nonce = nonce.filter(|nonce| !nonce.is_empty());
+    }
     /// Sets the scheduler priority for this request.
     pub fn set_priority(&mut self, priority: RequestPriority) {
         self.priority = priority;

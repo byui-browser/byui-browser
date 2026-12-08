@@ -1137,13 +1137,17 @@ impl BrowserRuntime {
                 .into_iter()
                 .enumerate()
                 .map(|(index, source)| {
+                    let nonce = elements
+                        .get(index)
+                        .and_then(|element| element.nonce.as_deref());
                     let allowed = match elements.get(index).map(|element| &element.src) {
-                        Some(Some(src)) => document_url.join(src).is_ok_and(|url| {
-                            scripts::script_url_allowed(&document_url, &policy, &url)
-                        }),
-                        Some(None) => {
-                            document_policy::allows_inline(&policy, net::RequestDestination::Script)
+                        Some(Some(src)) => {
+                            document_policy::allows_parser_inserted_script(&policy, nonce)
+                                && document_url.join(src).is_ok_and(|url| {
+                                    scripts::script_url_allowed(&document_url, &policy, &url, nonce)
+                                })
                         }
+                        Some(None) => document_policy::allows_inline_script(&policy, nonce),
                         None => false,
                     };
                     if allowed { source } else { String::new() }
@@ -1890,6 +1894,8 @@ pub const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 struct ParserScript {
     node: html::NodeID,
     src: Option<String>,
+    /// The `nonce` attribute, which a CSP `'nonce-…'` source may authorize.
+    nonce: Option<String>,
     is_async: bool,
     defer: bool,
     classic: bool,
@@ -1913,6 +1919,7 @@ fn parser_script_elements(document: &html::HTMLDocument) -> Vec<ParserScript> {
             Some(ParserScript {
                 node: html::NodeID::new(index),
                 src: attribute(attributes, "src").map(str::to_owned),
+                nonce: attribute(attributes, "nonce").map(str::to_owned),
                 is_async: attribute(attributes, "async").is_some(),
                 defer: attribute(attributes, "defer").is_some(),
                 classic: matches!(

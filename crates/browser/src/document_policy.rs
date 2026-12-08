@@ -5,8 +5,18 @@
 //! `style-src-elem`, `style-src-attr`, `img-src`, `font-src`, `connect-src`,
 //! `media-src`, `worker-src`, `child-src`, `frame-src` and `object-src`. Sources support `'none'`, `'self'`, `*`, schemes, and
 //! HTTP(S) hosts with optional wildcard subdomains, ports and URL paths.
-//! Inline text requires `'unsafe-inline'`; nonce/hash/strict-dynamic policies
-//! deny inline execution because source authentication is not implemented.
+//! Inline text requires `'unsafe-inline'`, or a `nonce` attribute matching a
+//! `'nonce-…'` source (which, like a hash or `'strict-dynamic'`, disables
+//! `'unsafe-inline'`). Hash sources are not computed, so they never authorize
+//! inline text. Script requests whose cryptographic nonce matches a
+//! `'nonce-…'` source are allowed; under `'strict-dynamic'`, script requests
+//! are allowed without a source-list match unless the element is
+//! parser-inserted and unnonced, which callers check with
+//! [`allows_parser_inserted_script`] before fetching. A parser-inserted
+//! external script authorized only by its nonce, under a policy without
+//! `'strict-dynamic'`, is still checked against the source list because the
+//! page loader does not attach element nonces to those requests.
+//! `base-uri` is enforced on parser-inserted `<base href>` elements only.
 //! `'unsafe-eval'` is required for string compilation under a script policy.
 //! Unsupported source expressions match nothing. Unsupported enforcement
 //! directives deny protected loads and inline execution; reporting directives
@@ -72,6 +82,7 @@ fn supported(policy: &str) -> bool {
                     | "object-src"
                     | "upgrade-insecure-requests"
                     | "block-all-mixed-content"
+                    | "base-uri"
                     | "report-uri"
                     | "report-to"
             )
@@ -103,12 +114,98 @@ fn authenticated_source(tokens: &[&str]) -> bool {
     })
 }
 
-/// Whether an inline script or style element may execute under every policy.
+/// Whether an inline script or style element without a nonce may execute
+/// under every policy.
 ///
-/// Nonce and hash verification is unsupported and therefore never grants access.
+/// Hash verification is unsupported and therefore never grants access. Use
+/// [`allows_inline_script`] for a `<script>` element that may carry a nonce.
 #[must_use]
 pub fn allows_inline(policy: &DocumentPolicy, destination: RequestDestination) -> bool {
     allows_inline_kind(policy, destination, false)
+}
+
+/// Whether an inline `<script>` whose `nonce` attribute is `nonce` may run
+/// under every policy.
+///
+/// A policy allows it when its script source list holds `'nonce-<nonce>'`,
+/// or when the list allows `'unsafe-inline'` and holds no nonce, hash, or
+/// `'strict-dynamic'` source (which disable `'unsafe-inline'`). An empty or
+/// absent nonce never matches. Local file documents never run scripts.
+#[must_use]
+pub fn allows_inline_script(policy: &DocumentPolicy, nonce: Option<&str>) -> bool {
+    if policy.document_url.scheme() == "file" {
+        return false;
+    }
+    policy.content_security_policies.iter().all(|value| {
+        supported(value)
+            && sources(value, RequestDestination::Script, false).is_none_or(|tokens| {
+                nonce_matches(&tokens, nonce)
+                    || (!authenticated_source(&tokens)
+                        && tokens
+                            .iter()
+                            .any(|token| token.eq_ignore_ascii_case("'unsafe-inline'")))
+            })
+    })
+}
+
+/// Whether a parser-inserted external `<script>` whose `nonce` attribute is
+/// `nonce` passes the `'strict-dynamic'` rule of every policy: such a policy
+/// blocks parser-inserted scripts unless their nonce matches.
+///
+/// This complements [`check_request`], which cannot tell parser-inserted
+/// requests apart; the URL itself is still checked when it is requested.
+#[must_use]
+pub fn allows_parser_inserted_script(policy: &DocumentPolicy, nonce: Option<&str>) -> bool {
+    policy.content_security_policies.iter().all(|value| {
+        sources(value, RequestDestination::Script, false)
+            .is_none_or(|tokens| !strict_dynamic(&tokens) || nonce_matches(&tokens, nonce))
+    })
+}
+
+/// Whether `<base href>` may set the document base URL to `url` under every
+/// policy's `base-uri` directive. Policies without `base-uri` allow any URL.
+#[must_use]
+pub fn allows_base_url(policy: &DocumentPolicy, url: &Url) -> bool {
+    policy.content_security_policies.iter().all(|value| {
+        directive(value, "base-uri").is_none_or(|tokens| {
+            tokens
+                .iter()
+                .any(|source| matches_source(source, &policy.document_url, url))
+        })
+    })
+}
+
+/// Whether any policy has a `base-uri` directive, so `<base href>` must be
+/// checked with [`allows_base_url`].
+#[must_use]
+pub fn restricts_base_url(policy: &DocumentPolicy) -> bool {
+    policy
+        .content_security_policies
+        .iter()
+        .any(|value| directive(value, "base-uri").is_some())
+}
+
+/// Whether `tokens` hold a `'nonce-…'` source equal to `nonce`. Nonce
+/// values compare case-sensitively; the `nonce-` keyword does not.
+fn nonce_matches(tokens: &[&str], nonce: Option<&str>) -> bool {
+    let Some(nonce) = nonce.filter(|nonce| !nonce.is_empty()) else {
+        return false;
+    };
+    tokens.iter().any(|token| {
+        token
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("'nonce-"))
+            && token
+                .strip_suffix('\'')
+                .and_then(|token| token.get(7..))
+                .is_some_and(|value| value == nonce)
+    })
+}
+
+fn strict_dynamic(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("'strict-dynamic'"))
 }
 
 /// Whether an inline event handler or style attribute may execute.
@@ -290,12 +387,16 @@ pub fn check_request(request: &Request) -> Result<(), RequestError> {
                 return Err(denied());
             }
             if let Some(tokens) = sources(value, request.destination(), false) {
+                // CSP3 script-src pre-request check: a matching nonce allows
+                // the request, and under 'strict-dynamic' host sources are
+                // ignored and script requests are allowed (callers check
+                // parser-inserted elements with
+                // `allows_parser_inserted_script`).
                 if request.destination() == RequestDestination::Script
-                    && tokens
-                        .iter()
-                        .any(|token| token.eq_ignore_ascii_case("'strict-dynamic'"))
+                    && (nonce_matches(&tokens, request.cryptographic_nonce())
+                        || strict_dynamic(&tokens))
                 {
-                    return Err(denied());
+                    continue;
                 }
                 if !tokens
                     .iter()
@@ -504,8 +605,12 @@ mod tests {
                 RequestDestination::Script,
                 policy("script-src 'self' 'strict-dynamic'")
             ))
-            .is_err()
+            .is_ok()
         );
+        assert!(!allows_parser_inserted_script(
+            &policy("script-src 'self' 'strict-dynamic'"),
+            None
+        ));
         assert!(!allows_inline(
             &policy("script-src 'unsafe-inline' 'NONCE-abc'"),
             RequestDestination::Script
@@ -516,14 +621,83 @@ mod tests {
                 RequestDestination::Script,
                 policy("script-src 'self' 'STRICT-DYNAMIC'")
             ))
-            .is_err()
+            .is_ok()
         );
+        assert!(!allows_parser_inserted_script(
+            &policy("script-src 'self' 'STRICT-DYNAMIC'"),
+            None
+        ));
         assert!(!allows_eval(&policy("script-src 'self'")));
         assert!(allows_eval(&policy("script-src 'unsafe-eval'")));
         assert!(!allows_inline_attribute(
             &policy("script-src 'unsafe-inline'; script-src-attr 'none'"),
             RequestDestination::Script
         ));
+    }
+
+    #[test]
+    fn nonces_authorize_inline_and_external_scripts() {
+        let csp = policy("script-src 'nonce-abc' 'unsafe-inline'");
+        assert!(allows_inline_script(&csp, Some("abc")));
+        assert!(!allows_inline_script(&csp, Some("ABC")));
+        assert!(!allows_inline_script(&csp, Some("")));
+        assert!(!allows_inline_script(&csp, None));
+        // The keyword is case-insensitive; the value is not.
+        assert!(allows_inline_script(
+            &policy("script-src 'NONCE-abc'"),
+            Some("abc")
+        ));
+        // Without nonce sources, 'unsafe-inline' still applies.
+        assert!(allows_inline_script(
+            &policy("script-src 'unsafe-inline'"),
+            None
+        ));
+        // Every policy must allow it.
+        assert!(!allows_inline_script(
+            &policy("script-src 'nonce-abc', script-src 'nonce-other'"),
+            Some("abc")
+        ));
+        let mut nonced = request(
+            "https://cdn.other/a.js",
+            RequestDestination::Script,
+            policy("script-src 'nonce-abc'"),
+        );
+        assert!(check_request(&nonced).is_err());
+        nonced.set_cryptographic_nonce(Some("abc".into()));
+        assert!(check_request(&nonced).is_ok());
+        assert!(allows_parser_inserted_script(
+            &policy("script-src 'nonce-abc' 'strict-dynamic'"),
+            Some("abc")
+        ));
+        assert!(allows_parser_inserted_script(
+            &policy("script-src 'self'"),
+            None
+        ));
+        // 'strict-dynamic' does not loosen non-script destinations.
+        assert!(
+            check_request(&request(
+                "https://cdn.other/a.css",
+                RequestDestination::Style,
+                policy("default-src 'self' 'strict-dynamic'")
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn base_uri_is_supported_and_matches_sources() {
+        let csp = policy("base-uri 'self'; script-src 'unsafe-inline'");
+        assert!(allows_inline_script(&csp, None));
+        assert!(restricts_base_url(&csp));
+        assert!(allows_base_url(
+            &csp,
+            &Url::parse("https://app.test/docs/").unwrap()
+        ));
+        assert!(!allows_base_url(
+            &csp,
+            &Url::parse("https://evil.test/").unwrap()
+        ));
+        assert!(!restricts_base_url(&policy("script-src 'self'")));
     }
 
     #[test]
