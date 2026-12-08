@@ -267,6 +267,18 @@ pub(crate) fn validate(pattern: &str, flags: &str) -> Result<(), String> {
     compile(pattern, flags).map(|_| ())
 }
 
+/// Matches `input` against a standalone JavaScript pattern with full-string
+/// semantics. The caller owns the HTML-specific pattern anchoring and should
+/// treat an `Err` as an invalid pattern that does not participate in matching.
+pub(crate) fn matches_pattern(pattern: &str, input: &str) -> Result<bool, String> {
+    let anchored = format!("^(?:{pattern})$");
+    let data = compile(&anchored, "v")?;
+    Ok(data
+        .find(input, 0, false)
+        .map_err(|error| error.message)?
+        .is_some())
+}
+
 /// What the translator needs to know about the whole pattern up front.
 struct PatternInfo {
     /// Capturing groups still open at the current position, by number and

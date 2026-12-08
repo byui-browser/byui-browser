@@ -386,7 +386,14 @@ impl Context<'_> {
             BlockContents::Replaced(replaced) => {
                 Some(replaced.used_size(style, basis, cb.height).1)
             }
-            _ => style.content_height(basis, cb.height).or(control.height),
+            _ => style
+                .content_height(basis, cb.height)
+                .or(control.height)
+                .or_else(|| {
+                    (style.height == crate::style::Dimension::Auto)
+                        .then(|| style.aspect_ratio.map(|ratio| content_width / ratio))
+                        .flatten()
+                }),
         };
 
         let edges = FlowEdges {
@@ -1596,6 +1603,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         cursor: style.cursor.clone(),
         user_select: style.user_select.clone(),
         background_color: style.background_color,
+        background_layers: Arc::clone(&style.background_layers),
         text_color: style.color,
         border_width: style.borders.border_width,
         border_color: style.borders.border_color,
@@ -1607,6 +1615,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         border_radius: style.border_radius,
         box_shadow: Arc::clone(&style.box_shadow),
         opacity: style.opacity,
+        backdrop_blur: style.backdrop_blur,
         transform: style.transform.clone(),
         z_index: style
             .z_index
@@ -1616,5 +1625,6 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,
         native_control_frame: false,
         object_fit: style.object_fit,
+        object_position: style.object_position,
     }
 }

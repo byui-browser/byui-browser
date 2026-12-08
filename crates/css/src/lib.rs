@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+mod background;
 mod cascade;
 mod color;
 mod computed;

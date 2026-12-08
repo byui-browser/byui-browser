@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod background;
 mod block;
 mod box_tree;
 mod control;
@@ -30,6 +31,10 @@ mod table;
 mod transform;
 mod tree;
 
+pub use background::{
+    BackgroundImage, BackgroundLayer, BackgroundLength, BackgroundPosition, BackgroundRepeat,
+    BackgroundSize, ColorStop, GradientDirection, LinearGradient,
+};
 pub use control::{CHECKBOX_RADIO_SIZE, ControlKind, ToggleControl};
 pub use fonts::{FontId, FontMetrics, VerticalMetrics};
 pub use geometry::{Edges, Rect, Sides, Size};

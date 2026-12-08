@@ -904,12 +904,13 @@ mod tests {
     fn real_page_realm_reports_missing_apis_and_syntax() {
         let report = report();
         let features: Vec<&str> = report.findings.iter().map(|f| f.feature.as_str()).collect();
-        for expected in ["IntersectionObserver", "text-shadow", "List markers"] {
+        for expected in ["IntersectionObserver", "text-shadow"] {
             assert!(
                 features.contains(&expected),
                 "{expected} missing from {features:?}"
             );
         }
+        assert!(!features.contains(&"List markers"));
         // `document` is installed by the page realm, so it is never reported.
         assert!(!features.contains(&"document"));
         assert!(

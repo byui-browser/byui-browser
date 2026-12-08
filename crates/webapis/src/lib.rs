@@ -22,6 +22,8 @@ pub mod local_storage;
 mod location;
 mod node;
 mod node_tree;
+mod request;
+mod response;
 mod selection;
 mod selector;
 pub mod session_storage;
@@ -41,11 +43,12 @@ pub use element::{Element, get_attribute};
 pub use event::{
     abort_controller_constructor, add_event_listener, custom_event_constructor, dispatch_click,
     dispatch_click_at, dispatch_click_at_live, dispatch_event, event_constructor,
-    hashchange_event_constructor, remove_event_listener, report_window_error,
+    hashchange_event_constructor, input_event_constructor, remove_event_listener,
+    report_window_error,
 };
 pub use fetch::{
-    FetchObserver, FetchRecord, fetch, register_fetch, register_fetch_with_url,
-    register_fetch_with_url_and_observer,
+    FetchObserver, FetchRecord, fetch, register_fetch, register_fetch_with_document_policy,
+    register_fetch_with_url, register_fetch_with_url_and_observer,
 };
 pub use location::{
     LocationNavigate, NavigationBehavior, register_location, register_location_with_navigation,
@@ -54,10 +57,11 @@ pub use node_tree::{ClientSize, NodeInput};
 pub use selector::SelectorError;
 pub use timer::{TimerId, TimerQueue};
 pub use window::{
-    ViewportSize, dispatch_window_keydown, dispatch_window_keyup, dispatch_window_load,
-    dispatch_window_resize, dispatch_window_scroll, register_window,
-    register_window_with_security_context, register_window_with_security_context_and_viewport,
-    register_window_with_url, register_window_with_url_and_device_pixel_ratio,
+    ViewportSize, dispatch_window_beforeunload, dispatch_window_keydown, dispatch_window_keyup,
+    dispatch_window_load, dispatch_window_resize, dispatch_window_scroll, dispatch_window_unload,
+    register_window, register_window_with_document_policy, register_window_with_security_context,
+    register_window_with_security_context_and_viewport, register_window_with_url,
+    register_window_with_url_and_device_pixel_ratio,
     register_window_with_url_device_pixel_ratio_and_viewport, run_window_animation_frames,
     run_window_hashchange_events, run_window_messages, run_window_microtasks, run_window_timers,
 };

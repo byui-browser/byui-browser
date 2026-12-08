@@ -11,7 +11,7 @@ impl PageScriptEngine for BareRealm {
     fn evaluate_page(&self, html: &str) -> js::JsResult<js::Value> {
         let realm = js::Realm::new();
         let mut last = js::Value::Undefined;
-        for source in html::parse_raw_html(html.to_owned()).script_sources() {
+        for source in html::parse_raw_html(html).script_sources() {
             last = realm.evaluate_script(&source)?;
         }
         Ok(last)
@@ -97,11 +97,21 @@ fn reports_script_loading_problems_seen_in_the_page() {
         Area::ScriptExecution,
         "<script type=\"application/ld+json\">"
     ));
-    assert!(has(
-        &report,
-        Area::ScriptExecution,
-        "Page scripts stopped with an error"
-    ));
+    let stopped = report
+        .in_area(Area::ScriptExecution)
+        .find(|finding| finding.feature == "Page scripts stopped with an error")
+        .expect("the observed script error is reported");
+    assert!(
+        stopped
+            .detail
+            .contains("Statements after the failing expression")
+    );
+    assert!(
+        stopped
+            .detail
+            .contains("still attempts subsequent script elements")
+    );
+    assert!(!stopped.detail.contains("later scripts and event listeners"));
 }
 
 #[test]
@@ -303,6 +313,7 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "<div>example</div>",
         &[
             "div { animation: grow 1s linear; min-height:40px; min-width:100px; text-overflow:ellipsis; visibility:hidden } @keyframes grow { from { height:10px } to { height:40px } }",
+            "p { background-image: url(a.png); background-position: center; background-repeat: no-repeat; background-size: contain }",
         ],
         &[],
         None,
@@ -313,6 +324,10 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "min-width",
         "text-overflow",
         "visibility",
+        "background-image",
+        "background-position",
+        "background-repeat",
+        "background-size",
     ] {
         assert!(
             !has(&report, Area::CssProperty, property),
@@ -320,6 +335,7 @@ fn supported_css_properties_are_not_reported_as_missing() {
             report.findings
         );
     }
+    assert!(has(&report, Area::CssValue, "Background url() images"));
     assert!(has(
         &report,
         Area::CssValue,
@@ -464,6 +480,26 @@ fn interaction_and_text_quality_limitations_are_reported_precisely() {
         "Advanced word breaking",
     ] {
         assert!(has(&report, Area::CssValue, feature), "{feature}");
+    }
+}
+
+/// A side's border color only shows on a box with a border on that side. The
+/// generic probe's `border: 4px solid transparent` context used to be dropped
+/// as invalid, so these were reported as having no effect.
+#[test]
+fn border_top_and_bottom_color_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[".a {border-top-color:#1a1a1a;border-bottom-color:#1a1a1a}"],
+        &[],
+        None,
+    );
+    for property in ["border-top-color", "border-bottom-color"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
     }
 }
 

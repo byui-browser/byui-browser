@@ -1,5 +1,5 @@
 // HTML5 named character references sourced from the standard library table.
-pub(super) const NAMED_REFERENCES: &[(&str, &str)] = &[
+pub(crate) const NAMED_REFERENCES: &[(&str, &str)] = &[
     ("AElig", "Æ"),
     ("AElig;", "Æ"),
     ("AMP", "&"),

@@ -143,6 +143,9 @@ pub(crate) fn is_valid_value(property: &str, value: &str) -> bool {
             .or_else(|| parse_number(&lower))
             .is_some(),
         "z-index" => lower == "auto" || valid_integer(&lower),
+        "background-image" | "background-position" | "background-size" | "background-repeat" => {
+            crate::background::is_valid_longhand(property, &lower)
+        }
         _ => true,
     }
 }
@@ -346,7 +349,7 @@ windowframe windowtext";
 /// accepts, plus the other CSS Color 4 spellings (named and system colors,
 /// `#rgba`/`#rrggbbaa`, and the color functions), which layout ignores but
 /// which are valid CSS.
-fn valid_color(value: &str) -> bool {
+pub(crate) fn valid_color(value: &str) -> bool {
     if crate::parse_color(value).is_some() {
         return true;
     }

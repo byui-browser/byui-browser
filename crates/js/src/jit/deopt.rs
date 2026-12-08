@@ -17,6 +17,7 @@
 //!    Frames are assembled into a [`DeoptState`] with
 //!    [`DeoptState::push_frame`].
 
+use super::engine::{CodeKey, CompiledArtifact};
 use super::guard::{GuardFailure, RuntimeEnv};
 use super::ir::{IrFunction, IrOp, LocalId, ValueId};
 use crate::ast::VarKind;
@@ -216,6 +217,108 @@ pub struct DeoptState {
     pub budget: RemainingBudget,
 }
 
+/// The identity of the safe point a backend left optimized code at.
+///
+/// It names the artifact (by [`CodeKey`]) and the bytecode offset of a
+/// [`DeoptSite`] in that artifact's IR. The VM checks it against the artifact
+/// it handed the backend, so a backend cannot resume with a record that was
+/// built for different code.
+///
+/// For a state with one frame, `bytecode_offset` is the offset the VM
+/// executes next. For a state with several frames it is the offset of the
+/// call instruction the artifact's own frame is suspended in; that frame
+/// continues at the next instruction once the inner frames return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafePoint {
+    /// The artifact the backend was running.
+    pub key: CodeKey,
+    /// Bytecode offset of the safe point in that artifact's function.
+    pub bytecode_offset: usize,
+}
+
+/// A structured exit from running optimized code: where it stopped and the
+/// interpreter-visible state needed to continue in the VM.
+///
+/// A backend returns this inside
+/// [`BackendOutcome::Deoptimized`](super::BackendOutcome::Deoptimized).
+/// Unlike [`Vm::resume`](crate::Vm::resume), which restarts a whole
+/// computation, the state here describes only the frames created by the
+/// optimized call: the first frame is the called function and the last is the
+/// innermost running frame. The VM owns the identity of the call, so it
+/// overwrites the first frame's `this`, `arguments`, `callee`,
+/// `new_target`, and receiver-less flag with the values of the call it
+/// made; a backend may leave them at their [`FrameContext::new`] defaults. The VM places them on top of its own caller
+/// frames and operand stack, so everything below the call is untouched.
+#[derive(Debug, Clone)]
+pub struct DeoptExit {
+    /// The safe point of the artifact's own frame.
+    pub safe_point: SafePoint,
+    /// The frames, operand values, handlers, and remaining budget.
+    ///
+    /// `budget` is what the VM would have left at the safe point: the
+    /// budget the call started with minus everything the backend already
+    /// executed, charged in the VM's units. `frames[0].stack_base` is `0`
+    /// and handler `frame_depth`/`stack_height` values are relative to this
+    /// state; the VM rebases them.
+    pub state: DeoptState,
+}
+
+impl DeoptExit {
+    /// Checks that the exit is consistent with the artifact it came from.
+    ///
+    /// This runs [`DeoptState::validate`] and then checks, in this order:
+    /// the safe point's key and site exist in `artifact`; the first frame is
+    /// the artifact's function, called with `argument_count` arguments in
+    /// [`ReturnKind::Call`] mode; the safe point agrees with the first
+    /// frame's resume offset, scope shape, and operand count.
+    pub fn validate_entry(&self, artifact: &CompiledArtifact) -> Result<(), DeoptError> {
+        let state = &self.state;
+        state.validate()?;
+        let point = self.safe_point;
+        if point.key != artifact.key {
+            return Err(DeoptError::WrongSafePoint);
+        }
+        let site = artifact
+            .ir
+            .deopt_site(point.bytecode_offset)
+            .ok_or(DeoptError::UnknownSite(point.bytecode_offset))?;
+        let first = &state.frames[0];
+        if !Arc::ptr_eq(&first.chunk, &artifact.chunk) || first.mode != ReturnKind::Call {
+            return Err(DeoptError::WrongEntryFrame);
+        }
+        let shape_matches = first.scopes.len() == site.scopes.len()
+            && first
+                .scopes
+                .iter()
+                .zip(&site.scopes)
+                .all(|(scope, expected)| scope.len() == expected.len());
+        if !shape_matches {
+            return Err(DeoptError::WrongEntryFrame);
+        }
+        // With inner frames the artifact's frame is suspended in a call: it
+        // resumes after the call and the callee and arguments are gone.
+        let (resume, expected_operands, operands) = match state.frames.get(1) {
+            None => (point.bytecode_offset, site.stack.len(), state.stack.len()),
+            Some(inner) => {
+                let arguments = artifact
+                    .ir
+                    .call_argument_count(point.bytecode_offset)
+                    .ok_or(DeoptError::NotACall(point.bytecode_offset))?;
+                let kept = site
+                    .stack
+                    .len()
+                    .checked_sub(arguments + 1)
+                    .ok_or(DeoptError::NotACall(point.bytecode_offset))?;
+                (point.bytecode_offset + 1, kept, inner.stack_base)
+            }
+        };
+        if first.resume_offset != resume || operands != expected_operands {
+            return Err(DeoptError::WrongSafePoint);
+        }
+        Ok(())
+    }
+}
+
 /// A malformed deoptimization record or site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeoptError {
@@ -247,6 +350,15 @@ pub enum DeoptError {
     MissingValue(ValueId),
     /// The offset passed to caller materialization is not an IR call.
     NotACall(usize),
+    /// The safe point does not belong to the artifact, or disagrees with the
+    /// state's first frame (resume offset or operand count).
+    WrongSafePoint,
+    /// The state's first frame is not a plain call of the artifact's
+    /// function with the site's scope shape.
+    WrongEntryFrame,
+    /// The state's budget exceeds what the VM had available, or its
+    /// call-depth limit differs from the VM's.
+    BadBudget,
 }
 
 impl fmt::Display for DeoptError {
@@ -262,6 +374,9 @@ impl fmt::Display for DeoptError {
             Self::UnknownSite(offset) => write!(f, "no deoptimization site at offset {offset}"),
             Self::MissingValue(id) => write!(f, "no runtime value for v{}", id.0),
             Self::NotACall(offset) => write!(f, "offset {offset} is not a call"),
+            Self::WrongSafePoint => write!(f, "safe point does not match the artifact or state"),
+            Self::WrongEntryFrame => write!(f, "first frame is not the optimized call"),
+            Self::BadBudget => write!(f, "remaining budget exceeds what the VM granted"),
         }
     }
 }
@@ -321,6 +436,7 @@ impl DeoptState {
                 handler.target < frame.chunk.code.len()
                     && handler.scope_depth <= frame.scopes.len()
                     && handler.stack_height <= self.stack.len()
+                    && handler.stack_height >= frame.stack_base
                     && handler.frame_depth >= previous_depth
             });
             if !valid {
@@ -376,13 +492,7 @@ impl IrFunction {
             .deopt_site(call_offset)
             .ok_or(DeoptError::UnknownSite(call_offset))?;
         let argument_count = self
-            .blocks
-            .iter()
-            .flat_map(|block| &block.insts)
-            .find_map(|inst| match &inst.op {
-                IrOp::Call { args, .. } if inst.bytecode_offset == call_offset => Some(args.len()),
-                _ => None,
-            })
+            .call_argument_count(call_offset)
             .ok_or(DeoptError::NotACall(call_offset))?;
         let kept = site
             .stack
@@ -394,6 +504,18 @@ impl IrFunction {
             .map(|id| env.value(*id).cloned().ok_or(DeoptError::MissingValue(*id)))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(self.assemble(site, call_offset + 1, operand_stack, env, context))
+    }
+
+    /// The number of arguments of the IR call at `call_offset`, or `None`
+    /// when that offset is not a call.
+    pub fn call_argument_count(&self, call_offset: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .find_map(|inst| match &inst.op {
+                IrOp::Call { args, .. } if inst.bytecode_offset == call_offset => Some(args.len()),
+                _ => None,
+            })
     }
 
     fn assemble(

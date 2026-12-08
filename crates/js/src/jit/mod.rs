@@ -64,11 +64,12 @@ mod guard;
 mod ir;
 mod lower;
 pub mod native;
+mod osr;
 mod profile;
 
 pub use deopt::{
-    DeoptError, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState, HandlerState,
-    MaterializedFrame, RemainingBudget, ReturnKind, SlotState,
+    DeoptError, DeoptExit, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState,
+    HandlerState, MaterializedFrame, RemainingBudget, ReturnKind, SafePoint, SlotState,
 };
 pub use engine::{
     ArtifactState, BackendOutcome, CallPlan, CallRequest, CodeKey, CompiledArtifact, ExecutionTier,
@@ -87,4 +88,6 @@ pub use native::{
     BackendError, CodeMemory, Exit, ExitReason, MAX_CODE_BYTES, MemoryState, NativeBackend,
     NativeCode, TargetArch,
 };
+pub(crate) use osr::OsrSession;
+pub use osr::{LoopKey, LoopRecord, OsrArtifact, OsrEntry, OsrOutcome, OsrRejection, ScriptId};
 pub use profile::{FunctionCounters, ProfileSnapshot, TierUpReason, TierUpRequest};

@@ -31,7 +31,7 @@ impl FontMetrics for TestFont {
 const LINE: f32 = 19.2;
 
 fn lay_out(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-    let document = html::parse_raw_html(html.to_owned());
+    let document = html::parse_raw_html(html);
     let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
     let tree = layout_document(
         &document,
@@ -358,6 +358,33 @@ fn display_contents_boxes_children_in_the_parent() {
 }
 
 #[test]
+fn grid_template_rows_places_items_at_fixed_and_percentage_row_starts() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+        "#grid { display:grid; height:200px; grid-template-rows:40px 25%; row-gap:5px } #grid > div { height:10px }",
+        300.0,
+    );
+    let a = box_for(&tree, &document, "a");
+    let b = box_for(&tree, &document, "b");
+    let c = box_for(&tree, &document, "c");
+    assert_eq!(a.rect.y, 0.0);
+    assert_eq!(b.rect.y, 45.0);
+    assert_eq!(c.rect.y, 100.0);
+}
+
+#[test]
+fn grid_justify_items_positions_narrow_items_in_the_implicit_column() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id='start'><div id='a'></div></div><div id='center'><div id='b'></div></div><div id='end'><div id='c'></div></div></body>",
+        "#start,#center,#end { display:grid; width:200px } #start { justify-items:start } #center { justify-items:center } #end { justify-items:end } #start > div,#center > div,#end > div { width:40px; height:10px }",
+        300.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.x, 0.0);
+    assert_close(box_for(&tree, &document, "b").rect.x, 80.0);
+    assert_close(box_for(&tree, &document, "c").rect.x, 160.0);
+}
+
+#[test]
 fn text_wraps_at_spaces_and_trailing_spaces_are_removed() {
     let (document, tree) = lay_out(
         "<body><p id='p'>aaaa bbbb cccc</p></body>",
@@ -483,7 +510,9 @@ fn match_parent_takes_the_parents_alignment() {
         "body { margin: 0 } ul { padding: 0; margin: 0 }",
         100.0,
     );
-    assert_eq!(text_xs(box_for(&tree, &document, "li")), [[84.0]]);
+    // The generated marker shares the right-aligned text run and precedes the
+    // item text; the content still ends at the container's right edge.
+    assert_eq!(text_xs(box_for(&tree, &document, "li")), [[68.0, 84.0]]);
 }
 
 #[test]
@@ -766,7 +795,7 @@ mod images {
     }
 
     fn lay_out_images(html: &str, css: &str, width: f32) -> (HTMLDocument, LayoutTree) {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let styles = css::style_document(&document, &[css::parse_stylesheet(css)]);
         let tree = layout_document_with_images(
             &document,
@@ -948,9 +977,8 @@ mod fonts {
 
     #[test]
     fn text_is_measured_with_the_face_selected_from_font_properties() {
-        let document = html::parse_raw_html(
-            "<body><p id=p>ab<span>cd</span></p><p id=q>ab</p></body>".to_owned(),
-        );
+        let document =
+            html::parse_raw_html("<body><p id=p>ab<span>cd</span></p><p id=q>ab</p></body>");
         let styles = css::style_document(
             &document,
             &[css::parse_stylesheet(
@@ -2342,8 +2370,43 @@ fn object_fit_places_the_picture_inside_the_content_box() {
     assert_eq!(place(Cover), (-100.0, 0.0, 400.0, 200.0));
     assert_eq!(place(None), (50.0, 75.0, 100.0, 50.0));
     assert_eq!(place(ScaleDown), (50.0, 75.0, 100.0, 50.0));
+    assert_eq!(
+        Contain.destination_at_position(
+            (100.0, 50.0),
+            200.0,
+            200.0,
+            (
+                crate::LengthPercentage::Percent(0.0),
+                crate::LengthPercentage::Percent(100.0),
+            ),
+        ),
+        (0.0, 100.0, 200.0, 100.0)
+    );
     assert_eq!(crate::ObjectFit::parse("COVER"), Some(Cover));
     assert_eq!(crate::ObjectFit::parse("bogus"), Option::None);
+}
+
+#[test]
+fn aspect_ratio_sets_auto_height_from_the_content_width() {
+    let (document, tree) = lay_out(
+        "<body style='margin:0'><div id=a style='width:240px;aspect-ratio:16/9'></div></body>",
+        "",
+        800.0,
+    );
+    let rect = box_for(&tree, &document, "a").content_rect();
+    assert_eq!((rect.width, rect.height), (240.0, 135.0));
+}
+
+#[test]
+fn object_position_is_retained_on_the_computed_box_style() {
+    let (document, tree) = lay_out(
+        "<body><img id=a style='object-position:right bottom'></body>",
+        "",
+        800.0,
+    );
+    let position = box_for(&tree, &document, "a").style.object_position;
+    assert_eq!(position.0, crate::LengthPercentage::Percent(100.0));
+    assert_eq!(position.1, crate::LengthPercentage::Percent(100.0));
 }
 
 #[test]

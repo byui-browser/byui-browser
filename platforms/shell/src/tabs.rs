@@ -7,6 +7,7 @@ use std::time::Instant;
 use tiny_skia::Pixmap;
 
 use crate::{
+    console_input::ConsoleInput,
     content::{PageEvents, PageLayout},
     elements_panel::ElementsPanel,
     find_in_page::FindInPage,
@@ -66,6 +67,8 @@ pub(crate) struct TabState {
     pub devtools_panel: Option<ElementsPanel>,
     pub network_log: devtools::network::NetworkLog,
     pub console: Arc<Mutex<devtools::Console>>,
+    /// Prompt and command history belonging to this tab's live page session.
+    pub console_input: ConsoleInput,
     pub performance: Arc<Mutex<devtools::performance::PerformanceLog>>,
     pub history_rollback: Option<BrowserState>,
     pub audit_id: u64,
@@ -113,6 +116,7 @@ impl TabState {
             devtools_panel: None,
             network_log: devtools::network::NetworkLog::new(),
             console: Arc::new(Mutex::new(devtools::Console::new())),
+            console_input: ConsoleInput::default(),
             performance: Arc::new(Mutex::new(devtools::performance::PerformanceLog::new())),
             history_rollback: None,
             audit_id: 0,
@@ -141,7 +145,7 @@ pub(crate) fn page_title(page: &browser::Page, address: &str) -> String {
     }) {
         return "Welcome".into();
     }
-    let document = html::parse_raw_html(page.html.clone());
+    let document = html::parse_raw_html(&page.html);
     if let Some((index,_))=document.get_nodes().iter().enumerate().find(|(_,node)| {
         matches!(node.get_kind(),html::NodeKind::Element(element) if element.get_name().eq_ignore_ascii_case("title"))
     }) {

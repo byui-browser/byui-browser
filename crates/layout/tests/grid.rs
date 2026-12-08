@@ -484,12 +484,58 @@ fn unsupported_track_lists_fall_back_to_one_column() {
 }
 
 #[test]
-fn alignment_properties_do_not_affect_grid_items_yet() {
+fn align_items_does_not_affect_grid_items_yet() {
     page(
         "<div id=g><div id=a>x</div></div>",
-        "#g { display: grid; height: 100px; align-items: center; justify-items: center }",
+        "#g { display: grid; height: 100px; align-items: center }",
     )
     .check(&[("a", [0.0, 0.0, 400.0, 100.0])]);
+}
+
+/// `justify-items` other than `normal`/`stretch` shrinks an `auto`-width
+/// item to its content and positions it in its area.
+#[test]
+fn justify_items_fits_and_positions_auto_width_items() {
+    let rect = |justify: &str| {
+        let css = format!(
+            "#g {{ display: grid; grid-template-columns: 100px 300px; justify-items: {justify} }}
+             #g div {{ height: 10px }} #b {{ width: 60px }}"
+        );
+        (page(TWO, &css).rect("a"), page(TWO, &css).rect("b"))
+    };
+    let (a, b) = rect("stretch");
+    assert_eq!((a[2], b[0], b[2]), (100.0, 100.0, 60.0));
+    let (a, b) = rect("end");
+    assert!(a[2] < 100.0, "auto width fits its content: {a:?}");
+    assert_eq!(a[0] + a[2], 100.0);
+    assert_eq!(b[0], 340.0);
+    let (_, b) = rect("center");
+    assert_eq!(b[0], 220.0);
+    let (_, b) = rect("bogus");
+    assert_eq!(b[0], 100.0);
+}
+
+#[test]
+fn calc_tracks_that_reduce_to_a_length_or_percentage_are_used() {
+    page(
+        TWO,
+        "#g { display: grid; grid-template-columns: calc(20px + 30px) calc(25% * 2) }
+         #g div { height: 10px }",
+    )
+    .check(&[
+        ("a", [0.0, 0.0, 50.0, 10.0]),
+        ("b", [50.0, 0.0, 200.0, 10.0]),
+    ]);
+    // A mixed length and percentage is not supported, so the list is ignored.
+    page(
+        TWO,
+        "#g { display: grid; grid-template-columns: calc(10% + 5px) 10px }
+         #g div { height: 10px }",
+    )
+    .check(&[
+        ("a", [0.0, 0.0, 400.0, 10.0]),
+        ("b", [0.0, 10.0, 400.0, 10.0]),
+    ]);
 }
 
 #[test]

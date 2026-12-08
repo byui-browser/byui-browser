@@ -36,16 +36,17 @@ finalization. Do not reintroduce those steps in per-scheme handlers.
 With the current browser/provider slice complete, the next work should be
 sequenced as follows:
 
-1. Wire browser identity, language, and Fetch Metadata policy into the
-   completed per-hop generated-header and CORS-preflight boundary.
-2. Replace the browser's conservative capability defaults with origin-aware
-   cookies, service-worker decisions, security-policy checks, and durable
-   cache partition state.
-3. Decide whether `net` or the browser/storage owner should provide a
+1. Decide whether `net` or the browser/storage owner should provide a
    standards-aware, durable HTTP cache, then complete the remaining shared-cache
    policy.
-4. Add transport limits and complete diagnostics for body timing and
+2. Add transport limits and complete diagnostics for body timing and
    cancellation, then expand conformance coverage.
+
+Browser identity, language, Fetch Metadata policy, client-hint opt-ins,
+cookies, service-worker interception, security policy, and durable partition
+identity are composed by the browser. Page-level integration coverage verifies
+that one browser runtime shares this state while loading a document and its
+script, stylesheet, image, and API resources.
 
 The `byui:` and `file:` providers should receive maintenance fixes and
 regression tests during these slices, but they are no longer the critical path.
@@ -85,16 +86,21 @@ with the browser-lifecycle work in step 3.
 
 ### 3. Implement browser credentials and policy integrations
 
-The current browser composition installs explicit no-op policy hooks: it sends
-no cookies, stores no `Set-Cookie` values, always selects the network for
-service workers, and uses a process-local cache partition. These defaults are
-intentional for the current slice, but they are not browser-complete. Replace
-them with browser-owned implementations for:
+The current browser composition installs a profile-namespace and top-level-site
+partitioned cookie store. It validates separate `Set-Cookie` fields, applies
+host/domain/path/secure/SameSite/expiry matching, preserves session-versus-
+persistent records, and exposes persistent records for the profile/storage
+owner to restore before controller construction. It also owns a session
+service-worker registration store that matches an initial request by scope and
+top-level-site partition, returning a response, network decision, or stable
+refusal. A browser/storage-owned registry now restores opaque HTTP response
+and CORS-preflight cache partition identities across controller recreation.
+Replace the remaining defaults with browser-owned implementations for:
 
-- partitioned cookie storage and `Set-Cookie` processing;
 - TLS client certificates and HTTP authentication;
-- CSP, mixed-content, Upgrade Insecure Requests, CORP, MIME/nosniff, and SRI;
-- service-worker interception and bypass decisions;
+- response-delivered policy installation; CSP, mixed-content, and bounded
+  streaming SRI verification are implemented;
+- durable service-worker registration, installation, and lifecycle scheduling;
 - keepalive quotas and lifetime handling;
 - offline/network state, complete timing coverage, and browser integrations for
   the existing diagnostics hooks; and
@@ -139,8 +145,7 @@ decisions as network responses.
 Remaining cache work is to decide whether `net` or the browser/storage owner
 will provide a durable standards-aware backend, then complete shared-cache
 admission and freshness policy, complete HTTP admission and invalidation rules,
-durable partition and persistence state, and browser cookie/authorization
-integration.
+durable HTTP cache persistence, and browser cookie/authorization integration.
 
 ### 5. Harden redirects and transport
 

@@ -223,6 +223,27 @@ fn parse_angle(value: &str) -> Option<f32> {
     Some(number * factor)
 }
 
+/// Parses the supported individual `rotate` property values. `none` yields
+/// an empty list; angle and axis-angle forms yield their equivalent 2D
+/// transform function. Rotation about arbitrary 3D axes is not supported.
+pub(crate) fn parse_rotate(value: &str) -> Option<Vec<TransformFunction>> {
+    let parts: Vec<_> = value.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        [value] if value.eq_ignore_ascii_case("none") => Some(Vec::new()),
+        [angle] => Some(vec![TransformFunction::Rotate(parse_angle(angle)?)]),
+        [axis, angle] => {
+            let angle = parse_angle(angle)?;
+            match axis.to_ascii_lowercase().as_str() {
+                "x" => Some(vec![TransformFunction::Scale(1.0, angle.cos())]),
+                "y" => Some(vec![TransformFunction::Scale(angle.cos(), 1.0)]),
+                "z" => Some(vec![TransformFunction::Rotate(angle)]),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parses a length or percentage, resolving lengths with `context`.
 fn parse_length_percentage(value: &str, context: &LengthContext) -> Option<LengthPercentage> {
     if let Some(percent) = parse_percentage(value) {

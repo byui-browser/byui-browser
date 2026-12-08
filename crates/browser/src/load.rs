@@ -107,6 +107,7 @@ struct Fetched<B = String> {
     /// Final URL after redirects; the base for resolving relative links.
     url: Url,
     body: B,
+    policy: Option<net::DocumentPolicy>,
 }
 
 // Browser-owned loader metadata. Cross-origin passive/classic subresources
@@ -136,6 +137,34 @@ fn resource_request(url: &Url, document_url: Option<&Url>, is_main: bool) -> Req
     request
 }
 
+fn attach_policy(
+    request: &mut Request,
+    document_url: Option<&Url>,
+    policy: Option<net::DocumentPolicy>,
+    destination: RequestDestination,
+) {
+    // Preserve client identity for cross-origin trusted-loader requests too.
+    // Credentials remain omitted by resource_request on that path.
+    if let Some(url) = document_url {
+        let mut environment = net::FetchEnvironment::from_url(url.clone()).unwrap_or_else(|_| {
+            net::FetchEnvironment {
+                base_url: Some(url.clone()),
+                ..net::FetchEnvironment::default()
+            }
+        });
+        environment.document_policy = policy;
+        if destination != RequestDestination::Font
+            && !request.is_document_navigation()
+            && Url::parse(request.url()).is_ok_and(|target| target.origin() != url.origin())
+        {
+            // Preserve this loader's credential-free readable classic/passive
+            // path; browser policy still derives identity from document_policy.
+            environment.origin = None;
+        }
+        request.set_environment(environment);
+    }
+}
+
 /// Fetches `url` as text with the request `destination`, failing on a
 /// non-2xx status.
 ///
@@ -148,10 +177,12 @@ async fn fetch_document(
     on_request: Option<&(dyn Fn(u64) + Sync)>,
     document_url: Option<&Url>,
     is_main: bool,
+    policy: Option<net::DocumentPolicy>,
 ) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
     let mut request = resource_request(&url, document_url, is_main);
     request.set_destination(destination);
+    attach_policy(&mut request, document_url, policy, destination);
     if let Some(on_request) = on_request {
         on_request(request.id());
     }
@@ -165,11 +196,16 @@ async fn fetch_document(
     }
     // The response URL is empty for filtered responses; keep the request URL.
     let final_url = Url::parse(&response.url).unwrap_or(url);
+    let policy = Some(crate::document_policy::policy_from_headers(
+        &final_url,
+        &response.headers,
+    ));
     let body = response.body.text().await?;
     log::debug!("fetched {final_url}: {} bytes", body.len());
     Ok(Fetched {
         url: final_url,
         body,
+        policy,
     })
 }
 
@@ -178,11 +214,20 @@ async fn fetch_bytes(
     controller: &RequestController,
     url: Url,
     document_url: Option<&Url>,
+    destination: RequestDestination,
+    policy: Option<net::DocumentPolicy>,
 ) -> Result<Fetched<Vec<u8>>, LoadError> {
     log::trace!("fetching {url} as bytes");
-    let response = controller
-        .fetch(resource_request(&url, document_url, false))
-        .await?;
+    let mut request = resource_request(&url, document_url, false);
+    request.set_destination(destination);
+    attach_policy(&mut request, document_url, policy, destination);
+    // Fonts use CORS even when cross-origin; passive/classic resources keep
+    // the loader's current credential-free trusted path.
+    if destination == RequestDestination::Font {
+        request.set_mode(net::RequestMode::Cors)?;
+        request.set_credentials_mode(net::CredentialsMode::SameOrigin);
+    }
+    let response = controller.fetch(request).await?;
     log::debug!("GET {url} -> {}", response.status);
     if !(200..300).contains(&response.status) {
         return Err(LoadError::Status {
@@ -195,6 +240,7 @@ async fn fetch_bytes(
     Ok(Fetched {
         url: final_url,
         body,
+        policy: None,
     })
 }
 
@@ -220,9 +266,10 @@ async fn fetch_bytes(
 /// downloaded into [`PageResources::fonts`]. A page served over a non-`byui:` scheme may
 /// not pull `byui:` or `file:` subresources.
 ///
-/// Limitation: CSS background images are not fetched, `srcset`/`<picture>` sources are
-/// ignored, and fonts are fetched without the CORS check browsers apply to
-/// cross-origin fonts.
+/// Limitation: CSS background images are not fetched and `srcset`/`<picture>`
+/// sources are ignored. Font loads use the document origin and enforce CORS,
+/// including after redirects. Local-file documents are rendered statically:
+/// active HTML is removed and no subresources are requested.
 pub async fn load_page(controller: &RequestController, address: &str) -> Result<Page, LoadError> {
     load_page_timed(controller, address).await.0
 }
@@ -268,13 +315,19 @@ async fn load_page_observed_from(
     // The main document is always the first text fetch; subresources follow.
     let main_pending = std::sync::atomic::AtomicBool::new(true);
     let document_url: Mutex<Option<Url>> = Mutex::new(None);
+    let document_policy: Mutex<Option<net::DocumentPolicy>> = Mutex::new(None);
     let result = load_page_with(
         address,
         |url, destination| {
             let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
             let document_url = &document_url;
+            let document_policy = &document_policy;
             async move {
                 let client = document_url.lock().expect("document URL lock").clone();
+                let policy = document_policy
+                    .lock()
+                    .expect("document policy lock")
+                    .clone();
                 let fetched = fetch_document(
                     controller,
                     url,
@@ -286,19 +339,26 @@ async fn load_page_observed_from(
                         client.as_ref()
                     },
                     is_main,
+                    policy,
                 )
                 .await?;
                 if is_main {
                     *document_url.lock().expect("document URL lock") = Some(fetched.url.clone());
+                    *document_policy.lock().expect("document policy lock") = fetched.policy.clone();
                 }
                 Ok(fetched)
             }
         },
-        |url| {
+        |url, destination| {
             let document_url = &document_url;
+            let document_policy = &document_policy;
             async move {
                 let client = document_url.lock().expect("document URL lock").clone();
-                fetch_bytes(controller, url, client.as_ref()).await
+                let policy = document_policy
+                    .lock()
+                    .expect("document policy lock")
+                    .clone();
+                fetch_bytes(controller, url, client.as_ref(), destination, policy).await
             }
         },
         &timeline,
@@ -339,7 +399,7 @@ async fn load_page_with<F, Fut, G, GFut>(
 where
     F: Fn(Url, RequestDestination) -> Fut + Sync,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send,
-    G: Fn(Url) -> GFut,
+    G: Fn(Url, RequestDestination) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
 {
     let started = Instant::now();
@@ -359,12 +419,14 @@ where
             download_started,
         ),
     );
-    let main = main.inspect_err(|error| {
+    let mut main = main.inspect_err(|error| {
         log::error!("page load failed for {url}: {error}");
     })?;
+    main.body =
+        crate::document_security::sanitize_html(&main.body, &main.url, main.policy.as_ref());
     log::trace!("parsing document {}: {} bytes", main.url, main.body.len());
     let (document, parse) = TimelineEvent::measure(EventCategory::Parse, "Parse HTML", || {
-        html::parse_raw_html(main.body.clone())
+        html::parse_raw_html(&main.body)
     });
     push_event(timeline, parse);
 
@@ -375,6 +437,9 @@ where
         .map(html::NodeID::new)
         .map_while(|id| document.get_node(id).map(|node| (id, node)));
     for (id, node) in nodes {
+        if main.url.scheme() == "file" {
+            continue;
+        }
         let html::NodeKind::Element(element) = node.get_kind() else {
             continue;
         };
@@ -402,7 +467,15 @@ where
                 }
             }
             "style" if attribute(attributes, "disabled").is_none() => sheet_slots.push((
-                Slot::Inline(inline()),
+                Slot::Inline(
+                    if main.policy.as_ref().is_none_or(|policy| {
+                        crate::document_policy::allows_inline(policy, RequestDestination::Style)
+                    }) {
+                        inline()
+                    } else {
+                        String::new()
+                    },
+                ),
                 media_condition(attribute(attributes, "media")),
             )),
             "video" if *element.get_namespace() == html::Namespace::Html => {
@@ -423,7 +496,18 @@ where
             "script" => script_slots.push((
                 match attribute(attributes, "src") {
                     Some(src) => Slot::Remote(subresource_url(&main.url, src)),
-                    None => Slot::Inline(inline()),
+                    None => Slot::Inline(
+                        if main.policy.as_ref().is_none_or(|policy| {
+                            crate::document_policy::allows_inline(
+                                policy,
+                                RequestDestination::Script,
+                            )
+                        }) {
+                            inline()
+                        } else {
+                            String::new()
+                        },
+                    ),
                 },
                 None,
             )),
@@ -479,6 +563,7 @@ where
         stylesheets,
         scripts,
         resources: PageResources {
+            document_policy: main.policy.map(Arc::new),
             images: images.into(),
             fonts: fonts.into(),
         },
@@ -544,7 +629,7 @@ where
                     }
                 };
                 let started = Instant::now();
-                let result = fetch(url.clone(), RequestDestination::Empty).await;
+                let result = fetch(url.clone(), RequestDestination::Style).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -600,7 +685,7 @@ async fn fetch_images<G, GFut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<ImageResource>
 where
-    G: Fn(Url) -> GFut,
+    G: Fn(Url, RequestDestination) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
 {
     let fetched = join_all(sources.into_iter().map(|src| async move {
@@ -612,7 +697,7 @@ where
             }
         };
         let started = Instant::now();
-        let result = fetch_bytes(url.clone()).await;
+        let result = fetch_bytes(url.clone(), RequestDestination::Image).await;
         push_event(
             timeline,
             TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -647,7 +732,7 @@ async fn fetch_fonts<G, GFut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<FontResource>
 where
-    G: Fn(Url) -> GFut,
+    G: Fn(Url, RequestDestination) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
 {
     let rules = stylesheets
@@ -676,7 +761,7 @@ where
                 }
             };
             let started = Instant::now();
-            let result = fetch_bytes(url.clone()).await;
+            let result = fetch_bytes(url.clone(), RequestDestination::Font).await;
             push_event(
                 timeline,
                 TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -775,7 +860,15 @@ where
             }
             Slot::Remote(Ok(url)) => {
                 let started = Instant::now();
-                let fetched = fetch(url.clone(), RequestDestination::Empty).await;
+                let fetched = fetch(
+                    url.clone(),
+                    if kind == "script" {
+                        RequestDestination::Script
+                    } else {
+                        RequestDestination::Style
+                    },
+                )
+                .await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -925,7 +1018,7 @@ pub fn security_context_for_url_with_policy(
         return RendererSecurityContext::with_permissions(origin, permissions);
     }
     log::debug!("security context derived: opaque origin, storage denied");
-    RendererSecurityContext::new(Origin::new("opaque", "", None), StoragePermission::Denied)
+    RendererSecurityContext::new(Origin::opaque(), StoragePermission::Denied)
 }
 
 /// The outcome of one [`PageLoader::load`] call.
@@ -1177,6 +1270,10 @@ impl PageLoader {
 }
 
 #[cfg(test)]
+#[path = "load_security_tests.rs"]
+mod security_tests;
+
+#[cfg(test)]
 #[path = "load_destination_coverage_tests.rs"]
 mod destination_coverage_tests;
 
@@ -1228,6 +1325,7 @@ mod tests {
             Some(body) => Ok(Fetched {
                 url,
                 body: (*body).to_owned(),
+                policy: None,
             }),
             None => Err(LoadError::Status {
                 status: 404,
@@ -1255,11 +1353,12 @@ mod tests {
             .block_on(load_page_with(
                 address,
                 |url, _| serve(&pages, &requested, url),
-                |url| async {
+                |url, _| async {
                     let fetched = serve(&pages, &requested, url).await?;
                     Ok(Fetched {
                         url: fetched.url,
                         body: fetched.body.into_bytes(),
+                        policy: None,
                     })
                 },
                 &timeline,
@@ -1789,7 +1888,7 @@ mod tests {
 
     #[test]
     fn unsafe_documents_remain_denied_even_when_policy_grants_storage() {
-        let opaque = Origin::new("opaque", "", None);
+        let opaque = Origin::opaque();
         let mut policy = PermissionPolicy::new();
         policy.grant(opaque, PermissionKind::Storage);
 

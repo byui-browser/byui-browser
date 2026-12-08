@@ -9,13 +9,14 @@ use std::sync::Arc;
 use css::CssColor;
 use html::NodeID;
 
-use crate::{BorderRadius, BoxShadow, Edges, ImageKey, Rect, ToggleControl};
+use crate::{BackgroundLayer, BorderRadius, BoxShadow, Edges, ImageKey, Rect, ToggleControl};
 
 /// Paint-relevant computed values for a box or inline box fragment.
 ///
 /// Colors, borders, corner radii, outlines, text decorations, outer box
 /// shadows, opacity, transforms, and overflow clipping are painted today.
-/// Inset shadows and full background layers are not supported yet.
+/// Background layers paint linear gradients only; see [`BackgroundLayer`].
+/// Inset shadows are not supported yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxStyle {
     /// Used selection mode for expanding user-select:all across descendant runs.
@@ -26,6 +27,11 @@ pub struct BoxStyle {
     pub hidden: bool,
     /// The background color, or `None` when it is transparent or unsupported.
     pub background_color: Option<CssColor>,
+    /// The background image layers, first (topmost) layer first; empty for
+    /// `none`. They paint above the color, clipped to the rounded border box
+    /// and placed in [`BoxStyle::background_area`]. On the viewport box they
+    /// are the canvas's, positioned against the root element's box.
+    pub background_layers: Arc<[BackgroundLayer]>,
     /// The computed `color`, used for text.
     pub text_color: CssColor,
     /// The computed `border-*-radius` values. The background is clipped to
@@ -54,6 +60,9 @@ pub struct BoxStyle {
     /// opacity. Always 1 on inline box fragments, whose opacity layout folds
     /// into their colors and their text's colors.
     pub opacity: f32,
+    /// Backdrop blur radius in CSS pixels from `backdrop-filter: blur(...)`;
+    /// zero means no backdrop effect. Other filter functions are unsupported.
+    pub backdrop_blur: f32,
     /// The `transform` and `transform-origin`; `None` for `none` and on
     /// inline box fragments, which transforms do not apply to. Resolve it
     /// with [`LayoutBox::transform_matrix`].
@@ -78,6 +87,9 @@ pub struct BoxStyle {
     /// The computed `object-fit`, which positions the picture of a replaced
     /// box inside its content box.
     pub object_fit: crate::ObjectFit,
+    /// The horizontal and vertical `object-position` components. Percentages
+    /// resolve against free space after `object-fit` sizes the picture.
+    pub object_position: (crate::LengthPercentage, crate::LengthPercentage),
 }
 
 impl Default for BoxStyle {
@@ -87,6 +99,7 @@ impl Default for BoxStyle {
             cursor: "auto".into(),
             hidden: false,
             background_color: None,
+            background_layers: Arc::from(Vec::new()),
             text_color: css::user_agent_default_color("color")
                 .expect("user-agent stylesheet must define html color"),
             border_radius: BorderRadius::default(),
@@ -99,6 +112,7 @@ impl Default for BoxStyle {
             outline_style: "none".to_owned(),
             box_shadow: Arc::from(Vec::new()),
             opacity: 1.0,
+            backdrop_blur: 0.0,
             transform: None,
             z_index: None,
             clip_x: false,
@@ -106,6 +120,10 @@ impl Default for BoxStyle {
             webkit_overflow_scrolling_touch: false,
             native_control_frame: false,
             object_fit: crate::ObjectFit::Fill,
+            object_position: (
+                crate::LengthPercentage::Percent(50.0),
+                crate::LengthPercentage::Percent(50.0),
+            ),
         }
     }
 }
@@ -395,6 +413,9 @@ pub struct TextFragment {
     pub synthetic_italic: bool,
     /// Text decoration lines such as `underline`; empty for undecorated text.
     pub text_decoration: Vec<String>,
+    /// Whether underlines approximately skip descenders, based on character
+    /// advances rather than actual glyph ink bounds.
+    pub text_decoration_skip_ink: bool,
     /// A rectangle the glyphs must not paint outside, in the same absolute
     /// coordinates as `rect`; `None` means unclipped. Set for text inside
     /// form controls, which is clipped to the control's padding box. The
@@ -1005,6 +1026,7 @@ mod tests {
                 synthetic_bold: false,
                 synthetic_italic: false,
                 text_decoration: Vec::new(),
+                text_decoration_skip_ink: true,
                 clip: None,
             })],
         });

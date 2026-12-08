@@ -16,9 +16,10 @@ Two counters per function body, nothing else:
 Counters never use a clock, so a program produces the same counts and the same
 tier-up requests on every run and machine.
 
-Only function bodies are profiled. A top-level script is not a function body,
-its chunk is rebuilt on every execution, and the first backend does not
-compile it, so loops at the top level are not counted.
+Function counters cover function bodies only. A top-level script is not a
+function body and its chunk is rebuilt on every execution, so its loops are
+counted separately, per execution, for on-stack replacement; see
+[jit-osr.md](jit-osr.md).
 
 ## Identity
 
@@ -39,6 +40,8 @@ set on a realm with `Realm::set_jit_policy`.
 | `promote_after_loop_iterations` | `1000`  | hot after this many backward jumps; `0` disables it  |
 | `max_tracked_functions`         | `4096`  | bound on tracked functions                           |
 | `max_pending_requests`          | `64`    | bound on undrained tier-up requests                  |
+| `promote_after_toplevel_loop_iterations` | `1000` | OSR attempt after this many backward jumps of one top-level loop in one execution; `0` disables it |
+| `max_tracked_loops`             | `256`   | bound on counted and recorded top-level loops        |
 
 A function is hot when either enabled trigger is reached.
 `TierPolicy::disabled()` turns everything off.
@@ -85,7 +88,9 @@ depth) with and without profiling.
 
 ## Limitations
 
-- No on-stack replacement and no profiling of top-level loops.
+- On-stack replacement exists only for top-level loops (see
+  [jit-osr.md](jit-osr.md)); a hot loop inside a function still waits for the
+  function's next call.
 - Counters restart when an engine is replaced (`Realm::set_jit_policy`) or an
   entry is invalidated.
 - Deoptimization counters (to back off from a function that keeps failing

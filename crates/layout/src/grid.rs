@@ -11,24 +11,28 @@
 //! - Track lists take lengths, percentages, `fr`, `auto`, `min-content`,
 //!   `max-content`, `minmax()`, and `repeat(<count>, …)`. Subgrid, masonry,
 //!   named lines, `grid-template-areas`, `repeat(auto-fill | auto-fit, …)`,
-//!   `fit-content()`, and `calc()` are not supported; a track list using one
-//!   is ignored.
+//!   and `fit-content()` are not supported, and `calc()`, `min()`, `max()`,
+//!   and `clamp()` are supported only when they reduce to a pure length or a
+//!   pure percentage; a track list using an unsupported value is ignored.
 //! - `grid-auto-flow` supports `row` and `column`; `dense` packing is not
 //!   supported.
 //! - Placement takes line numbers and `span <count>`; named lines and areas
 //!   behave as `auto`. The `grid`, `grid-template`, and `grid-area`
 //!   shorthands are not supported.
-//! - `justify-content`, `align-content`, `justify-items`, `align-items`,
-//!   `justify-self`, `align-self`, and baseline alignment are ignored. Every
-//!   property acts as `normal`: `auto` tracks stretch, and items without a
-//!   definite size fill their area, except replaced elements.
+//! - `justify-items` on the container is honored: `start`/`left`,
+//!   `center`, and `end`/`right` shrink `auto`-width items to fit their
+//!   content and position them in their area; `normal` and `stretch` fill it.
+//!   `justify-content`, `align-content`, `align-items`, `justify-self`,
+//!   `align-self`, and baseline alignment are ignored and act as `normal`:
+//!   `auto` tracks stretch, and items without a definite height fill their
+//!   area, except replaced elements.
 //! - Absolutely positioned children use the container's content-box origin
 //!   as their static position and ignore the grid placement properties.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use css::values::{LengthContext, parse_length, parse_percentage};
+use css::values::{LengthContext, parse_calc_expression, parse_length, parse_percentage};
 
 use crate::block::{CollapsibleMargin, ContainingBlock, FlowResult};
 use crate::box_tree::{BlockBox, BlockContents};
@@ -71,6 +75,18 @@ impl Breadth {
             _ => {}
         }
         let valid = |amount: f32| (amount.is_finite() && amount >= 0.0).then_some(amount);
+        if ["calc(", "min(", "max(", "clamp("]
+            .iter()
+            .any(|name| value.starts_with(name))
+        {
+            // Only a pure length or a pure percentage has a track size here.
+            let (px, percent) = parse_calc_expression(&value, context)?.as_linear()?;
+            return match (px, percent) {
+                (px, 0.0) => valid(px).map(Self::Px),
+                (0.0, percent) => valid(percent).map(Self::Percent),
+                _ => None,
+            };
+        }
         if let Some(factor) = value.strip_suffix("fr") {
             return valid(factor.parse().ok()?).map(Self::Fr);
         }
@@ -269,6 +285,44 @@ pub(crate) struct GridStyle {
     pub column: (GridLine, GridLine),
     /// `grid-row-start` and `grid-row-end`.
     pub row: (GridLine, GridLine),
+    /// `justify-items`: how items sit in their area's width.
+    pub justify_items: JustifyItems,
+}
+
+/// A grid container's `justify-items`, in a left-to-right writing mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum JustifyItems {
+    /// `normal` or `stretch`: `auto`-width items fill their area.
+    #[default]
+    Stretch,
+    /// `start` or `left`: items fit their content at the area's left edge.
+    Start,
+    /// `center`: items fit their content, centered in the area.
+    Center,
+    /// `end` or `right`: items fit their content at the area's right edge.
+    End,
+}
+
+impl JustifyItems {
+    /// Parses a `justify-items` value; unsupported values are `None`.
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "normal" | "stretch" => Self::Stretch,
+            "start" | "left" | "flex-start" | "self-start" => Self::Start,
+            "center" => Self::Center,
+            "end" | "right" | "flex-end" | "self-end" => Self::End,
+            _ => return None,
+        })
+    }
+
+    /// The share of an area's free width placed before an item.
+    fn offset(self, free: f32) -> f32 {
+        match self {
+            Self::Stretch | Self::Start => 0.0,
+            Self::Center => free / 2.0,
+            Self::End => free,
+        }
+    }
 }
 
 impl Default for GridStyle {
@@ -283,6 +337,7 @@ impl Default for GridStyle {
             row_gap: Dimension::Px(0.0),
             column: Default::default(),
             row: Default::default(),
+            justify_items: JustifyItems::Stretch,
         }
     }
 }
@@ -325,6 +380,9 @@ impl GridStyle {
             row_gap: gap("row-gap").unwrap_or(initial.row_gap),
             column: (line("grid-column-start"), line("grid-column-end")),
             row: (line("grid-row-start"), line("grid-row-end")),
+            justify_items: get("justify-items")
+                .and_then(JustifyItems::parse)
+                .unwrap_or_default(),
         }
     }
 }
@@ -1022,6 +1080,7 @@ impl Context<'_> {
         );
 
         let row_gap = grid.row_gap.resolve_or_zero(height);
+        let shrink = grid.justify_items != JustifyItems::Stretch;
         let areas: Vec<_> = placements
             .items
             .iter()
@@ -1036,7 +1095,7 @@ impl Context<'_> {
             .zip(&areas)
             .map(|((item, (_, row)), (_, area_width))| {
                 let (start, len) = indexes(*row, placements.rows);
-                self.row_contribution(item, *area_width, start, len)
+                self.row_contribution(item, *area_width, (start, len), shrink)
             })
             .collect();
         let rows = size_tracks(
@@ -1056,7 +1115,7 @@ impl Context<'_> {
             let (start, len) = indexes(*row, placements.rows);
             let (y, area_height) = area(&rows, row_gap, start, len);
             let result = self.layout_block_level(
-                &self.fitted(item, area_width, Some(area_height)),
+                &self.fitted(item, area_width, Some(area_height), shrink),
                 ContainingBlock::new(area_width, Some(area_height)),
                 None,
             );
@@ -1068,7 +1127,20 @@ impl Context<'_> {
                 (Dimension::Auto, _) => free.max(0.0),
                 _ => margin.top,
             };
-            let (mut fragment, nested) = result.place(x + margin.left, y + top);
+            // `auto` horizontal margins already center the item.
+            let left = if item.style.margin.left == Dimension::Auto
+                || item.style.margin.right == Dimension::Auto
+            {
+                0.0
+            } else {
+                // Block layout gives the used right margin the leftover
+                // width, so measure against the specified one.
+                let right = item.style.margin.right.resolve_or_zero(Some(area_width));
+                let free = area_width - result.fragment.rect.width - margin.left - right;
+                // An oversized item stays at the area's start.
+                grid.justify_items.offset(free.max(0.0))
+            };
+            let (mut fragment, nested) = result.place(x + margin.left + left, y + top);
             fragment.margin.top = top;
             children.push(fragment);
             absolutes.extend(nested);
@@ -1141,16 +1213,17 @@ impl Context<'_> {
     }
 
     /// An item's contribution to the sizes of `len` rows from `start`: the
-    /// height it takes in an area `area_width` wide.
+    /// height it takes in an area `area_width` wide. `shrink` is as for
+    /// [`Self::fitted`].
     fn row_contribution(
         &self,
         item: &BlockBox,
         area_width: f32,
-        start: usize,
-        len: usize,
+        (start, len): (usize, usize),
+        shrink: bool,
     ) -> Contribution {
         let result = self.layout_block_level(
-            &self.fitted(item, area_width, None),
+            &self.fitted(item, area_width, None, shrink),
             ContainingBlock::new(area_width, None),
             None,
         );
@@ -1178,7 +1251,10 @@ impl Context<'_> {
     /// and the height when `height` is known. `auto` margins make the size
     /// fit the content instead, and replaced elements keep their own size
     /// (CSS Grid 1 §6.2).
-    fn fitted(&self, item: &BlockBox, width: f32, height: Option<f32>) -> BlockBox {
+    ///
+    /// With `shrink`, from a `justify-items` other than `normal`/`stretch`,
+    /// an `auto` width fits the content instead of filling the area.
+    fn fitted(&self, item: &BlockBox, width: f32, height: Option<f32>, shrink: bool) -> BlockBox {
         let mut item = item.clone();
         if matches!(item.contents, BlockContents::Replaced(_)) {
             return item;
@@ -1197,7 +1273,7 @@ impl Context<'_> {
         // left for block layout.
         if style.width == Dimension::Auto {
             let fill = (width - edges.horizontal() - margin.left - margin.right).max(0.0);
-            let used = if auto(style.margin.left) || auto(style.margin.right) {
+            let used = if shrink || auto(style.margin.left) || auto(style.margin.right) {
                 let (min, max) = self.intrinsic_content_sizes(&item);
                 max.min(fill.max(min))
             } else {

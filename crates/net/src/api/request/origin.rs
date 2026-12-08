@@ -121,8 +121,11 @@ impl Origin {
         !self.is_opaque() && !other.is_opaque() && self == other
     }
 
-    /// Tests schemeful-site equality using registrable domains.
-    pub(crate) fn is_same_site_url(&self, url: &Url) -> bool {
+    /// Tests whether this tuple origin and `url` belong to the same schemeful site.
+    ///
+    /// Opaque origins never match. The comparison uses the URL scheme and
+    /// registrable domain, and intentionally ignores port differences.
+    pub fn is_same_site_url(&self, url: &Url) -> bool {
         SchemefulSite::from_origin(self)
             .zip(SchemefulSite::from_url(url))
             .is_some_and(|(origin, target)| origin == target)
