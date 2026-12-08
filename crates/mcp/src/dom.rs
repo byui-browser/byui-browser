@@ -330,10 +330,9 @@ pub fn node_text(document: &HTMLDocument, id: NodeID) -> String {
 
 /// Returns connected elements matching a CSS selector list, in tree order.
 ///
-/// Supports the engine's `querySelectorAll` subset: type selectors, `*`,
-/// `#id`, `.class`, compound selectors such as `a.nav#home`, and
-/// comma-separated lists. Combinators and attribute selectors are rejected
-/// with an error message.
+/// Uses the engine's `querySelectorAll`, so combinators, attribute
+/// selectors, and pseudo-classes are supported. A selector the CSS engine
+/// cannot parse is rejected with an error message.
 pub fn select(document: &HTMLDocument, selector: &str) -> Result<Vec<NodeID>, String> {
     webapis::Document::from_html_document(document)
         .query_selector_all(selector)
@@ -746,10 +745,11 @@ mod tests {
     }
 
     #[test]
-    fn select_reports_unsupported_selectors() {
+    fn select_matches_combinators_and_reports_invalid_selectors() {
         let document = parse("<body><p>x</p></body>");
-        assert!(select(&document, "body > p").is_err());
+        assert_eq!(select(&document, "body > p").unwrap().len(), 1);
         assert_eq!(select(&document, "p").unwrap().len(), 1);
+        assert!(select(&document, "p[").is_err());
     }
 
     #[test]

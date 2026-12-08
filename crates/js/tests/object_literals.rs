@@ -5,7 +5,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::assert_equivalent;
-use js::ast::{Expr, ObjectProperty, PropertyKey};
+use js::ast::{Expr, ObjectProperty, ObjectPropertyKind, PropertyKey};
 use js::lexer::{Token, tokenize};
 use js::{HostFunction, JsErrorCategory, Realm, Value, eval, parse};
 
@@ -20,6 +20,7 @@ fn named(key: &str, value: Expr) -> ObjectProperty {
     ObjectProperty {
         key: PropertyKey::Named(key.into()),
         value,
+        kind: ObjectPropertyKind::Value,
     }
 }
 
@@ -58,6 +59,7 @@ fn parses_every_key_form() {
             ObjectProperty {
                 key: PropertyKey::Computed(Box::new(Expr::Identifier("k".into()))),
                 value: Expr::Number(5.0),
+                kind: ObjectPropertyKind::Value,
             },
             named("d", Expr::Identifier("d".into())),
         ])

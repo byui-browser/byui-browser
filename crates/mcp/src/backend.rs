@@ -135,6 +135,22 @@ pub trait BrowserBackend {
     /// Follows the enclosing link when listeners allowed the default action.
     fn click(&mut self, node: html::NodeID) -> BackendResult<ClickOutcome>;
 
+    /// Focuses `node` (when given; otherwise the focused element is used)
+    /// and types `text` key by key, as a user would: each character fires
+    /// `keydown`, `keypress`, `beforeinput`, `input`, and `keyup`, and
+    /// `'\n'` presses Enter, which submits the field's form.
+    fn type_text(&mut self, node: Option<html::NodeID>, text: &str) -> BackendResult<ClickOutcome>;
+
+    /// Presses and releases one key, named by its UI Events `key` value
+    /// (`"Enter"`, `"Tab"`, `"ArrowLeft"`, `"a"`, ...), with `modifiers`
+    /// held. The key goes to the focused element and runs its default
+    /// action, such as submitting a form on Enter.
+    fn press_key(
+        &mut self,
+        key: &str,
+        modifiers: browser::KeyModifiers,
+    ) -> BackendResult<ClickOutcome>;
+
     /// Returns console messages recorded since the last call with
     /// `clear = true`, oldest first. With `clear`, they are forgotten.
     fn console(&mut self, clear: bool) -> Vec<ConsoleEntry>;

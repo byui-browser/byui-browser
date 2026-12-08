@@ -7,7 +7,7 @@ use js::{JsError, Object, Value};
 
 use crate::document::Document;
 use crate::element::{Element, wrap_element};
-use crate::selector::{SelectorError, parse_selector_list};
+use crate::selector::{CompiledSelector, SelectorError};
 
 /// Installs `Element.closest(selectors)` on the wrapper `object` for
 /// `element`.
@@ -54,19 +54,20 @@ fn closest_node(
     start: NodeID,
     selector: &str,
 ) -> Result<Option<NodeID>, SelectorError> {
-    let selectors = parse_selector_list(selector)?;
     let Some(source) = document.html_document() else {
+        crate::selector::parse_selector_list(selector)?;
         return Ok(None);
     };
+    let compiled = CompiledSelector::new(source, selector, document.focused_element())?;
     let mut current = Some(start);
     while let Some(id) = current {
         let Some(node) = source.get_node(id) else {
             break;
         };
-        let NodeKind::Element(data) = node.get_kind() else {
+        if !matches!(node.get_kind(), NodeKind::Element(_)) {
             break;
-        };
-        if selectors.iter().any(|selector| selector.matches(data)) {
+        }
+        if compiled.matches(id) {
             return Ok(Some(id));
         }
         current = node.get_parent();
@@ -195,7 +196,7 @@ mod tests {
     fn closest_rejects_invalid_selectors_and_missing_arguments() {
         let realm = realm_with(MARKUP);
         let error = realm
-            .evaluate_script("document.getElementById('leaf').closest('div > p')")
+            .evaluate_script("document.getElementById('leaf').closest('div >')")
             .unwrap_err()
             .to_string();
         assert!(error.contains("SyntaxError"), "{error}");

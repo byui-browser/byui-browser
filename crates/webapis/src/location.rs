@@ -18,6 +18,18 @@ pub enum NavigationBehavior {
     Reload,
     /// Traverse an existing history entry without adding a visit.
     History,
+    /// Open the destination in a new top-level browsing context (a new tab)
+    /// and leave the current document in place, as for a hyperlink or form
+    /// with `target="_blank"` or a Ctrl/Cmd-click. `background` asks the
+    /// browser to keep the current tab selected.
+    ///
+    /// Only hyperlink and form activation produce this behavior, through
+    /// [`Document::set_new_context_navigation`](crate::Document::set_new_context_navigation).
+    /// `Location` methods never do.
+    NewTab {
+        /// Whether the new tab should open without being selected.
+        background: bool,
+    },
 }
 
 /// Thread-safe callback used to hand a script navigation request to the

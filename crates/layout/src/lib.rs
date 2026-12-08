@@ -32,8 +32,8 @@ mod transform;
 mod tree;
 
 pub use background::{
-    BackgroundImage, BackgroundLayer, BackgroundLength, BackgroundPosition, BackgroundRepeat,
-    BackgroundSize, ColorStop, GradientDirection, LinearGradient,
+    BackgroundBox, BackgroundImage, BackgroundLayer, BackgroundLength, BackgroundPosition,
+    BackgroundRepeat, BackgroundSize, ColorStop, GradientDirection, LinearGradient, UrlImage,
 };
 pub use control::{CHECKBOX_RADIO_SIZE, ControlKind, ToggleControl};
 pub use fonts::{FontId, FontMetrics, VerticalMetrics};

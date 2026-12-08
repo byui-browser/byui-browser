@@ -894,7 +894,7 @@ mod tests {
             url: "https://example.test/".into(),
             html: "<html><body><ul><li>x</li></ul><script>a</script></body></html>".into(),
             stylesheets: vec![".x { text-shadow: 1px 1px #000; cursor: pointer }".into()],
-            scripts: vec!["var t = /a+/.test('a'); var o = new IntersectionObserver(f);".into()],
+            scripts: vec!["var t = /a+/.test('a'); var o = new WebSocket(u);".into()],
             resources: Default::default(),
         };
         audit_page(&Auditor::new(ShellScriptEngine::new()), &page, None)
@@ -904,7 +904,7 @@ mod tests {
     fn real_page_realm_reports_missing_apis_and_syntax() {
         let report = report();
         let features: Vec<&str> = report.findings.iter().map(|f| f.feature.as_str()).collect();
-        for expected in ["IntersectionObserver", "text-shadow"] {
+        for expected in ["WebSocket", "text-shadow"] {
             assert!(
                 features.contains(&expected),
                 "{expected} missing from {features:?}"

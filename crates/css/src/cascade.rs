@@ -624,6 +624,16 @@ fn at_rule_applies(at_rule: &AtRule, context: StyleContext) -> bool {
     }
 }
 
+/// Whether the media query list `query` (such as `print` or
+/// `screen and (min-width: 600px)`) holds for `context`.
+///
+/// This is the evaluation `@media` rules get in the cascade, so callers such
+/// as `window.matchMedia()` agree with how style sheets apply. An empty list
+/// never matches; see [`StyleContext`] for the media features available.
+pub fn media_query_matches(query: &str, context: StyleContext) -> bool {
+    media_applies(query, context)
+}
+
 fn media_applies(prelude: &str, context: StyleContext) -> bool {
     prelude.split(',').any(|query| {
         let query = query.trim();
@@ -1017,6 +1027,11 @@ fn compute(
             }
             None if property == "color" => {
                 properties.insert(property.to_owned(), initial_color.to_owned());
+            }
+            // A missing `font-size` falls back to the parent's below, so
+            // `initial` needs its initial value spelled out.
+            None if property == "font-size" => {
+                properties.insert(property.to_owned(), "medium".to_owned());
             }
             None => {
                 properties.remove(property);

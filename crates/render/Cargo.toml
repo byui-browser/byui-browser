@@ -12,6 +12,10 @@ log = { workspace = true }
 common = { workspace = true }
 layout = { workspace = true }
 paint = { workspace = true }
+# Inline `<svg>` elements are serialized from the parsed document with their
+# computed SVG paint properties (`ImageStore::insert_inline_svgs`).
+html = { workspace = true }
+css = { workspace = true }
 # Outline (TrueType/OpenType) font parsing and anti-aliased glyph rasterizing.
 ab_glyph = "0.2"
 # Decoding <img> bitmaps (PNG, JPEG, GIF, WebP, BMP, ICO) to RGBA pixels and
@@ -23,10 +27,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = { version = "0.45", default-features = false }
 # Decompressing WOFF and WOFF2 web fonts (`@font-face`) to OpenType data.
 wuff = "0.2"
-
-[dev-dependencies]
-# Builds `layout::ImageKey::InlineSvg` keys in tests.
-html = { workspace = true }
 
 [lints]
 workspace = true

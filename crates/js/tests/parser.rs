@@ -57,13 +57,15 @@ fn parses_representative_complete_program() {
                 S::FunctionDeclaration {
                     name: "add".into(),
                     params: vec!["a".into(), "b".into()],
-                    body: vec![S::Return(Some(binary(id("a"), B::Add, id("b"))))]
+                    body: vec![S::Return(Some(binary(id("a"), B::Add, id("b"))))],
+                    flags: Default::default(),
                 },
                 S::While {
                     condition: binary(id("x"), B::Less, id("limit")),
                     body: Box::new(S::Block(vec![S::Expression(Expr::Assign {
                         name: "x".into(),
                         value: Box::new(Expr::Call {
+                            position: Default::default(),
                             callee: Box::new(id("add")),
                             arguments: vec![id("x"), Expr::Number(1.0)]
                         })
@@ -151,7 +153,9 @@ fn assignments_are_right_associative_and_calls_bind_before_unary() {
                 value: Box::new(Expr::Unary {
                     operator: U::Not,
                     operand: Box::new(Expr::Call {
+                        position: Default::default(),
                         callee: Box::new(Expr::Call {
+                            position: Default::default(),
                             callee: Box::new(id("factory")),
                             arguments: vec![]
                         }),
@@ -248,7 +252,8 @@ fn follows_documented_semicolon_policy() {
         vec![S::FunctionDeclaration {
             name: "f".into(),
             params: vec![],
-            body: vec![S::Return(None), S::Expression(Expr::Number(1.0))]
+            body: vec![S::Return(None), S::Expression(Expr::Number(1.0))],
+            flags: Default::default(),
         }]
     );
     for source in ["a\nb", "let a = 1\nlet b = 2"] {
@@ -276,7 +281,8 @@ fn return_line_terminator_produces_undefined() {
         vec![S::FunctionDeclaration {
             name: "f".into(),
             params: vec![],
-            body: vec![S::Return(None), S::Expression(Expr::Number(1.0))]
+            body: vec![S::Return(None), S::Expression(Expr::Number(1.0))],
+            flags: Default::default(),
         }]
     );
     assert_eq!(
@@ -286,7 +292,8 @@ fn return_line_terminator_produces_undefined() {
         S::FunctionDeclaration {
             name: "f".into(),
             params: vec![],
-            body: vec![S::Return(None), S::Expression(Expr::Number(1.0))]
+            body: vec![S::Return(None), S::Expression(Expr::Number(1.0))],
+            flags: Default::default(),
         }
     );
 }
@@ -306,7 +313,6 @@ fn malformed_sources_return_errors_without_panicking() {
         "else {}",
         "while (true)",
         "function () {}",
-        "function f(a,) {}",
         "function f(a b) {}",
         "function f()",
         "return 1;",

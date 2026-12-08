@@ -1,7 +1,7 @@
 //! Parsing for `throw`, `try`/`catch`/`finally`, `break`, and `continue`.
 
 use super::super::{ParseResult, Parser};
-use crate::ast::{CatchClause, Statement};
+use crate::ast::{CatchClause, Expr, Pattern, Statement, VarKind};
 use crate::lexer::Token;
 
 /// Parses `throw expression;`. A line terminator after `throw` is an error,
@@ -21,17 +21,31 @@ pub(super) fn parse_try(parser: &mut Parser<'_>) -> ParseResult<Statement> {
     parser.expect(&Token::Try, "try statement")?;
     let block = super::block::parse(parser)?;
     let handler = if parser.consume(&Token::Catch) {
-        let param = if parser.consume(&Token::LeftParen) {
-            let name = parser.identifier("catch parameter")?;
+        let target = if parser.consume(&Token::LeftParen) {
+            let target = parser.parse_binding_target("catch parameter")?;
             parser.expect(&Token::RightParen, "catch parameter")?;
-            Some(name)
+            Some(target)
         } else {
             None
         };
-        Some(CatchClause {
-            param,
-            body: super::block::parse(parser)?,
-        })
+        let mut body = super::block::parse(parser)?;
+        let param = match target {
+            None => None,
+            Some(Pattern::Identifier(name)) => Some(name),
+            Some(pattern) => {
+                const CAUGHT: &str = "%caught";
+                body.insert(
+                    0,
+                    Statement::DestructuringDeclaration {
+                        kind: VarKind::Let,
+                        pattern,
+                        init: Expr::Identifier(CAUGHT.into()),
+                    },
+                );
+                Some(CAUGHT.to_owned())
+            }
+        };
+        Some(CatchClause { param, body })
     } else {
         None
     };

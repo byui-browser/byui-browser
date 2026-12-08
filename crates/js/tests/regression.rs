@@ -446,7 +446,6 @@ fn representative_malformed_programs_are_syntax_errors() {
         "while (true) const y = 1;",
         "function (a) { }",
         "function f(a, a) { }",
-        "function f(a,) { }",
         "f(1,)",
         "{ 1;",
         "1 2",
@@ -616,15 +615,14 @@ fn unsupported_syntax_is_rejected_at_parse_time() {
         // Optional chains cannot be assigned to or constructed.
         "let a = {}; a?.b = 1;",
         "let a = {}; new a?.b();",
-        // Malformed regular expressions and tagged templates.
+        // Malformed regular expressions.
         "let r = /a/gg;",
         "/(/",
-        "let tag = 1; tag`text`",
         // Unterminated template literals.
         "`text",
         "`${1`",
-        // Destructuring declarators.
-        "let [a, b] = [1, 2];",
+        // Destructuring declarators need an initializer.
+        "let [a, b];",
         // `return` outside a function.
         "return 1;",
         // `undefined` is a keyword here, so it cannot be a binding name.

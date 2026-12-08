@@ -277,6 +277,7 @@ fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
             paint::DisplayItem::FillRect { rect, .. }
             | paint::DisplayItem::FillRoundedRect { rect, .. }
             | paint::DisplayItem::LinearGradient { rect, .. }
+            | paint::DisplayItem::BackgroundImage { rect, .. }
             | paint::DisplayItem::Image { rect, .. } => Some(*rect),
             paint::DisplayItem::BoxShadow { rect, blur, .. } => {
                 let reach = 1.5 * blur.max(0.0) + 1.0;
@@ -354,7 +355,8 @@ fn translate_item(item: &paint::DisplayItem, dx: f32, dy: f32) -> paint::Display
         | paint::DisplayItem::BackdropBlur { rect, .. }
         | paint::DisplayItem::BoxShadow { rect, .. }
         | paint::DisplayItem::Image { rect, .. } => *rect = rect.translate(dx, dy),
-        paint::DisplayItem::LinearGradient { rect, tile, .. } => {
+        paint::DisplayItem::LinearGradient { rect, tile, .. }
+        | paint::DisplayItem::BackgroundImage { rect, tile, .. } => {
             *rect = rect.translate(dx, dy);
             *tile = tile.translate(dx, dy);
         }
@@ -1307,6 +1309,24 @@ impl Compositor {
                     });
                 }
             }
+            paint::DisplayItem::BackgroundImage {
+                rect,
+                radii,
+                tile,
+                repeat_x,
+                repeat_y,
+                image,
+            } => match images {
+                Some(images) => self.draw_background_image(
+                    frame,
+                    images,
+                    image,
+                    (rect, radii),
+                    (tile, [*repeat_x, *repeat_y]),
+                    scale,
+                ),
+                None => log::trace!("no image store to draw background {image:?}"),
+            },
             paint::DisplayItem::BoxShadow {
                 rect,
                 radii,
@@ -1451,6 +1471,92 @@ impl Compositor {
                     self.put_pixel(frame, px, py, [rgba[0], rgba[1], rgba[2], alpha]);
                 }
             }
+        }
+    }
+
+    /// Fills `rect` (CSS pixels) rounded by `radii` with tiles of `key`'s
+    /// picture: the first at `tile`, repeated in the directions `repeat`
+    /// allows. Tile edges snap to device pixels, so adjacent tiles neither
+    /// overlap nor leave gaps; each tile is the picture resampled to the
+    /// snapped size.
+    fn draw_background_image(
+        &self,
+        frame: &mut Canvas,
+        images: &ImageStore,
+        key: &paint::ImageKey,
+        (rect, radii): (&paint::Rect, &paint::CornerRadii),
+        (tile, repeat): (&paint::Rect, [bool; 2]),
+        scale: f32,
+    ) {
+        if !(tile.width > 0.0 && tile.height > 0.0) {
+            return;
+        }
+        let edge = |value: f32| (value * scale).round();
+        let (mut left, mut top) = (edge(rect.x), edge(rect.y));
+        let (mut right, mut bottom) = (edge(rect.right()), edge(rect.bottom()));
+        let radii = Self::device_radii(radii, scale, right - left, bottom - top);
+        let (tile_left, tile_top) = (edge(tile.x), edge(tile.y));
+        let tile_width = (edge(tile.right()) - tile_left).max(1.0);
+        let tile_height = (edge(tile.bottom()) - tile_top).max(1.0);
+        // With square corners, a direction that does not repeat only needs
+        // the pixels its one tile covers.
+        if radii.iter().flatten().all(|radius| *radius == 0.0) {
+            if !repeat[0] {
+                (left, right) = (left.max(tile_left), right.min(tile_left + tile_width));
+            }
+            if !repeat[1] {
+                (top, bottom) = (top.max(tile_top), bottom.min(tile_top + tile_height));
+            }
+        }
+        if right <= left
+            || bottom <= top
+            || right <= 0.0
+            || bottom <= 0.0
+            || left >= frame.width as f32
+            || top >= frame.height as f32
+        {
+            return;
+        }
+        let (width, height) = (tile_width as u32, tile_height as u32);
+        log::trace!(
+            "background image {key:?}: {width}x{height} tiles at ({tile_left}, {tile_top})"
+        );
+        // The tile pixel under device pixel `(x, y)`, or `None` outside
+        // every tile.
+        let locate = |x: u32, y: u32| {
+            let (x, y) = (x as f32 + 0.5 - tile_left, y as f32 + 0.5 - tile_top);
+            let outside =
+                |at: f32, size: f32, repeats: bool| !repeats && !(0.0..size).contains(&at);
+            if outside(x, tile_width, repeat[0]) || outside(y, tile_height, repeat[1]) {
+                return None;
+            }
+            Some((
+                (x.rem_euclid(tile_width) as u32).min(width - 1),
+                (y.rem_euclid(tile_height) as u32).min(height - 1),
+            ))
+        };
+        let bounds = [left, top, right, bottom];
+        if let Some(bitmap) = images.scaled(key, width, height) {
+            self.fill_rounded_rect(frame, bounds, radii, |x, y| {
+                locate(x, y).map_or([0; 4], |(x, y)| bitmap.pixel(x, y))
+            });
+        } else if let Some(bitmap) = images.original(key) {
+            // Too large to resample into the cache: sample the nearest
+            // source pixel directly.
+            let (sx, sy) = (
+                bitmap.width as f32 / width as f32,
+                bitmap.height as f32 / height as f32,
+            );
+            self.fill_rounded_rect(frame, bounds, radii, |x, y| {
+                locate(x, y).map_or([0; 4], |(x, y)| {
+                    bitmap.pixel(
+                        (((x as f32 + 0.5) * sx) as u32).min(bitmap.width - 1),
+                        (((y as f32 + 0.5) * sy) as u32).min(bitmap.height - 1),
+                    )
+                })
+            });
+        } else {
+            log::trace!("no picture for background {key:?}; nothing drawn");
         }
     }
 
@@ -2597,6 +2703,61 @@ mod image_tests {
             Compositor::new(4, 2).compose_page(&list, &FontCollection::default(), &images, 1.0);
         assert_eq!(pixel(&frame, 0, 0), [127, 127, 127, 255]);
         assert_eq!(pixel(&frame, 3, 1), Compositor::CLEAR_COLOR);
+    }
+
+    #[test]
+    fn background_images_tile_from_a_sprite_offset_and_stop_where_they_do_not_repeat() {
+        // A 2x4 sprite: top half red, bottom half blue. Positioned at -2px
+        // vertically, the visible tile row is the blue half, repeating
+        // across but not down.
+        let sprite = image::RgbaImage::from_fn(2, 4, |_, row| {
+            image::Rgba(if row < 2 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            })
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        sprite
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("PNG encodes");
+        let sprite = bytes.into_inner();
+        let mut images = ImageStore::new();
+        images.insert_encoded(key("sprite.png"), &sprite);
+        let item = paint::DisplayItem::BackgroundImage {
+            rect: paint::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 6.0,
+                height: 4.0,
+            },
+            radii: paint::CornerRadii::default(),
+            tile: paint::Rect {
+                x: 0.0,
+                y: -2.0,
+                width: 2.0,
+                height: 4.0,
+            },
+            repeat_x: true,
+            repeat_y: false,
+            image: key("sprite.png"),
+        };
+        let list = paint::DisplayList { items: vec![item] };
+        let frame =
+            Compositor::new(6, 4).compose_page(&list, &FontCollection::default(), &images, 1.0);
+        for x in 0..6 {
+            assert_eq!(pixel(&frame, x, 0), [0, 0, 255, 255], "x {x}");
+            assert_eq!(pixel(&frame, x, 1), [0, 0, 255, 255], "x {x}");
+            assert_eq!(pixel(&frame, x, 2), [255, 255, 255, 255], "x {x}");
+        }
+        // Missing pictures draw nothing.
+        let missing = Compositor::new(6, 4).compose_page(
+            &list,
+            &FontCollection::default(),
+            &ImageStore::new(),
+            1.0,
+        );
+        assert_eq!(pixel(&missing, 0, 0), [255, 255, 255, 255]);
     }
 
     #[test]

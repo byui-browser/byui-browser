@@ -93,6 +93,13 @@ impl Request {
     pub fn has_user_activation(&self) -> bool {
         self.user_activation
     }
+    /// Returns whether the user started this request from browser UI (such
+    /// as an address typed in the toolbar) rather than a page.
+    ///
+    /// Fetch Metadata reports such navigations as `Sec-Fetch-Site: none`.
+    pub fn is_browser_initiated(&self) -> bool {
+        self.browser_initiated
+    }
     /// Returns whether service-worker interception remains enabled.
     pub(crate) fn service_workers_mode(&self) -> ServiceWorkersMode {
         self.service_workers
@@ -104,6 +111,14 @@ impl Request {
     /// Returns optional subresource-integrity metadata.
     pub(crate) fn integrity(&self) -> Option<&str> {
         self.integrity.as_deref()
+    }
+    /// Returns the request's cryptographic nonce metadata: the `nonce` of the
+    /// element that started it, such as a `<script nonce>`, or `None`.
+    ///
+    /// Content Security Policy checks compare it with the policy's
+    /// `'nonce-…'` sources.
+    pub fn cryptographic_nonce(&self) -> Option<&str> {
+        self.cryptographic_nonce.as_deref()
     }
     /// Returns whether Fetch keepalive lifetime was requested.
     pub(crate) fn keepalive(&self) -> bool {

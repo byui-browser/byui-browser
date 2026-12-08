@@ -14,7 +14,7 @@ use crate::replaced::{
     Embed, ImageKey, ImageMetrics, NaturalSize, ReplacedBox, is_video_host,
     parse_dimension_attribute, view_box_ratio,
 };
-use crate::style::{ComputedStyle, Dimension, Display, DisplayInside, DisplayOutside, Float};
+use crate::style::{ComputedStyle, Dimension, Display, DisplayInside, DisplayOutside};
 
 /// A block container box before layout.
 #[derive(Debug, Clone)]
@@ -38,35 +38,6 @@ pub(crate) struct BlockBox {
     pub contents: BlockContents,
     /// The form control the box is, which gives `auto` sizes a default.
     pub control: Option<FormControl>,
-}
-
-impl BlockBox {
-    /// Whether the box is a grid container, so its block contents are items.
-    pub(crate) fn is_grid(&self) -> bool {
-        is_grid(&self.style)
-    }
-}
-
-/// Whether `style` makes a box a grid container.
-fn is_grid(style: &ComputedStyle) -> bool {
-    matches!(
-        style.display,
-        Display::Box {
-            inside: DisplayInside::Grid,
-            ..
-        }
-    )
-}
-
-/// Turns a `::before` or `::after` style into a grid item's: its box is
-/// block-level and `float` does not apply (CSS Grid 1 §6). Elements get the
-/// same treatment in [`apply_tree_context`]. A style that generates no box is
-/// unchanged.
-fn make_grid_item(style: &mut ComputedStyle) {
-    if matches!(style.display, Display::Box { .. }) {
-        style.display = style.display.blockified();
-        style.float = Float::None;
-    }
 }
 
 /// A block container holds either only block-level boxes or only inline-level
@@ -265,8 +236,7 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
 ///
 /// - inline opacity folding ([`apply_inline_alpha`]);
 /// - whether each element is a flex or grid item, for `z-index`, and the
-///   blockification of flex and grid items' `display`; grid items also
-///   ignore `float`, and a `<br>` in a grid stays in the text run around it;
+///   blockification of flex and grid items' `display`;
 /// - `overflow` propagation: the root element's, or if that is `visible`,
 ///   `body`'s, applies to the viewport (CSS Overflow 3 §3.3), so that
 ///   element itself does not clip. Viewport clipping needs no work since
@@ -303,19 +273,12 @@ fn apply_tree_context(
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
             style.flex_item = flex_parent;
+            style.grid_item = grid_parent;
             // Flex and grid items are blockified (CSS Display 3 §2.7): an
             // inline-block or inline child becomes a block-level item of its
-            // own rather than part of an anonymous inline run. A `<br>` in a
-            // grid stays in the text run around it.
-            if flex_parent
-                && !(grid_parent && is_element(node, "br"))
-                && let Display::Box { .. } = style.display
-            {
+            // own rather than part of an anonymous inline run.
+            if flex_parent && let Display::Box { .. } = style.display {
                 style.display = style.display.blockified();
-                // Grid items ignore `float` (CSS Grid 1 §6).
-                if grid_parent {
-                    style.float = Float::None;
-                }
             }
             let alpha = apply_inline_alpha(style, inherited);
             if !root_clips
@@ -354,6 +317,7 @@ impl StyleMap {
         root: Option<NodeID>,
         viewport: crate::Size,
         fonts: &dyn crate::FontMetrics,
+        images: &dyn ImageMetrics,
     ) -> Self {
         let root_font_size = root
             .and_then(|root| styles.value_for(root, "font-size"))
@@ -384,6 +348,11 @@ impl StyleMap {
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
+                if let Some(layers) =
+                    crate::background::resolve_images(&style.background_layers, images)
+                {
+                    style.background_layers = layers.into();
+                }
                 Some(Rc::new(style))
             })
             .collect();
@@ -406,8 +375,10 @@ impl StyleMap {
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
-                if is_grid(owner) {
-                    make_grid_item(&mut style);
+                if let Some(layers) =
+                    crate::background::resolve_images(&style.background_layers, images)
+                {
+                    style.background_layers = layers.into();
                 }
                 let inherited = group_alpha.get(&index).copied().unwrap_or(1.0);
                 apply_inline_alpha(&mut style, inherited);
@@ -415,6 +386,13 @@ impl StyleMap {
                     owner.display,
                     Display::Box {
                         inside: DisplayInside::Flex | DisplayInside::Grid,
+                        ..
+                    }
+                );
+                style.grid_item = matches!(
+                    owner.display,
+                    Display::Box {
+                        inside: DisplayInside::Grid,
                         ..
                     }
                 );
@@ -724,9 +702,6 @@ impl Builder<'_> {
         if let Some(owner) = owner {
             self.generated(owner, PseudoElement::After, &mut levels, &open_inlines);
         }
-        if is_grid(style) {
-            return BlockContents::Blocks(self.grid_items(levels, style));
-        }
         if !levels.iter().any(|level| matches!(level, Level::Block(_))) {
             let inline_items = levels
                 .into_iter()
@@ -814,67 +789,6 @@ impl Builder<'_> {
         }
         flush(&mut run, &mut blocks);
         BlockContents::Blocks(blocks)
-    }
-
-    /// The items of a grid container with style `style`: every box is an
-    /// item, and each run of text that is not only white space is wrapped in
-    /// an anonymous item (CSS Grid 1 §6). Items establish their own block
-    /// formatting contexts. Absolutely positioned boxes are kept in tree
-    /// order; layout takes them out of flow.
-    fn grid_items(&self, levels: Vec<Level>, style: &Rc<ComputedStyle>) -> Vec<BlockBox> {
-        let anonymous = |run: Vec<InlineItem>| {
-            BuildStats::bump(&self.stats.anonymous);
-            BlockBox {
-                node: None,
-                style: Rc::new(ComputedStyle::anonymous(Some(style))),
-                establishes_bfc: true,
-                clips_contents: false,
-                centers_lines: false,
-                contents: BlockContents::Inlines(run),
-                control: None,
-            }
-        };
-        let mut items = Vec::new();
-        let mut run = Vec::new();
-        let flush = |run: &mut Vec<InlineItem>, items: &mut Vec<BlockBox>| {
-            let run = std::mem::take(run);
-            if !run.iter().all(is_collapsible_whitespace) {
-                items.push(anonymous(run));
-            }
-        };
-        for level in levels {
-            match level {
-                Level::Block(mut block) | Level::Inline(InlineItem::OutOfFlow(mut block)) => {
-                    flush(&mut run, &mut items);
-                    block.establishes_bfc = true;
-                    items.push(block);
-                }
-                Level::Inline(InlineItem::Atomic(block)) => {
-                    if run.iter().any(|item| !is_collapsible_whitespace(item)) {
-                        run.push(InlineItem::Atomic(block));
-                    } else {
-                        flush(&mut run, &mut items);
-                        items.push(block);
-                    }
-                }
-                // A broken image's `alt` text stands for the element, so it
-                // is an item of its own.
-                Level::Inline(
-                    item @ InlineItem::Text {
-                        node,
-                        element: Some(element),
-                        ..
-                    },
-                ) if element == node => {
-                    flush(&mut run, &mut items);
-                    run.push(item);
-                    flush(&mut run, &mut items);
-                }
-                Level::Inline(item) => run.push(item),
-            }
-        }
-        flush(&mut run, &mut items);
-        items
     }
 
     /// Boxes `owner`'s `::before` or `::after`, if it has a style with
@@ -1233,6 +1147,23 @@ impl Builder<'_> {
             }
             _ => return None,
         };
+        let cascaded_size_hints = *element.get_namespace() == html::Namespace::Html
+            && matches!(
+                element.get_name().as_str(),
+                "img" | "video" | "iframe" | "embed" | "canvas" | "object"
+            );
+        // Without a picture of its own, the box keeps the ratio of its
+        // `width` and `height` attributes (HTML §15.4.3 maps them to
+        // `aspect-ratio: auto w / h`).
+        let mut natural = natural;
+        if cascaded_size_hints
+            && natural.ratio.is_none()
+            && let (Dimension::Px(width), Dimension::Px(height)) = (hint("width"), hint("height"))
+            && width > 0.0
+            && height > 0.0
+        {
+            natural.ratio = Some(width / height);
+        }
         BuildStats::bump(&self.stats.boxes);
         log::trace!(
             "replaced box for node {node:?} <{}>: {key:?}, natural {natural:?}",
@@ -1250,13 +1181,15 @@ impl Builder<'_> {
                 control,
                 natural,
                 // The `width` and `height` attributes do not apply to
-                // checkbox and radio inputs.
-                width_hint: if control.is_some() {
+                // checkbox and radio inputs. On HTML pictures, videos, and
+                // frames they are presentational hints the cascade already
+                // applied, so an author `width: auto` can override them.
+                width_hint: if control.is_some() || cascaded_size_hints {
                     Dimension::Auto
                 } else {
                     hint("width")
                 },
-                height_hint: if control.is_some() {
+                height_hint: if control.is_some() || cascaded_size_hints {
                     Dimension::Auto
                 } else {
                     hint("height")
@@ -1540,7 +1473,7 @@ fn split_inlines_around(
 ///
 /// `white-space` is not supported yet, so all text uses `normal`, which
 /// collapses spaces, tabs, and segment breaks.
-fn is_collapsible_whitespace(item: &InlineItem) -> bool {
+pub(crate) fn is_collapsible_whitespace(item: &InlineItem) -> bool {
     match item {
         InlineItem::Text { text, .. } => text.chars().all(is_document_white_space),
         _ => false,

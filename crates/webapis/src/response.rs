@@ -203,6 +203,7 @@ pub(crate) fn make_response(
         redirected,
         response_type,
     );
+    crate::interfaces::adopt(&object, &crate::interfaces::shared_prototype("Response"));
     object
 }
 
@@ -292,6 +293,12 @@ pub(crate) fn register(realm: &mut Realm, window: &Object) -> JsResult<()> {
             ))
         }),
         Arc::new(construct),
+    );
+    let prototype = crate::interfaces::shared_prototype("Response");
+    crate::interfaces::attach(&constructor, &prototype);
+    crate::interfaces::declare_methods(
+        &prototype,
+        &["clone", "arrayBuffer", "blob", "formData", "json", "text"],
     );
     let error = Function::from_host(
         "error",

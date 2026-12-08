@@ -137,20 +137,18 @@ fn open(runtime: &BrowserRuntime, page: &Page) -> PageSession {
         .unwrap()
 }
 
-fn rejected(value: js::Value) -> String {
-    let js::Value::Object(promise) = value else {
-        panic!("fetch thenable")
-    };
-    let Some(js::Value::Function(catch)) = promise.get("catch") else {
-        panic!("catch method")
-    };
-    let result = catch
-        .call(&[js::Value::Function(js::Function::from_host(
-            "identity",
-            Arc::new(|arguments| Ok(arguments[0].clone())),
-        ))])
+/// Runs `fetch_call` in `session` and returns the message it rejects with.
+/// `fetch()` returns a real promise, so its reaction runs as a microtask.
+fn rejected(session: &PageSession, fetch_call: &str) -> String {
+    session
+        .evaluate_script(&format!(
+            "var rejection = 'not rejected'; ({fetch_call}).catch(function (e) {{ rejection = e.message; }});"
+        ))
         .unwrap();
-    let js::Value::String(error) = result else {
+    session
+        .run_until_idle(std::time::Duration::from_secs(5))
+        .unwrap();
+    let js::Value::String(error) = session.evaluate_script("rejection").unwrap() else {
         panic!("fetch must reject")
     };
     error
@@ -248,16 +246,12 @@ fn javascript_fetch_inherits_connect_policy_and_rechecks_redirects() {
     let runtime = BrowserRuntime::in_memory();
     let page = server.load(&runtime, "connect-none");
     let session = open(&runtime, &page);
-    let error = rejected(session.evaluate_script("fetch('/later-blocked')").unwrap());
+    let error = rejected(&session, "fetch('/later-blocked')");
     assert!(error.contains("document security policy"), "{error}");
     assert_eq!(server.requests(), ["/connect-none"]);
     let page = server.load(&runtime, "connect-path");
     let session = open(&runtime, &page);
-    let error = rejected(
-        session
-            .evaluate_script("fetch('/allowed/redirect')")
-            .unwrap(),
-    );
+    let error = rejected(&session, "fetch('/allowed/redirect')");
     assert!(error.contains("document security policy"), "{error}");
     assert_eq!(
         server.requests(),

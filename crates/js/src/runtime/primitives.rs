@@ -27,6 +27,7 @@ pub(crate) fn string_prototype() -> Object {
         .get_or_init(|| {
             let prototype = Object::new();
             install_string_methods(&prototype);
+            super::string_methods::install_string_methods(&prototype);
             prototype
         })
         .clone()
@@ -39,6 +40,7 @@ pub(crate) fn number_prototype() -> Object {
         .get_or_init(|| {
             let prototype = Object::new();
             install_number_methods(&prototype);
+            super::string_methods::install_number_methods(&prototype);
             prototype
         })
         .clone()
@@ -67,6 +69,8 @@ fn string_constructor() -> Function {
     );
     function.set_own("prototype", Value::Object(string_prototype()));
     string_prototype().set_read_only("constructor", Value::Function(function.clone()));
+    string_prototype().set_enumerable("constructor", false);
+    super::string_methods::install_string_statics(&function);
     function
 }
 
@@ -105,7 +109,8 @@ fn number_constructor() -> Function {
         method.set_own("length", Value::Number(1.0));
         function.set_own(name, Value::Function(method));
     }
-
+    super::string_methods::install_number_statics(&function);
+    number_prototype().set_enumerable("constructor", false);
     function
 }
 
@@ -447,7 +452,7 @@ fn this_number() -> JsResult<f64> {
 
 fn to_string_arg(value: Option<&Value>) -> String {
     match value {
-        Some(value) => value.to_string(),
+        Some(value) => super::conversions::to_js_string(value),
         None => "undefined".to_owned(),
     }
 }

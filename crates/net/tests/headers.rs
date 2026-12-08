@@ -409,3 +409,67 @@ fn browser_services_own_cookie_and_raw_response_header_decisions() {
         &["sid=new".to_owned(), "theme=dark".to_owned()]
     );
 }
+
+#[test]
+fn default_request_advertises_decoded_encodings_and_an_accept_by_destination() {
+    // "decoded body", gzip-compressed.
+    const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x49\x4d\xce\x4f\x49\x4d\x51\x48\xca\x4f\xa9\x04\x00\x81\x21\x6f\xed\x0c\x00\x00\x00";
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    let server = TestServer::start(2, move |request| {
+        sink.lock().unwrap().push(request.to_ascii_lowercase());
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            GZIP.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(GZIP);
+        response
+    });
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(Arc::new(TestServices))
+        .build()
+        .unwrap();
+    let mut style = Request::get(format!("{}/s.css", server.url()));
+    style.set_destination(net::RequestDestination::Style);
+    style.set_cache_mode(CacheMode::NoStore);
+    let mut caller_accept = Request::get(format!("{}/data", server.url()));
+    caller_accept.set_cache_mode(CacheMode::NoStore);
+    caller_accept
+        .set_header(
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("application/json"),
+        )
+        .unwrap();
+    for request in [style, caller_accept] {
+        let response = runtime().block_on(controller.fetch(request)).unwrap();
+        assert_eq!(
+            runtime().block_on(response.body.bytes()).unwrap(),
+            b"decoded body"
+        );
+    }
+    server.join();
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let encodings = request
+            .lines()
+            .find_map(|line| line.strip_prefix("accept-encoding: "))
+            .expect("accept-encoding sent");
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            assert!(encodings.contains(encoding), "missing {encoding}");
+        }
+    }
+    let style_request = requests
+        .iter()
+        .find(|r| r.starts_with("get /s.css"))
+        .unwrap();
+    assert!(style_request.contains("\r\naccept: text/css,*/*;q=0.1\r\n"));
+    let data_request = requests
+        .iter()
+        .find(|r| r.starts_with("get /data"))
+        .unwrap();
+    assert!(data_request.contains("\r\naccept: application/json\r\n"));
+    assert!(!data_request.contains("accept: */*"));
+}

@@ -67,8 +67,8 @@ fn malformed_lists_and_hexadecimal_literals_are_rejected() {
         "0X",
         "0xg",
         "0x1g",
-        "0x1n",
-        "0x1_0",
+        "0x_1",
+        "0x1__0",
         r"0x1\u0061",
     ] {
         assert!(parse(source).is_err(), "{source}");

@@ -220,8 +220,12 @@ impl Context<'_> {
     /// Lays out an atomic inline-level block container (an inline-block):
     /// `auto` margins are zero and an `auto` width shrinks to fit
     /// (CSS 2.2 §10.3.9, §10.6.6).
+    ///
+    /// Percentage heights resolve against [`Context::inline_cb_height`],
+    /// the height of the block container holding the line.
     pub(crate) fn layout_inline_block(&self, block: &BlockBox, cb_width: f32) -> BlockResult {
-        self.layout_shrink_to_fit(block, cb_width, BoxKind::InlineBlock)
+        let cb_height = self.inline_cb_height.get();
+        self.layout_shrink_to_fit_in(block, cb_width, cb_height, BoxKind::InlineBlock)
     }
 
     /// Lays out a box whose `auto` margins are zero and whose `auto` width
@@ -233,13 +237,27 @@ impl Context<'_> {
         cb_width: f32,
         kind: BoxKind,
     ) -> BlockResult {
+        self.layout_shrink_to_fit_in(block, cb_width, None, kind)
+    }
+
+    /// [`Self::layout_shrink_to_fit`] in a containing block whose height is
+    /// `cb_height` when definite, for percentage heights.
+    fn layout_shrink_to_fit_in(
+        &self,
+        block: &BlockBox,
+        cb_width: f32,
+        cb_height: Option<f32>,
+        kind: BoxKind,
+    ) -> BlockResult {
         let style = &block.style;
         let basis = Some(cb_width);
         let padding = style.outer_edges(basis).horizontal();
         let margin_left = style.margin.left.resolve_or_zero(basis);
         let margin_right = style.margin.right.resolve_or_zero(basis);
         let replaced_width = match &block.contents {
-            BlockContents::Replaced(replaced) => Some(replaced.used_size(style, basis, None).0),
+            BlockContents::Replaced(replaced) => {
+                Some(replaced.used_size(style, basis, cb_height).0)
+            }
             _ => None,
         };
         let table_width = crate::table::is_table(block).then(|| {
@@ -278,7 +296,7 @@ impl Context<'_> {
         }
         self.layout_block_container(
             block,
-            ContainingBlock::new(cb_width, None),
+            ContainingBlock::new(cb_width, cb_height),
             kind,
             width,
             (margin_left, margin_right),
@@ -406,6 +424,24 @@ impl Context<'_> {
                         .flatten()
                 }),
         };
+        // A definite height is clamped by `max-height` and `min-height`
+        // before children resolve percentages against it (CSS 2.2 §10.7).
+        let specified_height = specified_height.map(|height| {
+            if matches!(block.contents, BlockContents::Replaced(_)) {
+                return height;
+            }
+            height
+                .min(
+                    style
+                        .content_height_for(style.max_height, basis, cb.height)
+                        .unwrap_or(f32::INFINITY),
+                )
+                .max(
+                    style
+                        .content_height_for(style.min_height, basis, cb.height)
+                        .unwrap_or(0.0),
+                )
+        });
 
         let edges = FlowEdges {
             collapse_top: !block.establishes_bfc && padding.top == 0.0,
@@ -425,6 +461,15 @@ impl Context<'_> {
             _ => FloatScope::new(&mut own_floats),
         };
         let mut floats = scope.offset(padding.left, padding.top);
+        // Atomic inlines resolve percentage heights against this box's
+        // definite height; anonymous blocks are skipped for that (CSS 2.2
+        // §10.1), so they pass their containing block's on.
+        let inline_cb_height = if block.node.is_none() {
+            cb.height
+        } else {
+            specified_height
+        };
+        let outer_inline_cb_height = self.inline_cb_height.replace(inline_cb_height);
         let mut flow = match &block.contents {
             _ if crate::table::is_table(block) => {
                 let (height, has_content, absolutes) =
@@ -445,25 +490,36 @@ impl Context<'_> {
                         ..
                     }
                 ) {
-                    self.layout_flex(list, content_width, specified_height, style, &mut children)
-                } else if block.is_grid() {
-                    let min_height = style
-                        .content_height_for(style.min_height, basis, cb.height)
-                        .unwrap_or(0.0);
-                    let max_height = style
-                        .content_height_for(style.max_height, basis, cb.height)
-                        .unwrap_or(f32::INFINITY);
-                    self.layout_grid(
-                        list,
-                        (
+                    // A flex container's own margins still collapse with
+                    // its parent's and siblings' (CSS Flexbox 1 §3); only
+                    // its items' margins stay inside.
+                    FlowResult {
+                        margin_top: edges.own_top,
+                        margin_bottom: edges.own_bottom,
+                        ..self.layout_flex(
+                            list,
                             content_width,
-                            specified_height.map(|height| height.min(max_height).max(min_height)),
-                        ),
-                        min_height,
-                        style,
-                        (edges.own_top, edges.own_bottom),
-                        &mut children,
-                    )
+                            specified_height,
+                            style,
+                            &mut children,
+                        )
+                    }
+                } else if crate::grid::is_grid(style) {
+                    // Like a flex container's, a grid container's margins
+                    // collapse with its parent's (CSS Grid 1 §3).
+                    FlowResult {
+                        margin_top: edges.own_top,
+                        margin_bottom: edges.own_bottom,
+                        ..self.layout_grid(
+                            list,
+                            content_width,
+                            specified_height,
+                            grid_height_bounds(style, basis, cb.height),
+                            style.padding.map(|v| v.resolve_or_zero(basis)),
+                            style,
+                            &mut children,
+                        )
+                    }
                 } else {
                     self.layout_flow(
                         list,
@@ -473,6 +529,24 @@ impl Context<'_> {
                         edges,
                         &mut children,
                         &mut floats,
+                    )
+                }
+            }
+            // A grid container whose content is only inline-level wraps it
+            // in anonymous grid items (CSS Grid 1 §6).
+            BlockContents::Inlines(items) if crate::grid::is_grid(style) => {
+                let list = crate::grid::anonymous_items(items, &block.style);
+                FlowResult {
+                    margin_top: edges.own_top,
+                    margin_bottom: edges.own_bottom,
+                    ..self.layout_grid(
+                        &list,
+                        content_width,
+                        specified_height,
+                        grid_height_bounds(style, basis, cb.height),
+                        style.padding.map(|v| v.resolve_or_zero(basis)),
+                        style,
+                        &mut children,
                     )
                 }
             }
@@ -516,6 +590,11 @@ impl Context<'_> {
                         fragments: Vec::new(),
                     });
                 }
+                if let Some(max_lines) = style.line_clamp
+                    && lines.len() > max_lines
+                {
+                    self.clamp_lines(&mut lines, max_lines, content_width);
+                }
                 let height = lines.last().map_or(0.0, |line| line.rect.bottom());
                 FlowResult {
                     height,
@@ -533,6 +612,7 @@ impl Context<'_> {
                 absolutes: Vec::new(),
             },
         };
+        self.inline_cb_height.set(outer_inline_cb_height);
         // A formatting context root's `auto` height grows to contain its
         // floats (CSS 2.2 §10.6.7).
         if block.establishes_bfc
@@ -563,13 +643,33 @@ impl Context<'_> {
             && padding.vertical() == 0.0
             && content_height == 0.0;
 
+        // A `<button>` laid out as a block container centers its contents
+        // vertically when it is taller than they are, as browsers' anonymous
+        // button content box does (HTML §15.5.13). Flex and grid buttons
+        // align their items themselves.
+        let centers_button = matches!(block.control, Some(crate::control::FormControl::Button))
+            && !matches!(
+                style.display,
+                crate::style::Display::Box {
+                    inside: crate::style::DisplayInside::Flex | crate::style::DisplayInside::Grid,
+                    ..
+                }
+            );
+        let child_offset = if centers_button {
+            (content_height - flow.height) / 2.0
+        } else {
+            0.0
+        };
         for child in &mut children {
-            child.translate(padding.left, padding.top);
+            let positioned =
+                child.placement == Placement::Absolute || child.placement == Placement::Fixed;
+            let shift = if positioned { 0.0 } else { child_offset };
+            child.translate(padding.left, padding.top + shift);
         }
         // Single-line controls center their text vertically (CSS Basic UI
         // leaves this to the user agent; Chrome centers it). In a box shorter
         // than its line the text overflows both edges equally and is clipped.
-        let line_offset = if block.centers_lines {
+        let line_offset = if block.centers_lines || centers_button {
             (content_height - flow.height) / 2.0
         } else {
             0.0
@@ -952,19 +1052,47 @@ impl Context<'_> {
             })
             .collect::<Vec<_>>();
         // Content-box minimum main sizes that shrinking never goes below.
+        //
+        // The automatic minimum (CSS Flexbox 1 §4.5) is the content size
+        // suggestion, capped by a definite main size (the specified size
+        // suggestion) and by the maximum main size. Scroll containers'
+        // automatic minimum is zero; `overflow: clip` alone keeps it.
         let minimums = list
             .iter()
             .map(|item| {
                 if column {
                     if item.style.min_height_auto {
-                        natural_content_height(item)
+                        if item.style.scroll_container {
+                            return 0.0;
+                        }
+                        let specified = item.style.content_height(Some(width), height);
+                        let maximum = item.style.content_height_for(
+                            item.style.max_height,
+                            Some(width),
+                            height,
+                        );
+                        [specified, maximum]
+                            .into_iter()
+                            .flatten()
+                            .fold(natural_content_height(item), f32::min)
+                            .max(0.0)
                     } else {
                         item.style
                             .content_height_for(item.style.min_height, Some(width), height)
                             .unwrap_or(0.0)
                     }
                 } else if item.style.min_width_auto {
-                    self.intrinsic_content_sizes(item).0
+                    if item.style.scroll_container {
+                        return 0.0;
+                    }
+                    let specified = item.style.content_width(Some(width));
+                    let maximum = item
+                        .style
+                        .content_width_for(item.style.max_width, Some(width));
+                    [specified, maximum]
+                        .into_iter()
+                        .flatten()
+                        .fold(self.intrinsic_content_sizes(item).0, f32::min)
                 } else {
                     item.style
                         .content_width_for(item.style.min_width, Some(width))
@@ -989,6 +1117,8 @@ impl Context<'_> {
             .collect::<Vec<_>>();
         // The hypothetical main size is the base size clamped by the min and
         // max main sizes (§9.2 step 3), and free space is measured from it.
+        // The flex base sizes before clamping, which shrinking scales by.
+        let flex_base = basis.clone();
         let basis = basis
             .into_iter()
             .zip(&minimums)
@@ -1047,22 +1177,33 @@ impl Context<'_> {
         let mut flex_lines: Vec<FlexLine> = Vec::new();
         for range in line_ranges {
             let gaps = main_gap * (range.len() - 1) as f32;
-            let outer: f32 = range.clone().map(hypothetical_outer).sum();
-            let grow: f32 = range.clone().map(|i| list[i].style.flex_grow).sum();
-            let free = available - gaps - outer;
-            let shrink: f32 = range
+            let extras: f32 = range
                 .clone()
-                .map(|i| list[i].style.flex_shrink * basis[i].max(0.0))
+                .map(|i| main_padding(list[i]) + main_margins(list[i]))
                 .sum();
-            for i in range.clone() {
-                let (item, base) = (list[i], basis[i]);
-                targets[i] = if free >= 0.0 && grow > 0.0 {
-                    (base + free * item.style.flex_grow / grow).min(maximums[i])
-                } else if free < 0.0 && shrink > 0.0 {
-                    (base + free * item.style.flex_shrink * base.max(0.0) / shrink).max(minimums[i])
-                } else {
-                    base
-                };
+            // A column with an indefinite height is as tall as its items'
+            // hypothetical sizes (CSS Flexbox 1 §9.2, §9.7), so there is no
+            // free space to grow into or shrink away: items keep their
+            // hypothetical sizes instead of shrinking toward zero.
+            let available = if column && height.is_none() {
+                gaps + range.clone().map(hypothetical_outer).sum::<f32>()
+            } else {
+                available
+            };
+            let items: Vec<FlexFactors> = range
+                .clone()
+                .map(|i| FlexFactors {
+                    base: flex_base[i],
+                    hypothetical: basis[i],
+                    grow: list[i].style.flex_grow,
+                    shrink: list[i].style.flex_shrink,
+                    min: minimums[i],
+                    max: maximums[i],
+                })
+                .collect();
+            let resolved = resolve_flexible_lengths(&items, available - gaps - extras);
+            for (i, size) in range.clone().zip(resolved) {
+                targets[i] = size;
             }
             let remaining = available
                 - gaps
@@ -1111,8 +1252,10 @@ impl Context<'_> {
             style.content_height(Some(width), height)
         };
         // Each item's `align-self`, defaulting to the container's
-        // `align-items`; `normal` acts as `stretch`. Baseline alignment is
-        // resolved from the first line baseline of each item below.
+        // `align-items`; `normal` acts as `stretch`. Baseline alignment
+        // applies in rows, from each item's first or last line baseline; in
+        // a column (whose cross axis is horizontal) it falls back to
+        // `flex-start` (CSS Flexbox 1 §8.3).
         let alignment = |item: &BlockBox| -> &'static str {
             let own = item.style.flex_align_self.as_str();
             let value = if own == "auto" {
@@ -1145,6 +1288,7 @@ impl Context<'_> {
                 "first baseline" if !column => "first-baseline",
                 "last baseline" if !column => "last-baseline",
                 "flex-start" | "start" | "self-start" => "flex-start",
+                "baseline" | "first baseline" | "last baseline" => "flex-start",
                 _ => "stretch",
             }
         };
@@ -1156,7 +1300,9 @@ impl Context<'_> {
             } else {
                 first_baseline(&result.fragment)
             };
-            baseline.unwrap_or(result.fragment.rect.height)
+            baseline.map_or(result.fragment.rect.height, |baseline| {
+                baseline - result.fragment.rect.y
+            })
         };
         let cross_auto = |item: &BlockBox| {
             let margin = item.style.margin;
@@ -1554,8 +1700,12 @@ impl Context<'_> {
                 }
             );
         match &block.contents {
-            BlockContents::Blocks(list) if block.is_grid() => {
+            BlockContents::Blocks(list) if crate::grid::is_grid(&block.style) => {
                 self.grid_intrinsic_sizes(list, &block.style)
+            }
+            BlockContents::Inlines(items) if crate::grid::is_grid(&block.style) => {
+                let list = crate::grid::anonymous_items(items, &block.style);
+                self.grid_intrinsic_sizes(&list, &block.style)
             }
             // A single-line row flex container places its items side by
             // side, so its intrinsic widths are the sums of theirs plus the
@@ -1589,7 +1739,19 @@ impl Context<'_> {
                 // Percentages and `auto` resolve against an indefinite
                 // containing block when measuring intrinsic sizes.
                 let width = replaced.used_size(&block.style, None, None).0;
-                (width, width)
+                // A percentage `max-width` makes the box compressible: its
+                // min-content contribution is zero (CSS Sizing 3 §5.2.2), so a
+                // shrinking container scales it. Percentage widths are not
+                // treated so yet, which keeps fixed-size icon wrappers in flex
+                // rows at their width.
+                let relative = |size: Dimension| {
+                    matches!(
+                        size,
+                        Dimension::Percent(_) | Dimension::Calc { .. } | Dimension::Expr(_)
+                    )
+                };
+                let compressible = relative(block.style.max_width);
+                (if compressible { 0.0 } else { width }, width)
             }
         }
     }
@@ -1707,6 +1869,7 @@ impl FlowEdges {
     }
 }
 
+/// The result of laying out a block container's contents.
 pub(crate) struct FlowResult {
     /// Height of the content from its top edge to the last child's bottom
     /// border edge, plus that child's margin when it does not collapse
@@ -1720,6 +1883,20 @@ pub(crate) struct FlowResult {
     /// Absolutely positioned boxes found in the content, relative to the
     /// content-box origin.
     pub absolutes: Vec<PendingAbsolute>,
+}
+
+/// A grid container's definite minimum and maximum content heights, which
+/// bound its rows when its own height is `auto`.
+fn grid_height_bounds(
+    style: &ComputedStyle,
+    basis: Option<f32>,
+    cb_height: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    let min = style
+        .content_height_for(style.min_height, basis, cb_height)
+        .filter(|min| *min > 0.0);
+    let max = style.content_height_for(style.max_height, basis, cb_height);
+    (min, max)
 }
 
 /// The fragment placement for a box with `style`.
@@ -1779,6 +1956,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         user_select: style.user_select.clone(),
         background_color: style.background_color,
         background_layers: Arc::clone(&style.background_layers),
+        background_color_clip: style.background_color_clip,
         text_color: style.color,
         border_width: style.borders.border_width,
         border_color: style.borders.border_color,
@@ -1795,6 +1973,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         z_index: style
             .z_index
             .filter(|_| style.is_positioned() || style.flex_item),
+        paints_atomically: style.grid_item,
         clip_x: style.clip_x,
         clip_y: style.clip_y,
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,
@@ -1802,4 +1981,121 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         object_fit: style.object_fit,
         object_position: style.object_position,
     }
+}
+
+/// One flex item's sizes and factors for [`resolve_flexible_lengths`], all
+/// content-box main sizes in CSS pixels.
+#[derive(Debug, Clone, Copy)]
+struct FlexFactors {
+    /// The flex base size, before min/max clamping.
+    base: f32,
+    /// The hypothetical main size: `base` clamped by `min` and `max`.
+    hypothetical: f32,
+    grow: f32,
+    shrink: f32,
+    min: f32,
+    max: f32,
+}
+
+/// Resolves the main sizes of one flex line's items (CSS Flexbox 1 §9.7):
+/// free space is distributed by the grow or shrink factors, and items that
+/// a min or max size stops are frozen there while the rest of the space is
+/// distributed again among the others.
+///
+/// `available` is the space for the items' content boxes: the line's inner
+/// main size less gaps, padding, borders, and fixed margins.
+fn resolve_flexible_lengths(items: &[FlexFactors], available: f32) -> Vec<f32> {
+    let used: f32 = items.iter().map(|item| item.hypothetical).sum();
+    let growing = used < available;
+    let mut target: Vec<f32> = items.iter().map(|item| item.hypothetical).collect();
+    let mut frozen: Vec<bool> = items
+        .iter()
+        .map(|item| {
+            let factor = if growing { item.grow } else { item.shrink };
+            factor <= 0.0
+                || (growing && item.base > item.hypothetical)
+                || (!growing && item.base < item.hypothetical)
+        })
+        .collect();
+    let initial_free = available
+        - items
+            .iter()
+            .zip(&frozen)
+            .map(|(item, &frozen)| if frozen { item.hypothetical } else { item.base })
+            .sum::<f32>();
+    // Each pass freezes at least one item, so this ends.
+    for _ in 0..=items.len() {
+        if frozen.iter().all(|&frozen| frozen) {
+            break;
+        }
+        let mut free = available
+            - items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| if frozen[i] { target[i] } else { item.base })
+                .sum::<f32>();
+        let factors: f32 = items
+            .iter()
+            .zip(&frozen)
+            .filter(|(_, frozen)| !**frozen)
+            .map(|(item, _)| if growing { item.grow } else { item.shrink })
+            .sum();
+        // Factors summing below 1 take only that share of the space.
+        if factors < 1.0 {
+            let share = initial_free * factors;
+            if share.abs() < free.abs() {
+                free = share;
+            }
+        }
+        let scaled: f32 = items
+            .iter()
+            .zip(&frozen)
+            .filter(|(_, frozen)| !**frozen)
+            .map(|(item, _)| item.shrink * item.base.max(0.0))
+            .sum();
+        let mut violation = 0.0;
+        let mut clamped = vec![0_i8; items.len()];
+        for (i, item) in items.iter().enumerate() {
+            if frozen[i] {
+                continue;
+            }
+            let unclamped = if growing {
+                if factors > 0.0 {
+                    item.base + free * item.grow / factors
+                } else {
+                    item.base
+                }
+            } else if scaled > 0.0 {
+                item.base + free * item.shrink * item.base.max(0.0) / scaled
+            } else {
+                item.base
+            };
+            let size = unclamped.min(item.max).max(item.min).max(0.0);
+            clamped[i] = if size > unclamped {
+                1
+            } else if size < unclamped {
+                -1
+            } else {
+                0
+            };
+            violation += size - unclamped;
+            target[i] = size;
+        }
+        for i in 0..items.len() {
+            if frozen[i] {
+                continue;
+            }
+            frozen[i] = if violation == 0.0 {
+                true
+            } else if violation > 0.0 {
+                clamped[i] > 0
+            } else {
+                clamped[i] < 0
+            };
+        }
+        if violation.abs() < 1e-3 {
+            break;
+        }
+    }
+    target
 }

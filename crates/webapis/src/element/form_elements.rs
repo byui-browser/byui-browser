@@ -29,6 +29,45 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         "elements",
         Value::Object(elements_collection(form, document)),
     );
+    install_form_named_access(object, form, document);
+}
+
+/// Exposes the form's controls as indexed and named properties of the form
+/// itself (`form[0]`, `form.q`), like `HTMLFormElement`'s legacy getters.
+///
+/// Limitation: when several controls share a name, the first one in tree
+/// order is returned instead of a `RadioNodeList`, and the form's "past
+/// names map" for removed controls is not kept.
+fn install_form_named_access(object: &Object, form: NodeID, document: &Arc<Mutex<Document>>) {
+    let get_document = Arc::clone(document);
+    let keys_document = Arc::clone(document);
+    object.set_property_hooks(
+        Arc::new(move |property| control_property(&get_document, form, property)),
+        Arc::new(|property, _value| Ok(array_index(property).is_some())),
+        Arc::new(move || {
+            Ok((0..associated_controls(&keys_document, form).len())
+                .map(|index| index.to_string())
+                .collect())
+        }),
+    );
+}
+
+/// Resolves an indexed or named property of a form or its `elements`.
+fn control_property(
+    document: &Arc<Mutex<Document>>,
+    form: NodeID,
+    property: &str,
+) -> JsResult<Option<Value>> {
+    let node = match array_index(property) {
+        Some(index) => associated_controls(document, form)
+            .get(index)
+            .map(|&(node, _)| node),
+        None => named_control(document, form, property),
+    };
+    match node {
+        Some(node) => wrap_element(document, node).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Builds the live `HTMLFormControlsCollection`-like object for `form`.
@@ -72,16 +111,7 @@ fn elements_collection(form: NodeID, document: &Arc<Mutex<Document>>) -> Object 
     let get_document = document.clone();
     let keys_document = document.clone();
     collection.set_property_hooks(
-        Arc::new(move |property| match array_index(property) {
-            Some(index) => {
-                let controls = associated_controls(&get_document, form);
-                let Some(&(node, _)) = controls.get(index) else {
-                    return Ok(None);
-                };
-                wrap_element(&get_document, node).map(Some)
-            }
-            None => Ok(None),
-        }),
+        Arc::new(move |property| control_property(&get_document, form, property)),
         Arc::new(|property, _value| Ok(array_index(property).is_some())),
         Arc::new(move || {
             Ok((0..associated_controls(&keys_document, form).len())

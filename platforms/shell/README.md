@@ -142,8 +142,8 @@ audit knows:
   real page's; CSS and HTML probes render a small fixture through the real
   `css`, `layout`, and `paint` crates and compare display lists.
 - **observed** (orange): seen in this load, such as a failed `<script src>`, a
-  `type="application/ld+json"` block being run as JavaScript, or the error
-  that stopped the page's scripts.
+  skipped `type="module"` script, or the error that stopped the page's
+  scripts.
 - **by name** (yellow): an instance member such as `.forEach` matched by
   name, so the page might not actually be affected.
 - **documented** (gray): cannot be probed statically, but the engine documents

@@ -9,6 +9,7 @@ use crate::document::{Document, script_element_object};
 use crate::node_tree::NodeInput;
 
 // One submodule per Element API; each installs its members on the wrapper.
+mod activation;
 mod append;
 mod check_validity;
 mod children;
@@ -29,10 +30,12 @@ mod form;
 mod form_action;
 mod form_elements;
 mod form_enctype;
+pub(crate) mod form_submission;
 mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+mod html_element;
 mod input;
 mod input_type;
 #[cfg(test)]
@@ -51,6 +54,13 @@ mod query_selector;
 mod reset;
 mod select;
 mod select_selected_index;
+pub(crate) mod style;
+mod textarea;
+
+pub(crate) use activation::{
+    PreActivation, activate, activation_target, cancel_activation, pre_activate,
+};
+pub(crate) use focus::{blur_element, focus_node, is_focusable};
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -117,15 +127,18 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     let node = element.node;
     object.set("__nodeId", Value::Number(node.get() as f64));
     object.set("localName", Value::String(element.local_name.clone()));
-    let style_value = element
-        .get_attribute("style")
-        .map_or_else(String::new, str::to_owned);
-    let style = Object::new();
-    style.set("cssText", Value::String(style_value.clone()));
-    for (name, value) in parse_inline_style(&style_value) {
-        style.set(css_property_to_js(&name), Value::String(value));
-    }
-    object.set("style", Value::Object(style));
+    object.set_read_only(
+        "namespaceURI",
+        Value::String(
+            match element.namespace {
+                html::Namespace::Html => "http://www.w3.org/1999/xhtml",
+                html::Namespace::Svg => "http://www.w3.org/2000/svg",
+                html::Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+            }
+            .into(),
+        ),
+    );
+    object.set_read_only("style", Value::Object(style::style_object(node, &document)));
     let get_attribute_document = document.clone();
     object.set_method(
         "getAttribute",
@@ -143,12 +156,17 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     object.set_method(
         "setAttribute",
         Arc::new(move |arguments| {
-            let [Value::String(qualified_name), Value::String(value)] = arguments else {
-                log::debug!("Element.setAttribute() called with invalid arguments; ignored");
-                return Err(JsError::new(
-                    "Element.setAttribute() expects a qualified name and value string",
+            // Both arguments are DOMStrings: WebIDL converts numbers,
+            // booleans, null, and objects with ToString.
+            let [qualified_name, value, ..] = arguments else {
+                log::debug!("Element.setAttribute() called with fewer than 2 arguments");
+                return Err(thrown_exception(
+                    "TypeError",
+                    "Element.setAttribute() requires 2 arguments",
                 ));
             };
+            let qualified_name = &qualified_name.to_string();
+            let value = &value.to_string();
             let old_value = {
                 let document = set_attribute_document.lock().unwrap();
                 document
@@ -220,13 +238,17 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
     check_validity::install(&object, &element, &document);
+    form_submission::install(&object, &element, &document);
+    textarea::install(&object, &element, &document);
     form_elements::install(&object, &element, &document);
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
     link::install(&object, &element, &document);
+    link::install_style_sheet_owner(&object, &element, &document);
     reset::install(&object, &element, &document);
     select_selected_index::install(&object, &element, &document);
     select::install(&object, &element, &document);
+    html_element::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
@@ -343,6 +365,28 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
             Ok(Value::Array(named_node_map(&attributes, &attributes_owner)))
         }),
         None,
+    );
+
+    // `innerHTML`: see `Document::set_inner_html` for the parsing limits.
+    let inner_html_document = document.clone();
+    let inner_html_setter_document = document.clone();
+    object.define_accessor(
+        "innerHTML",
+        Arc::new(move || {
+            let html = inner_html_document.lock().unwrap().inner_html_of(node);
+            Ok(Value::String(html.unwrap_or_default()))
+        }),
+        Some(Arc::new(move |value| {
+            let markup = match value {
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            inner_html_setter_document
+                .lock()
+                .unwrap()
+                .set_inner_html(node, &markup)
+                .map_err(|error| JsError::new(error.to_string()))
+        })),
     );
 
     let outer_html_document = document.clone();
@@ -621,6 +665,7 @@ fn mutate_tree(
             }
             if is_connected {
                 invoke_lifecycle_callback(object, "connectedCallback", evaluator.as_ref());
+                crate::document::notify_script_connected(document, object);
             }
         } else if was_connected && !is_connected {
             invoke_lifecycle_callback(object, "disconnectedCallback", evaluator.as_ref());
@@ -647,7 +692,7 @@ pub(crate) fn wrap_element(document: &Arc<Mutex<Document>>, node: NodeID) -> JsR
 
 /// Builds a thrown exception object whose `name` and `message` a `catch`
 /// clause can read.
-pub(super) fn thrown_exception(name: &str, message: &str) -> JsError {
+pub(crate) fn thrown_exception(name: &str, message: &str) -> JsError {
     let exception = Object::new();
     exception.set("name", Value::String(name.to_owned()));
     exception.set("message", Value::String(message.to_owned()));
@@ -1030,7 +1075,7 @@ mod tests {
         );
         assert!(
             realm
-                .evaluate_script("document.getElementById('root').querySelectorAll('div > p')")
+                .evaluate_script("document.getElementById('root').querySelectorAll('div >')")
                 .unwrap_err()
                 .to_string()
                 .contains("SyntaxError")
