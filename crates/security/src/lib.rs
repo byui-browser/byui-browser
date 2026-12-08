@@ -958,7 +958,11 @@ mod live_permission_tests {
             .write()
             .unwrap()
             .revoke(&site, PermissionKind::Storage);
-        assert!(clone.can_read_storage());
+        assert!(!clone.can_read_storage());
+        assert_eq!(
+            clone.permission_state(PermissionKind::Storage),
+            PermissionState::Denied
+        );
     }
 
     #[test]
