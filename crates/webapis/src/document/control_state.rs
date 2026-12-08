@@ -262,6 +262,44 @@ impl Document {
         }
     }
 
+    /// A text control's selection as the DOM reports it: UTF-16 offsets
+    /// (start ≤ end, clamped to the value) and whether it is backward.
+    pub(crate) fn text_control_selection16(
+        &mut self,
+        node: NodeID,
+    ) -> Option<(usize, usize, bool)> {
+        let length = self.text_control_value(node)?.encode_utf16().count();
+        let (start, end) = self
+            .input_selections
+            .get(&node)
+            .map_or((0, 0), |selection| (selection.start, selection.end));
+        let start = start.min(length);
+        Some((
+            start,
+            end.min(length).max(start),
+            self.browsing.backward_selections.contains(&node),
+        ))
+    }
+
+    /// `setSelectionRange()` for a text control: UTF-16 offsets clamped to
+    /// the value's length, with an end before the start moved to the start,
+    /// as the HTML Standard requires.
+    pub(crate) fn set_text_control_selection_range16(
+        &mut self,
+        node: NodeID,
+        start: usize,
+        end: usize,
+        backward: bool,
+    ) {
+        let Some(value) = self.text_control_value(node) else {
+            return;
+        };
+        let length = value.encode_utf16().count();
+        let end = end.min(length);
+        let start = start.min(end);
+        self.set_text_control_selection16(node, start, end, backward);
+    }
+
     /// Remembers `value` as the value a text control had when it gained
     /// focus.
     pub(crate) fn remember_focus_value(&mut self, node: NodeID, value: String) {
