@@ -439,3 +439,54 @@ fn script_redirect_loops_stop() {
     let info = client.ok("get_page_info", json!({}));
     assert!(info.starts_with(&format!("URL: {base}/")), "{info}");
 }
+
+const TIMED: &str = r#"<html><head><title>Timed</title></head><body>
+<p id="status">start</p>
+<script>
+  setTimeout(function () {
+    document.getElementById('status').textContent = 'first';
+    setTimeout(function () { document.getElementById('status').textContent = 'second'; }, 20);
+  }, 10);
+  var ticks = 0;
+  setInterval(function () { ticks++; }, 20);
+  window.addEventListener('load', function () {
+    var later = document.createElement('script');
+    later.src = '/later.js';
+    later.onload = function () { window.laterLoaded = true; };
+    document.body.appendChild(later);
+  });
+</script></body></html>"#;
+
+#[test]
+fn the_page_event_loop_runs_after_load_and_between_tool_calls() {
+    let base = serve(&[("/timed", TIMED), ("/later.js", "window.laterRan = 'yes';")]);
+    let mut client = Client::new();
+    client.ok("navigate", json!({ "url": format!("{base}/timed") }));
+    // The timer chain and the script inserted by the load handler ran while
+    // the page settled.
+    assert_eq!(
+        client.ok(
+            "evaluate_js",
+            json!({ "script": "document.getElementById('status').textContent" })
+        ),
+        "second"
+    );
+    assert_eq!(
+        client.ok(
+            "evaluate_js",
+            json!({ "script": "window.laterRan + ':' + window.laterLoaded" })
+        ),
+        "yes:true"
+    );
+    // The interval keeps running: each tool call first runs what came due.
+    let before: f64 = client
+        .ok("evaluate_js", json!({ "script": "ticks" }))
+        .parse()
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let after: f64 = client
+        .ok("evaluate_js", json!({ "script": "ticks" }))
+        .parse()
+        .unwrap();
+    assert!(after > before, "{before} -> {after}");
+}

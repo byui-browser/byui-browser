@@ -1277,6 +1277,7 @@ fn append_fragment(parent: &Handle, fragment: &Handle) -> JsResult<Value> {
     }
     for object in connected {
         invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+        crate::document::notify_script_connected(&parent.document, &object);
     }
     Ok(Value::Object(result))
 }
@@ -1439,6 +1440,7 @@ fn insert_before(
     }
     for object in connected {
         invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+        crate::document::notify_script_connected(&parent.document, &object);
     }
     Ok(Value::Object(result))
 }
@@ -1622,6 +1624,8 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
         let connected = connected_wrappers(&parent.document.lock().unwrap(), &[inserted.id]);
         for object in connected {
             invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+            crate::document::notify_script_connected(&parent.document, &object);
+            crate::document::notify_script_connected(&parent.document, &object);
         }
     }
     Ok(Value::Object(result))
@@ -1756,6 +1760,7 @@ fn replace_child(parent: &Handle, inserted: &Handle, reference: &Handle) -> JsRe
     }
     for object in connected {
         invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+        crate::document::notify_script_connected(&parent.document, &object);
     }
     Ok(Value::Object(result))
 }

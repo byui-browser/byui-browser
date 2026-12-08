@@ -209,6 +209,28 @@ async fn fetch_document(
     })
 }
 
+/// Fetches the classic script at `url` for a script element that a page
+/// script inserted into the document whose URL is `document_url`, applying
+/// that document's `policy`. Fails on a non-2xx status or network error.
+pub(crate) async fn fetch_script(
+    controller: &RequestController,
+    url: Url,
+    document_url: &Url,
+    policy: net::DocumentPolicy,
+) -> Result<String, LoadError> {
+    fetch_document(
+        controller,
+        url,
+        RequestDestination::Script,
+        None,
+        Some(document_url),
+        false,
+        Some(policy),
+    )
+    .await
+    .map(|fetched| fetched.body)
+}
+
 /// Fetches `url` as raw bytes, failing on a non-2xx status.
 async fn fetch_bytes(
     controller: &RequestController,
@@ -821,7 +843,7 @@ enum Slot {
 
 /// Resolves `reference` against `base`, rejecting local schemes a remote page
 /// must not reach.
-fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
+pub(crate) fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
     let url = base.join(reference).map_err(|error| error.to_string())?;
     if base.scheme() != "byui" && matches!(url.scheme(), "byui" | "file") {
         return Err(format!(

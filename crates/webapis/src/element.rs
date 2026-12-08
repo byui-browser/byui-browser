@@ -621,6 +621,7 @@ fn mutate_tree(
             }
             if is_connected {
                 invoke_lifecycle_callback(object, "connectedCallback", evaluator.as_ref());
+                crate::document::notify_script_connected(document, object);
             }
         } else if was_connected && !is_connected {
             invoke_lifecycle_callback(object, "disconnectedCallback", evaluator.as_ref());

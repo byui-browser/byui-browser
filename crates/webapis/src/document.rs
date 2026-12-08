@@ -1,7 +1,7 @@
 //! Script-visible documents and the JavaScript `document` binding.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use css::{ComputedStyles, parse_stylesheet, style_document};
 use html::{ClassList, HTMLDocument, NodeID, NodeKind};
@@ -753,6 +753,29 @@ pub struct Document {
     /// Realm evaluator that host callbacks use so they see the same global
     /// environment as the page script that registered the document.
     pub(crate) event_evaluator: Option<ScriptEvaluator>,
+    /// Browser callback told when a script inserts a `<script>` element into
+    /// the connected document; see [`Document::set_script_insertion_hook`].
+    script_insertion_hook: Option<ScriptInsertionHook>,
+}
+
+/// Browser callback run when a page script connects a `<script>` element to
+/// the document, for example with `appendChild()` or `insertBefore()`.
+///
+/// It receives the element's script wrapper and node ID. The document lock is
+/// not held during the call, and the realm is usually still evaluating the
+/// script that inserted the element, so the hook must only use re-entrant
+/// evaluation (see [`js::ScriptEvaluator::evaluate_script_reentrant`]).
+#[derive(Clone)]
+pub struct ScriptInsertionHook(pub ScriptInsertionCallback);
+
+/// The function a [`ScriptInsertionHook`] calls with the inserted element's
+/// script wrapper and node ID.
+pub type ScriptInsertionCallback = Arc<dyn Fn(&Object, NodeID) + Send + Sync>;
+
+impl std::fmt::Debug for ScriptInsertionHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptInsertionHook")
+    }
 }
 
 /// JavaScript objects that element bindings need to reach from a document:
@@ -811,7 +834,21 @@ impl Document {
             allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
+            script_insertion_hook: None,
         }
+    }
+
+    /// Installs the browser's handler for `<script>` elements that page
+    /// scripts insert into the connected document.
+    ///
+    /// The hook runs after the element is connected (and after any custom
+    /// element `connectedCallback`), whichever insertion API was used. It is
+    /// not run for elements parsed from markup, including `innerHTML`, since
+    /// those never had a script wrapper at insertion time. The browser is
+    /// responsible for the "already started" flag: a moved element is
+    /// reported again. Clones of this document share the hook.
+    pub fn set_script_insertion_hook(&mut self, hook: ScriptInsertionHook) {
+        self.script_insertion_hook = Some(hook);
     }
 
     /// Sets browser-owned permission for inline style elements and attributes.
@@ -878,6 +915,7 @@ impl Document {
             allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
+            script_insertion_hook: None,
         }
     }
 
@@ -1605,6 +1643,35 @@ pub(crate) fn script_element_object(
         }
     }
     Ok(object)
+}
+
+/// Runs the browser's script insertion hook when `element` is a connected
+/// HTML `<script>` element. Callers must not hold the document lock.
+pub(crate) fn notify_script_connected(document: &Arc<Mutex<Document>>, element: &Object) {
+    let Some(Value::Number(id)) = element.get("__nodeId") else {
+        return;
+    };
+    let node = NodeID::new(id as usize);
+    let hook = {
+        let document = document.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_script = document
+            .html_document()
+            .and_then(|source| source.get_node(node))
+            .is_some_and(|data| match data.get_kind() {
+                NodeKind::Element(element) => {
+                    element.get_name() == "script"
+                        && *element.get_namespace() == html::Namespace::Html
+                }
+                _ => false,
+            });
+        if !is_script || !document.is_connected(node) {
+            return;
+        }
+        document.script_insertion_hook.clone()
+    };
+    if let Some(hook) = hook {
+        (hook.0)(element, node);
+    }
 }
 
 pub(crate) fn collect_elements(document: &HTMLDocument) -> Vec<Element> {

@@ -623,6 +623,38 @@ impl ScriptEvaluator {
         result
     }
 
+    /// Parses and evaluates source in this realm's global scope without
+    /// taking the realm execution lock.
+    ///
+    /// This is reserved for host callbacks that must run a whole script
+    /// synchronously while the realm is already evaluating one, such as an
+    /// inline `<script>` element a page script inserts into the document. The
+    /// script runs on a fresh bytecode VM that shares the realm's globals, so
+    /// its declarations persist like those of [`Realm::evaluate_script`].
+    /// Calling it when no script is running is also allowed, but concurrent
+    /// callers on other threads are not excluded; use
+    /// [`Self::evaluate_script`] there.
+    pub fn evaluate_script_reentrant(&self, source: &str) -> JsResult<Value> {
+        let result = parse(source)
+            .map_err(|error| {
+                JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
+            })
+            .and_then(|program| {
+                let vm = Arc::new(std::sync::Mutex::new(Vm::new()));
+                evaluate_realm_program(
+                    &self.globals,
+                    &vm,
+                    &program,
+                    source,
+                    runtime::ExecutionLimits::default(),
+                    Value::Undefined,
+                    false,
+                )
+            });
+        log_outcome("re-entrant script", &result);
+        result
+    }
+
     /// Invokes a callback while excluding concurrent script evaluation in the
     /// same realm.
     pub fn call(&self, function: &Function, arguments: &[Value]) -> JsResult<Value> {
