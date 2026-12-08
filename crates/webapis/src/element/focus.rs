@@ -71,8 +71,10 @@ pub(crate) fn focus_node(document: &Arc<Mutex<Document>>, node: NodeID) -> JsRes
     document.lock().unwrap().set_focused_element(Some(node));
     if let Some(previous) = previous.filter(|_| previous_connected) {
         dispatch_simple(document, previous, "blur")?;
+        dispatch_focus_change(document, previous, "focusout")?;
     }
     dispatch_simple(document, node, "focus")?;
+    dispatch_focus_change(document, node, "focusin")?;
     Ok(true)
 }
 
@@ -95,7 +97,27 @@ pub(crate) fn blur_element(document: &Arc<Mutex<Document>>, node: NodeID) -> JsR
 
     if connected {
         dispatch_simple(document, node, "blur")?;
+        dispatch_focus_change(document, node, "focusout")?;
     }
+    Ok(())
+}
+
+/// Dispatches the bubbling `focusin` or `focusout` `FocusEvent` that follows
+/// `focus` or `blur`, which event delegation on ancestors relies on.
+fn dispatch_focus_change(
+    document: &Arc<Mutex<Document>>,
+    node: NodeID,
+    event_type: &str,
+) -> JsResult<()> {
+    let Value::Object(target) = wrap_element(document, node)? else {
+        return Ok(());
+    };
+    let event = event_object(event_type.to_owned(), true, false);
+    crate::event_interfaces::set_interface(&event, "FocusEvent");
+    event.set("relatedTarget", Value::Null);
+    event.set("isTrusted", Value::Boolean(true));
+    let snapshot = document.lock().unwrap().clone();
+    dispatch_event_at(&snapshot, Some(node), &target, &[Value::Object(event)])?;
     Ok(())
 }
 

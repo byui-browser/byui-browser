@@ -111,11 +111,84 @@ fn keyboard_event(
     event.set("isComposing", Value::Boolean(false));
     event.set("view", Value::Null);
     event.set("detail", Value::Number(0.0));
-    event.set("which", Value::Number(0.0));
-    event.set("keyCode", Value::Number(0.0));
+    // Legacy `keyCode`/`which` for `keydown`/`keyup`, which key-handling
+    // code (arrow navigation, Enter, Escape) still reads.
+    let key_code = f64::from(legacy_key_code(key, code));
+    event.set("keyCode", Value::Number(key_code));
+    event.set("which", Value::Number(key_code));
     event.set("charCode", Value::Number(0.0));
     crate::event_interfaces::set_interface(&event, "KeyboardEvent");
     event
+}
+
+/// The legacy `KeyboardEvent.keyCode` of a key: the Windows virtual key code
+/// browsers report for `keydown` and `keyup` (uppercase letter and digit
+/// codes for letters and digits, fixed codes for named keys), or 0.
+pub(crate) fn legacy_key_code(key: &str, code: &str) -> u32 {
+    let named = match key {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Control" => 17,
+        "Alt" => 18,
+        "Pause" => 19,
+        "CapsLock" => 20,
+        "Escape" | "Esc" => 27,
+        " " => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" | "Left" => 37,
+        "ArrowUp" | "Up" => 38,
+        "ArrowRight" | "Right" => 39,
+        "ArrowDown" | "Down" => 40,
+        "Insert" => 45,
+        "Delete" | "Del" => 46,
+        "Meta" => 91,
+        _ => 0,
+    };
+    if named != 0 {
+        return named;
+    }
+    if let Some(letter) = code
+        .strip_prefix("Key")
+        .and_then(|rest| rest.chars().next())
+    {
+        return u32::from(letter.to_ascii_uppercase());
+    }
+    if let Some(digit) = code
+        .strip_prefix("Digit")
+        .and_then(|rest| rest.chars().next())
+    {
+        return u32::from(digit);
+    }
+    let mut characters = key.chars();
+    match (characters.next(), characters.next()) {
+        (Some(character), None) if character.is_ascii_alphanumeric() => {
+            u32::from(character.to_ascii_uppercase())
+        }
+        (Some(character), None) => match character {
+            ';' | ':' => 186,
+            '=' | '+' => 187,
+            ',' | '<' => 188,
+            '-' | '_' => 189,
+            '.' | '>' => 190,
+            '/' | '?' => 191,
+            '`' | '~' => 192,
+            '[' | '{' => 219,
+            '\\' | '|' => 220,
+            ']' | '}' => 221,
+            '\'' | '"' => 222,
+            _ => 0,
+        },
+        _ => key
+            .strip_prefix('F')
+            .and_then(|number| number.parse::<u32>().ok())
+            .filter(|number| (1..=24).contains(number))
+            .map_or(0, |number| 111 + number),
+    }
 }
 
 /// Per-Window state for the `scroll` event handler attribute.

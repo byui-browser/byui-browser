@@ -841,6 +841,16 @@ pub(crate) fn dispatch_event_at(
             }
         })
         .collect();
+    // The propagation path for `Event.composedPath()`: the target, then its
+    // ancestors up to the document.
+    let mut composed = vec![Value::Object(target_object.clone())];
+    composed.extend(
+        ancestors
+            .iter()
+            .map(|(_, object)| Value::Object(object.clone())),
+    );
+    event.set("__composedPath", crate::interfaces::array(composed));
+    event.set_enumerable("__composedPath", false);
     for (target, object) in ancestors.iter().rev() {
         if matches!(event.get("__stopPropagation"), Some(Value::Boolean(true))) {
             break;

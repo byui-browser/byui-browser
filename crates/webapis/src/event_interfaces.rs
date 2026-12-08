@@ -167,15 +167,25 @@ fn install_event_methods(prototype: &Object) {
             Ok(Value::Undefined)
         }),
     );
-    // The propagation path is not recorded on the event, so the composed
-    // path is the current target alone while dispatching, else empty.
+    // While dispatching, the path recorded by the DOM dispatcher (target and
+    // its ancestors up to the document) or else the current target alone;
+    // empty once dispatch has finished, as the DOM Standard requires.
+    // Limitation: the Window is not part of the recorded path.
     prototype.set_method(
         "composedPath",
         Arc::new(|_| {
+            let Some(event) = receiver() else {
+                return Ok(crate::interfaces::array(Vec::new()));
+            };
+            if !flag(&event, "__dispatchFlag") {
+                return Ok(crate::interfaces::array(Vec::new()));
+            }
+            if let Some(path @ Value::Array(_)) = event.get("__composedPath") {
+                return Ok(path);
+            }
             let mut path = Vec::new();
-            if let Some(event) = receiver()
-                && let Some(target @ (Value::Object(_) | Value::Function(_))) =
-                    event.get("currentTarget")
+            if let Some(target @ (Value::Object(_) | Value::Function(_))) =
+                event.get("currentTarget")
             {
                 path.push(target);
             }
