@@ -308,6 +308,40 @@ fn previews_window_long_minified_lines_around_the_column() {
 }
 
 #[test]
+fn google_header_alignment_origin_and_svg_properties_are_supported() {
+    // The declarations Google's homepage header uses: flex alignment with
+    // its prefixed aliases, a scaled logo with a corner origin, and icons
+    // colored with `fill: currentColor`.
+    let report = audit(
+        "<div>example</div>",
+        &[
+            ".a{display:-webkit-box;display:flex;-webkit-box-align:center;-webkit-align-items:center;align-items:center;align-self:center}\
+             .b{transform:scale(.5);-webkit-transform-origin:left 0;-ms-transform-origin:left 0;transform-origin:left 0}\
+             .c{fill:currentColor;-webkit-animation:spin 1s linear infinite}@keyframes spin{to{opacity:1}}",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "align-items",
+        "-webkit-align-items",
+        "-webkit-box-align",
+        "align-self",
+        "transform-origin",
+        "-webkit-transform-origin",
+        "-ms-transform-origin",
+        "fill",
+        "-webkit-animation",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
 fn supported_css_properties_are_not_reported_as_missing() {
     let report = audit(
         "<div>example</div>",
@@ -335,7 +369,8 @@ fn supported_css_properties_are_not_reported_as_missing() {
             report.findings
         );
     }
-    assert!(has(&report, Area::CssValue, "Background url() images"));
+    // Loaded url() images paint (probed through the render crate).
+    assert!(!has(&report, Area::CssValue, "Background url() images"));
     assert!(has(
         &report,
         Area::CssValue,

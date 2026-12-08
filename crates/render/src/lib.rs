@@ -16,6 +16,7 @@ mod fonts;
 mod frame;
 mod gradient;
 mod images;
+mod inline_svg;
 
 pub use compositor::Compositor;
 pub use display_item::DisplayItem;

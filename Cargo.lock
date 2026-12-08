@@ -678,6 +678,7 @@ dependencies = [
  "layout",
  "log",
  "paint",
+ "render",
 ]
 
 [[package]]
@@ -2437,6 +2438,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "common",
+ "css",
  "html",
  "image",
  "layout",

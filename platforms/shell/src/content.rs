@@ -118,105 +118,6 @@ fn decoded_images(page: &Page) -> Arc<ImageStore> {
     store
 }
 
-/// Computed properties of SVG elements that the SVG renderer needs from the
-/// page's style sheets, since it only sees the serialized markup.
-const SVG_STYLE_PROPERTIES: &[&str] = &[
-    "color",
-    "fill",
-    "fill-opacity",
-    "stroke",
-    "stroke-width",
-    "stroke-opacity",
-    "opacity",
-    "display",
-    "visibility",
-];
-
-/// Adds every outermost inline `<svg>` element of `document` to `images`,
-/// keyed by its node, serialized from the parsed tree.
-///
-/// Page style sheets can style SVG content (`svg { color: gray }` with
-/// `fill: currentColor`, say), but the SVG renderer only reads the markup.
-/// So each SVG element's computed paint properties from `styles` are
-/// appended to its `style` attribute before serializing; the cascade
-/// already accounted for the element's own inline style, so the computed
-/// values are the ones that must win.
-fn add_inline_svgs(
-    document: &html::HTMLDocument,
-    styles: &css::ComputedStyles,
-    images: &mut ImageStore,
-) {
-    let is_svg_element = |id: NodeID| {
-        matches!(
-            document.get_node(id).map(|node| node.get_kind()),
-            Some(html::NodeKind::Element(element))
-                if *element.get_namespace() == html::Namespace::Svg
-        )
-    };
-    let roots: Vec<NodeID> = (0..document.get_nodes().len())
-        .map(NodeID::new)
-        .filter(|id| {
-            matches!(
-                document.get_node(*id).map(|node| node.get_kind()),
-                Some(html::NodeKind::Element(element)) if element.get_name() == "svg"
-            ) && is_svg_element(*id)
-                && !document
-                    .get_node(*id)
-                    .and_then(|node| node.get_parent())
-                    .is_some_and(is_svg_element)
-        })
-        .collect();
-    if roots.is_empty() {
-        return;
-    }
-    let mut styled = document.clone();
-    for index in 0..document.get_nodes().len() {
-        let id = NodeID::new(index);
-        let Some(html::NodeKind::Element(element)) = document.get_node(id).map(|n| n.get_kind())
-        else {
-            continue;
-        };
-        if *element.get_namespace() != html::Namespace::Svg {
-            continue;
-        }
-        let computed: String = SVG_STYLE_PROPERTIES
-            .iter()
-            .filter_map(|property| {
-                styles
-                    .value_for(id, property)
-                    .map(|value| format!("{property}:{value};"))
-            })
-            .collect();
-        if computed.is_empty() {
-            continue;
-        }
-        let inline = element
-            .get_attributes()
-            .iter()
-            .find(|attribute| attribute.get_name() == "style")
-            .map(|attribute| {
-                attribute
-                    .get_value()
-                    .trim()
-                    .trim_end_matches(';')
-                    .to_owned()
-            })
-            .filter(|style| !style.is_empty())
-            .map_or_else(String::new, |style| format!("{style};"));
-        if let Err(error) = styled.set_attribute(id, "style", &format!("{inline}{computed}")) {
-            log::debug!("could not style inline <svg> content (node {id:?}): {error:?}");
-        }
-    }
-    for id in roots {
-        let Some(markup) = styled.outer_html(id) else {
-            continue;
-        };
-        if !images.insert_svg(ImageKey::InlineSvg(id), &markup) {
-            log::warn!("inline <svg> (node {id:?}) could not be parsed; it paints nothing");
-        }
-    }
-}
-
 /// The `@font-face` fonts of the page decoded last, kept like
 /// [`DECODED_IMAGES`] so relayouts reuse them.
 type DecodedFonts = (Arc<[browser::FontResource]>, Arc<FontCollection>);
@@ -1066,7 +967,7 @@ fn style_and_layout(
             context,
         );
         // Inline SVG is drawn with the colors this styling gave it.
-        add_inline_svgs(document, &styles, images);
+        images.insert_inline_svgs(document, &styles);
         styles
     });
     let (tree, layout_event) = TimelineEvent::measure(

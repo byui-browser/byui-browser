@@ -6,25 +6,28 @@ use crate::shorthands::CSS_WIDE_KEYWORDS;
 use crate::values::{LengthContext, parse_calc_length_percentage, parse_length, parse_percentage};
 
 /// The longhands `background` sets, with their initial values.
-const LONGHANDS: [(&str, &str); 5] = [
+const LONGHANDS: [(&str, &str); 7] = [
     ("background-color", "transparent"),
     ("background-image", "none"),
     ("background-position", "0% 0%"),
     ("background-size", "auto"),
     ("background-repeat", "repeat"),
+    ("background-origin", "padding-box"),
+    ("background-clip", "border-box"),
 ];
 
-/// Expands `background` into its color, image, position, size, and repeat
-/// longhands, resetting the omitted ones. All but the color get one
-/// comma-separated entry per layer.
+/// Expands `background` into its color, image, position, size, repeat,
+/// origin, and clip longhands, resetting the omitted ones. All but the color
+/// get one comma-separated entry per layer. A layer's first `<box>` keyword
+/// sets both its origin and clip; a second one sets the clip.
 ///
 /// An invalid value expands to nothing, so the declaration is ignored: a
 /// component that is not part of the grammar, a color outside the last
 /// layer, two of the same component in a layer, or a position, size, or
 /// repeat [`is_valid_longhand`] rejects.
 ///
-/// Limitations: attachment, origin, and clip components are accepted but
-/// dropped. Images are only checked to be image functions here; an image
+/// Limitations: attachment components are accepted but dropped, and so is
+/// the `text` clip keyword (the clip stays `border-box`). Images are only checked to be image functions here; an image
 /// the layout crate cannot draw, such as `radial-gradient()`, is dropped
 /// with its longhand when the expanded declarations are validated, and the
 /// other longhands still apply. Components of one kind need not be adjacent.
@@ -53,16 +56,18 @@ pub(crate) fn expand(value: &str) -> Vec<Declaration> {
 
 /// The value of each of [`LONGHANDS`] in a list of layers, or `None` when
 /// the list is invalid.
-fn components(value: &str) -> Option<[String; 5]> {
+fn components(value: &str) -> Option<[String; 7]> {
     let layers = layers(value);
     let last = layers.len() - 1;
     let mut color = None;
     let mut lists: [Vec<String>; 4] = Default::default();
+    let (mut origins, mut clips) = (Vec::new(), Vec::new());
     for (index, layer) in layers.into_iter().enumerate() {
         if layer.is_empty() {
             return None;
         }
         let [mut image, mut position, mut size, mut repeat]: [Vec<&str>; 4] = Default::default();
+        let mut boxes: Vec<&str> = Vec::new();
         let (mut slash, mut in_size) = (false, false);
         for token in layer {
             let lower = token.to_ascii_lowercase();
@@ -94,22 +99,25 @@ fn components(value: &str) -> Option<[String; 5]> {
                 "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
             ) {
                 repeat.push(token);
-            } else if !matches!(
-                lower.as_str(),
-                "scroll"
-                    | "fixed"
-                    | "local"
-                    | "border-box"
-                    | "padding-box"
-                    | "content-box"
-                    | "text"
-            ) {
+            } else if matches!(lower.as_str(), "border-box" | "padding-box" | "content-box") {
+                if boxes.len() == 2 {
+                    return None;
+                }
+                boxes.push(token);
+            } else if !matches!(lower.as_str(), "scroll" | "fixed" | "local" | "text") {
                 return None;
             }
         }
         if slash && size.is_empty() {
             return None;
         }
+        origins.push(
+            boxes
+                .first()
+                .map_or(LONGHANDS[5].1, |origin| *origin)
+                .to_owned(),
+        );
+        clips.push(boxes.last().map_or(LONGHANDS[6].1, |clip| *clip).to_owned());
         let parts = [image, position, size, repeat];
         for ((list, part), (property, initial)) in lists.iter_mut().zip(parts).zip(&LONGHANDS[1..])
         {
@@ -127,7 +135,15 @@ fn components(value: &str) -> Option<[String; 5]> {
     }
     let [image, position, size, repeat] = lists.map(|list| list.join(", "));
     let color = color.unwrap_or(LONGHANDS[0].1).to_owned();
-    Some([color, image, position, size, repeat])
+    Some([
+        color,
+        image,
+        position,
+        size,
+        repeat,
+        origins.join(", "),
+        clips.join(", "),
+    ])
 }
 
 fn is_image(token: &str) -> bool {
@@ -186,8 +202,9 @@ fn layers(value: &str) -> Vec<Vec<&str>> {
 }
 
 /// Whether lowercase `value` is a valid `background-image`,
-/// `background-position`, `background-size`, or `background-repeat` (any
-/// other `property` is valid).
+/// `background-position`, `background-size`, `background-repeat`,
+/// `background-origin`, or `background-clip` (any other `property` is
+/// valid).
 ///
 /// This accepts what the layout crate's parsers for these properties accept
 /// and nothing else, so that an unsupported value leaves an earlier
@@ -203,6 +220,9 @@ pub(crate) fn is_valid_longhand(property: &str, value: &str) -> bool {
         "background-position" => valid_position,
         "background-size" => valid_size,
         "background-repeat" => valid_repeat,
+        "background-origin" | "background-clip" => {
+            |tokens| matches!(tokens, ["border-box" | "padding-box" | "content-box"])
+        }
         _ => return true,
     };
     split(value, ',')
@@ -379,6 +399,157 @@ fn split(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
+/// The URL inside a `url()` token, such as `url("a b.png")` or `url(a.png)`:
+/// trimmed, with one pair of matching quotes removed. `None` when `token` is
+/// not a `url()` call or its URL is empty.
+///
+/// This is how layout names a background image
+/// (`layout::ImageKey::Src`), so an embedder that fetches background images
+/// must key them by this text. CSS escapes inside the URL are not decoded.
+pub fn url_argument(token: &str) -> Option<String> {
+    let token = token.trim();
+    let inner = token
+        .get(..4)
+        .filter(|name| name.eq_ignore_ascii_case("url("))
+        .and_then(|_| token[4..].strip_suffix(')'))?
+        .trim();
+    let unquoted = ['"', '\'']
+        .iter()
+        .find_map(|quote| {
+            inner
+                .strip_prefix(*quote)
+                .and_then(|rest| rest.strip_suffix(*quote))
+        })
+        .unwrap_or(inner);
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+/// The URLs ([`url_argument`]) of the `url()` layers of a `background-image`
+/// value, topmost layer first. Other layers (`none`, gradients) are skipped.
+pub fn background_image_urls(value: &str) -> Vec<String> {
+    split(value, ',')
+        .into_iter()
+        .filter_map(url_argument)
+        .collect()
+}
+
+/// Rewrites the URL of every `url()` in the style sheet `source` that
+/// `resolve` maps to a new URL, leaving the rest of the text unchanged.
+///
+/// Embedders use this to make a style sheet's relative URLs absolute against
+/// the style sheet's own URL before the sheet is cascaded with others, since
+/// computed values no longer know which sheet they came from (CSS Values 4
+/// §4.5.1). Comments and strings outside `url()` are skipped. A rewritten
+/// URL is written quoted, with `"`, `\`, and line breaks percent-encoded.
+pub fn rewrite_urls(source: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let bytes = source.as_bytes();
+    let is_name_byte =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') || byte >= 0x80;
+    // The index just past the string that starts with a quote at `start`.
+    let skip_string = |start: usize| {
+        let quote = bytes[start];
+        let mut index = start + 1;
+        while index < bytes.len() && bytes[index] != quote {
+            index += if bytes[index] == b'\\' { 2 } else { 1 };
+        }
+        (index + 1).min(bytes.len())
+    };
+    let mut output = String::with_capacity(source.len());
+    let (mut index, mut copied) = (0, 0);
+    while index < bytes.len() {
+        match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index = source[index + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| index + 2 + end + 2);
+            }
+            b'"' | b'\'' => index = skip_string(index),
+            b'(' if index >= 3
+                && source
+                    .get(index - 3..index)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("url"))
+                && (index == 3 || !is_name_byte(bytes[index - 4])) =>
+            {
+                let start = index + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                if matches!(bytes.get(end), Some(b'"' | b'\'')) {
+                    end = skip_string(end);
+                }
+                let Some(close) = source[end..].find(')').map(|offset| end + offset) else {
+                    break;
+                };
+                let resolved = url_argument(&format!("url({})", &source[start..close]))
+                    .and_then(|url| resolve(&url));
+                if let Some(resolved) = resolved {
+                    output.push_str(&source[copied..start]);
+                    output.push('"');
+                    for character in resolved.chars() {
+                        match character {
+                            '"' => output.push_str("%22"),
+                            '\\' => output.push_str("%5C"),
+                            '\n' => output.push_str("%0A"),
+                            '\r' => output.push_str("%0D"),
+                            other => output.push(other),
+                        }
+                    }
+                    output.push('"');
+                    copied = close;
+                }
+                index = close + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    output.push_str(&source[copied..]);
+    output
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::{background_image_urls, rewrite_urls, url_argument};
+
+    #[test]
+    fn url_arguments_are_trimmed_and_unquoted() {
+        assert_eq!(url_argument("url( a.png )").as_deref(), Some("a.png"));
+        assert_eq!(url_argument("URL('a b.png')").as_deref(), Some("a b.png"));
+        assert_eq!(url_argument("url(\"x\")").as_deref(), Some("x"));
+        assert_eq!(url_argument("url()"), None);
+        assert_eq!(url_argument("linear-gradient(red, blue)"), None);
+    }
+
+    #[test]
+    fn background_image_urls_skip_other_layers() {
+        assert_eq!(
+            background_image_urls("url(\"a,b.png\"), none, linear-gradient(red, blue), url(c)"),
+            ["a,b.png", "c"]
+        );
+    }
+
+    #[test]
+    fn rewriting_resolves_urls_but_not_strings_comments_or_other_functions() {
+        let source = ".a{background:url(/images/s.png) 0 -261px repeat-x}\
+            /* url(comment.png) */.b{content:\"url(string.png)\";background-image:URL( 'q.png' )}\
+            .c{background:myurl(x.png)}.d{background:url(data:image/png;base64,AA)}";
+        let rewritten = rewrite_urls(source, |url| {
+            (!url.starts_with("data:")).then(|| format!("https://example.com/{url}"))
+        });
+        assert_eq!(
+            rewritten,
+            ".a{background:url(\"https://example.com//images/s.png\") 0 -261px repeat-x}\
+            /* url(comment.png) */.b{content:\"url(string.png)\";\
+            background-image:URL(\"https://example.com/q.png\")}\
+            .c{background:myurl(x.png)}.d{background:url(data:image/png;base64,AA)}"
+        );
+        assert_eq!(
+            rewrite_urls("a{b:url(\"x\\\"y\")}", |_| Some("q\"r".into())),
+            "a{b:url(\"q%22r\")}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LONGHANDS, expand, is_valid_longhand};
@@ -400,10 +571,29 @@ mod tests {
 
     #[test]
     fn a_color_resets_every_other_longhand() {
-        assert_eq!(values("red"), ["red", "none", "0% 0%", "auto", "repeat"]);
+        assert_eq!(
+            values("red"),
+            [
+                "red",
+                "none",
+                "0% 0%",
+                "auto",
+                "repeat",
+                "padding-box",
+                "border-box"
+            ]
+        );
         assert_eq!(
             values("none"),
-            ["transparent", "none", "0% 0%", "auto", "repeat"]
+            [
+                "transparent",
+                "none",
+                "0% 0%",
+                "auto",
+                "repeat",
+                "padding-box",
+                "border-box"
+            ]
         );
     }
 
@@ -416,13 +606,24 @@ mod tests {
                 "linear-gradient(to left, red, blue)",
                 "right 10px",
                 "50% auto",
-                "no-repeat"
+                "no-repeat",
+                "padding-box",
+                "border-box"
             ]
         );
         assert_eq!(
-            values("center / cover url(a.png) padding-box content-box"),
-            ["transparent", "url(a.png)", "center", "cover", "repeat"]
+            values("center / cover url(a.png) content-box padding-box"),
+            [
+                "transparent",
+                "url(a.png)",
+                "center",
+                "cover",
+                "repeat",
+                "content-box",
+                "padding-box"
+            ]
         );
+        assert_eq!(values("url(a.png) border-box")[5..], ["border-box"; 2]);
         assert_eq!(
             values("calc(100% - 10px) 0 / calc(50% + 2px) CanvasText"),
             [
@@ -430,7 +631,9 @@ mod tests {
                 "none",
                 "calc(100% - 10px) 0",
                 "calc(50% + 2px)",
-                "repeat"
+                "repeat",
+                "padding-box",
+                "border-box"
             ]
         );
     }
@@ -447,14 +650,16 @@ mod tests {
                 "url(\"a,b/c.png\"), linear-gradient(red, blue), none",
                 "left top, 0 0, 0% 0%",
                 "auto, 10px, auto",
-                "repeat, repeat-x, repeat"
+                "repeat, repeat-x, repeat",
+                "padding-box, padding-box, padding-box",
+                "border-box, border-box, border-box"
             ]
         );
     }
 
     #[test]
     fn css_wide_keywords_are_copied_to_every_longhand() {
-        assert_eq!(values("Inherit"), ["Inherit"; 5]);
+        assert_eq!(values("Inherit"), ["Inherit"; 7]);
     }
 
     #[test]
@@ -471,6 +676,7 @@ mod tests {
             "0 0 / -5px",
             "repeat-x repeat",
             "inherit red",
+            "url(a) border-box padding-box content-box",
         ] {
             assert!(expand(value).is_empty(), "{value}");
         }
