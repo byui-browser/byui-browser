@@ -22,51 +22,86 @@ use crate::document::Document;
 
 use super::{css_property_to_js, parse_inline_style};
 
+/// The text behind a `CSSStyleDeclaration`: an element's `style` attribute
+/// or the body of a style rule in a style sheet.
+pub(crate) trait DeclarationBlock: Send + Sync {
+    /// The current declarations as CSS text, such as `color: red;`.
+    fn text(&self) -> String;
+    /// Replaces the declarations with `text`.
+    fn set_text(&self, text: &str);
+}
+
+/// An element's `style` content attribute.
+struct StyleAttribute {
+    node: NodeID,
+    document: Arc<Mutex<Document>>,
+}
+
+impl DeclarationBlock for StyleAttribute {
+    fn text(&self) -> String {
+        self.document
+            .lock()
+            .unwrap()
+            .element_snapshot(self.node)
+            .and_then(|element| element.get_attribute("style").map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    fn set_text(&self, text: &str) {
+        let result = self
+            .document
+            .lock()
+            .unwrap()
+            .set_attribute(self.node, "style", text);
+        if let Err(error) = result {
+            log::debug!("inline style update failed: {error}");
+        }
+    }
+}
+
 /// Builds the live `style` object for `node`.
 pub(super) fn style_object(node: NodeID, document: &Arc<Mutex<Document>>) -> Object {
+    declaration_object(Arc::new(StyleAttribute {
+        node,
+        document: Arc::clone(document),
+    }))
+}
+
+/// Builds a live `CSSStyleDeclaration` object over `block`.
+pub(crate) fn declaration_object(block: Arc<dyn DeclarationBlock>) -> Object {
     let style = Object::new();
 
-    let text_document = Arc::clone(document);
-    let text_set_document = Arc::clone(document);
+    let text_block = Arc::clone(&block);
+    let text_set_block = Arc::clone(&block);
     style.define_accessor(
         "cssText",
-        Arc::new(move || {
-            // The attribute text as written, until a style write rewrites it.
-            Ok(Value::String(
-                text_document
-                    .lock()
-                    .unwrap()
-                    .element_snapshot(node)
-                    .and_then(|element| element.get_attribute("style").map(str::to_owned))
-                    .unwrap_or_default(),
-            ))
-        }),
+        // The text as written, until a style write rewrites it.
+        Arc::new(move || Ok(Value::String(text_block.text()))),
         Some(Arc::new(move |value| {
             let parsed = parse_inline_style(&value.to_string());
-            write(&text_set_document, node, &parsed);
+            write(&*text_set_block, &parsed);
             Ok(())
         })),
     );
-    let length_document = Arc::clone(document);
+    let length_block = Arc::clone(&block);
     style.define_accessor(
         "length",
-        Arc::new(move || {
-            Ok(Value::Number(
-                declarations(&length_document, node).len() as f64
-            ))
-        }),
+        Arc::new(move || Ok(Value::Number(declarations(&*length_block).len() as f64))),
         None,
     );
-
-    let get_document = Arc::clone(document);
+    let get_block = Arc::clone(&block);
     style.set_method(
         "getPropertyValue",
         Arc::new(move |arguments| {
             let name = css_name(&arguments.first().map(Value::to_string).unwrap_or_default());
-            Ok(Value::String(lookup(&get_document, node, &name)))
+            Ok(Value::String(lookup(&*get_block, &name)))
         }),
     );
-    let set_document = Arc::clone(document);
+    style.set_method(
+        "getPropertyPriority",
+        Arc::new(|_| Ok(Value::String(String::new()))),
+    );
+    let set_block = Arc::clone(&block);
     style.set_method(
         "setProperty",
         Arc::new(move |arguments| {
@@ -81,21 +116,21 @@ pub(super) fn style_object(node: NodeID, document: &Arc<Mutex<Document>>) -> Obj
             {
                 value.push_str(" !important");
             }
-            update(&set_document, node, &name, &value);
+            update(&*set_block, &name, &value);
             Ok(Value::Undefined)
         }),
     );
-    let remove_document = Arc::clone(document);
+    let remove_block = Arc::clone(&block);
     style.set_method(
         "removeProperty",
         Arc::new(move |arguments| {
             let name = css_name(&arguments.first().map(Value::to_string).unwrap_or_default());
-            let old = lookup(&remove_document, node, &name);
-            update(&remove_document, node, &name, "");
+            let old = lookup(&*remove_block, &name);
+            update(&*remove_block, &name, "");
             Ok(Value::String(old))
         }),
     );
-    let item_document = Arc::clone(document);
+    let item_block = Arc::clone(&block);
     style.set_method(
         "item",
         Arc::new(move |arguments| {
@@ -104,7 +139,7 @@ pub(super) fn style_object(node: NodeID, document: &Arc<Mutex<Document>>) -> Obj
                 _ => 0,
             };
             Ok(Value::String(
-                declarations(&item_document, node)
+                declarations(&*item_block)
                     .get(index)
                     .map(|(name, _)| name.clone())
                     .unwrap_or_default(),
@@ -112,17 +147,16 @@ pub(super) fn style_object(node: NodeID, document: &Arc<Mutex<Document>>) -> Obj
         }),
     );
 
-    let hook_get_document = Arc::clone(document);
-    let hook_set_document = Arc::clone(document);
-    let hook_keys_document = Arc::clone(document);
+    let hook_get_block = Arc::clone(&block);
+    let hook_set_block = Arc::clone(&block);
+    let hook_keys_block = block;
     style.set_property_hooks(
         Arc::new(move |property| {
             if !is_property_name(property) {
                 return Ok(None);
             }
             Ok(Some(Value::String(lookup(
-                &hook_get_document,
-                node,
+                &*hook_get_block,
                 &css_name(property),
             ))))
         }),
@@ -134,11 +168,11 @@ pub(super) fn style_object(node: NodeID, document: &Arc<Mutex<Document>>) -> Obj
                 Value::Null | Value::Undefined => String::new(),
                 value => value.to_string(),
             };
-            update(&hook_set_document, node, &css_name(property), &value);
+            update(&*hook_set_block, &css_name(property), &value);
             Ok(true)
         }),
         Arc::new(move || {
-            Ok(declarations(&hook_keys_document, node)
+            Ok(declarations(&*hook_keys_block)
                 .into_iter()
                 .map(|(name, _)| css_property_to_js(&name))
                 .collect())
@@ -186,18 +220,12 @@ fn css_name(property: &str) -> String {
     name
 }
 
-fn declarations(document: &Arc<Mutex<Document>>, node: NodeID) -> Vec<(String, String)> {
-    let text = document
-        .lock()
-        .unwrap()
-        .element_snapshot(node)
-        .and_then(|element| element.get_attribute("style").map(str::to_owned))
-        .unwrap_or_default();
-    parse_inline_style(&text)
+fn declarations(block: &dyn DeclarationBlock) -> Vec<(String, String)> {
+    parse_inline_style(&block.text())
 }
 
-fn lookup(document: &Arc<Mutex<Document>>, node: NodeID, name: &str) -> String {
-    declarations(document, node)
+fn lookup(block: &dyn DeclarationBlock, name: &str) -> String {
+    declarations(block)
         .into_iter()
         .find(|(declared, _)| declared == name)
         .map(|(_, value)| value)
@@ -205,8 +233,8 @@ fn lookup(document: &Arc<Mutex<Document>>, node: NodeID, name: &str) -> String {
 }
 
 /// Sets (or, for an empty value, removes) one declaration.
-fn update(document: &Arc<Mutex<Document>>, node: NodeID, name: &str, value: &str) {
-    let mut parsed = declarations(document, node);
+fn update(block: &dyn DeclarationBlock, name: &str, value: &str) {
+    let mut parsed = declarations(block);
     let value = value.trim();
     match parsed.iter_mut().find(|(declared, _)| declared == name) {
         Some(entry) if !value.is_empty() => entry.1 = value.to_owned(),
@@ -214,7 +242,7 @@ fn update(document: &Arc<Mutex<Document>>, node: NodeID, name: &str, value: &str
         None if !value.is_empty() => parsed.push((name.to_owned(), value.to_owned())),
         None => return,
     }
-    write(document, node, &parsed);
+    write(block, &parsed);
 }
 
 fn serialize(declarations: &[(String, String)]) -> String {
@@ -225,14 +253,8 @@ fn serialize(declarations: &[(String, String)]) -> String {
         .join(" ")
 }
 
-fn write(document: &Arc<Mutex<Document>>, node: NodeID, declarations: &[(String, String)]) {
-    let result = document
-        .lock()
-        .unwrap()
-        .set_attribute(node, "style", &serialize(declarations));
-    if let Err(error) = result {
-        log::debug!("inline style update failed: {error}");
-    }
+fn write(block: &dyn DeclarationBlock, declarations: &[(String, String)]) {
+    block.set_text(&serialize(declarations));
 }
 
 #[cfg(test)]

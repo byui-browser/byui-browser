@@ -36,8 +36,9 @@ pub mod values;
 
 pub use background::{background_image_urls, rewrite_urls, url_argument};
 pub use cascade::{
-    AUTHOR_STYLED_PROPERTY, style_document, style_document_at, style_document_with_context,
-    style_document_with_state, style_document_with_state_at, style_document_with_state_context_at,
+    AUTHOR_STYLED_PROPERTY, media_query_matches, style_document, style_document_at,
+    style_document_with_context, style_document_with_state, style_document_with_state_at,
+    style_document_with_state_context_at,
 };
 pub use color::{CssColor, parse_color};
 pub use computed::{ComputedStyles, PseudoElement};

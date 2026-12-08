@@ -502,6 +502,16 @@ fn at_rule_applies(at_rule: &AtRule, context: StyleContext) -> bool {
     }
 }
 
+/// Whether the media query list `query` (such as `print` or
+/// `screen and (min-width: 600px)`) holds for `context`.
+///
+/// This is the evaluation `@media` rules get in the cascade, so callers such
+/// as `window.matchMedia()` agree with how style sheets apply. An empty list
+/// never matches; see [`StyleContext`] for the media features available.
+pub fn media_query_matches(query: &str, context: StyleContext) -> bool {
+    media_applies(query, context)
+}
+
 fn media_applies(prelude: &str, context: StyleContext) -> bool {
     prelude.split(',').any(|query| {
         let query = query.trim();

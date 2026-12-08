@@ -34,6 +34,7 @@ mod response;
 mod selection;
 mod selector;
 pub mod session_storage;
+mod style_sheets;
 mod timer;
 mod window;
 mod xhr;
@@ -66,6 +67,7 @@ pub use location::{
 };
 pub use node_tree::{ClientSize, NodeInput};
 pub use selector::SelectorError;
+pub use style_sheets::{OwnedStyleSheet, absolutize_css_urls, stylesheet_media_condition};
 pub use timer::{MIN_INTERVAL_REPEAT, TimerId, TimerQueue};
 pub use window::{
     ViewportSize, dispatch_window_beforeunload, dispatch_window_keydown, dispatch_window_keyup,

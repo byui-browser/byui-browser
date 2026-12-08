@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use css::{ComputedStyles, parse_stylesheet, style_document};
+use css::ComputedStyles;
 use html::{ClassList, HTMLDocument, NodeID, NodeKind};
 use js::{JsError, JsResult, Object, Realm, ScriptEvaluator, Value};
 
@@ -341,6 +341,7 @@ pub(crate) fn register_shared_document(
         }),
     );
     install_get_elements_by_tag_name(&document_object, &shared_document);
+    crate::style_sheets::install_document(realm, &document_object, &shared_document)?;
     let by_class_document = shared_document.clone();
     let by_class_registry = custom_elements_registry.clone();
     document_object.set_method(
@@ -761,6 +762,9 @@ pub struct Document {
     /// Encoding, new-tab navigation, and text-control editing state; see
     /// [`control_state`].
     browsing: control_state::BrowsingState,
+    /// Attached link sheets, CSSOM edits, and the style cache; see
+    /// [`crate::style_sheets`].
+    pub(crate) style_sheets: crate::style_sheets::StyleSheetState,
 }
 
 /// Browser callback run when a page script connects a `<script>` element to
@@ -841,6 +845,7 @@ impl Document {
             event_evaluator: None,
             script_insertion_hook: None,
             browsing: control_state::BrowsingState::default(),
+            style_sheets: crate::style_sheets::StyleSheetState::default(),
         }
     }
 
@@ -871,36 +876,30 @@ impl Document {
         self.allow_inline_style_attributes = allow_attributes;
     }
 
-    pub(crate) fn computed_styles(&self) -> ComputedStyles {
+    /// Whether inline `<style>` elements may apply, as set by
+    /// [`Self::set_inline_style_policy`].
+    pub(crate) fn allow_inline_style_elements(&self) -> bool {
+        self.allow_inline_style_elements
+    }
+
+    /// Every element's computed style under the current DOM and style
+    /// sheets; see [`crate::style_sheets`].
+    pub(crate) fn computed_styles(&self) -> Arc<ComputedStyles> {
         let Some(source) = &self.source_document else {
-            return ComputedStyles::default();
+            return Arc::default();
         };
-        let sanitized = (!self.allow_inline_style_attributes).then(|| {
-            let mut source = source.clone();
-            for index in 0..source.get_nodes_count() {
-                if let Some(node) = source.get_mut_node(NodeID::new(index))
-                    && let NodeKind::Element(element) = node.get_mut_kind()
-                {
-                    element.remove_attribute("style".to_owned());
-                }
+        if self.allow_inline_style_attributes {
+            return self.cascade(source);
+        }
+        let mut source = source.clone();
+        for index in 0..source.get_nodes_count() {
+            if let Some(node) = source.get_mut_node(NodeID::new(index))
+                && let NodeKind::Element(element) = node.get_mut_kind()
+            {
+                element.remove_attribute("style".to_owned());
             }
-            source
-        });
-        let source = sanitized.as_ref().unwrap_or(source);
-        let sheets = source
-            .get_nodes()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                let NodeKind::Element(element) = node.get_kind() else {
-                    return None;
-                };
-                (self.allow_inline_style_elements && element.get_name() == "style").then(|| {
-                    parse_stylesheet(&source.text_content(NodeID::new(index)).unwrap_or_default())
-                })
-            })
-            .collect::<Vec<_>>();
-        style_document(source, &sheets)
+        }
+        self.cascade(&source)
     }
 
     /// Creates a script-visible document from the HTML document tree.
@@ -923,6 +922,7 @@ impl Document {
             event_evaluator: None,
             script_insertion_hook: None,
             browsing: control_state::BrowsingState::default(),
+            style_sheets: crate::style_sheets::StyleSheetState::default(),
         }
     }
 

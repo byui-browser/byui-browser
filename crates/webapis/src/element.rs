@@ -54,7 +54,7 @@ mod query_selector;
 mod reset;
 mod select;
 mod select_selected_index;
-mod style;
+pub(crate) mod style;
 mod textarea;
 
 pub(crate) use activation::{
@@ -228,6 +228,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     input::install(&object, &element, &document);
     input_type::install(&object, &element, &document);
     link::install(&object, &element, &document);
+    link::install_style_sheet_owner(&object, &element, &document);
     reset::install(&object, &element, &document);
     select_selected_index::install(&object, &element, &document);
     select::install(&object, &element, &document);
@@ -653,7 +654,7 @@ pub(crate) fn wrap_element(document: &Arc<Mutex<Document>>, node: NodeID) -> JsR
 
 /// Builds a thrown exception object whose `name` and `message` a `catch`
 /// clause can read.
-pub(super) fn thrown_exception(name: &str, message: &str) -> JsError {
+pub(crate) fn thrown_exception(name: &str, message: &str) -> JsError {
     let exception = Object::new();
     exception.set("name", Value::String(name.to_owned()));
     exception.set("message", Value::String(message.to_owned()));

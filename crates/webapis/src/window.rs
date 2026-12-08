@@ -835,7 +835,31 @@ fn media_feature(feature: &str, state: MediaState) -> bool {
     }
 }
 
+/// Evaluates `query` for `matchMedia()` with the cascade's media query
+/// code ([`css::media_query_matches`]), so a list matches exactly when an
+/// `@media` rule with it applies. The window-only `display-state` and
+/// `resizable` features keep their own evaluation.
 fn media_query_matches(query: &str, state: MediaState) -> bool {
+    let lower = query.to_ascii_lowercase();
+    if lower.contains("display-state") || lower.contains("resizable") {
+        return window_media_query_matches(query, state);
+    }
+    let (width, height) = state.viewport.map_or((0.0, 0.0), |viewport| {
+        (viewport.width as f32, viewport.height as f32)
+    });
+    css::media_query_matches(
+        query,
+        css::StyleContext {
+            viewport_width: width,
+            viewport_height: height,
+            screen: true,
+            prefers_dark: false,
+            device_pixel_ratio: state.device_pixel_ratio as f32,
+        },
+    )
+}
+
+fn window_media_query_matches(query: &str, state: MediaState) -> bool {
     query.split(',').any(|query| {
         let mut query = query.trim().to_ascii_lowercase();
         let negated = query.strip_prefix("not ").is_some();
