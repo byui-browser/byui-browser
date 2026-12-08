@@ -483,6 +483,26 @@ fn interaction_and_text_quality_limitations_are_reported_precisely() {
     }
 }
 
+/// A side's border color only shows on a box with a border on that side. The
+/// generic probe's `border: 4px solid transparent` context used to be dropped
+/// as invalid, so these were reported as having no effect.
+#[test]
+fn border_top_and_bottom_color_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[".a {border-top-color:#1a1a1a;border-bottom-color:#1a1a1a}"],
+        &[],
+        None,
+    );
+    for property in ["border-top-color", "border-bottom-color"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
 #[test]
 fn logical_sizing_and_clear_properties_are_not_flagged_as_missing() {
     let report = audit(
