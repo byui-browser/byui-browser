@@ -1,5 +1,5 @@
 use super::super::{ParseResult, Parser};
-use crate::ast::Statement;
+use crate::ast::{Expr, Statement, VarKind};
 use crate::lexer::Token;
 
 pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<Statement> {
@@ -71,7 +71,7 @@ fn parse_for(parser: &mut Parser<'_>) -> ParseResult<Statement> {
         } else {
             None
         };
-        let is_of = parser.consume(&Token::Of);
+        let is_of = consume_of(parser);
         let is_in = !is_of && parser.consume(&Token::In);
         if is_of || is_in {
             let iterable = parser.parse_sequence()?;
@@ -99,6 +99,9 @@ fn parse_for(parser: &mut Parser<'_>) -> ParseResult<Statement> {
         parser.expect(&Token::Semicolon, "for initializer")?;
         Some(Box::new(declaration))
     } else {
+        if let Some(statement) = parse_for_in_of_target(parser)? {
+            return Ok(statement);
+        }
         let expression = parser.parse_sequence()?;
         parser.expect(&Token::Semicolon, "for initializer")?;
         Some(Box::new(Statement::Expression(expression)))
@@ -126,6 +129,81 @@ fn parse_for(parser: &mut Parser<'_>) -> ParseResult<Statement> {
         update,
         body: Box::new(body?),
     })
+}
+
+/// Hidden per-iteration binding that carries each key or value into a
+/// `for (target in/of ...)` loop whose target is an existing binding or
+/// member expression. `%` keeps it out of reach of script identifiers.
+const FOR_TARGET_BINDING: &str = "%for-target";
+
+/// Consumes the contextual keyword `of`, which the lexer produces as an
+/// identifier.
+fn consume_of(parser: &mut Parser<'_>) -> bool {
+    if matches!(parser.peek(), Some(Token::Identifier(name)) if name == "of") {
+        parser.advance();
+        true
+    } else {
+        false
+    }
+}
+
+/// Parses `for (target in object)` or `for (target of iterable)` where the
+/// target is an identifier or member expression rather than a declaration.
+///
+/// The head is tried speculatively; when it is not followed by `in` or `of`
+/// the parser rewinds and `None` is returned so the caller parses an ordinary
+/// `for (init; condition; update)` head. The loop is lowered to a `let`
+/// loop over a hidden binding whose body first assigns that binding to the
+/// target, so every engine runs it without a separate AST form. Destructuring
+/// targets such as `for ([a, b] of pairs)` are not supported.
+fn parse_for_in_of_target(parser: &mut Parser<'_>) -> ParseResult<Option<Statement>> {
+    let start = parser.position;
+    // Precedence above every binary operator stops the left-hand side before
+    // `in`, which would otherwise parse as the relational operator.
+    let Ok(target) = parser.parse_expression(u8::MAX) else {
+        parser.position = start;
+        return Ok(None);
+    };
+    let is_of = consume_of(parser);
+    let is_in = !is_of && parser.consume(&Token::In);
+    let assignment = (is_of || is_in)
+        .then(|| {
+            super::super::expressions::simple_assignment(
+                target,
+                Expr::Identifier(FOR_TARGET_BINDING.into()),
+            )
+        })
+        .flatten();
+    let Some(assignment) = assignment else {
+        parser.position = start;
+        return Ok(None);
+    };
+    let iterable = parser.parse_sequence()?;
+    parser.expect(&Token::RightParen, "for iteration")?;
+    parser.loops.push(parser.function_depth);
+    let body = body_statement(parser);
+    parser.loops.pop();
+    let body = Box::new(Statement::Block(vec![
+        Statement::Expression(assignment),
+        body?,
+    ]));
+    let kind = VarKind::Let;
+    let name = FOR_TARGET_BINDING.to_owned();
+    Ok(Some(if is_of {
+        Statement::ForOf {
+            kind,
+            name,
+            iterable,
+            body,
+        }
+    } else {
+        Statement::ForIn {
+            kind,
+            name,
+            object: iterable,
+            body,
+        }
+    }))
 }
 
 fn parse_switch(parser: &mut Parser<'_>) -> ParseResult<Statement> {

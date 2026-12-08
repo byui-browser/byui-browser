@@ -3,8 +3,8 @@
 use super::{CallableKind, CaptureSource, Chunk, FunctionTemplate, Instruction};
 use crate::Value;
 use crate::ast::{
-    ArrowBody, ClassDefinition, ClassMember, Expr, MemberProperty, Program, PropertyKey, Statement,
-    VarKind,
+    ArrowBody, ClassDefinition, ClassMember, Expr, MemberProperty, ObjectPropertyKind, Program,
+    PropertyKey, Statement, VarKind,
 };
 use crate::stack::StackGuard;
 use std::collections::{HashMap, HashSet};
@@ -113,6 +113,13 @@ pub struct Compiler {
     stack: StackGuard,
     /// Lazily-created implicit `arguments` binding for ordinary functions.
     implicit_arguments: Option<Binding>,
+    /// Function declarations already created when their scope was entered.
+    /// Their statements compile to nothing where they appear; any other
+    /// function declaration (for example one in a `switch` case) is
+    /// unsupported. Keyed by address because the AST outlives compilation.
+    hoisted: HashSet<*const Statement>,
+    /// Whether the code being compiled is strict-mode code.
+    strict: bool,
 }
 
 /// A construct that an abrupt exit may have to leave.
@@ -194,6 +201,8 @@ impl Compiler {
             optional_exits: Vec::new(),
             stack: StackGuard::new(),
             implicit_arguments: None,
+            hoisted: HashSet::new(),
+            strict: false,
         }
     }
 
@@ -289,6 +298,8 @@ impl Compiler {
             // share one stack budget instead of resetting it per body.
             stack: self.stack,
             implicit_arguments: None,
+            hoisted: HashSet::new(),
+            strict: self.strict,
         }
     }
 
@@ -324,6 +335,7 @@ impl Compiler {
         let param_count = u16::try_from(params.len()).map_err(|_| too_many())?;
         log::trace!("compiling function `{name}` ({} params)", params.len());
         let mut compiler = self.child_with_captures(kind, capture_locals);
+        compiler.strict |= has_use_strict(body);
         for param in params {
             compiler.add_binding(0, param, VarKind::Var)?;
         }
@@ -338,6 +350,8 @@ impl Compiler {
             compiler.chunk.emit(Instruction::LoadArgument(argument));
             compiler.emit_initialize(param)?;
         }
+        // Declarations replace a parameter of the same name, as in JavaScript.
+        compiler.hoist_functions(body)?;
         let body_start = compiler.chunk.code.len();
         compiler.compile_sequence(body, false)?;
         if let Some(binding) = compiler.implicit_arguments {
@@ -367,6 +381,7 @@ impl Compiler {
             kind,
             param_count,
             captures: compiler.capture_sources,
+            strict: compiler.strict,
             chunk: Arc::new(compiler.chunk),
         })
     }
@@ -401,6 +416,7 @@ impl Compiler {
             kind: CallableKind::Arrow,
             param_count,
             captures: compiler.capture_sources,
+            strict: compiler.strict,
             chunk: Arc::new(compiler.chunk),
         })
     }
@@ -429,6 +445,7 @@ impl Compiler {
     }
 
     fn compile_program(mut self, program: &Program) -> Result<Chunk, CompileError> {
+        self.strict = has_use_strict(&program.body);
         self.collect_root_bindings(program)?;
         let root_enter = self.chunk.emit(Instruction::EnterScope(0));
         self.emit_scope_declarations(0)?;
@@ -447,15 +464,29 @@ impl Compiler {
         Ok(())
     }
 
-    /// Creates the top-level function declarations before the body runs, so
-    /// they can be called above their declaration, as in JavaScript.
+    /// Creates the function declarations of the scope being entered before
+    /// its statements run, so they can be called above their declaration, as
+    /// in JavaScript.
+    ///
+    /// Must run after the scope's bindings are declared: each function
+    /// captures the enclosing bindings by reference, so it sees locals and
+    /// sibling functions initialized later. Declarations in a nested block
+    /// are scoped to that block; the sloppy-mode (Annex B) copy to the
+    /// enclosing function scope is not modeled.
     fn hoist_functions(&mut self, statements: &[Statement]) -> Result<(), CompileError> {
         for statement in statements.iter().flat_map(Statement::declaration_entries) {
             if let Statement::FunctionDeclaration { name, params, body } = statement {
-                let template = self.compile_function(name, CallableKind::Function, params, body)?;
+                let template = self.compile_function_with_captures(
+                    name,
+                    CallableKind::Function,
+                    params,
+                    body,
+                    true,
+                )?;
                 let index = self.add_function(template)?;
                 self.chunk.emit(Instruction::MakeFunction(index));
                 self.emit_initialize(name)?;
+                self.hoisted.insert(std::ptr::from_ref(statement));
             }
         }
         Ok(())
@@ -511,7 +542,13 @@ impl Compiler {
             } => {
                 self.add_binding(0, name, VarKind::Var)?;
             }
-            Statement::Block(statements) | Statement::VariableDeclarationList(statements) => {
+            Statement::Block(statements) => {
+                for statement in statements.iter().flat_map(Statement::declaration_entries) {
+                    self.collect_block_function_var(statement);
+                    self.collect_vars(statement)?;
+                }
+            }
+            Statement::VariableDeclarationList(statements) => {
                 for statement in statements.iter().flat_map(Statement::declaration_entries) {
                     self.collect_vars(statement)?;
                 }
@@ -551,6 +588,7 @@ impl Compiler {
             } => {
                 let clause = handler.iter().flat_map(|clause| &clause.body);
                 for statement in block.iter().chain(clause).chain(finalizer.iter().flatten()) {
+                    self.collect_block_function_var(statement);
                     self.collect_vars(statement)?;
                 }
             }
@@ -564,6 +602,59 @@ impl Compiler {
             | Statement::Continue(_)
             | Statement::VariableDeclaration { .. } => {}
         }
+        Ok(())
+    }
+
+    /// Sloppy-mode web compatibility (Annex B.3.3): a function declared in a
+    /// block also gets a `var` binding in the enclosing function or script,
+    /// assigned when the declaration is evaluated, so
+    /// `if (x) { function f() {} } f()` works. Skipped in strict code and
+    /// when a `let`, `const`, or class of that name would conflict.
+    fn collect_block_function_var(&mut self, statement: &Statement) {
+        if let Statement::FunctionDeclaration { name, .. } = statement
+            && !self.strict
+            && self.scopes[0]
+                .bindings
+                .get(name)
+                .is_none_or(|binding| binding.kind == VarKind::Var)
+        {
+            let _ = self.add_binding(0, name, VarKind::Var);
+        }
+    }
+
+    /// Copies a block-scoped function declaration's value to its Annex B
+    /// `var` binding (see [`Self::collect_block_function_var`]) when the
+    /// declaration statement is reached.
+    fn emit_block_function_var_copy(&mut self, name: &str) -> Result<(), CompileError> {
+        if self.strict || self.scopes.len() < 2 {
+            return Ok(());
+        }
+        let Some(binding) = self.scopes[0].bindings.get(name).copied() else {
+            return Ok(());
+        };
+        if binding.kind != VarKind::Var {
+            return Ok(());
+        }
+        self.compile_load(name)?;
+        let name_index = self.name(name)?;
+        if binding.global {
+            self.chunk.emit(Instruction::StoreGlobal {
+                slot: binding.slot,
+                name: name_index,
+            });
+        } else {
+            let depth = u16::try_from(self.scopes.len() - 1).map_err(|_| CompileError {
+                message: "scope nesting is too deep".into(),
+                unsupported: false,
+                location: None,
+            })?;
+            self.chunk.emit(Instruction::StoreLocal {
+                depth,
+                slot: binding.slot,
+                name: name_index,
+            });
+        }
+        self.chunk.emit(Instruction::Pop);
         Ok(())
     }
 
@@ -644,9 +735,15 @@ impl Compiler {
                 Statement::VariableDeclaration { kind, name, .. } if *kind != VarKind::Var => {
                     self.add_binding(scope, name, *kind)?;
                 }
-                // Top-level functions are hoisted `var`-style bindings.
-                Statement::FunctionDeclaration { name, .. } if self.is_global_scope(scope) => {
-                    self.add_binding(scope, name, VarKind::Var)?;
+                // Functions at the top of a program or function body are
+                // hoisted `var`-style bindings; in a block they are lexical.
+                Statement::FunctionDeclaration { name, .. } => {
+                    let kind = if scope == 0 {
+                        VarKind::Var
+                    } else {
+                        VarKind::Let
+                    };
+                    self.add_binding(scope, name, kind)?;
                 }
                 Statement::ClassDeclaration(class) => {
                     self.add_binding(scope, &class.name, VarKind::Let)?;
@@ -808,14 +905,15 @@ impl Compiler {
                 cases,
             } => self.compile_switch(discriminant, cases, is_completion, None),
             Statement::Labeled { label, body } => self.compile_labeled(label, body, is_completion),
-            Statement::FunctionDeclaration { .. }
-                if self.function.is_none() && self.scopes.len() == 1 =>
+            Statement::FunctionDeclaration { name, .. }
+                if self.hoisted.contains(&std::ptr::from_ref(statement)) =>
             {
-                // Created before the program body ran; see `hoist_functions`.
+                // Created when its scope was entered; see `hoist_functions`.
+                self.emit_block_function_var_copy(name)?;
                 Ok(false)
             }
             Statement::FunctionDeclaration { .. } => Err(CompileError::unsupported(
-                "function declarations outside the top level",
+                "function declarations outside a program, function, or block body",
             )),
             Statement::ClassDeclaration(class) => {
                 self.compile_class(class)?;
@@ -875,6 +973,7 @@ impl Compiler {
         self.collect_block_bindings(scope, statements)?;
         let enter = self.chunk.emit(Instruction::EnterScope(0));
         self.emit_scope_declarations(scope)?;
+        self.hoist_functions(statements)?;
         self.compile_sequence(statements, true)?;
         self.chunk.code[enter] = Instruction::EnterScope(self.scopes[scope].slots);
         self.chunk.emit(Instruction::ExitScope);
@@ -1035,6 +1134,24 @@ impl Compiler {
             Expr::Object(properties) => {
                 self.chunk.emit(Instruction::NewObject);
                 for property in properties {
+                    if property.kind != ObjectPropertyKind::Value {
+                        let name = match &property.key {
+                            PropertyKey::Named(name) => self.name_constant(name)?,
+                            PropertyKey::Computed(key) => {
+                                self.compile_expression(key)?;
+                                u16::MAX
+                            }
+                            PropertyKey::Spread => {
+                                return Err(CompileError::unsupported("spread accessors"));
+                            }
+                        };
+                        self.compile_expression(&property.value)?;
+                        self.chunk.emit(Instruction::DefineObjectAccessor {
+                            name,
+                            is_setter: property.kind == ObjectPropertyKind::Setter,
+                        });
+                        continue;
+                    }
                     match &property.key {
                         PropertyKey::Named(name) => {
                             let index = self.name_constant(name)?;
@@ -1354,6 +1471,17 @@ impl Compiler {
         self.chunk.emit(Instruction::Constant(index));
         Ok(())
     }
+}
+
+/// Whether a program or function body's directive prologue contains
+/// `"use strict"`.
+fn has_use_strict(body: &[Statement]) -> bool {
+    body.iter()
+        .map_while(|statement| match statement {
+            Statement::Expression(Expr::String(directive)) => Some(directive),
+            _ => None,
+        })
+        .any(|directive| directive == "use strict")
 }
 
 impl Default for Compiler {

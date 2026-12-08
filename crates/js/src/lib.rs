@@ -282,12 +282,26 @@ pub type HostFunction = Arc<dyn Fn(&[Value]) -> JsResult<Value> + Send + Sync>;
 /// - `let`/`const` may shadow a host global that no script has redeclared;
 ///   the host global stays reachable through [`Realm::call_global`].
 /// - Assigning to a global name changes the persistent binding, and
-///   assigning to an undeclared name is still an error.
+///   assigning to a name that is neither declared nor a property of the
+///   global object is still an error (no implicit globals are created).
 ///
 /// A script that throws keeps the effects that ran before the error, and its
 /// `let`/`const` names stay uninitialized afterwards. Use
 /// [`Realm::reset_script_state`] to start a new document. Modules, imports,
 /// workers, and sharing state between realms are not supported.
+///
+/// The global object is the object bound to the `globalThis` global. A realm
+/// starts with its own; a host may register another object (such as a
+/// browser's `window`) under `globalThis` to replace it, and that object then
+/// receives every existing and later global as a property. The global object
+/// is:
+/// - `this` in top-level script code and in sloppy-mode functions called
+///   without a receiver (`"use strict"` functions see `undefined`);
+/// - the fallback for global names: a name with no binding reads, and
+///   assigns to, the global object's property of that name;
+/// - kept in step with top-level `var` and function bindings, which are
+///   copied onto it when they are initialized or assigned. A script writing
+///   `globalThis.name` directly does not update an existing `var name`.
 pub struct Realm {
     functions: HashMap<String, HostFunction>,
     values: HashMap<String, Value>,
@@ -511,6 +525,7 @@ impl Realm {
     /// Supports the same language subset as [`eval`]. Declarations persist in
     /// the realm's globals for later calls; see [`Realm`] for the
     /// redeclaration rules and [`Realm::reset_script_state`] to clear them.
+    /// Top-level `this` is the global object, as in a classic script.
     pub fn evaluate_script(&self, source: &str) -> JsResult<Value> {
         let _execution = self
             .execution_lock
@@ -795,6 +810,13 @@ fn evaluate_realm_program(
     this_value: Value,
     this_enabled: bool,
 ) -> JsResult<Value> {
+    // Classic scripts run with the global object as `this` unless the host
+    // supplied another value.
+    let this_value = if this_enabled {
+        this_value
+    } else {
+        globals.global_this()
+    };
     // Prefer the persistent bytecode VM. `TypeofUnresolved` and atomic
     // `instantiate_bytecode_bindings` keep typeof / top-level let/const on
     // this path; the tree-walk remains only for constructs the compiler has
@@ -810,11 +832,7 @@ fn evaluate_realm_program(
             "bytecode compilation",
         )),
         Err(error) if error.is_unsupported() || error.message.starts_with("redeclaration of") => {
-            if this_enabled {
-                globals.evaluate_with_this(program, limits, this_value)
-            } else {
-                globals.evaluate(program, limits)
-            }
+            globals.evaluate_with_this(program, limits, this_value)
         }
         Err(error) => Err(JsError::with_context(
             JsErrorCategory::Runtime,

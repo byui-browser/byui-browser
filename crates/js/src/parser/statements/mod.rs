@@ -9,6 +9,7 @@ mod return_statement;
 
 pub(in crate::parser) use block::parse_arrow_block;
 pub(in crate::parser) use function::parse_expression as parse_function_expression;
+pub(in crate::parser) use function::parse_method_function;
 
 use super::{ParseResult, Parser};
 use crate::ast::Statement;

@@ -225,6 +225,15 @@ pub enum Instruction {
         /// Whether the accessor belongs to the constructor.
         is_static: bool,
     },
+    /// Pops a getter or setter function and installs it as an accessor of
+    /// the object literal left below it. For a computed key (`name` is
+    /// `u16::MAX`) the key is popped from just below the function first.
+    DefineObjectAccessor {
+        /// Property name constant, or `u16::MAX` for a computed key.
+        name: u16,
+        /// Setter (`set key(v) {}`) rather than getter (`get key() {}`).
+        is_setter: bool,
+    },
     /// Defines a named static field on the class constructor.
     DefineStaticField(u16),
     /// Defines a static field using the key on top of the class.

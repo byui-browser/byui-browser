@@ -781,10 +781,35 @@ impl GlobalState {
 
     /// Binds a host-provided global, replacing any binding in the object
     /// layer. A script `let`/`const` of the same name still shadows it.
+    ///
+    /// Installing an object as `globalThis` makes it the global object (for
+    /// example a browser's `window`): every existing global binding it does
+    /// not already have becomes one of its properties, and later host
+    /// globals are mirrored onto it.
     pub(crate) fn install_host(&self, name: &str, value: Value) {
-        let global_this = {
+        if name == "globalThis"
+            && let Value::Object(global) = &value
+        {
+            let values = self
+                .object
+                .lock_scope()
+                .bindings
+                .iter()
+                .filter(|(name, _)| name.as_str() != "globalThis")
+                .filter_map(|(name, binding)| {
+                    binding.value.clone().map(|value| (name.clone(), value))
+                })
+                .collect::<Vec<_>>();
+            for (name, value) in values {
+                if !global.contains_key(&name) {
+                    global.set(name, value);
+                }
+            }
+            global.set("globalThis", value.clone());
+        }
+        let (previous, global_this) = {
             let mut scope = self.object.lock_scope();
-            scope.bindings.insert(
+            let previous = scope.bindings.insert(
                 name.to_owned(),
                 Binding {
                     value: Some(value.clone()),
@@ -794,17 +819,26 @@ impl GlobalState {
                     setter: None,
                 },
             );
-            (name != "globalThis")
+            let previous = previous.and_then(|binding| binding.value);
+            let global_this = (name != "globalThis")
                 .then(|| {
                     scope
                         .bindings
                         .get("globalThis")
                         .and_then(|binding| binding.value.clone())
                 })
-                .flatten()
+                .flatten();
+            (previous, global_this)
         };
-        if let Some(Value::Object(global)) = global_this {
-            let _ = global.set_property(name.to_owned(), value);
+        // Mirror as a plain data property, replacing only a value this
+        // binding mirrored before. A property the host put on the global
+        // object itself (such as a window's `location` accessor) keeps
+        // control of its value, and no setter runs.
+        if let Some(Value::Object(global)) = global_this
+            && (!global.contains_key(name)
+                || (previous.is_some() && global.get_own(name) == previous))
+        {
+            global.set(name.to_owned(), value);
         }
     }
 
@@ -915,20 +949,79 @@ impl GlobalState {
         Ok(())
     }
 
-    /// Reads a global binding for bytecode, including host-provided globals.
+    /// Returns the global object: the object currently bound as the host
+    /// global `globalThis`, if any.
+    pub(crate) fn global_object(&self) -> Option<Object> {
+        match self
+            .object
+            .lock_scope()
+            .bindings
+            .get("globalThis")
+            .and_then(|binding| binding.value.clone())
+        {
+            Some(Value::Object(global)) => Some(global),
+            _ => None,
+        }
+    }
+
+    /// The `this` value of top-level script code and of sloppy-mode functions
+    /// called without a receiver: the global object, or `undefined` when
+    /// there is none.
+    pub(crate) fn global_this(&self) -> Value {
+        self.global_object().map_or(Value::Undefined, Value::Object)
+    }
+
+    /// Whether `name` is a binding of the object layer declared by a script
+    /// (`var` or function), which is mirrored onto the global object.
+    fn is_script_var(&self, name: &str) -> bool {
+        self.object
+            .lock_scope()
+            .bindings
+            .get(name)
+            .is_some_and(|binding| !binding.host)
+    }
+
+    /// Copies a script `var` or function binding's new value onto the global
+    /// object, so `window.name` reads it. Read-only or rejecting host
+    /// properties keep their value.
+    fn mirror_var(&self, name: &str, value: &Value) {
+        if self.is_script_var(name)
+            && let Some(global) = self.global_object()
+        {
+            let _ = global.set_property(name.to_owned(), value.clone());
+        }
+    }
+
+    /// Reads a global property of the global object for a name that has no
+    /// binding, such as one a script created with `window.name = value`.
+    fn global_property(&self, name: &str) -> JsResult<Option<Value>> {
+        match self.global_object() {
+            Some(global) => global.get_property(name),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads a global binding for bytecode, including host-provided globals
+    /// and properties of the global object.
     pub(crate) fn bytecode_load(&self, name: &str) -> JsResult<Value> {
         if self.lexical.lock_scope().bindings.contains_key(name) {
             read(&self.lexical, name)
+        } else if self.object.lock_scope().bindings.contains_key(name) {
+            read(&self.object, name)
+        } else if let Some(value) = self.global_property(name)? {
+            Ok(value)
         } else {
             read(&self.object, name)
         }
     }
 
     /// Returns whether a global binding exists, including an uninitialized
-    /// lexical binding in its temporal dead zone.
+    /// lexical binding in its temporal dead zone, or the global object has a
+    /// property named `name`.
     pub(crate) fn bytecode_has(&self, name: &str) -> bool {
         self.lexical.lock_scope().bindings.contains_key(name)
             || self.object.lock_scope().bindings.contains_key(name)
+            || self.global_property(name).ok().flatten().is_some()
     }
 
     /// Initializes a global binding for bytecode.
@@ -937,6 +1030,7 @@ impl GlobalState {
             initialize(&self.lexical, name, value);
             Ok(())
         } else if self.object.lock_scope().bindings.contains_key(name) {
+            self.mirror_var(name, &value);
             initialize(&self.object, name, value);
             Ok(())
         } else {
@@ -947,9 +1041,22 @@ impl GlobalState {
     }
 
     /// Assigns a global binding for bytecode, honoring host setters.
+    ///
+    /// A name with no binding updates the global object's property of that
+    /// name when it has one (for example one created by
+    /// `window.name = value`). Assigning a name that is neither declared nor
+    /// a global-object property is an error: sloppy-mode implicit globals
+    /// are not created.
     pub(crate) fn bytecode_store(&self, name: &str, value: Value) -> JsResult<Value> {
-        if is_declared(&self.lexical, name) {
+        if self.lexical.lock_scope().bindings.contains_key(name) {
             assign(&self.lexical, name, value.clone())?;
+        } else if self.object.lock_scope().bindings.contains_key(name) {
+            assign(&self.object, name, value.clone())?;
+            self.mirror_var(name, &value);
+        } else if let Some(global) = self.global_object()
+            && global.get_property(name)?.is_some()
+        {
+            global.set_property(name.to_owned(), value.clone())?;
         } else {
             assign(&self.object, name, value.clone())?;
         }
@@ -1549,6 +1656,9 @@ impl Interpreter {
             Expr::Object(properties) => {
                 let object = Object::new();
                 for property in properties {
+                    if property.kind != crate::ast::ObjectPropertyKind::Value {
+                        return Err(unsupported_here("object literal accessors"));
+                    }
                     let key = match &property.key {
                         PropertyKey::Named(name) => name.clone(),
                         PropertyKey::Computed(key) => to_property_key(&self.evaluate(key, scope)?),

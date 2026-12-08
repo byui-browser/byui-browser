@@ -77,6 +77,12 @@ pub struct FunctionTemplate {
     pub param_count: u16,
     /// Captured environments required by this function, in creation order.
     pub captures: Vec<CaptureSource>,
+    /// Whether the body is strict-mode code: it or an enclosing function or
+    /// script begins with a `"use strict"` directive. A strict ordinary
+    /// function called without a receiver sees `this` as `undefined`; a
+    /// sloppy one sees the global object. Other strict-mode restrictions are
+    /// not enforced.
+    pub strict: bool,
     /// The function body, shared by every function value made from this
     /// template. Its [`Chunk::functions`] hold nested templates.
     pub chunk: Arc<Chunk>,

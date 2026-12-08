@@ -3006,6 +3006,10 @@ fn register_window_object(
     realm.register_global_value("window", Value::Object(window.clone()))?;
     realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
     realm.register_global_value("self", Value::Object(window.clone()))?;
+    // The window is the global object: top-level `this`, sloppy-mode
+    // functions called without a receiver, and `globalThis` all see it, and
+    // global names resolve through its properties.
+    realm.register_global_value("globalThis", Value::Object(window.clone()))?;
     realm.register_global_value("history", Value::Object(history.clone()))?;
     realm.register_global_value(
         "structuredClone",

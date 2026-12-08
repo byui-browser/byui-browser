@@ -273,13 +273,31 @@ pub enum ArrowBody {
     Block(Vec<Statement>),
 }
 
-/// One `key: value` entry of an object literal.
+/// One entry of an object literal: `key: value`, a shorthand `name`, a
+/// method `name() {}`, a spread, or a `get`/`set` accessor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectProperty {
     /// Property name, fixed or computed.
     pub key: PropertyKey,
-    /// Owned expression supplying the property's value.
+    /// Owned expression supplying the property's value. For a method or an
+    /// accessor it is an anonymous [`Expr::FunctionExpression`].
     pub value: Expr,
+    /// Whether the entry defines a data property or an accessor.
+    pub kind: ObjectPropertyKind,
+}
+
+/// How an [`ObjectProperty`] defines its key on the new object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ObjectPropertyKind {
+    /// A data property holding the value (including methods and spreads).
+    #[default]
+    Value,
+    /// `get key() {}`: the value is the getter, called with the object as
+    /// `this` when the property is read.
+    Getter,
+    /// `set key(v) {}`: the value is the setter, called with the object as
+    /// `this` and the assigned value when the property is written.
+    Setter,
 }
 
 /// The key part of an object literal property.
