@@ -10,9 +10,10 @@
 //!   change a read-only value; other attribute changes are applied.
 //! - Primitive wrapper objects do not exist: `Object('a')` returns a fresh
 //!   empty object, and descriptors of string primitives are synthesized.
-//! - `Object.setPrototypeOf` on a function, and `Object.getPrototypeOf` of a
-//!   function, only know `Function.prototype`; static inheritance between
-//!   constructors is not modeled.
+//! - `Object.getPrototypeOf` of a function is its parent class for a derived
+//!   class (`class B extends A`) and `Function.prototype` otherwise.
+//!   `Object.setPrototypeOf` on a function is ignored, so static inheritance
+//!   only comes from `extends`.
 //! - Symbol-keyed properties are reported by neither `getOwnPropertyNames`
 //!   nor `getOwnPropertySymbols` (which always returns an empty array).
 
@@ -532,6 +533,12 @@ fn build_object_constructor() -> Function {
             let target = argument(args, 0);
             if matches!(target, Value::Undefined | Value::Null) {
                 return Err(type_error("Cannot convert undefined or null to object"));
+            }
+            // A derived class constructor inherits from its parent class.
+            if let Value::Function(function) = &target
+                && let Some(parent) = function.parent()
+            {
+                return Ok(Value::Function(parent.clone()));
             }
             Ok(prototype_value(effective_prototype(&target)))
         }),

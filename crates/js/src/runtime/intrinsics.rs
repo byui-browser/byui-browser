@@ -167,7 +167,9 @@ pub(crate) fn get_value_property(target: &Value, key: &str) -> JsResult<Value> {
 }
 
 /// Reads a property of a function: its own properties, then `name` and
-/// `length`, then `Function.prototype`.
+/// `length`, then (for a derived class) its parent class constructor, then
+/// `Function.prototype`. The parent step gives classes static inheritance:
+/// `class B extends A {}` reads `B.create` from `A.create`.
 fn get_function_property(function: &Function, key: &str, receiver: &Value) -> JsResult<Value> {
     if let Some(value) = function.get_own(key) {
         return Ok(value);
@@ -179,6 +181,9 @@ fn get_function_property(function: &Function, key: &str, receiver: &Value) -> Js
         "name" => return Ok(Value::String(function.name().to_owned())),
         "length" => return Ok(Value::Number(function.declared_length() as f64)),
         _ => {}
+    }
+    if let Some(parent) = function.parent() {
+        return get_function_property(parent, key, receiver);
     }
     Ok(function_prototype()
         .get_property_with_receiver(key, receiver)?

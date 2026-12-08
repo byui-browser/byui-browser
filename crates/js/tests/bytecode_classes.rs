@@ -754,3 +754,24 @@ fn host_function_errors_propagate_and_hosts_are_not_constructors() {
     .unwrap_err();
     assert!(error.message.contains("is not a constructor"), "{error:?}");
 }
+
+#[test]
+fn derived_classes_inherit_static_members_from_their_parent() {
+    // The component-framework pattern: walk `Object.getPrototypeOf(ctor)` to
+    // merge static configuration from each class in the hierarchy.
+    assert_eq!(
+        value(
+            "class Base { static create() { return 'made by ' + this.label; } }
+             Base.label = 'base';
+             class Mid extends Base {}
+             class Leaf extends Mid { static own() { return 1; } }
+             Leaf.label = 'leaf';
+             [Object.getPrototypeOf(Leaf) === Mid, Object.getPrototypeOf(Mid) === Base,
+              Object.getPrototypeOf(Base) === Function.prototype,
+              Leaf.hasOwnProperty('own'), Mid.hasOwnProperty('create'),
+              'create' in Mid, 'missing' in Mid, Leaf.create(), Mid.create(),
+              typeof Leaf.call].join()"
+        ),
+        string("true,true,true,true,false,true,false,made by leaf,made by base,function")
+    );
+}

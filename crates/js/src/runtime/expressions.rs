@@ -23,6 +23,12 @@ pub(crate) fn has_property(target: &Value, key: &str) -> JsResult<bool> {
             if super::object_builtins::has_own_property(target, key) {
                 return Ok(true);
             }
+            // A derived class constructor inherits its parent's statics.
+            if let Value::Function(function) = target
+                && let Some(parent) = function.parent()
+            {
+                return has_property(&Value::Function(parent.clone()), key);
+            }
             let mut current = super::intrinsics::effective_prototype(target);
             while let Some(object) = current {
                 if object.contains_key(key) || object.get_own(key).is_some() {
