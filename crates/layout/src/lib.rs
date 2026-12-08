@@ -17,6 +17,7 @@ mod box_tree;
 mod control;
 mod fonts;
 mod geometry;
+mod grid;
 mod inline;
 mod layout;
 mod positioned;

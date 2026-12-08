@@ -36,8 +36,16 @@ pub(crate) struct Context<'a> {
 /// and end placement are supported for definite cross sizes. Wrapping, full
 /// baseline/stretch alignment, and anonymous flex items for mixed text are
 /// not implemented.
-/// Grid modes are preserved distinctly in computed display values, but still
-/// use ordinary flow layout.
+///
+/// `display:grid` and `display:inline-grid` size explicit and implicit tracks
+/// (lengths, percentages, `fr`, `auto`, `min-content`, `max-content`,
+/// `minmax()`, and `repeat(<count>, ...)`), place items by line number, `span`,
+/// and row or column auto-placement, and support `row-gap` and `column-gap`.
+/// Items fill their areas: the `justify-*` and `align-*` properties do not
+/// apply to grids yet. Subgrid, masonry, named lines, `grid-template-areas`,
+/// `repeat(auto-fill/auto-fit)`, dense packing, and baseline alignment are
+/// not implemented.
+///
 /// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
 ///   model with the automatic table layout algorithm: anonymous table boxes
 ///   for misplaced content, captions, header and footer groups, `colspan`

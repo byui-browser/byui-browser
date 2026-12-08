@@ -5,7 +5,9 @@
 //! colors, `text-align`, `line-height`, `border-*-radius`, `box-shadow`,
 //! `position`, `float`, the inset properties (`top`, `right`, `bottom`,
 //! `left`), and the flex subset (`flex-direction`, `flex-grow`, `flex-shrink`,
-//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). Other properties use their initial values. A
+//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). [`GridStyle`]
+//! parses the `grid-*` properties and the `row-gap` and `column-gap` grids use.
+//! Other properties use their initial values. A
 //! missing or unparsable value falls back to the initial value. Lengths are
 //! resolved to CSS pixels here; percentages are kept because they resolve
 //! against the containing block during layout.
@@ -16,6 +18,7 @@ use std::sync::Arc;
 use css::values::{LengthContext, parse_length, parse_percentage};
 use css::{CssColor, Declaration};
 
+use crate::grid::GridStyle;
 use crate::shadow::parse_box_shadow;
 use crate::{BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides};
 
@@ -134,8 +137,9 @@ impl Display {
             | "ruby-text"
             | "ruby-base-container"
             | "ruby-text-container" => Some(inline(DisplayInside::Flow)),
-            "inline-block" | "inline-grid" => Some(inline(DisplayInside::FlowRoot)),
+            "inline-block" => Some(inline(DisplayInside::FlowRoot)),
             "inline-table" => Some(inline(DisplayInside::Table)),
+            "inline-grid" => Some(inline(DisplayInside::Grid)),
             "inline-flex" => Some(inline(DisplayInside::Flex)),
             "flex" => Some(block(DisplayInside::Flex)),
             "grid" => Some(block(DisplayInside::Grid)),
@@ -146,9 +150,6 @@ impl Display {
             _ => None,
         };
         if single.is_some() {
-            if matches!(value.as_str(), "grid" | "inline-grid") {
-                log::trace!("display: {value} is not implemented; laying out as flow-root");
-            }
             return single;
         }
         let mut outside = None;
@@ -839,6 +840,9 @@ pub(crate) struct ComputedStyle {
     pub flex_align_content: String,
     /// The `order` of a flex item, which sorts items before layout.
     pub order: i32,
+    /// The grid container and grid item properties. Grids read their gaps
+    /// from here, not from [`Self::row_gap`] and [`Self::column_gap`].
+    pub grid: Rc<GridStyle>,
     /// The text a `::before` / `::after` box holds, from the `content`
     /// property. `None` means no box is generated. Ignored on elements.
     pub content: Option<String>,
@@ -1067,6 +1071,7 @@ impl ComputedStyle {
             flex_wrap_reverse: false,
             flex_align_content: "normal".to_owned(),
             order: 0,
+            grid: Rc::default(),
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -1669,6 +1674,7 @@ impl ComputedStyle {
             .and_then(gap_length)
             .or(gap_column)
             .unwrap_or(0.0);
+        style.grid = Rc::new(GridStyle::from_declarations(get, &context));
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
                 Some(sizing) => style.box_sizing = sizing,

@@ -428,6 +428,24 @@ impl Context<'_> {
                     }
                 ) {
                     self.layout_flex(list, content_width, specified_height, style, &mut children)
+                } else if block.is_grid() {
+                    let min_height = style
+                        .content_height_for(style.min_height, basis, cb.height)
+                        .unwrap_or(0.0);
+                    let max_height = style
+                        .content_height_for(style.max_height, basis, cb.height)
+                        .unwrap_or(f32::INFINITY);
+                    self.layout_grid(
+                        list,
+                        (
+                            content_width,
+                            specified_height.map(|height| height.min(max_height).max(min_height)),
+                        ),
+                        min_height,
+                        style,
+                        (edges.own_top, edges.own_bottom),
+                        &mut children,
+                    )
                 } else {
                     self.layout_flow(
                         list,
@@ -1354,6 +1372,9 @@ impl Context<'_> {
                 }
             );
         match &block.contents {
+            BlockContents::Blocks(list) if block.is_grid() => {
+                self.grid_intrinsic_sizes(list, &block.style)
+            }
             // A single-line row flex container places its items side by
             // side, so its intrinsic widths are the sums of theirs plus the
             // gaps (CSS Flexbox 1 §9.9.1).
@@ -1504,19 +1525,19 @@ impl FlowEdges {
     }
 }
 
-struct FlowResult {
+pub(crate) struct FlowResult {
     /// Height of the content from its top edge to the last child's bottom
     /// border edge, plus that child's margin when it does not collapse
     /// through the bottom.
-    height: f32,
-    margin_top: CollapsibleMargin,
-    margin_bottom: CollapsibleMargin,
+    pub height: f32,
+    pub margin_top: CollapsibleMargin,
+    pub margin_bottom: CollapsibleMargin,
     /// Whether any in-flow child or line box keeps margins from collapsing
     /// through the container.
-    has_content: bool,
+    pub has_content: bool,
     /// Absolutely positioned boxes found in the content, relative to the
     /// content-box origin.
-    absolutes: Vec<PendingAbsolute>,
+    pub absolutes: Vec<PendingAbsolute>,
 }
 
 /// The fragment placement for a box with `style`.

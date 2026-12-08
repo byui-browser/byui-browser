@@ -14,7 +14,7 @@ use crate::replaced::{
     Embed, ImageKey, ImageMetrics, NaturalSize, ReplacedBox, is_video_host,
     parse_dimension_attribute, view_box_ratio,
 };
-use crate::style::{ComputedStyle, Dimension, Display, DisplayInside, DisplayOutside};
+use crate::style::{ComputedStyle, Dimension, Display, DisplayInside, DisplayOutside, Float};
 
 /// A block container box before layout.
 #[derive(Debug, Clone)]
@@ -38,6 +38,35 @@ pub(crate) struct BlockBox {
     pub contents: BlockContents,
     /// The form control the box is, which gives `auto` sizes a default.
     pub control: Option<FormControl>,
+}
+
+impl BlockBox {
+    /// Whether the box is a grid container, so its block contents are items.
+    pub(crate) fn is_grid(&self) -> bool {
+        is_grid(&self.style)
+    }
+}
+
+/// Whether `style` makes a box a grid container.
+fn is_grid(style: &ComputedStyle) -> bool {
+    matches!(
+        style.display,
+        Display::Box {
+            inside: DisplayInside::Grid,
+            ..
+        }
+    )
+}
+
+/// Turns a `::before` or `::after` style into a grid item's: its box is
+/// block-level and `float` does not apply (CSS Grid 1 §6). Elements get the
+/// same treatment in [`apply_tree_context`]. A style that generates no box is
+/// unchanged.
+fn make_grid_item(style: &mut ComputedStyle) {
+    if matches!(style.display, Display::Box { .. }) {
+        style.display = style.display.blockified();
+        style.float = Float::None;
+    }
 }
 
 /// A block container holds either only block-level boxes or only inline-level
@@ -231,7 +260,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
 ///
 /// - inline opacity folding ([`apply_inline_alpha`]);
 /// - whether each element is a flex or grid item, for `z-index`, and the
-///   blockification of flex and grid items' `display`;
+///   blockification of flex and grid items' `display`; grid items also
+///   ignore `float`, and a `<br>` in a grid stays in the text run around it;
 /// - `overflow` propagation: the root element's, or if that is `visible`,
 ///   `body`'s, applies to the viewport (CSS Overflow 3 §3.3), so that
 ///   element itself does not clip. Viewport clipping needs no work since
@@ -260,18 +290,27 @@ fn apply_tree_context(
         let style = Rc::make_mut(style);
         (style.clip_x, style.clip_y, style.clip_overflow) = (false, false, false);
     }
-    // (node, alpha inherited from inline ancestors, parent is a flex/grid container)
-    let mut stack = vec![(root, 1.0_f32, false)];
-    while let Some((node, inherited, flex_parent)) = stack.pop() {
-        let mut passed = (inherited, flex_parent);
+    // (node, alpha inherited from inline ancestors, parent is a flex/grid
+    // container, parent is a grid container)
+    let mut stack = vec![(root, 1.0_f32, false, false)];
+    while let Some((node, inherited, flex_parent, grid_parent)) = stack.pop() {
+        let mut passed = (inherited, flex_parent, grid_parent);
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
             style.flex_item = flex_parent;
             // Flex and grid items are blockified (CSS Display 3 §2.7): an
             // inline-block or inline child becomes a block-level item of its
-            // own rather than part of an anonymous inline run.
-            if flex_parent && let Display::Box { .. } = style.display {
+            // own rather than part of an anonymous inline run. A `<br>` in a
+            // grid stays in the text run around it.
+            if flex_parent
+                && !(grid_parent && is_element(node, "br"))
+                && let Display::Box { .. } = style.display
+            {
                 style.display = style.display.blockified();
+                // Grid items ignore `float` (CSS Grid 1 §6).
+                if grid_parent {
+                    style.float = Float::None;
+                }
             }
             let alpha = apply_inline_alpha(style, inherited);
             if !root_clips
@@ -282,18 +321,19 @@ fn apply_tree_context(
             }
             passed = match style.display {
                 // Children of `display: contents` are boxed as the parent's.
-                Display::Contents => (inherited, flex_parent),
+                Display::Contents => (inherited, flex_parent, grid_parent),
                 Display::Box { inside, .. } => (
                     alpha,
                     matches!(inside, DisplayInside::Flex | DisplayInside::Grid),
+                    inside == DisplayInside::Grid,
                 ),
-                Display::None => (alpha, false),
+                Display::None => (alpha, false, false),
             };
             child_alpha.insert(node.get(), passed.0);
         }
         if let Some(element) = document.get_node(node) {
             for child in element.get_children().iter().rev() {
-                stack.push((*child, passed.0, passed.1));
+                stack.push((*child, passed.0, passed.1, passed.2));
             }
         }
     }
@@ -361,6 +401,9 @@ impl StyleMap {
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
+                if is_grid(owner) {
+                    make_grid_item(&mut style);
+                }
                 let inherited = group_alpha.get(&index).copied().unwrap_or(1.0);
                 apply_inline_alpha(&mut style, inherited);
                 style.flex_item = matches!(
@@ -596,6 +639,9 @@ impl Builder<'_> {
         if let Some(owner) = owner {
             self.generated(owner, PseudoElement::After, &mut levels, &open_inlines);
         }
+        if is_grid(style) {
+            return BlockContents::Blocks(self.grid_items(levels, style));
+        }
         if !levels.iter().any(|level| matches!(level, Level::Block(_))) {
             return BlockContents::Inlines(
                 levels
@@ -656,6 +702,61 @@ impl Builder<'_> {
         }
         flush(&mut run, &mut blocks);
         BlockContents::Blocks(blocks)
+    }
+
+    /// The items of a grid container with style `style`: every box is an
+    /// item, and each run of text that is not only white space is wrapped in
+    /// an anonymous item (CSS Grid 1 §6). Items establish their own block
+    /// formatting contexts. Absolutely positioned boxes are kept in tree
+    /// order; layout takes them out of flow.
+    fn grid_items(&self, levels: Vec<Level>, style: &Rc<ComputedStyle>) -> Vec<BlockBox> {
+        let anonymous = |run: Vec<InlineItem>| {
+            BuildStats::bump(&self.stats.anonymous);
+            BlockBox {
+                node: None,
+                style: Rc::new(ComputedStyle::anonymous(Some(style))),
+                establishes_bfc: true,
+                clips_contents: false,
+                centers_lines: false,
+                contents: BlockContents::Inlines(run),
+                control: None,
+            }
+        };
+        let mut items = Vec::new();
+        let mut run = Vec::new();
+        let flush = |run: &mut Vec<InlineItem>, items: &mut Vec<BlockBox>| {
+            let run = std::mem::take(run);
+            if !run.iter().all(is_collapsible_whitespace) {
+                items.push(anonymous(run));
+            }
+        };
+        for level in levels {
+            match level {
+                Level::Block(mut block)
+                | Level::Inline(InlineItem::Atomic(mut block) | InlineItem::OutOfFlow(mut block)) =>
+                {
+                    flush(&mut run, &mut items);
+                    block.establishes_bfc = true;
+                    items.push(block);
+                }
+                // A broken image's `alt` text stands for the element, so it
+                // is an item of its own.
+                Level::Inline(
+                    item @ InlineItem::Text {
+                        node,
+                        element: Some(element),
+                        ..
+                    },
+                ) if element == node => {
+                    flush(&mut run, &mut items);
+                    run.push(item);
+                    flush(&mut run, &mut items);
+                }
+                Level::Inline(item) => run.push(item),
+            }
+        }
+        flush(&mut run, &mut items);
+        items
     }
 
     /// Boxes `owner`'s `::before` or `::after`, if it has a style with
