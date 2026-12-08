@@ -60,16 +60,22 @@ type ParseResult<T> = Result<T, ParseError>;
 /// Simple statements accept an explicit `;`, or an automatic semicolon at a
 /// line terminator, before `}`, or at end of input. A line terminator directly
 /// after `return` produces an empty return. Trailing commas in calls are
-/// unsupported; object
-/// literals allow a trailing comma. A `{` at the start of a statement opens a
-/// block, as in JavaScript, so wrap an object literal statement in
-/// parentheses: `({ a: 1 })`.
+/// unsupported; object literals and parameter lists allow a trailing comma.
+/// A `{` at the start of a statement opens a block, as in JavaScript, so wrap
+/// an object literal statement in parentheses: `({ a: 1 })`.
 /// `throw` must have its operand on the same line. `try` needs a `catch`
-/// clause (with an optional identifier binding) or a `finally` block.
-/// `break` and `continue` must sit in a loop of the same function and
-/// take no label. Returns outside functions, constants without initializers, duplicate
-/// parameter names, and `let`/`const`/`function` declarations used directly as
-/// an `if`, `else`, or `while` body are rejected.
+/// clause (with an optional binding or destructuring pattern) or a `finally`
+/// block. `break` and `continue` must sit in a loop (or, for `break`, a
+/// `switch` or labeled statement) of the same function; a label must name an
+/// enclosing statement. Returns outside functions, constants without
+/// initializers, duplicate simple parameter names, and `let`/`const`/
+/// `function` declarations used directly as an `if`, `else`, or `while` body
+/// are rejected.
+///
+/// Default, rest, and destructuring parameters, destructuring `for` heads, and
+/// destructuring `catch` parameters are lowered to plain names plus
+/// statements; see [`crate::ast::Expr::FunctionExpression`]. `await` is an
+/// operator only inside async functions and `yield` only inside generators.
 ///
 /// To bound stack usage, nesting beyond 128 recursive grammar levels and any
 /// expression tree deeper than 512 nodes (including long left-associative

@@ -168,8 +168,9 @@ pub enum Expr {
     ///
     /// Properties are evaluated in source order, each key before its value.
     /// A repeated key keeps its first position and its last value. Shorthand
-    /// `{ a }` is parsed as `{ a: a }`. Spread (`...source`) is supported.
-    /// Methods, getters, and setters are unsupported.
+    /// `{ a }` is parsed as `{ a: a }`. Spread (`...source`), methods
+    /// (including `async` and generator methods), getters, and setters are
+    /// supported.
     Object(Vec<ObjectProperty>),
     /// Array literal. `None` entries represent elisions and evaluate to
     /// `undefined` when read by index. An entry may be an [`Expr::Spread`],
@@ -226,7 +227,8 @@ pub enum Expr {
     /// Template literal such as `` `a${b}c` ``.
     ///
     /// `quasis` always has exactly one more entry than `expressions`, and the
-    /// parts are joined in order. Tagged templates are unsupported.
+    /// parts are joined in order. Tagged templates are
+    /// [`Expr::TaggedTemplate`].
     Template {
         /// Decoded literal text between substitutions.
         quasis: Vec<String>,
