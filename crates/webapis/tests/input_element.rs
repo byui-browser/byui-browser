@@ -1,17 +1,8 @@
 //! Regression coverage for the script-visible `HTMLInputElement` wrapper.
 
-use js::{Realm, Value};
-use webapis::{Document, register_document};
-
-fn realm(markup: &str) -> Realm {
-    let mut realm = Realm::new();
-    register_document(
-        &mut realm,
-        Document::from_html_document(&html::parse_raw_html(markup)),
-    )
-    .unwrap();
-    realm
-}
+use js::Value;
+mod common;
+use common::realm;
 
 #[test]
 fn value_is_dirty_and_default_value_reflects_the_content_attribute() {
