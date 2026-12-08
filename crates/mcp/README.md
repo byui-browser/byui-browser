@@ -109,8 +109,13 @@ protocol.
   selectors yet.
 - Visibility comes from markup (`hidden`, `<script>`, `<head>`, ...); CSS such
   as `display: none` is not applied to `get_page_text`.
-- Headless: `file:` URLs are not served, and timers run once after each load;
-  intervals do not keep running between tool calls.
+- Headless: `file:` URLs are not served. After each load the page's event
+  loop (timers, `requestAnimationFrame` on a 16 ms cadence, and scripts the
+  page inserts) runs until the page is idle or for at most one second. Later
+  tool calls first run whatever came due since the previous call; nothing
+  runs between tool calls, so an interval catches up in a burst instead of
+  ticking in real time.
+- Module scripts (`type="module"`) do not run.
 - The engine is still growing, so some pages and scripts behave differently
   from other browsers.
 

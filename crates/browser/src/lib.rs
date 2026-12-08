@@ -37,6 +37,7 @@ pub mod fetch_capabilities;
 pub mod file_provider;
 mod load;
 pub mod refresh;
+mod scripts;
 mod storage_bridge;
 
 pub use storage_bridge::{
@@ -779,6 +780,14 @@ impl BrowserRuntime {
     /// passed to [`PageSession::dispatch_click_at`].
     /// Script errors are retained in [`PageSession::initial_script_errors`];
     /// they do not abort loading or discard DOM changes and event listeners.
+    ///
+    /// Loading follows HTML's order: parser-blocking scripts (with
+    /// `document.currentScript` set), `readyState` `"interactive"`, `defer`
+    /// scripts, `DOMContentLoaded`, `async` scripts, then any scripts the
+    /// page inserted while loading (waiting up to ten seconds for their
+    /// downloads), `readyState` `"complete"`, `load`, and `pageshow`. Timers
+    /// and animation frames are left for the session's event loop; see
+    /// [`PageSession::run_pending_tasks`].
     pub fn open_page(
         &self,
         page: &Page,
@@ -1006,7 +1015,7 @@ impl BrowserRuntime {
         )?;
         webapis::register_fetch_with_document_policy(
             &mut realm,
-            controller,
+            Arc::clone(&controller),
             Some(initial_url),
             fetch_observer,
             Some(policy.clone()),
@@ -1035,81 +1044,126 @@ impl BrowserRuntime {
         let sources = if static_document {
             Vec::new()
         } else {
-            let sources = match input.scripts {
+            match input.scripts {
                 Some(scripts) => scripts.to_vec(),
                 None => html_document.script_sources(),
-            };
-            if input.document_policy.is_some() {
-                // Revalidate source identity at the execution boundary as well
-                // as at load time, including hand-built Page values.
-                let scripts: Vec<_> = html_document
-                    .get_nodes()
-                    .iter()
-                    .filter_map(|node| {
-                        let html::NodeKind::Element(element) = node.get_kind() else {
-                            return None;
-                        };
-                        (element.get_name().eq_ignore_ascii_case("script"))
-                            .then(|| attribute(element.get_attributes(), "src").map(str::to_owned))
-                    })
-                    .collect();
-                sources
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, source)| {
-                        let allowed = match scripts.get(index) {
-                            Some(Some(src)) => document_url.join(src).is_ok_and(|url| {
-                                let mut request = Request::get(url.as_str());
-                                request.set_destination(net::RequestDestination::Script);
-                                let mut environment =
-                                    net::FetchEnvironment::from_url(document_url.clone())
-                                        .unwrap_or_else(|_| net::FetchEnvironment {
-                                            base_url: Some(document_url.clone()),
-                                            ..net::FetchEnvironment::default()
-                                        });
-                                environment.document_policy = Some(policy.clone());
-                                request.set_environment(environment);
-                                document_policy::check_request(&request).is_ok()
-                            }),
-                            Some(None) => document_policy::allows_inline(
-                                &policy,
-                                net::RequestDestination::Script,
-                            ),
-                            None => false,
-                        };
-                        if allowed { source } else { String::new() }
-                    })
-                    .collect()
-            } else {
-                sources
             }
         };
-        log::debug!("evaluating {} page scripts", sources.len());
-        let mut results = Vec::with_capacity(sources.len());
+        // One entry per `<script>` element, aligned with `sources`.
+        let elements = parser_script_elements(&html_document);
+        let sources: Vec<String> = if input.document_policy.is_some() {
+            // Revalidate source identity at the execution boundary as well
+            // as at load time, including hand-built Page values.
+            sources
+                .into_iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    let allowed = match elements.get(index).map(|element| &element.src) {
+                        Some(Some(src)) => document_url.join(src).is_ok_and(|url| {
+                            scripts::script_url_allowed(&document_url, &policy, &url)
+                        }),
+                        Some(None) => {
+                            document_policy::allows_inline(&policy, net::RequestDestination::Script)
+                        }
+                        None => false,
+                    };
+                    if allowed { source } else { String::new() }
+                })
+                .collect()
+        } else {
+            sources
+        };
+
+        let lifecycle = webapis::install_document_lifecycle(&document)?;
+        let scripts = scripts::ScriptLoader::new(scripts::ScriptLoaderParts {
+            document: Arc::clone(&document),
+            evaluator: realm.script_evaluator(),
+            lifecycle: lifecycle.clone(),
+            window: window.clone(),
+            controller: Arc::clone(&controller),
+            document_url: document_url.clone(),
+            policy: policy.clone(),
+        });
+        if !static_document {
+            scripts.install(&document);
+        }
+
+        // HTML script ordering: parser-blocking scripts in document order,
+        // then readyState "interactive" and deferred scripts, then
+        // DOMContentLoaded, then async scripts
+        // (already downloaded by the loader, so they run in document order).
+        let order = parser_script_order(&elements, sources.len());
+        log::debug!("evaluating {} page scripts", order.len());
+        let mut results = vec![Value::Undefined; sources.len()];
         let mut initial_script_errors = Vec::new();
-        for (index, source) in sources.iter().enumerate() {
+        let mut run_parser_script = |index: usize, errors: &mut Vec<js::JsError>| {
+            let source = &sources[index];
+            let element = elements.get(index);
             log::trace!("evaluating script {index}: {} bytes", source.len());
+            let object =
+                element.and_then(|element| lifecycle.element_object(element.node).ok().flatten());
+            let previous = lifecycle.set_current_script(object.clone());
             let result = realm.evaluate_script(source);
+            lifecycle.set_current_script(previous);
             let checkpoint = webapis::run_window_microtasks(&window);
             let hashchange_checkpoint = webapis::run_window_hashchange_events(&window);
             match (result, checkpoint.and(hashchange_checkpoint)) {
-                (Ok(result), Ok(_)) => results.push(result),
+                (Ok(result), Ok(_)) => results[index] = result,
                 (Err(error), _) => {
                     let _ = report_window_error(&window, &error, initial_url);
                     log::warn!("page script failed: {error}");
-                    initial_script_errors.push(error);
-                    results.push(Value::Undefined);
+                    errors.push(error);
                 }
                 (Ok(_), Err(error)) => {
                     let _ = report_window_error(&window, &error, initial_url);
                     log::warn!("page script checkpoint failed: {error}");
-                    initial_script_errors.push(error);
-                    results.push(Value::Undefined);
+                    errors.push(error);
                 }
             }
+            scripts.mark_markup_scripts_started();
+            // An external parser script fires `load` once it has run.
+            if let (Some(element), Some(object)) = (element, object)
+                && element.src.is_some()
+                && !source.is_empty()
+            {
+                if let Err(error) = lifecycle.dispatch_element_event(&object, element.node, "load")
+                {
+                    log::warn!("script load event failed: {error}");
+                }
+                let _ = webapis::run_window_microtasks(&window);
+            }
+        };
+        for &index in &order.blocking {
+            run_parser_script(index, &mut initial_script_errors);
         }
-        log::debug!("evaluated {} page scripts", results.len());
+        // "The end" of parsing: the document becomes interactive before
+        // deferred scripts run.
+        lifecycle.set_ready_state(webapis::DocumentReadyState::Interactive)?;
+        webapis::run_window_microtasks(&window)?;
+        for &index in &order.deferred {
+            run_parser_script(index, &mut initial_script_errors);
+        }
+        lifecycle.dispatch_dom_content_loaded(&window)?;
+        webapis::run_window_microtasks(&window)?;
+        for &index in &order.asynchronous {
+            run_parser_script(index, &mut initial_script_errors);
+        }
+        log::debug!("evaluated {} page scripts", order.len());
+        // Scripts inserted before `load` delay it until they have run.
+        let load_deadline = std::time::Instant::now() + LOAD_EVENT_SCRIPT_TIMEOUT;
+        loop {
+            scripts.run_ready();
+            if !scripts.in_flight() || std::time::Instant::now() >= load_deadline {
+                break;
+            }
+            scripts.wait_for_download(load_deadline);
+        }
+        lifecycle.set_ready_state(webapis::DocumentReadyState::Complete)?;
+        webapis::run_window_microtasks(&window)?;
         webapis::dispatch_window_load(&window)?;
+        lifecycle.dispatch_pageshow(&window)?;
+        webapis::run_window_microtasks(&window)?;
+        scripts.mark_markup_scripts_started();
         Ok(BootedPage {
             session: PageSession {
                 realm,
@@ -1119,6 +1173,8 @@ impl BrowserRuntime {
                 initial_script_errors,
                 static_document,
                 document_policy: policy,
+                scripts,
+                last_animation_frame: Mutex::new(None),
                 storage_context: storage_bridge::PageStorageContext::new(
                     security_context,
                     Arc::clone(&self.cookies),
@@ -1147,6 +1203,10 @@ pub struct PageSession {
     static_document: bool,
     document_policy: net::DocumentPolicy,
     storage_context: storage_bridge::PageStorageContext,
+    /// Runs script elements that page scripts insert.
+    scripts: scripts::ScriptLoader,
+    /// When `requestAnimationFrame` callbacks last ran.
+    last_animation_frame: Mutex<Option<std::time::Instant>>,
 }
 
 impl PageSession {
@@ -1428,6 +1488,117 @@ impl PageSession {
     pub fn run_animation_frames(&self) -> JsResult<usize> {
         webapis::run_window_animation_frames(&self.window)
     }
+
+    /// The document's current `document.readyState`. A session returned by
+    /// the `open_*` methods has finished loading, so this is
+    /// [`webapis::DocumentReadyState::Complete`].
+    pub fn ready_state(&self) -> webapis::DocumentReadyState {
+        self.scripts.lifecycle().ready_state()
+    }
+
+    /// Runs one turn of this page's event loop: inserted scripts whose
+    /// download finished, due `setTimeout`/`setInterval` callbacks, queued
+    /// `postMessage` deliveries, and, when a frame is due (every
+    /// [`ANIMATION_FRAME_INTERVAL`]), `requestAnimationFrame` callbacks. Each
+    /// task is followed by a microtask checkpoint.
+    ///
+    /// Call this from the page/event-loop thread whenever
+    /// [`Self::next_task_deadline`] has passed. It never blocks. Returns the
+    /// number of tasks run, so callers can skip relayout when it is zero.
+    /// Static local documents never run tasks.
+    pub fn run_pending_tasks(&self) -> JsResult<usize> {
+        if self.static_document {
+            return Ok(0);
+        }
+        let mut ran = self.scripts.run_ready();
+        ran += webapis::run_window_timers(&self.window)?;
+        ran += webapis::run_window_messages(&self.window)?;
+        let now = std::time::Instant::now();
+        if self.animation_frame_due(now).is_some_and(|due| due <= now) {
+            *self
+                .last_animation_frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+            ran += webapis::run_window_animation_frames(&self.window)?;
+        }
+        ran += webapis::run_window_hashchange_events(&self.window)?;
+        webapis::run_window_microtasks(&self.window)?;
+        if ran > 0 {
+            self.scripts.mark_markup_scripts_started();
+        }
+        Ok(ran)
+    }
+
+    /// When the page next has a task for [`Self::run_pending_tasks`], or
+    /// `None` when nothing is scheduled: no timers, animation frame
+    /// callbacks, or script downloads.
+    ///
+    /// The result may already have passed. While an inserted script is
+    /// downloading, the deadline is at most a few milliseconds away so a
+    /// sleeping event loop notices the download finishing.
+    pub fn next_task_deadline(&self) -> Option<std::time::Instant> {
+        if self.static_document {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let timer = webapis::window_next_timer_delay(&self.window).map(|delay| now + delay);
+        let scripts = if self.scripts.has_ready() {
+            Some(now)
+        } else if self.scripts.in_flight() {
+            Some(now + SCRIPT_DOWNLOAD_POLL)
+        } else {
+            None
+        };
+        [timer, self.animation_frame_due(now), scripts]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Runs the event loop on the calling thread until no task is scheduled
+    /// or `budget` has elapsed, sleeping between tasks. Returns the number of
+    /// tasks run.
+    ///
+    /// Headless hosts use this to let a page settle after navigation: timer
+    /// chains, animation frames, and inserted scripts get to run. A page
+    /// with a repeating interval or animation loop is never idle, so it uses
+    /// the whole budget.
+    pub fn run_until_idle(&self, budget: Duration) -> JsResult<usize> {
+        let end = std::time::Instant::now() + budget;
+        let mut ran = 0;
+        loop {
+            ran += self.run_pending_tasks()?;
+            let Some(deadline) = self.next_task_deadline() else {
+                break;
+            };
+            let now = std::time::Instant::now();
+            if now >= end {
+                break;
+            }
+            let wake = deadline.min(end);
+            if wake > now {
+                if self.scripts.in_flight() {
+                    self.scripts.wait_for_download(wake);
+                } else {
+                    std::thread::sleep(wake - now);
+                }
+            }
+        }
+        Ok(ran)
+    }
+
+    /// When the next animation frame is due, if callbacks are waiting; `now`
+    /// when no frame has run yet.
+    fn animation_frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if !webapis::window_has_animation_frames(&self.window) {
+            return None;
+        }
+        let last = *self
+            .last_animation_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(last.map_or(now, |last| last + ANIMATION_FRAME_INTERVAL))
+    }
 }
 
 struct BootedPage {
@@ -1450,6 +1621,99 @@ pub fn welcome_page() -> Page {
     runtime
         .block_on(load_page(&controller, "byui://welcome/page"))
         .expect("welcome page should be available through byui:")
+}
+
+/// Longest time the `load` event waits for scripts that page scripts
+/// inserted during loading to download and run.
+const LOAD_EVENT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the event loop checks on script downloads in flight when no
+/// other task is due sooner.
+const SCRIPT_DOWNLOAD_POLL: Duration = Duration::from_millis(10);
+
+/// Time between animation frames when `requestAnimationFrame` callbacks are
+/// waiting: about 60 frames per second.
+pub const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// A `<script>` element found by the parser, in document order.
+struct ParserScript {
+    node: html::NodeID,
+    src: Option<String>,
+    is_async: bool,
+    defer: bool,
+    classic: bool,
+}
+
+/// Lists the document's `<script>` elements in the order the loader stored
+/// their sources in [`Page::scripts`].
+fn parser_script_elements(document: &html::HTMLDocument) -> Vec<ParserScript> {
+    document
+        .get_nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let html::NodeKind::Element(element) = node.get_kind() else {
+                return None;
+            };
+            if !element.get_name().eq_ignore_ascii_case("script") {
+                return None;
+            }
+            let attributes = element.get_attributes();
+            Some(ParserScript {
+                node: html::NodeID::new(index),
+                src: attribute(attributes, "src").map(str::to_owned),
+                is_async: attribute(attributes, "async").is_some(),
+                defer: attribute(attributes, "defer").is_some(),
+                classic: matches!(
+                    scripts::script_kind(
+                        attribute(attributes, "type"),
+                        attribute(attributes, "language")
+                    ),
+                    scripts::ScriptKind::Classic
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Parser-inserted script indices grouped by when they run.
+struct ParserScriptOrder {
+    /// Inline and plain external scripts, run while parsing.
+    blocking: Vec<usize>,
+    /// External `defer` scripts, run after parsing and before
+    /// `DOMContentLoaded`.
+    deferred: Vec<usize>,
+    /// External `async` scripts, run after `DOMContentLoaded`.
+    asynchronous: Vec<usize>,
+}
+
+impl ParserScriptOrder {
+    fn len(&self) -> usize {
+        self.blocking.len() + self.deferred.len() + self.asynchronous.len()
+    }
+}
+
+/// Groups `count` script sources by HTML execution timing. `async` and
+/// `defer` apply only to external scripts; non-classic types (modules and
+/// data blocks) do not run. Sources without a matching element (hand-built
+/// pages) run as blocking scripts.
+fn parser_script_order(elements: &[ParserScript], count: usize) -> ParserScriptOrder {
+    let mut order = ParserScriptOrder {
+        blocking: Vec::new(),
+        deferred: Vec::new(),
+        asynchronous: Vec::new(),
+    };
+    for index in 0..count {
+        match elements.get(index) {
+            Some(element) if !element.classic => {}
+            Some(element) if element.src.is_some() && element.is_async => {
+                order.asynchronous.push(index);
+            }
+            Some(element) if element.src.is_some() && element.defer => order.deferred.push(index),
+            _ => order.blocking.push(index),
+        }
+    }
+    order
 }
 
 fn attribute<'a>(attributes: &'a [html::Attribute], name: &str) -> Option<&'a str> {

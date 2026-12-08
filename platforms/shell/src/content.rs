@@ -1406,8 +1406,9 @@ impl PageEvents {
     /// Call this before [`Self::load_with_viewport`]; it applies to that load
     /// and lasts until [`Self::unload`]. Script changes are checked after the
     /// page's scripts run and after every click, so the shell can lay out
-    /// the live tree. Timers never run on the session thread, so changes from
-    /// `setTimeout` or `setInterval` callbacks are not reported.
+    /// the live tree. The session thread also runs the page's event loop
+    /// (timers, animation frames, inserted scripts) and reports the changes
+    /// those tasks make the same way.
     pub(crate) fn watch_dom(&self, changed: DomChanged) {
         if self.commands.send(PageCommand::WatchDom(changed)).is_err() {
             log::warn!("page session is not running; dropped DOM watcher");
@@ -1543,7 +1544,42 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
             log.record(event);
         }
     };
-    while let Ok(command) = commands.recv() {
+    loop {
+        // Sleep until the next command or the page's next task (timer,
+        // animation frame, or script download), whichever comes first.
+        let deadline = session
+            .as_ref()
+            .and_then(browser::PageSession::next_task_deadline);
+        let command = match deadline {
+            Some(deadline) => match commands
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+        let Some(command) = command else {
+            if let Some(session) = &session {
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Event loop tasks", || {
+                        session.run_pending_tasks()
+                    });
+                match result {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        record(&performance, event);
+                        report_dom_change(session, &mut shown, watcher.as_ref());
+                    }
+                    Err(error) => log::warn!("page event loop failed: {error}"),
+                }
+            }
+            continue;
+        };
         match command {
             PageCommand::Unload => {
                 if let Some(session) = &session

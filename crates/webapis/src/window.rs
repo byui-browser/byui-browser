@@ -2404,6 +2404,37 @@ fn register_window_object(
         }),
     );
 
+    // Event-loop queries: how long until the next timer is due (in
+    // milliseconds, or -1 when none is pending) and whether any animation
+    // frame callback is waiting for the next frame.
+    let timers_for_deadline = Arc::clone(&timers);
+    window.set_method(
+        "__nextTimerDelay",
+        Arc::new(move |_| {
+            let due = timers_for_deadline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .next_due();
+            Ok(Value::Number(due.map_or(-1.0, |due| {
+                due.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0
+            })))
+        }),
+    );
+    let animation_frames_for_query = Arc::clone(&animation_frames);
+    window.set_method(
+        "__hasAnimationFrames",
+        Arc::new(move |_| {
+            Ok(Value::Boolean(
+                !animation_frames_for_query
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .callbacks
+                    .is_empty(),
+            ))
+        }),
+    );
+
     let timers_for_pump = Arc::clone(&timers);
     let microtasks_for_timer = Arc::clone(&microtasks);
     let evaluator_for_timers = evaluator.clone();
@@ -3092,6 +3123,30 @@ pub fn run_window_timers(window: &Object) -> JsResult<usize> {
         Ok(_) => Err(JsError::runtime("window timer pump returned a non-number")),
         Err(error) => Err(error),
     }
+}
+
+/// Returns how long until the Window's earliest `setTimeout()` or
+/// `setInterval()` timer is due, or `None` when no timer is pending.
+///
+/// A zero duration means a timer is already due. Event loops use this to
+/// sleep until [`run_window_timers`] has work.
+pub fn window_next_timer_delay(window: &Object) -> Option<Duration> {
+    let Some(Value::Function(query)) = window.get("__nextTimerDelay") else {
+        return None;
+    };
+    match query.call(&[]) {
+        Ok(Value::Number(delay)) if delay >= 0.0 => Some(Duration::from_secs_f64(delay / 1000.0)),
+        _ => None,
+    }
+}
+
+/// Returns whether `window.requestAnimationFrame()` callbacks are waiting
+/// for the next frame, which [`run_window_animation_frames`] delivers.
+pub fn window_has_animation_frames(window: &Object) -> bool {
+    let Some(Value::Function(query)) = window.get("__hasAnimationFrames") else {
+        return false;
+    };
+    matches!(query.call(&[]), Ok(Value::Boolean(true)))
 }
 
 /// Dispatches the page's `load` event on its `Window` and runs the resulting

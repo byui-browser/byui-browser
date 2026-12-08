@@ -13,6 +13,7 @@ mod console;
 mod crypto;
 mod custom_elements;
 mod document;
+mod document_lifecycle;
 mod dom_exception;
 mod element;
 mod event;
@@ -35,9 +36,11 @@ pub use console::{ConsoleSink, print, register_console, register_print};
 pub use crypto::register_crypto;
 pub use custom_elements::CustomElementRegistry;
 pub use document::{
-    Document, get_element_by_id, register_document, register_document_on_window,
-    register_document_with_location, register_shared_document_with_location,
+    Document, ScriptInsertionCallback, ScriptInsertionHook, get_element_by_id, register_document,
+    register_document_on_window, register_document_with_location,
+    register_shared_document_with_location,
 };
+pub use document_lifecycle::{DocumentLifecycle, DocumentReadyState, install_document_lifecycle};
 pub use dom_exception::DomException;
 pub use element::{Element, get_attribute};
 pub use event::{
@@ -55,7 +58,7 @@ pub use location::{
 };
 pub use node_tree::{ClientSize, NodeInput};
 pub use selector::SelectorError;
-pub use timer::{TimerId, TimerQueue};
+pub use timer::{MIN_INTERVAL_REPEAT, TimerId, TimerQueue};
 pub use window::{
     ViewportSize, dispatch_window_beforeunload, dispatch_window_keydown, dispatch_window_keyup,
     dispatch_window_load, dispatch_window_resize, dispatch_window_scroll, dispatch_window_unload,
@@ -64,4 +67,5 @@ pub use window::{
     register_window_with_url_and_device_pixel_ratio,
     register_window_with_url_device_pixel_ratio_and_viewport, run_window_animation_frames,
     run_window_hashchange_events, run_window_messages, run_window_microtasks, run_window_timers,
+    window_has_animation_frames, window_next_timer_delay,
 };

@@ -13,8 +13,13 @@
 //! - Local files are not served: the loader is built without a file-access
 //!   grant, so `file:` URLs fail like they do in a shell that was not granted
 //!   a folder.
-//! - Timers are pumped once after each load; long-running intervals and
-//!   animation loops do not keep running between tool calls.
+//! - The page's event loop runs only while the browser is handling a tool
+//!   call: after each load it runs until the page is idle or
+//!   [`HeadlessOptions::settle_time`] passes, and every later tool call first
+//!   runs the timers, animation frames (on a 16 ms cadence), and inserted
+//!   scripts that came due since the previous call. Nothing runs between
+//!   tool calls, so a page polling with `setInterval` catches up in one
+//!   burst rather than ticking in real time.
 
 use std::collections::VecDeque;
 use std::io;
@@ -46,6 +51,10 @@ pub struct HeadlessOptions {
     pub viewport: ViewportSize,
     /// Most console entries kept; the oldest are dropped first.
     pub console_capacity: usize,
+    /// Longest time the page's event loop keeps running after a load so
+    /// timers, animation frames, and scripts inserted by page scripts can
+    /// finish. Loading stops waiting earlier once nothing is scheduled.
+    pub settle_time: Duration,
 }
 
 impl Default for HeadlessOptions {
@@ -57,6 +66,7 @@ impl Default for HeadlessOptions {
                 height: 800,
             },
             console_capacity: 1000,
+            settle_time: Duration::from_secs(1),
         }
     }
 }
@@ -246,12 +256,10 @@ impl HeadlessBrowser {
             .iter()
             .map(ToString::to_string)
             .collect();
-        // Give timers and animation frames queued during load one turn, so
-        // content that scripts render "on the next tick" is present.
-        for result in [session.run_timers(), session.run_animation_frames()] {
-            if let Err(error) = result {
-                errors.push(error.to_string());
-            }
+        // Let timer chains, animation frames, and inserted scripts queued
+        // during load run, so content scripts render "later" is present.
+        if let Err(error) = session.run_until_idle(self.options.settle_time) {
+            errors.push(error.to_string());
         }
         for error in &errors {
             self.console.push(ConsoleLevel::Error, error);
@@ -367,6 +375,16 @@ impl HeadlessBrowser {
     fn session(&self) -> BackendResult<&PageSession> {
         self.session.as_ref().ok_or_else(BackendError::no_page)
     }
+
+    /// Runs the page tasks that came due since the previous tool call, such
+    /// as elapsed timers and finished script downloads, without waiting.
+    fn catch_up(&self) {
+        if let Some(session) = &self.session
+            && let Err(error) = session.run_pending_tasks()
+        {
+            self.console.push(ConsoleLevel::Error, &error.to_string());
+        }
+    }
 }
 
 /// Whether `next` differs from `current` only in its fragment; see
@@ -419,10 +437,12 @@ impl BrowserBackend for HeadlessBrowser {
     }
 
     fn document(&self) -> BackendResult<html::HTMLDocument> {
+        self.catch_up();
         Ok(self.session()?.live_document())
     }
 
     fn evaluate(&mut self, source: &str) -> BackendResult<String> {
+        self.catch_up();
         let result = self.session()?.evaluate_script(source);
         let value = match result {
             Ok(value) => value.to_string(),
@@ -445,6 +465,7 @@ impl BrowserBackend for HeadlessBrowser {
     }
 
     fn click(&mut self, node: html::NodeID) -> BackendResult<ClickOutcome> {
+        self.catch_up();
         let session = self.session()?;
         let document = session.live_document();
         if crate::dom::element(&document, node).is_none()
@@ -487,6 +508,7 @@ impl BrowserBackend for HeadlessBrowser {
     }
 
     fn console(&mut self, clear: bool) -> Vec<ConsoleEntry> {
+        self.catch_up();
         self.console.snapshot(clear)
     }
 }
