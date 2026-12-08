@@ -141,6 +141,7 @@ fn insecure_request_upgrade_precedes_initial_and_redirect_transport() {
         document_url: document,
         content_security_policies: vec!["upgrade-insecure-requests".into()],
         block_external_network: false,
+        reporting_endpoints: Vec::new(),
     });
     let mut request = Request::get("http://app.test:80/start");
     request.set_environment(environment);

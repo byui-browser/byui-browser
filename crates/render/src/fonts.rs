@@ -1,5 +1,9 @@
 //! Small built-in bitmap font for the software-rendered first slice.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::glyph_cache::GlyphCache;
+
 /// The built-in 5×7 bitmap font, described in font units.
 ///
 /// The em square is [`BitmapFont::UNITS_PER_EM`] units tall. Every character
@@ -62,6 +66,9 @@ pub struct OutlineFont {
     font: ab_glyph::FontArc,
     /// Font units per em; converts em sizes to the font's design units.
     units_per_em: f32,
+    /// Glyph coverage already rasterized with this font, shared by clones
+    /// (which share the font data) and kept across frames.
+    glyphs: Arc<Mutex<GlyphCache>>,
 }
 
 impl OutlineFont {
@@ -82,7 +89,11 @@ impl OutlineFont {
             return None;
         };
         log::debug!("font loaded: {size} bytes, {units_per_em} units per em");
-        Some(Self { font, units_per_em })
+        Some(Self {
+            font,
+            units_per_em,
+            glyphs: Arc::default(),
+        })
     }
 
     /// Parses a downloaded web font: WOFF2, WOFF, TrueType, OpenType, or a
@@ -154,6 +165,16 @@ impl OutlineFont {
     /// The parsed font, for rasterizing.
     pub(crate) fn font(&self) -> &ab_glyph::FontArc {
         &self.font
+    }
+
+    /// The cache of this font's rasterized glyphs, locked for one text run.
+    ///
+    /// A panic while the lock was held cannot leave a half-written mask
+    /// behind (masks are inserted whole), so a poisoned lock is reused.
+    pub(crate) fn glyph_cache(&self) -> MutexGuard<'_, GlyphCache> {
+        self.glyphs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

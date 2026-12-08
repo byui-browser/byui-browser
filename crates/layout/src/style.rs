@@ -5,7 +5,9 @@
 //! colors, `text-align`, `line-height`, `border-*-radius`, `box-shadow`,
 //! `position`, `float`, the inset properties (`top`, `right`, `bottom`,
 //! `left`), and the flex subset (`flex-direction`, `flex-grow`, `flex-shrink`,
-//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). Other properties use their initial values. A
+//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). [`GridStyle`]
+//! parses the `grid-*` properties and the `row-gap` and `column-gap` grids use.
+//! Other properties use their initial values. A
 //! missing or unparsable value falls back to the initial value. Lengths are
 //! resolved to CSS pixels here; percentages are kept because they resolve
 //! against the containing block during layout.
@@ -17,6 +19,7 @@ use css::values::{LengthContext, parse_length, parse_percentage};
 use css::{CssColor, Declaration};
 
 use crate::background::{build_layers, parse_background_image};
+use crate::grid::GridStyle;
 use crate::shadow::parse_box_shadow;
 use crate::{
     BackgroundLayer, BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides,
@@ -137,8 +140,9 @@ impl Display {
             | "ruby-text"
             | "ruby-base-container"
             | "ruby-text-container" => Some(inline(DisplayInside::Flow)),
-            "inline-block" | "inline-grid" => Some(inline(DisplayInside::FlowRoot)),
+            "inline-block" => Some(inline(DisplayInside::FlowRoot)),
             "inline-table" => Some(inline(DisplayInside::Table)),
+            "inline-grid" => Some(inline(DisplayInside::Grid)),
             "inline-flex" => Some(inline(DisplayInside::Flex)),
             "flex" => Some(block(DisplayInside::Flex)),
             "grid" => Some(block(DisplayInside::Grid)),
@@ -149,9 +153,6 @@ impl Display {
             _ => None,
         };
         if single.is_some() {
-            if matches!(value.as_str(), "grid" | "inline-grid") {
-                log::trace!("display: {value} is not implemented; laying out as flow-root");
-            }
             return single;
         }
         let mut outside = None;
@@ -921,14 +922,6 @@ pub(crate) struct ComputedStyle {
     /// The gap between flex items in a row container or between lines in a
     /// column container, in CSS pixels (`column-gap`, or the last `gap` value).
     pub column_gap: f32,
-    /// Explicit grid row tracks. Fixed lengths, percentages, `calc()` linear
-    /// values, and `auto` are supported; intrinsic and flexible tracks are
-    /// treated as `auto`.
-    pub grid_template_rows: Vec<Dimension>,
-    /// Grid item alignment in the inline axis for the supported one-column
-    /// grid subset. `normal` and `stretch` retain the item's flow width;
-    /// start/left, center, and end/right position a narrower item in its area.
-    pub grid_justify_items: String,
     /// Whether a flex container breaks items onto multiple lines
     /// (`flex-wrap: wrap` or `wrap-reverse`).
     pub flex_wrap: bool,
@@ -940,6 +933,9 @@ pub(crate) struct ComputedStyle {
     pub flex_align_content: String,
     /// The `order` of a flex item, which sorts items before layout.
     pub order: i32,
+    /// The grid container and grid item properties. Grids read their gaps
+    /// from here, not from [`Self::row_gap`] and [`Self::column_gap`].
+    pub grid: Rc<GridStyle>,
     /// The text a `::before` / `::after` box holds, from the `content`
     /// property. `None` means no box is generated. Ignored on elements.
     pub content: Option<String>,
@@ -1196,12 +1192,11 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             row_gap: 0.0,
             column_gap: 0.0,
-            grid_template_rows: Vec::new(),
-            grid_justify_items: "normal".to_owned(),
             flex_wrap: false,
             flex_wrap_reverse: false,
             flex_align_content: "normal".to_owned(),
             order: 0,
+            grid: Rc::default(),
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -1873,55 +1868,7 @@ impl ComputedStyle {
             .and_then(gap_length)
             .or(gap_column)
             .unwrap_or(0.0);
-        style.grid_template_rows = get("grid-template-rows")
-            .map(|value| {
-                value
-                    .split_ascii_whitespace()
-                    .map(|track| {
-                        if track.eq_ignore_ascii_case("auto") {
-                            return Dimension::Auto;
-                        }
-                        if track.eq_ignore_ascii_case("min-content")
-                            || track.eq_ignore_ascii_case("max-content")
-                        {
-                            return Dimension::Auto;
-                        }
-                        if track.ends_with("fr") || track.eq_ignore_ascii_case("subgrid") {
-                            return Dimension::Auto;
-                        }
-                        if ["calc(", "min(", "max(", "clamp("].iter().any(|name| {
-                            track
-                                .get(..name.len())
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
-                        }) {
-                            if let Some(expr) = css::values::parse_calc_expression(track, &context)
-                                && let Some((px, percent)) = expr.as_linear()
-                            {
-                                return Dimension::Calc { px, percent };
-                            }
-                            return Dimension::Auto;
-                        }
-                        match parse_percentage(track) {
-                            Some(percent) => Dimension::Percent(percent),
-                            None => parse_length(track)
-                                .map(|length| length.to_px(&context))
-                                .filter(|px| px.is_finite() && *px >= 0.0)
-                                .map(Dimension::Px)
-                                .unwrap_or(Dimension::Auto),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        style.grid_justify_items = get("justify-items")
-            .filter(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "normal" | "stretch" | "start" | "end" | "center" | "left" | "right"
-                )
-            })
-            .unwrap_or("normal")
-            .to_ascii_lowercase();
+        style.grid = Rc::new(GridStyle::from_declarations(get, &context));
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
                 Some(sizing) => style.box_sizing = sizing,
@@ -2120,19 +2067,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn justify_items_parses_supported_alignment_keywords() {
-        for value in [
-            "normal", "stretch", "start", "end", "center", "left", "right",
-        ] {
-            assert_eq!(style(&[("justify-items", value)]).grid_justify_items, value);
-        }
-        assert_eq!(
-            style(&[("justify-items", "bogus")]).grid_justify_items,
-            "normal"
-        );
     }
 
     #[test]
