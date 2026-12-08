@@ -102,7 +102,7 @@ fn permission_policy_contract_fails_closed_after_revocation() {
     policy
         .write()
         .unwrap()
-        .revoke(&origin, PermissionKind::Storage);
+        .deny(origin.clone(), PermissionKind::Storage);
     assert!(!context.can_read_storage());
     assert_eq!(
         context.authorize_storage_request(
