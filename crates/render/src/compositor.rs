@@ -1,7 +1,9 @@
 //! Software compositor and rasterization.
 
 use crate::{
-    BitmapFont, DisplayItem, FontCollection, Frame, ImageStore, OutlineFont, fonts::glyph,
+    BitmapFont, DisplayItem, FontCollection, Frame, ImageStore, OutlineFont,
+    fonts::glyph,
+    glyph_cache::{GlyphMask, split_subpixel},
     gradient::GradientTile,
 };
 
@@ -46,6 +48,89 @@ impl Canvas {
             pixels: rgba.repeat(width as usize * height as usize),
             clip: None,
             origin,
+        }
+    }
+
+    /// The pixels drawing may touch: the canvas, narrowed to its clip and
+    /// to `clip` when given. The result may be empty (`left >= right`).
+    fn drawable(&self, clip: Option<PixelBounds>) -> PixelBounds {
+        let mut area = PixelBounds {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        for bounds in [self.clip, clip].into_iter().flatten() {
+            area.left = area.left.max(bounds.left);
+            area.top = area.top.max(bounds.top);
+            area.right = area.right.min(bounds.right);
+            area.bottom = area.bottom.min(bounds.bottom);
+        }
+        area
+    }
+
+    /// Blends `rgba` over every pixel in `left..right` × `top..bottom`
+    /// that the canvas clip allows, a row slice at a time.
+    fn fill(&mut self, [left, top, right, bottom]: [u32; 4], rgba: [u8; 4]) {
+        let area = self.drawable(None);
+        let (left, right) = (left.max(area.left), right.min(area.right));
+        let (top, bottom) = (top.max(area.top), bottom.min(area.bottom));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        for y in top as usize..bottom as usize {
+            let row =
+                &mut self.pixels[y * stride + left as usize * 4..y * stride + right as usize * 4];
+            if rgba[3] == 255 {
+                for pixel in row.as_chunks_mut::<4>().0 {
+                    *pixel = rgba;
+                }
+            } else {
+                for pixel in row.as_chunks_mut::<4>().0 {
+                    blend_pixel(pixel, rgba);
+                }
+            }
+        }
+    }
+
+    /// Blends `mask`, its top-left pixel at device `origin`, in `rgba`
+    /// scaled by each pixel's coverage, inside `clip` and the canvas clip.
+    fn blend_mask(
+        &mut self,
+        mask: &GlyphMask,
+        origin: (i64, i64),
+        rgba: [u8; 4],
+        clip: Option<PixelBounds>,
+    ) {
+        let area = self.drawable(clip);
+        let span = |start: i64, length: usize, low: u32, high: u32| {
+            let first = start.max(i64::from(low));
+            let last = (start + length as i64).min(i64::from(high));
+            (first < last).then(|| ((first - start) as usize, (last - start) as usize))
+        };
+        let (Some(columns), Some(rows)) = (
+            span(origin.0, mask.width, area.left, area.right),
+            span(origin.1, mask.height, area.top, area.bottom),
+        ) else {
+            return;
+        };
+        let stride = self.width as usize * 4;
+        let opacity = f32::from(rgba[3]);
+        // Both spans are inside the canvas, so these offsets are too.
+        let left = (origin.0 + columns.0 as i64) as usize * 4;
+        let right = (origin.0 + columns.1 as i64) as usize * 4;
+        for gy in rows.0..rows.1 {
+            let row_start = gy * mask.width;
+            let coverage = &mask.coverage[row_start + columns.0..row_start + columns.1];
+            let canvas_row = (origin.1 + gy as i64) as usize * stride;
+            let pixels = &mut self.pixels[canvas_row + left..canvas_row + right];
+            for (pixel, &value) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(coverage) {
+                let alpha = (value * opacity).round() as u8;
+                if alpha > 0 {
+                    blend_pixel(pixel, [rgba[0], rgba[1], rgba[2], alpha]);
+                }
+            }
         }
     }
 
@@ -295,13 +380,10 @@ impl Compositor {
                     rgba,
                 } => {
                     log::trace!("fill rect {width}x{height} at ({x}, {y}) rgba {rgba:?}");
-                    let x_end = x.saturating_add(*width).min(frame.width);
-                    let y_end = y.saturating_add(*height).min(frame.height);
-                    for py in *y..y_end {
-                        for px in *x..x_end {
-                            self.put_pixel(&mut frame, px, py, *rgba);
-                        }
-                    }
+                    frame.fill(
+                        [*x, *y, x.saturating_add(*width), y.saturating_add(*height)],
+                        *rgba,
+                    );
                 }
                 DisplayItem::FillRoundedRect {
                     left,
@@ -669,26 +751,10 @@ impl Compositor {
             return;
         }
         let offset = ((y * frame.width + x) * 4) as usize;
-        let destination = &mut frame.pixels[offset..offset + 4];
-        let alpha = u32::from(rgba[3]);
-        if alpha == 255 {
-            destination.copy_from_slice(&rgba);
-            return;
-        }
-        // Source-over compositing with straight (non-premultiplied) alpha.
-        let destination_alpha = u32::from(destination[3]) * (255 - alpha) / 255;
-        let out_alpha = alpha + destination_alpha;
-        if out_alpha == 0 {
-            destination.copy_from_slice(&[0, 0, 0, 0]);
-            return;
-        }
-        for channel in 0..3 {
-            let blended = (u32::from(rgba[channel]) * alpha
-                + u32::from(destination[channel]) * destination_alpha)
-                / out_alpha;
-            destination[channel] = blended as u8;
-        }
-        destination[3] = out_alpha as u8;
+        blend_pixel(
+            &mut frame.pixels[offset..offset + 4].as_chunks_mut::<4>().0[0],
+            rgba,
+        );
     }
 
     /// Rasterizes a paint crate display list into a new frame.
@@ -1055,12 +1121,15 @@ impl Compositor {
                 let edge = |value: f32, limit: u32| {
                     (value * scale).round().clamp(0.0, limit as f32) as u32
                 };
-                let rgba = [color.r, color.g, color.b, color.a];
-                for py in edge(rect.y, frame.height)..edge(rect.bottom(), frame.height) {
-                    for px in edge(rect.x, frame.width)..edge(rect.right(), frame.width) {
-                        self.put_pixel(frame, px, py, rgba);
-                    }
-                }
+                frame.fill(
+                    [
+                        edge(rect.x, frame.width),
+                        edge(rect.y, frame.height),
+                        edge(rect.right(), frame.width),
+                        edge(rect.bottom(), frame.height),
+                    ],
+                    [color.r, color.g, color.b, color.a],
+                );
             }
             paint::DisplayItem::FillRoundedRect { rect, radii, color } => {
                 if let DisplayItem::FillRoundedRect {
@@ -1357,23 +1426,24 @@ impl Compositor {
             text.chars().count()
         );
         let scaled = font.font().as_scaled(font.px_scale(font_size));
+        let (base_y, sub_y) = split_subpixel(baseline);
+        // One lock per run; masks rasterized by earlier frames are reused.
+        let mut cache = font.glyph_cache();
         let mut caret = x;
         for character in text.chars() {
             let id = scaled.glyph_id(character);
-            let glyph = id.with_scale_and_position(
-                scaled.scale(),
-                ab_glyph::point(if snap_glyphs { caret.round() } else { caret }, baseline),
-            );
+            let (base_x, sub_x) = split_subpixel(if snap_glyphs { caret.round() } else { caret });
             caret += scaled.h_advance(id) + letter_spacing;
-            let Some(outline) = font.font().outline_glyph(glyph) else {
+            let Some(mask) = cache.mask(font.font(), id, scaled.scale(), (sub_x, sub_y)) else {
                 log::trace!("no outline for {character:?}; nothing drawn");
                 continue;
             };
-            let bounds = outline.px_bounds();
+            let origin = (base_x + i64::from(mask.left), base_y + i64::from(mask.top));
             if bold || italic {
                 self.draw_synthetic_glyph(
                     frame,
-                    &outline,
+                    mask,
+                    origin,
                     font_size,
                     baseline,
                     rgba,
@@ -1382,54 +1452,34 @@ impl Compositor {
                 );
                 continue;
             }
-            outline.draw(|gx, gy, coverage| {
-                let px = bounds.min.x as i64 + i64::from(gx);
-                let py = bounds.min.y as i64 + i64::from(gy);
-                if px < 0 || py < 0 || !PixelBounds::allows(clip, px as u32, py as u32) {
-                    return;
-                }
-                let alpha = (coverage.clamp(0.0, 1.0) * f32::from(rgba[3])).round() as u8;
-                if alpha > 0 {
-                    self.put_pixel(
-                        frame,
-                        px as u32,
-                        py as u32,
-                        [rgba[0], rgba[1], rgba[2], alpha],
-                    );
-                }
-            });
+            frame.blend_mask(mask, origin, rgba, clip);
         }
     }
 }
 
 impl Compositor {
-    /// Draws one outlined glyph emboldened and/or slanted: its coverage is
-    /// rasterized, then each row is shifted by [`SYNTHETIC_SLANT`] times
+    /// Draws one glyph `mask`, its top-left pixel at device `origin`,
+    /// emboldened and/or slanted: each row of its coverage is shifted by [`SYNTHETIC_SLANT`] times
     /// its height above `baseline` (italic) and smeared right by
     /// `font_size / 24` device pixels (bold), sampling coverage linearly.
     #[allow(clippy::too_many_arguments)]
     fn draw_synthetic_glyph(
         &self,
         frame: &mut Canvas,
-        outline: &ab_glyph::OutlinedGlyph,
+        mask: &GlyphMask,
+        origin: (i64, i64),
         font_size: f32,
         baseline: f32,
         rgba: [u8; 4],
         clip: Option<PixelBounds>,
         (bold, italic): (bool, bool),
     ) {
-        let bounds = outline.px_bounds();
-        let width = bounds.width().max(0.0) as usize;
-        let height = bounds.height().max(0.0) as usize;
+        let (width, height) = (mask.width, mask.height);
         if width == 0 || height == 0 {
             return;
         }
-        let mut coverage = vec![0.0_f32; width * height];
-        outline.draw(|gx, gy, value| {
-            if let Some(cell) = coverage.get_mut(gy as usize * width + gx as usize) {
-                *cell = value.clamp(0.0, 1.0);
-            }
-        });
+        let coverage = &mask.coverage;
+        let (min_x, min_y) = (origin.0 as f32, origin.1);
         let embolden = if bold {
             (font_size / 24.0).max(0.5)
         } else {
@@ -1450,15 +1500,15 @@ impl Compositor {
                 };
                 get(index) * (1.0 - t) + get(index + 1.0) * t
             };
-            let py = bounds.min.y as i64 + gy as i64;
+            let py = min_y + gy as i64;
             if py < 0 {
                 continue;
             }
             let shift = slant * (baseline - (py as f32 + 0.5));
-            let start = (bounds.min.x + shift).floor() as i64;
-            let end = (bounds.min.x + width as f32 + embolden + shift).ceil() as i64 + 1;
+            let start = (min_x + shift).floor() as i64;
+            let end = (min_x + width as f32 + embolden + shift).ceil() as i64 + 1;
             for px in start.max(0)..end {
-                let column = px as f32 - bounds.min.x - shift;
+                let column = px as f32 - min_x - shift;
                 let mut value = at(column);
                 if embolden > 0.0 {
                     value = value
@@ -1480,6 +1530,44 @@ impl Compositor {
             }
         }
     }
+}
+
+/// Composites `rgba` over the RGBA8 `destination` pixel (source-over,
+/// straight alpha).
+///
+/// Most destinations are opaque (the page is cleared to white), and then
+/// the blend divides only by the constant 255, which compiles to a multiply
+/// and shift; the general case divides by the variable output alpha. Both
+/// give the same result as the general formula.
+#[inline]
+fn blend_pixel(destination: &mut [u8; 4], rgba: [u8; 4]) {
+    let alpha = u32::from(rgba[3]);
+    if alpha == 255 {
+        *destination = rgba;
+        return;
+    }
+    if destination[3] == 255 {
+        let keep = 255 - alpha;
+        for channel in 0..3 {
+            destination[channel] = ((u32::from(rgba[channel]) * alpha
+                + u32::from(destination[channel]) * keep)
+                / 255) as u8;
+        }
+        return;
+    }
+    let destination_alpha = u32::from(destination[3]) * (255 - alpha) / 255;
+    let out_alpha = alpha + destination_alpha;
+    if out_alpha == 0 {
+        destination.copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    for channel in 0..3 {
+        let blended = (u32::from(rgba[channel]) * alpha
+            + u32::from(destination[channel]) * destination_alpha)
+            / out_alpha;
+        destination[channel] = blended as u8;
+    }
+    destination[3] = out_alpha as u8;
 }
 
 /// The complementary error function, `1 - erf(x)`, to within about 1e-7
@@ -2131,6 +2219,125 @@ mod tests {
             rgba: [0, 0, 0, 128],
         }]);
         assert_eq!(&frame.pixels[..], [127, 127, 127, 255]);
+    }
+
+    /// Draws `text` the way the compositor did before glyph masks were
+    /// cached: rasterizing every glyph outline in place.
+    fn draw_uncached(
+        frame: &mut Canvas,
+        font: &OutlineFont,
+        size: f32,
+        x: f32,
+        baseline: f32,
+        text: &str,
+    ) {
+        use ab_glyph::{Font, ScaleFont};
+        let compositor = Compositor::new(frame.width, frame.height);
+        let scaled = font.font().as_scaled(font.px_scale(size));
+        let mut caret = x;
+        for character in text.chars() {
+            let id = scaled.glyph_id(character);
+            let glyph = id
+                .with_scale_and_position(scaled.scale(), ab_glyph::point(caret.round(), baseline));
+            caret += scaled.h_advance(id);
+            let Some(outline) = font.font().outline_glyph(glyph) else {
+                continue;
+            };
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i64 + i64::from(gx);
+                let py = bounds.min.y as i64 + i64::from(gy);
+                let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                if px >= 0 && py >= 0 && alpha > 0 {
+                    compositor.put_pixel(frame, px as u32, py as u32, [0, 0, 0, alpha]);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn cached_glyphs_match_direct_rasterization_and_are_reused() {
+        let Some(font) = crate::fonts::tests::system_font() else {
+            return;
+        };
+        let text = |x: f32| paint::DisplayItem::Text {
+            snap_glyphs: true,
+            synthetic_bold: false,
+            synthetic_italic: false,
+            x,
+            baseline: 24.0,
+            font_size: 15.0,
+            letter_spacing: 0.0,
+            font: paint::FontId::DEFAULT,
+            text: "Hello, glyphs".into(),
+            color: color(0, 0, 0, 255),
+            clip: None,
+        };
+        let list = paint::DisplayList {
+            items: vec![text(3.0)],
+        };
+        let compositor = Compositor::new(140, 32);
+        let first = compositor.compose_paint_with_font(&list, &font, 1.0);
+        let mut expected = Canvas::new(140, 32, Compositor::CLEAR_COLOR, (0, 0));
+        draw_uncached(&mut expected, &font, 15.0, 3.0, 24.0, "Hello, glyphs");
+        assert!(inked(&first) > 0);
+        assert_eq!(
+            first.pixels, expected.pixels,
+            "cached masks change snapped text"
+        );
+
+        // A second frame draws the same pixels without rasterizing again.
+        let cached = font.glyph_cache().len();
+        assert!(cached > 0);
+        assert_eq!(compositor.compose_paint_with_font(&list, &font, 1.0), first);
+        assert_eq!(font.glyph_cache().len(), cached);
+
+        // Runs starting off the left and top edges are clipped, not drawn
+        // at wrapped-around offsets.
+        let off_edge = paint::DisplayList {
+            items: vec![text(-40.0)],
+        };
+        let frame = Compositor::new(140, 10).compose_paint_with_font(&off_edge, &font, 1.0);
+        assert_eq!(frame.width * frame.height * 4, frame.pixels.len() as u32);
+    }
+
+    #[test]
+    fn opaque_destination_blend_matches_the_general_formula() {
+        for alpha in 0..=255_u32 {
+            for (source, destination) in [(0, 255), (255, 0), (17, 200), (128, 128), (250, 3)] {
+                let mut pixel = [destination, destination, destination, 255];
+                blend_pixel(&mut pixel, [source, source, source, alpha as u8]);
+                let destination_alpha = 255 * (255 - alpha) / 255;
+                let out_alpha = alpha + destination_alpha;
+                let expected = ((u32::from(source) * alpha
+                    + u32::from(destination) * destination_alpha)
+                    / out_alpha) as u8;
+                assert_eq!(pixel, [expected, expected, expected, out_alpha as u8]);
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_fills_stay_inside_the_clip_and_frame() {
+        let mut canvas = Canvas::new(6, 4, [0, 0, 0, 0], (0, 0));
+        canvas.clip = Some(PixelBounds {
+            left: 1,
+            top: 1,
+            right: 5,
+            bottom: 3,
+        });
+        canvas.fill([0, 0, 100, 100], [255, 0, 0, 255]);
+        canvas.fill([3, 0, 100, 100], [0, 0, 255, 128]);
+        for y in 0..4 {
+            for x in 0..6 {
+                let expected = match (x, y) {
+                    (1..5, 1..3) if x >= 3 => [127, 0, 128, 255],
+                    (1..5, 1..3) => [255, 0, 0, 255],
+                    _ => [0, 0, 0, 0],
+                };
+                assert_eq!(canvas.pixel(x, y), expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }
 
