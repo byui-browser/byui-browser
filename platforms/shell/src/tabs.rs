@@ -38,6 +38,9 @@ pub(crate) struct TabState {
     /// the script run that changed it. Layout uses it in place of
     /// `loaded_page.html` while that run is current.
     pub live_document: Option<(u64, html::HTMLDocument)>,
+    /// The author style sheets page scripts last left, for laying out
+    /// [`Self::live_document`]; `None` keeps `loaded_page.stylesheets`.
+    pub live_stylesheets: Option<std::sync::Arc<[String]>>,
     pub page: Option<((u32, u32), Pixmap)>,
     pub page_layout: Option<PageLayout>,
     /// Whether [`Self::page_layout`] was built with an outdated
@@ -104,6 +107,7 @@ impl TabState {
             error_document: false,
             failed_address: None,
             live_document: None,
+            live_stylesheets: None,
             page: None,
             page_layout: None,
             page_layout_stale: false,

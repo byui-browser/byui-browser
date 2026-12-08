@@ -296,12 +296,16 @@ pub(crate) enum UserEvent {
         document: u64,
         focus: Box<crate::content::PageFocus>,
     },
-    /// A page script changed its document's DOM; the tab lays out `dom`.
+    /// A page script changed its document's DOM or style sheets; the tab
+    /// lays out `dom` with `stylesheets`.
     DomChanged {
         tab: TabId,
         /// The script run this tree belongs to; stale ones are dropped.
         document: u64,
         dom: Box<html::HTMLDocument>,
+        /// The page's current author style sheets, or `None` to keep the
+        /// loaded page's.
+        stylesheets: Option<Arc<[String]>>,
     },
     /// An MCP client (`--mcp`) asked the window to do something.
     Mcp(crate::mcp_bridge::McpRequest),
@@ -877,7 +881,12 @@ impl App {
                     self.redraw();
                 }
             }
-            UserEvent::DomChanged { tab, document, dom } => {
+            UserEvent::DomChanged {
+                tab,
+                document,
+                dom,
+                stylesheets,
+            } => {
                 let active = self.tab.id == tab;
                 self.with_tab(tab, |app| {
                     // A newer script run, such as a reload, owns the tab now.
@@ -885,6 +894,7 @@ impl App {
                         return;
                     }
                     app.tab.live_document = Some((document, *dom));
+                    app.tab.live_stylesheets = stylesheets;
                     app.tab.page = None;
                     // Relaid out by the next `paint`; until then clicks
                     // hit-test the layout that is still on screen.
@@ -3724,10 +3734,12 @@ impl App {
                         dom.set_attribute(node, "value", &text).ok()?;
                         Some(dom)
                     });
+                    let live_stylesheets = live.and(self.tab.live_stylesheets.as_deref());
                     let live = scrolled.as_ref().or(live);
                     let mut layout = crate::content::PageLayout::new_with_media(
                         self.tab.loaded_page.as_ref().expect("page was loaded"),
                         live,
+                        live_stylesheets,
                         css_size,
                         media,
                         self.tab.selector_state,
@@ -4792,15 +4804,18 @@ impl App {
             }
         }));
         let proxy = self.proxy.clone();
-        self.tab.page_events.watch_dom(Arc::new(move |dom| {
-            if let Some(proxy) = &proxy {
-                let _ = proxy.send_event(UserEvent::DomChanged {
-                    tab,
-                    document,
-                    dom: Box::new(dom),
-                });
-            }
-        }));
+        self.tab
+            .page_events
+            .watch_dom(Arc::new(move |dom, stylesheets| {
+                if let Some(proxy) = &proxy {
+                    let _ = proxy.send_event(UserEvent::DomChanged {
+                        tab,
+                        document,
+                        dom: Box::new(dom),
+                        stylesheets,
+                    });
+                }
+            }));
         let fetch_proxy = self.proxy.clone();
         let fetch_observer: Option<webapis::FetchObserver> = fetch_proxy.map(|proxy| {
             Arc::new(move |record| {

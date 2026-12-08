@@ -432,6 +432,7 @@ impl PageLayout {
         Self::new_with_media(
             page,
             live,
+            None,
             (width, height),
             PageMedia::default(),
             state,
@@ -442,9 +443,14 @@ impl PageLayout {
     /// Lays out `page` like [`Self::new_with_document_state_at`] for a
     /// `width` × `height` CSS-pixel viewport, with media queries seeing
     /// `media`'s color scheme and pixel ratio.
+    ///
+    /// `live_stylesheets`, when given, replaces [`Page::stylesheets`]: the
+    /// page session's current author style sheets (see [`DomChanged`]),
+    /// which follow sheets scripts add, remove, or re-`media`.
     pub(crate) fn new_with_media(
         page: &Page,
         live: Option<&html::HTMLDocument>,
+        live_stylesheets: Option<&[String]>,
         (width, height): (u32, u32),
         media: PageMedia,
         state: css::SelectorState,
@@ -488,8 +494,8 @@ impl PageLayout {
                 (has_tabindex || naturally_focusable).then(|| NodeID::new(index))
             })
             .collect();
-        let stylesheets: Vec<_> = page
-            .stylesheets
+        let stylesheets: Vec<_> = live_stylesheets
+            .unwrap_or(&page.stylesheets)
             .iter()
             .enumerate()
             .map(|(index, source)| {
@@ -1313,12 +1319,16 @@ fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: Br
         .expect("the page script should execute");
 }
 
-/// Receives the page session's DOM each time a script task changes it.
+/// Receives the page session's DOM and style sheets each time a script task
+/// changes either.
 ///
-/// Called on the session thread with a copy of the live tree, after the
-/// page's scripts first run and after each click's listeners finish. See
+/// Called on the session thread with a copy of the live tree and, for pages
+/// whose style sheets follow the live document, the author style sheet
+/// sources to lay it out with (see [`browser::PageSession::rendering_stylesheets`];
+/// `None` keeps [`Page::stylesheets`]). Called after the page's scripts
+/// first run and after each task that changed something. See
 /// [`PageEvents::watch_dom`].
-pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument) + Send + Sync>;
+pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument, Option<Arc<[String]>>) + Send + Sync>;
 
 /// The page's focused element and, when it is a text control, its value and
 /// selection, as the page session last reported them.
@@ -1905,24 +1915,30 @@ impl PageHandle {
     }
 }
 
-/// Sends the session's DOM to `watcher` when it differs from `shown`, the
-/// tree the shell last laid out, and remembers it as shown.
+/// The tree and style sheets the shell last laid out a page with.
+type ShownDom = (html::HTMLDocument, Option<Vec<String>>);
+
+/// Sends the session's DOM and style sheets to `watcher` when they differ
+/// from `shown`, what the shell last laid out, and remembers them as shown.
 fn report_dom_change(
     session: &browser::PageSession,
-    shown: &mut Option<html::HTMLDocument>,
+    shown: &mut Option<ShownDom>,
     watcher: Option<&DomChanged>,
 ) {
     let Some(watcher) = watcher else {
         return;
     };
     // Typed and script-set control values are laid out as their markup.
-    let live = session.rendering_document();
+    let live = (
+        session.rendering_document(),
+        session.rendering_stylesheets(),
+    );
     if shown.as_ref() == Some(&live) {
         return;
     }
-    log::debug!("page script changed the DOM; relaying it for layout");
+    log::debug!("page script changed the DOM or its styles; relaying them for layout");
     *shown = Some(live.clone());
-    watcher(live);
+    watcher(live.0, live.1.map(Arc::from));
 }
 
 /// Publishes the session's focus to `slot` and, when it differs from
@@ -1956,7 +1972,7 @@ fn run_page_events(
 ) {
     let mut session: Option<browser::PageSession> = None;
     // The tree the shell lays out and who to tell when scripts change it.
-    let mut shown: Option<html::HTMLDocument> = None;
+    let mut shown: Option<ShownDom> = None;
     let mut watcher: Option<DomChanged> = None;
     let mut shown_focus: Option<PageFocus> = None;
     let mut focus_watcher: Option<FocusChanged> = None;
@@ -2059,7 +2075,13 @@ fn run_page_events(
                             .initial_script_errors()
                             .first()
                             .map(ToString::to_string);
-                        shown = Some(html::parse_raw_html(&page.html));
+                        // The first layout used the loaded markup and sheets.
+                        shown = Some((
+                            html::parse_raw_html(&page.html),
+                            loaded
+                                .rendering_stylesheets()
+                                .map(|_| page.stylesheets.clone()),
+                        ));
                         report_dom_change(&loaded, &mut shown, watcher.as_ref());
                         report_focus_change(
                             &loaded,
@@ -3428,7 +3450,7 @@ mod tests {
     fn page_handle_reads_runs_scripts_and_clicks_from_another_thread() {
         let events = PageEvents::new();
         let (dom_sender, relayed) = mpsc::channel();
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = dom_sender.send(dom);
         }));
         events.load(
@@ -3538,7 +3560,7 @@ mod tests {
 
         let (changed_tx, changed_rx) = mpsc::channel();
         let events = PageEvents::new();
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = changed_tx.send(dom);
         }));
         events.load(&page, test_alert_sink(), test_runtime(), 1.0);
@@ -3596,7 +3618,7 @@ mod tests {
         let (dom_tx, dom_rx) = mpsc::channel();
         let (focus_tx, focus_rx) = mpsc::channel();
         let events = PageEvents::new();
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = dom_tx.send(dom);
         }));
         events.watch_focus(Arc::new(move |focus| {
@@ -4236,7 +4258,7 @@ mod tests {
             ],
             resources: Default::default(),
         };
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = changed_tx.send(dom);
         }));
         events.load(&page, test_alert_sink(), test_runtime(), 1.0);
@@ -4264,7 +4286,7 @@ mod tests {
         let (changed_tx, changed_rx) = mpsc::channel();
         let events = PageEvents::new();
         let page = toggling_page();
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = changed_tx.send(dom);
         }));
         events.load_with_viewport(
@@ -4297,6 +4319,59 @@ mod tests {
         events.click(Some(target));
         events.snapshot_html().expect("session should answer");
         assert!(changed_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn style_sheet_media_changed_by_a_script_reaches_the_layout() {
+        let (changed_tx, changed_rx) = mpsc::channel();
+        let events = PageEvents::new();
+        let hidden = ".x { display: none }";
+        let shown = ".x { display: block; width: 80px; height: 30px }";
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: format!(
+                "<html><head><style>{hidden}</style><style id=s media=print>{shown}</style>\
+                 </head><body><div class=x>Gmail</div>\
+                 <script>document.getElementById('s').media = 'all';</script></body></html>"
+            ),
+            stylesheets: vec![hidden.into(), format!("@media print {{\n{shown}\n}}")],
+            scripts: vec!["document.getElementById('s').media = 'all';".into()],
+            resources: browser::PageResources {
+                stylesheet_elements: Some(Arc::from([])),
+                ..Default::default()
+            },
+        };
+        events.watch_dom(Arc::new(move |dom, sheets| {
+            let _ = changed_tx.send((dom, sheets));
+        }));
+        events.load(&page, test_alert_sink(), test_runtime(), 1.0);
+        let (dom, sheets) = changed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the media change should be reported");
+        let sheets = sheets.expect("loaded pages report their live style sheets");
+        assert_eq!(&sheets[..], [hidden, shown]);
+
+        let state = css::SelectorState::default();
+        let before = PageLayout::new_with_document_state_at(
+            &page,
+            Some(&dom),
+            200,
+            100,
+            state,
+            Duration::ZERO,
+        );
+        assert!(rect_for_class(&before, "x").is_none_or(|rect| rect.width == 0.0));
+        let after = PageLayout::new_with_media(
+            &page,
+            Some(&dom),
+            Some(&sheets),
+            (200, 100),
+            PageMedia::default(),
+            state,
+            Duration::ZERO,
+        );
+        let rect = rect_for_class(&after, "x").expect("the print sheet now applies");
+        assert_eq!((rect.width, rect.height), (80.0, 30.0));
     }
 
     #[test]
