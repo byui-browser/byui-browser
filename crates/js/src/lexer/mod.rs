@@ -234,7 +234,14 @@ pub enum Token {
         /// Original source for each substitution, used for contextual regex
         /// parsing. Empty for token streams assembled without source text.
         sources: Vec<String>,
+        /// Raw source text of each quasi, with escapes undecoded and line
+        /// terminators normalized to `\n`, as tagged templates receive it in
+        /// `strings.raw`. Has the same length as `quasis`.
+        raws: Vec<String>,
     },
+    /// A private name such as `#count`, used for private class members.
+    /// Holds the name without the `#`.
+    PrivateName(String),
     /// Unrecognized source character. Kept in the stream so callers can
     /// report unsupported syntax without the lexer silently dropping it.
     Unknown(char),
@@ -268,18 +275,21 @@ pub struct SpannedToken {
 /// tokenized recursively (up to 32 levels deep) and kept inside the token. A
 /// template that is not closed produces [`Token::Invalid`].
 ///
-/// Numbers support decimal and `0x`/`0X` hexadecimal literals, producing
-/// IEEE 754 doubles. Binary/octal prefixes, numeric separators, and bigint
-/// suffixes are not supported.
+/// Numbers support decimal, `0x` hexadecimal, `0o` octal, and `0b` binary
+/// literals with `_` numeric separators, producing IEEE 754 doubles. A BigInt
+/// suffix (`10n`) is accepted but the literal becomes the equivalent
+/// [`Token::Number`]: the engine has no BigInt type, so large BigInt literals
+/// lose precision and `typeof 10n` is `"number"`.
 ///
 /// Strings may use single or double quotes. Supported escapes are `\n`, `\r`,
 /// `\t`, `\b`, `\f`, `\v`, `\0` (when not followed by a digit), `\xHH`,
 /// `\uHHHH`, `\u{H...}`, line continuations, and identity escapes such as
 /// `\'` or `\q`. Surrogate-pair `\u` escapes are combined into one character.
 ///
-/// Limitations: legacy octal escapes (`\1`, `\01`, ...), `\8`, `\9`, and lone
-/// surrogate escapes are unsupported because Rust strings cannot hold
-/// unpaired surrogates. These, malformed hexadecimal escapes, raw line breaks
+/// String literals also accept the legacy octal escapes `\1` through
+/// `\377` and the identity escapes `\8` and `\9`; template literals reject
+/// them. Rust strings cannot hold unpaired surrogates, so a lone
+/// surrogate escape such as `\ud802` decodes to U+FFFD REPLACEMENT CHARACTER. These, malformed hexadecimal escapes, raw line breaks
 /// in strings, unterminated strings, and malformed numeric literals produce
 /// [`Token::Invalid`]. Other unsupported characters produce
 /// [`Token::Unknown`]. This lexer intentionally returns tokens rather than
@@ -314,7 +324,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
 /// Uses the same lexical rules and error tokens as [`tokenize`].
 pub fn tokenize_spanned(input: &str) -> Vec<SpannedToken> {
     let mut chars = input.char_indices().peekable();
-    let (tokens, _) = scan_tokens(input, &mut chars, 0, false);
+    let (tokens, _) = scan_tokens(input, &mut chars, 0, false, None);
 
     log::debug!(
         "tokenized {} bytes into {} tokens",
@@ -329,6 +339,22 @@ pub fn tokenize_spanned(input: &str) -> Vec<SpannedToken> {
     tokens
 }
 
+/// Tokenizes `input` until a token would start at an offset for which
+/// `stop` returns `true`. Returns the tokens and that offset, or `None` when
+/// the end of input was reached first.
+///
+/// Lexing is context-free outside template substitutions, so a caller that
+/// already holds tokens starting at the returned offset can keep them.
+pub(crate) fn tokenize_spanned_until(
+    input: &str,
+    stop: &dyn Fn(usize) -> bool,
+) -> (Vec<SpannedToken>, Option<usize>) {
+    let mut chars = input.char_indices().peekable();
+    let (tokens, stopped) = scan_tokens(input, &mut chars, 0, false, Some(stop));
+    let offset = stopped.then(|| chars.peek().map_or(input.len(), |(index, _)| *index));
+    (tokens, offset)
+}
+
 /// How deeply template literals may nest inside `${}` substitutions.
 const MAX_TEMPLATE_NESTING: usize = 32;
 
@@ -340,6 +366,7 @@ fn scan_tokens(
     chars: &mut Chars<'_>,
     nesting: usize,
     in_substitution: bool,
+    stop: Option<&dyn Fn(usize) -> bool>,
 ) -> (Vec<SpannedToken>, bool) {
     let mut tokens = Vec::new();
     let mut brace_depth = 0usize;
@@ -348,6 +375,9 @@ fn scan_tokens(
         if is_js_whitespace(ch) {
             chars.next();
             continue;
+        }
+        if stop.is_some_and(|stop| stop(start)) {
+            return (tokens, true);
         }
 
         if in_substitution && ch == '}' && brace_depth == 0 {
@@ -402,6 +432,20 @@ fn scan_tokens(
             scan_template(input, chars, nesting)
         } else if is_identifier_start(ch) || ch == '\\' {
             scan_identifier(chars)
+        } else if ch == '#' && start == 0 && input.starts_with("#!") {
+            skip_line_comment(chars);
+            continue;
+        } else if ch == '#'
+            && chars
+                .clone()
+                .nth(1)
+                .is_some_and(|(_, next)| is_identifier_start(next) || next == '\\')
+        {
+            chars.next();
+            match scan_identifier(chars) {
+                Token::Identifier(name) | Token::EscapedKeyword(name) => Token::PrivateName(name),
+                other => private_keyword_name(other),
+            }
         } else {
             chars.next();
             scan_punctuator(chars, ch)
@@ -548,41 +592,49 @@ fn scan_template(input: &str, chars: &mut Chars<'_>, nesting: usize) -> Token {
     let mut quasis = Vec::new();
     let mut expressions = Vec::new();
     let mut sources = Vec::new();
+    let mut raws = Vec::new();
     let mut current = String::new();
     let mut error: Option<&'static str> = None;
+    let mut raw_start = chars.peek().map_or(input.len(), |(index, _)| *index);
+    let raw =
+        |start: usize, end: usize| input[start..end].replace("\r\n", "\n").replace('\r', "\n");
 
     loop {
-        let Some((_, ch)) = chars.next() else {
+        let Some((index, ch)) = chars.next() else {
             return Token::Invalid("unterminated template literal".into());
         };
         match ch {
             '`' => {
                 quasis.push(current);
+                raws.push(raw(raw_start, index));
                 return match error {
                     Some(message) => Token::Invalid(message.into()),
                     None => Token::Template {
                         quasis,
                         expressions,
                         sources,
+                        raws,
                     },
                 };
             }
             '$' if take_if(chars, '{') => {
                 quasis.push(std::mem::take(&mut current));
+                raws.push(raw(raw_start, index));
                 let source_start = chars.peek().map_or(input.len(), |(index, _)| *index);
-                let (inner, closed) = scan_tokens(input, chars, nesting + 1, true);
+                let (inner, closed) = scan_tokens(input, chars, nesting + 1, true, None);
                 if !closed {
                     return Token::Invalid("unterminated template literal".into());
                 }
                 let source_end = chars.peek().map_or(input.len(), |(index, _)| *index) - 1;
                 sources.push(input[source_start..source_end].into());
                 expressions.push(inner.into_iter().map(|entry| entry.token).collect());
+                raw_start = source_end + 1;
             }
             '\r' => {
                 take_if(chars, '\n');
                 current.push('\n');
             }
-            '\\' => match decode_escape(chars) {
+            '\\' => match decode_escape(chars, false) {
                 None => return Token::Invalid("unterminated template literal".into()),
                 Some(Ok(Some(decoded))) => current.push(decoded),
                 Some(Ok(None)) => {}
@@ -629,19 +681,37 @@ fn scan_number(input: &str, chars: &mut Chars<'_>) -> Token {
     let start = chars.peek().expect("number begins with a character").0;
     let mut prefix = chars.clone();
     prefix.next();
-    if input[start..].starts_with('0') && matches!(prefix.peek(), Some((_, 'x' | 'X'))) {
+    let radix = match (input[start..].starts_with('0'), prefix.peek()) {
+        (true, Some((_, 'x' | 'X'))) => Some(16),
+        (true, Some((_, 'o' | 'O'))) => Some(8),
+        (true, Some((_, 'b' | 'B'))) => Some(2),
+        _ => None,
+    };
+    if let Some(radix) = radix {
         chars.next();
         chars.next();
-        let digits_start = start + 2;
-        let mut digits = 0;
+        let mut digits = String::new();
+        let mut malformed = false;
+        let mut last_separator = true;
         while let Some((_, ch)) = chars.peek().copied() {
-            if !ch.is_ascii_hexdigit() {
+            if ch == '_' {
+                malformed |= last_separator;
+                last_separator = true;
+                chars.next();
+                continue;
+            }
+            if !ch.is_digit(radix) {
                 break;
             }
-            digits += 1;
+            last_separator = false;
+            digits.push(ch);
             chars.next();
         }
-        if digits == 0
+        malformed |= last_separator;
+        // A BigInt suffix keeps the literal's numeric value; see `tokenize`.
+        take_if(chars, 'n');
+        if digits.is_empty()
+            || malformed
             || chars
                 .peek()
                 .is_some_and(|(_, ch)| is_identifier_continue(*ch) || *ch == '\\')
@@ -652,53 +722,118 @@ fn scan_number(input: &str, chars: &mut Chars<'_>) -> Token {
             {
                 chars.next();
             }
-            return Token::Invalid("malformed hexadecimal number".into());
+            return Token::Invalid(match radix {
+                16 => "malformed hexadecimal number".into(),
+                _ => "malformed number".into(),
+            });
         }
-        return Token::Number(hexadecimal_value(
-            &input[digits_start..digits_start + digits],
-        ));
+        let value = if radix == 16 {
+            hexadecimal_value(&digits)
+        } else {
+            digits.chars().fold(0.0, |value: f64, digit| {
+                value * f64::from(radix) + f64::from(digit.to_digit(radix).unwrap_or(0))
+            })
+        };
+        return Token::Number(value);
     }
-    let mut end = start;
+    let mut text = String::new();
     let mut seen_decimal = false;
     let mut seen_exponent = false;
     let mut exponent_needs_digit = false;
     let mut malformed = false;
+    let mut previous_digit = false;
 
-    while let Some((index, ch)) = chars.peek().copied() {
+    while let Some((_, ch)) = chars.peek().copied() {
         if ch.is_ascii_digit() {
-            end = index + ch.len_utf8();
+            text.push(ch);
             chars.next();
             exponent_needs_digit = false;
+            previous_digit = true;
+        } else if ch == '_' {
+            // Numeric separators must sit between two digits.
+            chars.next();
+            let next_digit = chars.peek().is_some_and(|(_, next)| next.is_ascii_digit());
+            malformed |= !previous_digit || !next_digit;
+            previous_digit = false;
         } else if ch == '.' {
-            end = index + ch.len_utf8();
+            text.push(ch);
             chars.next();
             if seen_decimal || seen_exponent {
                 malformed = true;
             }
             seen_decimal = true;
+            previous_digit = false;
         } else if (ch == 'e' || ch == 'E') && !seen_exponent {
-            end = index + ch.len_utf8();
+            text.push(ch);
             chars.next();
             seen_exponent = true;
             exponent_needs_digit = true;
-            if matches!(chars.peek(), Some((_, '+' | '-'))) {
-                let (sign_index, sign) = chars.next().expect("peeked exponent sign exists");
-                end = sign_index + sign.len_utf8();
+            previous_digit = false;
+            if let Some((_, sign @ ('+' | '-'))) = chars.peek().copied() {
+                chars.next();
+                text.push(sign);
             }
         } else {
             break;
         }
     }
+    // BigInt literal such as `10n`: lexed as the equivalent number.
+    if !seen_decimal && !seen_exponent && chars.peek().is_some_and(|(_, ch)| *ch == 'n') {
+        chars.next();
+    }
 
-    let number_text = &input[start..end];
     if malformed || exponent_needs_digit {
-        Token::Invalid(format!("malformed number {number_text:?}"))
+        Token::Invalid(format!("malformed number {text:?}"))
     } else {
-        number_text.parse::<f64>().map_or_else(
-            |_| Token::Invalid(format!("malformed number {number_text:?}")),
+        text.parse::<f64>().map_or_else(
+            |_| Token::Invalid(format!("malformed number {text:?}")),
             Token::Number,
         )
     }
+}
+
+/// Recovers the name of a private name spelled like a keyword, such as
+/// `#default`.
+fn private_keyword_name(token: Token) -> Token {
+    const KEYWORDS: [&str; 33] = [
+        "let",
+        "var",
+        "const",
+        "if",
+        "else",
+        "while",
+        "do",
+        "for",
+        "function",
+        "return",
+        "throw",
+        "try",
+        "catch",
+        "finally",
+        "break",
+        "continue",
+        "switch",
+        "case",
+        "default",
+        "class",
+        "extends",
+        "new",
+        "this",
+        "super",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "typeof",
+        "void",
+        "delete",
+        "in",
+        "instanceof",
+    ];
+    KEYWORDS
+        .iter()
+        .find(|name| keyword(name).as_ref() == Some(&token))
+        .map_or(token, |name| Token::PrivateName((*name).to_owned()))
 }
 
 // Keep the leading 53 bits plus guard/sticky bits, then round once to
@@ -760,7 +895,7 @@ fn scan_string(chars: &mut Chars<'_>, quote: char) -> Token {
             continue;
         }
 
-        let Some(decoded) = decode_escape(chars) else {
+        let Some(decoded) = decode_escape(chars, true) else {
             return Token::Invalid("unterminated string literal".into());
         };
         match decoded {
@@ -780,7 +915,10 @@ fn scan_string(chars: &mut Chars<'_>, quote: char) -> Token {
 /// Returns `None` at the end of input, `Ok(None)` for a line continuation
 /// that contributes no character, and `Err` for an unsupported or invalid
 /// escape.
-fn decode_escape(chars: &mut Chars<'_>) -> Option<Result<Option<char>, &'static str>> {
+fn decode_escape(
+    chars: &mut Chars<'_>,
+    legacy_octal: bool,
+) -> Option<Result<Option<char>, &'static str>> {
     let (_, escape) = chars.next()?;
     Some(match escape {
         'n' => Ok(Some('\n')),
@@ -795,6 +933,22 @@ fn decode_escape(chars: &mut Chars<'_>) -> Option<Result<Option<char>, &'static 
         'f' => Ok(Some('\u{000C}')),
         'v' => Ok(Some('\u{000B}')),
         '0' if !chars.peek().is_some_and(|(_, next)| next.is_ascii_digit()) => Ok(Some('\0')),
+        // Sloppy-mode string literals keep legacy octal escapes (`\101`).
+        '0'..='7' if legacy_octal => {
+            let mut value = escape.to_digit(8).unwrap_or(0);
+            let limit = if escape <= '3' { 2 } else { 1 };
+            for _ in 0..limit {
+                match chars.peek().and_then(|(_, next)| next.to_digit(8)) {
+                    Some(digit) => {
+                        value = value * 8 + digit;
+                        chars.next();
+                    }
+                    None => break,
+                }
+            }
+            char::from_u32(value).map(Some).ok_or(INVALID_ESCAPE)
+        }
+        '8' | '9' if legacy_octal => Ok(Some(escape)),
         '0'..='9' => Err(UNSUPPORTED_ESCAPE),
         'x' => read_hex_digits(chars, 2)
             .and_then(char::from_u32)
@@ -810,7 +964,8 @@ fn decode_escape(chars: &mut Chars<'_>) -> Option<Result<Option<char>, &'static 
 fn read_unicode_escape(chars: &mut Chars<'_>) -> Result<char, &'static str> {
     let code_unit = read_unicode_code_point(chars).ok_or(INVALID_ESCAPE)?;
     if !(0xD800..=0xDBFF).contains(&code_unit) {
-        return char::from_u32(code_unit).ok_or(UNSUPPORTED_ESCAPE);
+        // A lone low surrogate cannot be held in a Rust string.
+        return Ok(char::from_u32(code_unit).unwrap_or(char::REPLACEMENT_CHARACTER));
     }
 
     let mut lookahead = chars.clone();
@@ -822,7 +977,8 @@ fn read_unicode_escape(chars: &mut Chars<'_>) -> Result<char, &'static str> {
         let combined = 0x10000 + ((code_unit - 0xD800) << 10) + (low - 0xDC00);
         return char::from_u32(combined).ok_or(INVALID_ESCAPE);
     }
-    Err(UNSUPPORTED_ESCAPE)
+    // A lone high surrogate cannot be held in a Rust string either.
+    Ok(char::REPLACEMENT_CHARACTER)
 }
 
 /// Reads `HHHH` or `{H...}` after `\u`, returning the code point value. A

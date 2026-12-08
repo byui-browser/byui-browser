@@ -6,7 +6,7 @@ use crate::ast::{CatchClause, Expr, Statement, VarKind};
 use crate::bytecode::IterationKind;
 use std::rc::Rc;
 
-impl Compiler {
+impl Compiler<'_> {
     pub(super) fn compile_do_while(
         &mut self,
         body: &Statement,
@@ -117,7 +117,11 @@ impl Compiler {
     ) -> Result<bool, CompileError> {
         let outer_scope = self.scopes.len();
         let loop_scope = self.enter_block()?;
-        self.add_binding(loop_scope, name, kind)?;
+        // A `var` binding lives in the function scope; `let`/`const` get a
+        // fresh binding for every iteration.
+        if kind != VarKind::Var {
+            self.add_binding(loop_scope, name, kind)?;
+        }
         let enter = self.chunk.emit(Instruction::EnterScope(0));
         self.emit_scope_declarations(loop_scope)?;
         self.compile_expression(source)?;
@@ -240,6 +244,16 @@ impl Compiler {
         is_completion: bool,
         label: Option<&str>,
     ) -> Result<bool, CompileError> {
+        // The case clauses share one block scope for their declarations.
+        let scope = self.enter_block()?;
+        for case in cases {
+            self.collect_block_bindings(scope, &case.consequent)?;
+        }
+        let enter = self.chunk.emit(Instruction::EnterScope(0));
+        self.emit_scope_declarations(scope)?;
+        for case in cases {
+            self.hoist_functions(&case.consequent)?;
+        }
         self.compile_expression(discriminant)?;
         let mut entries = Vec::with_capacity(cases.len());
         let mut default_jump = None;
@@ -310,6 +324,9 @@ impl Compiler {
         for jump in breaks {
             self.patch_to(jump, end)?;
         }
+        self.chunk.code[enter] = Instruction::EnterScope(self.scopes[scope].slots);
+        self.chunk.emit(Instruction::ExitScope);
+        self.scopes.pop();
         if !is_completion {
             self.chunk.emit(Instruction::Pop);
         }
@@ -450,6 +467,7 @@ impl Compiler {
             continues: Vec::new(),
             iterator: false,
         });
+        let closures_before = self.closures;
         let exit = if let Some(condition) = condition {
             self.compile_expression(condition)?;
             let exit = self.emit_placeholder(Instruction::JumpIfFalse(usize::MAX))?;
@@ -464,6 +482,11 @@ impl Compiler {
             self.chunk.emit(Instruction::Pop);
         }
         let update_target = self.chunk.current_offset();
+        // Closures created in this iteration keep its `let` bindings; the
+        // next iteration continues with copies.
+        if self.closures > closures_before && self.scopes[loop_scope].slots > 0 {
+            self.chunk.emit(Instruction::RenewScope);
+        }
         let continues = match self.control.last_mut() {
             Some(Control::Loop {
                 continue_target,
@@ -526,7 +549,7 @@ fn internal(message: &str) -> CompileError {
     }
 }
 
-impl Compiler {
+impl Compiler<'_> {
     /// Lowers `break` or `continue`: leaves every handler between here and
     /// the loop, running `finally` blocks, discards the values and scopes
     /// opened inside the loop body, then jumps.

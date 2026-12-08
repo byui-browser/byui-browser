@@ -26,6 +26,52 @@ pub enum Instruction {
     },
     /// Discards the value at the top of the stack.
     Pop,
+    /// Moves the value `n` places below the top to the top: with `n = 2`,
+    /// `[a, b, c]` becomes `[b, c, a]`. The inverse of [`Self::MoveTop`].
+    Lift(u16),
+    /// Pushes the next value of the active iterator (see
+    /// [`Self::IteratorStart`]), or `undefined` once it is exhausted. Array
+    /// destructuring uses it for each element.
+    IteratorStep,
+    /// Pushes a new array holding every remaining value of the active
+    /// iterator. Array destructuring uses it for a rest element.
+    IteratorRest,
+    /// Object destructuring rest: pops `count` keys, then the source, and
+    /// pushes a new object with the source's own enumerable properties
+    /// except those keys.
+    ObjectRest(u16),
+    /// Replaces the innermost scope with a fresh scope holding the same
+    /// values, so closures created in one iteration of a `for (let ...)`
+    /// loop keep that iteration's bindings.
+    RenewScope,
+    /// Pushes a new array of the call arguments from this zero-based
+    /// position on; used for rest parameters.
+    LoadArgumentsFrom(u16),
+    /// Pushes `new.target`: the constructor of the running construction, or
+    /// `undefined` in an ordinary call.
+    LoadNewTarget,
+    /// `super(...args)` with spread arguments: pops the argument array and
+    /// runs the parent constructor like [`Self::SuperCall`].
+    SuperCallSpread,
+    /// Reads `super[key]`: pops the key and pushes the property from the
+    /// home object's prototype.
+    LoadSuperComputedProperty,
+    /// Suspends the running async function until the popped value settles.
+    /// When resumed, the fulfilled value is pushed, or the rejection reason
+    /// is thrown at this point.
+    Await,
+    /// Suspends the running generator, producing the popped value from
+    /// `next()`. When resumed, the value passed to `next` is pushed, or the
+    /// value passed to `throw` is thrown at this point.
+    Yield,
+    /// Pops a value and pushes its iterator, from its `Symbol.iterator`
+    /// method.
+    GetIterator,
+    /// One step of `yield*`: with `[iterator, received]` on the stack, calls
+    /// `iterator.next(received)`. When the result is done, both are replaced
+    /// by its value and execution jumps to the target; otherwise the
+    /// iterator stays and the result's value is pushed for re-yielding.
+    DelegateNext(usize),
     /// Swaps the two values at the top of the stack.
     Swap,
     /// Jumps unconditionally to an instruction offset.

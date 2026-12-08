@@ -118,7 +118,7 @@ fn data(value: &Value) -> Option<Arc<PromiseData>> {
 }
 
 /// Creates a pending promise.
-fn new_promise() -> Object {
+pub(crate) fn new_promise() -> Object {
     let promise = Object::with_prototype(Some(promise_prototype()));
     promise.set_internal(Arc::new(PromiseData {
         inner: Mutex::new((State::Pending, Vec::new())),
@@ -212,7 +212,7 @@ fn resolve_with(promise: &Object, value: Value) {
 
 /// A `resolve` / `reject` pair for `promise` that together take effect at
 /// most once.
-fn resolving_functions(promise: &Object) -> (Function, Function) {
+pub(crate) fn resolving_functions(promise: &Object) -> (Function, Function) {
     let done = Arc::new(AtomicBool::new(false));
     let resolve = {
         let (promise, done) = (promise.clone(), Arc::clone(&done));
@@ -245,7 +245,11 @@ fn resolving_functions(promise: &Object) -> (Function, Function) {
 }
 
 /// `promise.then(on_fulfilled, on_rejected)`, returning the derived promise.
-fn then(promise: &Object, on_fulfilled: Option<Function>, on_rejected: Option<Function>) -> Object {
+pub(crate) fn then(
+    promise: &Object,
+    on_fulfilled: Option<Function>,
+    on_rejected: Option<Function>,
+) -> Object {
     let derived = new_promise();
     let reaction = Reaction {
         on_fulfilled,
@@ -268,7 +272,7 @@ fn then(promise: &Object, on_fulfilled: Option<Function>, on_rejected: Option<Fu
 
 /// `Promise.resolve(value)`: `value` itself if it is a promise, otherwise a
 /// new promise resolved with it.
-fn promise_resolve(value: Value) -> Object {
+pub(crate) fn promise_resolve(value: Value) -> Object {
     if let Value::Object(object) = &value
         && object.internal::<PromiseData>().is_some()
     {

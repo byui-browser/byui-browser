@@ -65,37 +65,56 @@ fn parse_for(parser: &mut Parser<'_>) -> ParseResult<Statement> {
             Some(Token::Const) => crate::ast::VarKind::Const,
             _ => unreachable!(),
         };
-        let name = parser.identifier("for initializer")?;
-        let init = if parser.consume(&Token::Assign) {
-            Some(parser.parse_expression(0)?)
-        } else {
-            None
-        };
-        let is_of = consume_of(parser);
+        let target = parser.parse_binding_target("for initializer")?;
+        let is_of = !matches!(parser.peek_at(1), Some(Token::Assign)) && consume_of(parser);
         let is_in = !is_of && parser.consume(&Token::In);
         if is_of || is_in {
-            let iterable = parser.parse_sequence()?;
+            let iterable = if is_of {
+                parser.parse_expression(0)?
+            } else {
+                parser.parse_sequence()?
+            };
             parser.expect(&Token::RightParen, "for iteration")?;
             parser.loops.push(parser.function_depth);
             let body = body_statement(parser);
             parser.loops.pop();
+            let mut body = body?;
+            let name = match target {
+                crate::ast::Pattern::Identifier(name) => name,
+                pattern => {
+                    body = Statement::Block(vec![
+                        Statement::DestructuringDeclaration {
+                            kind,
+                            pattern,
+                            init: Expr::Identifier(FOR_TARGET_BINDING.into()),
+                        },
+                        body,
+                    ]);
+                    FOR_TARGET_BINDING.to_owned()
+                }
+            };
+            let kind = if name == FOR_TARGET_BINDING {
+                VarKind::Let
+            } else {
+                kind
+            };
             return Ok(if is_of {
                 Statement::ForOf {
                     kind,
                     name,
                     iterable,
-                    body: Box::new(body?),
+                    body: Box::new(body),
                 }
             } else {
                 Statement::ForIn {
                     kind,
                     name,
                     object: iterable,
-                    body: Box::new(body?),
+                    body: Box::new(body),
                 }
             });
         }
-        let declaration = super::declaration::finish_list(parser, kind, name, init)?;
+        let declaration = super::declaration::finish_list(parser, kind, target)?;
         parser.expect(&Token::Semicolon, "for initializer")?;
         Some(Box::new(declaration))
     } else {
@@ -155,7 +174,7 @@ fn consume_of(parser: &mut Parser<'_>) -> bool {
 /// `for (init; condition; update)` head. The loop is lowered to a `let`
 /// loop over a hidden binding whose body first assigns that binding to the
 /// target, so every engine runs it without a separate AST form. Destructuring
-/// targets such as `for ([a, b] of pairs)` are not supported.
+/// targets such as `for ([a, b] of pairs)` assign through a pattern.
 fn parse_for_in_of_target(parser: &mut Parser<'_>) -> ParseResult<Option<Statement>> {
     let start = parser.position;
     // Precedence above every binary operator stops the left-hand side before
@@ -168,17 +187,29 @@ fn parse_for_in_of_target(parser: &mut Parser<'_>) -> ParseResult<Option<Stateme
     let is_in = !is_of && parser.consume(&Token::In);
     let assignment = (is_of || is_in)
         .then(|| {
-            super::super::expressions::simple_assignment(
-                target,
-                Expr::Identifier(FOR_TARGET_BINDING.into()),
-            )
+            let value = Expr::Identifier(FOR_TARGET_BINDING.into());
+            match target {
+                target @ (Expr::Array(_) | Expr::Object(_)) => {
+                    super::super::patterns::expression_to_pattern(target).map(|pattern| {
+                        Expr::DestructuringAssign {
+                            pattern: Box::new(pattern),
+                            value: Box::new(value),
+                        }
+                    })
+                }
+                target => super::super::expressions::simple_assignment(target, value),
+            }
         })
         .flatten();
     let Some(assignment) = assignment else {
         parser.position = start;
         return Ok(None);
     };
-    let iterable = parser.parse_sequence()?;
+    let iterable = if is_of {
+        parser.parse_expression(0)?
+    } else {
+        parser.parse_sequence()?
+    };
     parser.expect(&Token::RightParen, "for iteration")?;
     parser.loops.push(parser.function_depth);
     let body = body_statement(parser);

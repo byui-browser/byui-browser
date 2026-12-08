@@ -63,6 +63,7 @@ impl Vm {
                 frame_depth: handler.frame_depth,
                 stack_height: handler.stack_height,
                 scope_depth: handler.scope_depth,
+                iterator_depth: 0,
             })
             .collect();
         self.steps_remaining = budget.steps;

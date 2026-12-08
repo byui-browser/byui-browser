@@ -83,6 +83,10 @@ pub struct FunctionTemplate {
     /// sloppy one sees the global object. Other strict-mode restrictions are
     /// not enforced.
     pub strict: bool,
+    /// Whether calls run the body as an async function, returning a promise.
+    pub is_async: bool,
+    /// Whether calls return a generator object that runs the body lazily.
+    pub is_generator: bool,
     /// The function body, shared by every function value made from this
     /// template. Its [`Chunk::functions`] hold nested templates.
     pub chunk: Arc<Chunk>,
@@ -220,6 +224,7 @@ impl Chunk {
                 | Instruction::JumpIfTrue(_)
                 | Instruction::JumpIfNullish(_)
                 | Instruction::IteratorNext(_)
+                | Instruction::DelegateNext(_)
                 | Instruction::EnterTry(_)
         ) {
             return Err("instruction is not patchable");
@@ -239,6 +244,7 @@ impl Chunk {
             | Instruction::JumpIfTrue(target_slot)
             | Instruction::JumpIfNullish(target_slot)
             | Instruction::IteratorNext(target_slot)
+            | Instruction::DelegateNext(target_slot)
             | Instruction::EnterTry(target_slot) => *target_slot = target,
             _ => return Err("instruction is not patchable"),
         }

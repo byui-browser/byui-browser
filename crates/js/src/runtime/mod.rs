@@ -538,26 +538,6 @@ impl Function {
         }
     }
 
-    /// Creates a bytecode function. Constructors (plain functions and
-    /// classes) get a `prototype` object, `prototype` itself when given and a
-    /// fresh one otherwise, whose `constructor` refers back to the function
-    /// without keeping it alive.
-    pub(crate) fn from_template(
-        template: Arc<FunctionTemplate>,
-        home_object: Option<Object>,
-        parent: Option<Function>,
-        prototype: Option<Object>,
-    ) -> Self {
-        Self::from_template_with_captures(
-            template,
-            home_object,
-            parent,
-            prototype,
-            Vec::new(),
-            None,
-        )
-    }
-
     /// Creates a bytecode function with captured lexical bindings.
     pub(crate) fn from_template_with_captures(
         template: Arc<FunctionTemplate>,
@@ -1313,7 +1293,9 @@ impl GlobalState {
                     name,
                     ..
                 } => declare_lexical(&self.lexical, name, *kind == VarKind::Let, None)?,
-                Statement::FunctionDeclaration { name, params, body } => {
+                Statement::FunctionDeclaration {
+                    name, params, body, ..
+                } => {
                     let function = Value::Function(Function::script(
                         name.clone(),
                         params.clone(),
@@ -1450,6 +1432,9 @@ impl Interpreter {
     ) -> JsResult<Completion> {
         match statement {
             Statement::Empty => Ok(Completion::Normal(None)),
+            Statement::DestructuringDeclaration { .. } => {
+                Err(unsupported_here("destructuring declarations"))
+            }
             Statement::Expression(expression) => {
                 Ok(Completion::Normal(Some(self.evaluate(expression, scope)?)))
             }
@@ -1679,7 +1664,15 @@ impl Interpreter {
             }
             Expr::SuperCall { .. } | Expr::SuperMember { .. } => Err(unsupported_here("`super`")),
             Expr::Identifier(name) => read(scope, name),
-            Expr::FunctionExpression { name, params, body } => {
+            Expr::FunctionExpression {
+                name,
+                params,
+                body,
+                flags,
+            } => {
+                if flags.is_coroutine() {
+                    return Err(unsupported_here("async functions and generators"));
+                }
                 let closure = if name.is_some() {
                     child_scope(scope)
                 } else {
@@ -1698,7 +1691,14 @@ impl Interpreter {
                 }
                 Ok(function)
             }
-            Expr::ArrowFunction { params, body } => {
+            Expr::ArrowFunction {
+                params,
+                body,
+                flags,
+            } => {
+                if flags.is_coroutine() {
+                    return Err(unsupported_here("async functions"));
+                }
                 let body = match body {
                     ArrowBody::Expression(expression) => {
                         vec![Statement::Return(Some((**expression).clone()))]
@@ -1899,6 +1899,15 @@ impl Interpreter {
             )),
             Expr::Spread(_) => Err(JsError::runtime(
                 "spread outside an array, call, or object literal",
+            )),
+            Expr::DestructuringAssign { .. }
+            | Expr::Await(_)
+            | Expr::Yield { .. }
+            | Expr::TaggedTemplate { .. }
+            | Expr::NewTarget
+            | Expr::ArgumentsFrom(_)
+            | Expr::SuperComputedMember(_) => Err(unsupported_here(
+                "destructuring, `await`, `yield`, tagged templates, `new.target`, and rest parameters",
             )),
         }
     }
@@ -2353,7 +2362,9 @@ fn hoist_lexical_declarations(
                 name,
                 ..
             } => declare_lexical(scope, name, *kind == VarKind::Let, None)?,
-            Statement::FunctionDeclaration { name, params, body } => {
+            Statement::FunctionDeclaration {
+                name, params, body, ..
+            } => {
                 let function = Value::Function(Function::script(
                     name.clone(),
                     params.clone(),
