@@ -416,6 +416,24 @@ impl Context<'_> {
                         .flatten()
                 }),
         };
+        // A definite height is clamped by `max-height` and `min-height`
+        // before children resolve percentages against it (CSS 2.2 §10.7).
+        let specified_height = specified_height.map(|height| {
+            if matches!(block.contents, BlockContents::Replaced(_)) {
+                return height;
+            }
+            height
+                .min(
+                    style
+                        .content_height_for(style.max_height, basis, cb.height)
+                        .unwrap_or(f32::INFINITY),
+                )
+                .max(
+                    style
+                        .content_height_for(style.min_height, basis, cb.height)
+                        .unwrap_or(0.0),
+                )
+        });
 
         let edges = FlowEdges {
             collapse_top: !block.establishes_bfc && padding.top == 0.0,
@@ -1559,7 +1577,19 @@ impl Context<'_> {
                 // Percentages and `auto` resolve against an indefinite
                 // containing block when measuring intrinsic sizes.
                 let width = replaced.used_size(&block.style, None, None).0;
-                (width, width)
+                // A percentage `max-width` makes the box compressible: its
+                // min-content contribution is zero (CSS Sizing 3 §5.2.2), so a
+                // shrinking container scales it. Percentage widths are not
+                // treated so yet, which keeps fixed-size icon wrappers in flex
+                // rows at their width.
+                let relative = |size: Dimension| {
+                    matches!(
+                        size,
+                        Dimension::Percent(_) | Dimension::Calc { .. } | Dimension::Expr(_)
+                    )
+                };
+                let compressible = relative(block.style.max_width);
+                (if compressible { 0.0 } else { width }, width)
             }
         }
     }

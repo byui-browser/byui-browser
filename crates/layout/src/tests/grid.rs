@@ -341,3 +341,31 @@ fn text_only_grid_containers_form_one_anonymous_item() {
     assert_close(grid.children[0].rect.x, 150.0);
     assert_close(grid.children[0].rect.width, 50.0);
 }
+
+#[test]
+fn percentages_inside_resolve_against_the_max_height_clamped_height() {
+    // Google's logo area: a 100%-tall item capped by max-height, centered
+    // by an auto top margin, with a percentage-tall spacer inside.
+    let (document, tree) = lay_out(
+        "<body><div id='g'><div id='i'><div id='s'></div></div></div></body>",
+        "body{margin:0} #g{display:grid;height:240px;grid-template-rows:minmax(0,1fr)} \
+         #i{height:100%;max-height:230px;margin-top:auto} #s{height:calc(100% - 200px)}",
+        400.0,
+    );
+    let item = rect(&tree, &document, "i");
+    assert_eq!((item.y, item.height), (10.0, 230.0));
+    assert_close(rect(&tree, &document, "s").height, 30.0);
+}
+
+#[test]
+fn images_with_percentage_max_width_shrink_with_a_centered_item() {
+    let (document, tree) = lay_out(
+        "<body><div id='g'><div id='i'><svg id='m' width='500' height='200'></svg></div></div></body>",
+        "body{margin:0} #g{display:grid;justify-items:center;width:300px} \
+         #m{max-width:100%;display:block}",
+        400.0,
+    );
+    let item = rect(&tree, &document, "i");
+    assert_eq!((item.x, item.width), (0.0, 300.0));
+    assert_close(rect(&tree, &document, "m").width, 300.0);
+}
