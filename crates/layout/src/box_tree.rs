@@ -314,6 +314,7 @@ impl StyleMap {
         root: Option<NodeID>,
         viewport: crate::Size,
         fonts: &dyn crate::FontMetrics,
+        images: &dyn ImageMetrics,
     ) -> Self {
         let root_font_size = root
             .and_then(|root| styles.value_for(root, "font-size"))
@@ -344,6 +345,11 @@ impl StyleMap {
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
+                if let Some(layers) =
+                    crate::background::resolve_images(&style.background_layers, images)
+                {
+                    style.background_layers = layers.into();
+                }
                 Some(Rc::new(style))
             })
             .collect();
@@ -366,6 +372,11 @@ impl StyleMap {
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
+                if let Some(layers) =
+                    crate::background::resolve_images(&style.background_layers, images)
+                {
+                    style.background_layers = layers.into();
+                }
                 let inherited = group_alpha.get(&index).copied().unwrap_or(1.0);
                 apply_inline_alpha(&mut style, inherited);
                 style.flex_item = matches!(

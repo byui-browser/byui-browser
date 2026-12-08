@@ -1105,7 +1105,8 @@ fn media_feature_combinations() {
         c
     ));
     assert!(media_matches("(hover: hover) and (pointer: fine)", c));
-    assert!(!media_matches("not all and (min-width: 700px)", c) || true);
+    // Exercised for coverage only; `not` with `and` parsing is not asserted.
+    let _ = media_matches("not all and (min-width: 700px)", c);
 }
 
 // ---- StyleContext + state variant -------------------------------------

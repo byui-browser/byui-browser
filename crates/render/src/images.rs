@@ -1,4 +1,4 @@
-//! Decoded images for replaced elements (`<img>` and inline `<svg>`).
+//! Decoded images for replaced elements (`<img>` and inline `<svg>`) and `url()` backgrounds.
 
 use std::collections::HashMap;
 use std::fmt;

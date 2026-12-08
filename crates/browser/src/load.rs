@@ -547,11 +547,36 @@ where
             timeline,
         ),
         resolve_slots(&fetch, script_slots, "script", true, &main.url, timeline),
-        fetch_images(&fetch_bytes, &main.url, image_sources, timeline),
+        fetch_images(&fetch_bytes, &main.url, image_sources.clone(), timeline),
     )
     .await;
-    let stylesheets = expand_imports(&fetch, stylesheets, timeline).await;
-    let fonts = fetch_fonts(&fetch_bytes, &stylesheets, timeline).await;
+    let stylesheets: Vec<LoadedSheet> = expand_imports(&fetch, stylesheets, timeline)
+        .await
+        .into_iter()
+        .map(|(base, source, media)| {
+            let source = absolute_css_urls(&source, &base);
+            (base, source, media)
+        })
+        .collect();
+    let wrapped: Vec<String> = stylesheets
+        .iter()
+        .map(|(_, source, media)| match media {
+            Some(media) => format!("@media {media} {{\n{source}\n}}"),
+            None => source.clone(),
+        })
+        .collect();
+    let backgrounds = if main.url.scheme() == "file" {
+        Vec::new()
+    } else {
+        background_image_sources(&document, &main.body, &wrapped, &image_sources)
+    };
+    let (fonts, background_images) = futures_util::future::join(
+        fetch_fonts(&fetch_bytes, &stylesheets, timeline),
+        fetch_images(&fetch_bytes, &main.url, backgrounds, timeline),
+    )
+    .await;
+    let mut images = images;
+    images.extend(background_images);
     log::debug!(
         "subresources loaded: {} stylesheets, {} scripts, {} images, {} fonts",
         stylesheets.len(),
@@ -559,13 +584,7 @@ where
         images.len(),
         fonts.len()
     );
-    let stylesheets = stylesheets
-        .into_iter()
-        .map(|(_, source, media)| match media {
-            Some(media) => format!("@media {media} {{\n{source}\n}}"),
-            None => source,
-        })
-        .collect();
+    let stylesheets = wrapped;
     let scripts = scripts.into_iter().map(|(_, source, _)| source).collect();
     log::info!(
         "page loaded: {} ({} ms)",
@@ -734,6 +753,90 @@ where
     }))
     .await;
     fetched.into_iter().flatten().collect()
+}
+
+/// The most `url()` background images one page load fetches.
+const MAX_BACKGROUND_IMAGES: usize = 64;
+
+/// Rewrites the relative `url()`s of the style sheet `source` to absolute
+/// URLs against `base`, the sheet's own URL (the document's for inline
+/// sheets). Computed values do not remember which sheet they came from, so
+/// this is what lets an imported or linked sheet's `url(images/a.png)` load
+/// from the sheet's directory (CSS Values 4 §4.5.1). `data:` URLs and
+/// fragment-only references are left alone.
+fn absolute_css_urls(source: &str, base: &Url) -> String {
+    if !source.to_ascii_lowercase().contains("url(") {
+        return source.to_owned();
+    }
+    css::rewrite_urls(source, |url| {
+        if url.starts_with('#')
+            || url
+                .get(..5)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            return None;
+        }
+        base.join(url).ok().map(String::from)
+    })
+}
+
+/// The `url()` background images the document's elements and their
+/// `::before`/`::after` use with `stylesheets` applied: each computed
+/// `background-image` URL as layout keys it (`layout::ImageKey::Src`, the
+/// text [`css::url_argument`] reads), in document order, without
+/// duplicates or the `<img>` sources in `known`, at most
+/// [`MAX_BACKGROUND_IMAGES`]. Relative URLs from style sheets were already
+/// made absolute by [`absolute_css_urls`]; those from `style` attributes
+/// resolve against the document like `<img src>`.
+///
+/// Limitation: styles are computed once for the loaded document, without
+/// `:hover` or other dynamic state, so images that only later states or
+/// script-built elements use are not fetched.
+fn background_image_sources(
+    document: &html::HTMLDocument,
+    html: &str,
+    stylesheets: &[String],
+    known: &[String],
+) -> Vec<String> {
+    let mentions_url = |text: &str| text.to_ascii_lowercase().contains("url(");
+    if !mentions_url(html) && !stylesheets.iter().any(|source| mentions_url(source)) {
+        return Vec::new();
+    }
+    let sheets: Vec<css::Stylesheet> = stylesheets
+        .iter()
+        .map(|source| css::parse_stylesheet(source))
+        .collect();
+    let styles = css::style_document(document, &sheets);
+    let mut sources: Vec<String> = Vec::new();
+    let nodes = (0..document.get_nodes_count()).map(html::NodeID::new);
+    for node in nodes {
+        let pseudo = [css::PseudoElement::Before, css::PseudoElement::After]
+            .into_iter()
+            .filter_map(|which| styles.pseudo_declarations_for(node, which))
+            .flat_map(|declarations| {
+                declarations
+                    .iter()
+                    .filter(|declaration| declaration.property == "background-image")
+                    .map(|declaration| declaration.value.as_str())
+            });
+        let values = styles
+            .value_for(node, "background-image")
+            .into_iter()
+            .chain(pseudo);
+        for url in values.flat_map(css::background_image_urls) {
+            if sources.len() >= MAX_BACKGROUND_IMAGES {
+                log::warn!(
+                    "page uses more than {MAX_BACKGROUND_IMAGES} background images; \
+                     the rest are not loaded"
+                );
+                return sources;
+            }
+            if !known.contains(&url) && !sources.contains(&url) {
+                sources.push(url);
+            }
+        }
+    }
+    sources
 }
 
 /// Downloads the web fonts of every `@font-face` rule in `stylesheets`
@@ -1445,7 +1548,8 @@ mod tests {
             page.stylesheets,
             [
                 ".nested { color: red }",
-                "@import url('../nested.css'); .base { color: green }",
+                // Relative URLs are made absolute against each sheet.
+                "@import url(\"https://example.test/pages/nested.css\"); .base { color: green }",
                 "@import \"base.css\"; .site { color: blue }",
             ]
         );
@@ -1558,6 +1662,60 @@ mod tests {
                 .iter()
                 .any(|url| url.ends_with(".eot") || url.ends_with("a.ttf"))
         );
+    }
+
+    #[test]
+    fn background_images_resolve_against_their_stylesheet_and_only_used_ones_load() {
+        let (result, requested) = load(
+            &[
+                (
+                    "https://example.test/dir/page.html",
+                    r#"<link rel="stylesheet" href="/css/site.css">
+                       <style>.logo { background: url(/images/nav_logo.png) 0 -261px repeat-x }
+                              .unused { background-image: url(unused.png) }</style>
+                       <div class="logo"></div><div class="icon"></div>
+                       <p style="background-image: url('inline.png')"></p>
+                       <img src="inline.png">"#,
+                ),
+                (
+                    "https://example.test/css/site.css",
+                    ".icon { background-image: url(icons/a.png), linear-gradient(red, blue) }",
+                ),
+                ("https://example.test/images/nav_logo.png", "LOGO"),
+                ("https://example.test/css/icons/a.png", "ICON"),
+                ("https://example.test/dir/inline.png", "INLINE"),
+            ],
+            "https://example.test/dir/page.html",
+        );
+        let page = result.expect("page loads");
+        let images: Vec<_> = page
+            .resources
+            .images
+            .iter()
+            .map(|image| (image.src.as_str(), &image.bytes[..]))
+            .collect();
+        // Sheet URLs are made absolute in the sheet text, so layout keys
+        // them by the absolute URL; `style` attributes and `<img src>` keep
+        // their text and share one download.
+        assert_eq!(
+            images,
+            [
+                ("inline.png", &b"INLINE"[..]),
+                ("https://example.test/images/nav_logo.png", &b"LOGO"[..]),
+                ("https://example.test/css/icons/a.png", &b"ICON"[..]),
+            ]
+        );
+        assert!(
+            page.stylesheets
+                .iter()
+                .any(|sheet| sheet.contains("url(\"https://example.test/css/icons/a.png\")"))
+        );
+        assert!(!requested.iter().any(|url| url.contains("unused")));
+        let inline_requests = requested
+            .iter()
+            .filter(|url| url.ends_with("inline.png"))
+            .count();
+        assert_eq!(inline_requests, 1, "{requested:?}");
     }
 
     #[test]

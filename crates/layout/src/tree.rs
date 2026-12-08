@@ -28,8 +28,9 @@ pub struct BoxStyle {
     /// The background color, or `None` when it is transparent or unsupported.
     pub background_color: Option<CssColor>,
     /// The background image layers, first (topmost) layer first; empty for
-    /// `none`. They paint above the color, clipped to the rounded border box
-    /// and placed in [`BoxStyle::background_area`]. On the viewport box they
+    /// `none`. They paint above the color, placed in each layer's
+    /// `background-origin` box and clipped to its `background-clip` box
+    /// (the rounded border box by default). On the viewport box they
     /// are the canvas's, positioned against the root element's box.
     pub background_layers: Arc<[BackgroundLayer]>,
     /// The computed `color`, used for text.

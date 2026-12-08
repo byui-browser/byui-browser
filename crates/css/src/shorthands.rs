@@ -990,6 +990,8 @@ mod tests {
                 ("background-position".into(), "center".into()),
                 ("background-size".into(), "auto".into()),
                 ("background-repeat".into(), "repeat".into()),
+                ("background-origin".into(), "padding-box".into()),
+                ("background-clip".into(), "border-box".into()),
             ]
         );
         assert_eq!(

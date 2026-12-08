@@ -442,6 +442,11 @@ const VALUE_FEATURES: &[ValueFeature] = &[
         check: || differs("#t{background-image:linear-gradient(#ff0000, #0000ff)}", ""),
     },
     ValueFeature {
+        name: "Background url() images",
+        detect: |p, v| matches!(p, "background" | "background-image") && calls(v, "url"),
+        check: super::pictures::url_backgrounds_paint,
+    },
+    ValueFeature {
         name: "!important",
         detect: |_, v| v.ends_with("!important"),
         check: || {
@@ -1216,7 +1221,7 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             &format!("#t{{background-image:linear-gradient(red,blue);{property}:10px 10px}}"),
             "#t{background-image:linear-gradient(red,blue)}",
         )),
-        // `url()` images are reported as a partial-support gap instead.
+        // `url()` images are probed as a value feature, with a loaded picture.
         "background-image" => Some(differs(
             "#t{background-image:linear-gradient(red,blue)}",
             "",
@@ -1233,6 +1238,24 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             ),
             "#t{background-image:linear-gradient(red,blue);background-size:10px 10px}",
         )),
+        // Cross-axis alignment only shows when the line is taller than its
+        // items, so give the flex container a definite height. The prefixed
+        // aliases (`-webkit-box-align` included) take the same keywords.
+        "align-items" | "-webkit-align-items" | "-webkit-box-align" => Some(differs(
+            &format!("#t{{display:flex;height:100px;{property}:center}}"),
+            "#t{display:flex;height:100px}",
+        )),
+        "align-self" | "-webkit-align-self" => Some(differs(
+            &format!("#t{{display:flex;height:100px}}#c{{{property}:center}}"),
+            "#t{display:flex;height:100px}",
+        )),
+        // The origin only matters for a box that is transformed.
+        "transform-origin" | "-webkit-transform-origin" | "-ms-transform-origin" => Some(differs(
+            &format!("#t{{transform:scale(.5);{property}:left 0}}"),
+            "#t{transform:scale(.5)}",
+        )),
+        // `fill` paints SVG shapes, which the fixture has none of.
+        "fill" => Some(super::pictures::fill_paints_svg_shapes()),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
             page.list.items.iter().any(|item| {
                 matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)
@@ -1304,8 +1327,11 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             "#t{text-decoration:underline;text-decoration-skip-ink:none}",
         )),
 
-        "animation" => Some(same(
-            "@keyframes probe{from{height:40px}to{height:40px}}#t{animation:probe 1s linear infinite}",
+        "animation" | "-webkit-animation" => Some(same(
+            &format!(
+                "@keyframes probe{{from{{height:40px}}to{{height:40px}}}}\
+                 #t{{{property}:probe 1s linear infinite}}"
+            ),
             "#t{height:40px}",
         )),
         "min-height" => Some(same("#t{height:10px;min-height:100px}", "#t{height:100px}")),
@@ -1363,10 +1389,6 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
     for declaration in declarations {
         let value = declaration.value.trim().to_ascii_lowercase();
         let gap = match declaration.property.as_str() {
-            "background" | "background-image" if calls(&value, "url") => Some((
-                "Background url() images",
-                "Background images from url() are not loaded or painted; the layer keeps its place, so the other layers and the background color still paint.",
-            )),
             "background" | "background-image"
                 if [
                     "radial-gradient",

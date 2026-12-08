@@ -30,6 +30,9 @@ struct FlexLine {
     leading: f32,
     extra_gap: f32,
     cross: f32,
+    /// The distance from the line's cross start to the shared baseline of
+    /// its `baseline`-aligned items (row containers only).
+    baseline: f32,
 }
 
 impl CollapsibleMargin {
@@ -1104,6 +1107,7 @@ impl Context<'_> {
                 leading,
                 extra_gap,
                 cross: 0.0,
+                baseline: 0.0,
             });
         }
         let definite_cross = if column {
@@ -1112,8 +1116,9 @@ impl Context<'_> {
             style.content_height(Some(width), height)
         };
         // Each item's `align-self`, defaulting to the container's
-        // `align-items`; `normal` and `baseline` act as `stretch` and
-        // `flex-start` (baseline alignment is not implemented).
+        // `align-items`; `normal` acts as `stretch`. Baseline alignment
+        // applies in rows; in a column (whose cross axis is horizontal) it
+        // falls back to `flex-start` (CSS Flexbox 1 §8.3).
         let alignment = |item: &BlockBox| -> &'static str {
             let own = item.style.flex_align_self.as_str();
             let value = if own == "auto" {
@@ -1124,7 +1129,9 @@ impl Context<'_> {
             match value {
                 "center" => "center",
                 "flex-end" | "end" | "self-end" => "flex-end",
-                "flex-start" | "start" | "self-start" | "baseline" => "flex-start",
+                "baseline" | "first baseline" | "last baseline" if !column => "baseline",
+                "flex-start" | "start" | "self-start" | "baseline" | "first baseline"
+                | "last baseline" => "flex-start",
                 _ => "stretch",
             }
         };
@@ -1216,6 +1223,14 @@ impl Context<'_> {
                 lay_out_item(item, *target, cross_size)
             })
             .collect();
+        // An item's first baseline below its border-box top: its first
+        // line box's, or, with no line boxes, its bottom border edge
+        // (CSS Flexbox 1 §8.5).
+        let item_baseline = |result: &BlockResult| {
+            let fragment = &result.fragment;
+            first_baseline(fragment)
+                .map_or(fragment.rect.height, |baseline| baseline - fragment.rect.y)
+        };
         let outer_cross = |item: &BlockBox, result: &BlockResult| {
             let (margin, size) = (used_margins(item), result.fragment.rect);
             if column {
@@ -1232,9 +1247,21 @@ impl Context<'_> {
                 .clone()
                 .map(|i| outer_cross(list[i], &results[i]))
                 .fold(0.0_f32, f32::max);
+            // Baseline-aligned items share a baseline, so the line must
+            // fit the tallest part above it plus the tallest part below.
+            let (mut above, mut below) = (0.0_f32, 0.0_f32);
+            for i in line.range.clone() {
+                if alignment(list[i]) != "baseline" || cross_auto(list[i]) != (false, false) {
+                    continue;
+                }
+                let start = used_margins(list[i]).top + item_baseline(&results[i]);
+                above = above.max(start);
+                below = below.max(outer_cross(list[i], &results[i]) - start);
+            }
+            line.baseline = above;
             line.cross = match definite_cross {
                 Some(cross) if !wraps => cross,
-                _ => content,
+                _ => content.max(above + below),
             };
         }
         // `align-content` distributes a multi-line container's free cross
@@ -1341,6 +1368,7 @@ impl Context<'_> {
                 let cross_free = line_cross - outer_cross;
                 let aligned = match (alignment(item), reverse) {
                     ("center", _) => cross_free / 2.0,
+                    ("baseline", false) => line.baseline - margin.top - item_baseline(&result),
                     ("flex-end", false) | (_, true) if alignment(item) != "flex-end" => {
                         if reverse {
                             cross_free
@@ -1600,6 +1628,19 @@ pub(crate) fn placement(style: &ComputedStyle) -> Placement {
         Position::Static if style.is_floated() => Placement::Float,
         Position::Static => Placement::InFlow,
     }
+}
+
+/// The baseline of the first line box inside a box, in the same
+/// coordinates as the box's rect, skipping out-of-flow children.
+fn first_baseline(layout_box: &LayoutBox) -> Option<f32> {
+    if let Some(line) = layout_box.lines.first() {
+        return Some(line.baseline);
+    }
+    layout_box
+        .children
+        .iter()
+        .filter(|child| child.placement == Placement::InFlow)
+        .find_map(first_baseline)
 }
 
 /// Clips every text run in `lines`, including those of nested inline

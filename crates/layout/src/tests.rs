@@ -162,6 +162,43 @@ fn webkit_flexbox_aliases_place_items_on_both_axes() {
 }
 
 #[test]
+fn flex_row_baseline_alignment_lines_up_first_baselines() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='small'>a</div><div id='big'>b</div>\
+         <div id='top'>c</div></div></body>",
+        "body { margin: 0 } #container { display: flex; align-items: baseline } \
+         #small { font-size: 10px } #big { font-size: 30px; padding-top: 10px } \
+         #top { align-self: flex-start; font-size: 10px }",
+        300.0,
+    );
+    let baseline = |name: &str| box_for(&tree, &document, name).lines[0].baseline;
+    assert_close(baseline("small"), baseline("big"));
+    assert!(box_for(&tree, &document, "small").rect.y > 10.0);
+    assert_close(box_for(&tree, &document, "top").rect.y, 0.0);
+    // The line holds the tallest part above and below the shared baseline.
+    let big = box_for(&tree, &document, "big");
+    assert_close(
+        box_for(&tree, &document, "container").rect.height,
+        big.rect.height,
+    );
+}
+
+#[test]
+fn flex_align_items_center_and_end_place_items_on_the_cross_axis() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='a'></div><div id='b'></div>\
+         <div id='c'></div></div></body>",
+        "body { margin: 0 } #container { display: flex; height: 100px; align-items: center } \
+         #a, #b, #c { width: 10px; height: 20px } #b { align-self: flex-end } \
+         #c { align-self: stretch; height: auto }",
+        300.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.y, 40.0);
+    assert_close(box_for(&tree, &document, "b").rect.y, 80.0);
+    assert_close(box_for(&tree, &document, "c").rect.height, 100.0);
+}
+
+#[test]
 fn flex_basis_overrides_the_main_size_before_growth() {
     let (document, tree) = lay_out(
         "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",

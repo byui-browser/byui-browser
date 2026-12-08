@@ -16,6 +16,8 @@ css = { workspace = true }
 js = { workspace = true }
 layout = { workspace = true }
 paint = { workspace = true }
+# SVG paint probes rasterize inline `<svg>` to see its colors.
+render = { workspace = true }
 
 [lints]
 workspace = true

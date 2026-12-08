@@ -32,12 +32,13 @@ pub(crate) struct Context<'a> {
 /// - Canvas background propagation from the root element or `body`
 ///   (CSS Backgrounds 3 §2.11.2).
 ///
-/// `display:flex` and `display:inline-flex` use a single-line flex subset with
-/// `flex-direction:row|column`, `flex-basis`, `flex-grow`, `flex-shrink`, and
-/// `gap`. Main-axis free-space distribution and `align-items` start, center,
-/// and end placement are supported for definite cross sizes. Wrapping, full
-/// baseline/stretch alignment, and anonymous flex items for mixed text are
-/// not implemented.
+/// `display:flex` and `display:inline-flex` (and the `-webkit-box` /
+/// `-webkit-flex` aliases) support `flex-direction:row|column`, `flex-wrap`,
+/// `order`, `flex-basis`, `flex-grow`, `flex-shrink`, `gap`,
+/// `justify-content`, `align-content`, and `align-items` / `align-self`
+/// (`stretch`, `flex-start`/`start`, `flex-end`/`end`, `center`, and
+/// `baseline`; first-baseline alignment applies in rows and falls back to
+/// `flex-start` in columns). Reverse directions are not implemented.
 /// Grid currently supports one column of items with explicit
 /// `grid-template-rows` length/percentage/`auto` tracks. Items start at their
 /// row's beginning but retain natural sizes. Columns, `repeat()`, flexible
@@ -93,10 +94,13 @@ pub(crate) struct Context<'a> {
 /// replaced elements, ordinary blocks, and flex items on their main axis;
 /// cross-axis flex item minimums and other `min-*`/`max-*` constraints are
 /// incomplete.
-/// `background-image` paints `linear-gradient()` layers, placed by
-/// `background-size`, `background-position`, and `background-repeat`; see
-/// [`BackgroundLayer`](crate::BackgroundLayer). `url()` and other images, the
-/// remaining background layer properties, and standards-complete
+/// `background-image` paints `linear-gradient()` and `url()` layers, placed
+/// by `background-size`, `background-position`, `background-repeat`,
+/// `background-origin`, and `background-clip`; see
+/// [`BackgroundLayer`](crate::BackgroundLayer). A `url()` layer draws the
+/// picture `images` has under [`ImageKey::Src`](crate::ImageKey::Src) of its
+/// URL text, so [`layout_document`] (which has no images) leaves it empty.
+/// Other image functions, `background-attachment`, and standards-complete
 /// `vertical-align` are not implemented.
 /// Content may overflow the viewport; the root box's rect stays viewport-sized.
 ///
@@ -144,7 +148,7 @@ pub fn layout_document_with_images(
     if root.is_none() {
         log::debug!("document has no root element; laying out an empty canvas");
     }
-    let style_map = StyleMap::new(document, styles, root, viewport, fonts);
+    let style_map = StyleMap::new(document, styles, root, viewport, fonts, images);
     let icb = build_initial_containing_block(document, &style_map, images);
     let context = Context { fonts };
     let mut tree = LayoutTree {
