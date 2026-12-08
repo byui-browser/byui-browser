@@ -289,14 +289,73 @@ pub(crate) fn value(name: &str) -> Option<Value> {
 /// `Array.prototype`, so the generic array methods (`slice`, `indexOf`,
 /// `forEach`, ...) work on typed arrays.
 ///
+/// `set(source, offset)` copies an array, typed array, or other array-like
+/// into the receiver starting at `offset`, converting each value as an
+/// element write does; it throws a `RangeError` when the source does not
+/// fit.
+///
 /// Limitation: all typed-array kinds share this one prototype, so
 /// `new Int8Array(1) instanceof Uint8Array` holds, and methods such as
-/// `slice` return plain arrays rather than typed arrays.
+/// `slice` return plain arrays rather than typed arrays. `subarray` is not
+/// implemented because typed arrays do not share an underlying buffer.
 fn typed_array_prototype() -> Object {
     static PROTOTYPE: OnceLock<Object> = OnceLock::new();
     PROTOTYPE
-        .get_or_init(|| Object::with_prototype(Some(super::intrinsics::array_prototype())))
+        .get_or_init(|| {
+            let prototype = Object::with_prototype(Some(super::intrinsics::array_prototype()));
+            prototype.set_method("set", Arc::new(typed_array_set));
+            prototype.set_enumerable("set", false);
+            prototype
+        })
         .clone()
+}
+
+/// `TypedArray.prototype.set(source, offset = 0)`.
+fn typed_array_set(args: &[Value]) -> JsResult<Value> {
+    let target = super::host_this();
+    let Value::Object(object) = &target else {
+        return Err(super::intrinsics::type_error(
+            "TypedArray.prototype.set called on a non-typed-array",
+        ));
+    };
+    let length = match object.get("length") {
+        Some(Value::Number(length)) => length as usize,
+        _ => 0,
+    };
+    let offset = match args.get(1) {
+        None | Some(Value::Undefined) => 0.0,
+        Some(value) => super::conversions::to_number(value).trunc(),
+    };
+    if offset.is_nan() || offset < 0.0 {
+        return Err(super::intrinsics::range_error("offset is out of bounds"));
+    }
+    let offset = offset as usize;
+    let source = match args.first() {
+        Some(source @ (Value::Array(_) | Value::Object(_))) => {
+            super::array_methods::elements(source)?
+        }
+        _ => Vec::new(),
+    };
+    if offset.saturating_add(source.len()) > length {
+        return Err(super::intrinsics::range_error("offset is out of bounds"));
+    }
+    for (index, value) in source.into_iter().enumerate() {
+        let number = Value::Number(super::conversions::to_number(&value));
+        object.set_property((offset + index).to_string(), number)?;
+    }
+    Ok(Value::Undefined)
+}
+
+/// The values of an array-like constructor argument (an array, typed
+/// array, or object with a `length`), or `None` for other arguments.
+fn array_like_source(argument: Option<&Value>) -> JsResult<Option<Vec<Value>>> {
+    match argument {
+        Some(source @ Value::Array(_)) => super::array_methods::elements(source).map(Some),
+        Some(source @ Value::Object(object)) if object.get("length").is_some() => {
+            super::array_methods::elements(source).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn typed_array_constructor(name: &'static str) -> Function {
@@ -304,15 +363,10 @@ fn typed_array_constructor(name: &'static str) -> Function {
         name,
         Arc::new(move |_| Err(JsError::new(format!("Constructor {name} requires 'new'")))),
         Arc::new(move |args| {
-            let count = match args.first() {
-                Some(Value::Array(array)) => array
-                    .get("length")
-                    .and_then(|v| match v {
-                        Value::Number(n) => Some(n as usize),
-                        _ => None,
-                    })
-                    .unwrap_or(0),
-                Some(Value::Number(n)) => checked_length(*n)?,
+            let source = array_like_source(args.first())?;
+            let count = match (&source, args.first()) {
+                (Some(values), _) => values.len(),
+                (None, Some(Value::Number(n))) => checked_length(*n)?,
                 _ => 0,
             };
             let bytes_per_element = match name {
@@ -321,14 +375,10 @@ fn typed_array_constructor(name: &'static str) -> Function {
                 _ => 1,
             };
             let data = Arc::new(Mutex::new(vec![0.0; count]));
-            if let Some(Value::Array(array)) = args.first() {
+            if let Some(values) = &source {
                 let mut target = data.lock().unwrap();
-                for (i, slot) in target.iter_mut().enumerate() {
-                    *slot = array
-                        .get(&i.to_string())
-                        .map(|v| numeric_value(&v))
-                        .unwrap_or(0.0);
-                    *slot = convert_typed(name, *slot);
+                for (slot, value) in target.iter_mut().zip(values) {
+                    *slot = convert_typed(name, numeric_value(value));
                 }
             }
             let object = Object::with_prototype(Some(typed_array_prototype()));
@@ -505,24 +555,17 @@ fn uint8_array_constructor() -> Function {
         "Uint8Array",
         Arc::new(|_| Err(JsError::new("Constructor Uint8Array requires 'new'"))),
         Arc::new(|args| {
-            let length = match args.first() {
-                Some(Value::Array(array)) => array
-                    .get("length")
-                    .and_then(|value| match value {
-                        Value::Number(n) => Some(n as usize),
-                        _ => None,
-                    })
-                    .unwrap_or(0),
-                Some(Value::Number(number)) => checked_length(*number)?,
+            let source = array_like_source(args.first())?;
+            let length = match (&source, args.first()) {
+                (Some(values), _) => values.len(),
+                (None, Some(Value::Number(number))) => checked_length(*number)?,
                 _ => 0,
             };
             let bytes = Arc::new(Mutex::new(vec![0_u8; length]));
-            if let Some(Value::Array(array)) = args.first() {
+            if let Some(values) = &source {
                 let mut target = bytes.lock().unwrap();
-                for (index, byte) in target.iter_mut().enumerate() {
-                    if let Some(Value::Number(value)) = array.get(&index.to_string()) {
-                        *byte = to_byte(value);
-                    }
+                for (byte, value) in target.iter_mut().zip(values) {
+                    *byte = to_byte(super::conversions::to_number(value));
                 }
             }
             let object = Object::with_prototype(Some(typed_array_prototype()));
