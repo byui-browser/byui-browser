@@ -390,6 +390,7 @@ pub(crate) fn register_shared_document(
     );
     crate::node::register(realm, &shared_document)?;
     crate::document_properties::install(&document_object, &shared_document);
+    crate::document_properties::register_image_constructor(realm, &shared_document)?;
     crate::event_constructors::register(realm)?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
     let document_value = Value::Object(document_object.clone());

@@ -211,13 +211,16 @@ pub(crate) fn keyboard_event_constructor(arguments: &[Value]) -> JsResult<Value>
 }
 
 /// Wraps `constructor` as a JavaScript function usable with and without `new`.
-fn interface(name: &str, constructor: fn(&[Value]) -> JsResult<Value>) -> Function {
+fn interface(name: &str, constructor: Constructor) -> Function {
     let function: HostFunction = Arc::new(constructor);
     Function::from_host_constructor(name, Arc::clone(&function), function)
 }
 
 /// The event interfaces installed by [`register`], in registration order.
-const INTERFACES: &[(&str, fn(&[Value]) -> JsResult<Value>)] = &[
+/// A host event constructor.
+type Constructor = fn(&[Value]) -> JsResult<Value>;
+
+const INTERFACES: &[(&str, Constructor)] = &[
     ("Event", plain_event_constructor),
     ("CustomEvent", custom_event_constructor),
     ("UIEvent", ui_event_constructor),

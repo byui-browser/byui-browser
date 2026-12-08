@@ -428,7 +428,7 @@ mod tests {
                 &realm,
                 "var log = ''; var b = document.getElementById('b');\
                  b.addEventListener('click', function () { log += 'listener;'; });\
-                 b.onclick = function (event) { log += (this === b) + ':' + this.form.q.value + ';';\
+                 b.onclick = function (event) { log += (this === b) + ':' + document.f.q.value + ';';\
                    return false; };\
                  b.onclick = b.onclick;\
                  var result = b.dispatchEvent(new MouseEvent('click', {cancelable: true}));\

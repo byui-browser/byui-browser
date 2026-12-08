@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod alert;
+mod browsing_context;
 mod console;
 mod crypto;
 mod custom_elements;
@@ -32,6 +33,7 @@ mod selector;
 pub mod session_storage;
 mod timer;
 mod window;
+mod xhr;
 
 pub use alert::{AlertSink, alert, register_alert};
 pub use console::{ConsoleSink, print, register_console, register_print};

@@ -459,8 +459,67 @@ fn install_named_access(object: &Object, document: &Arc<Mutex<Document>>) {
     );
 }
 
+/// Registers the legacy `Image(width, height)` constructor (callable with or
+/// without `new`) as a global and on `window`.
+///
+/// It creates a detached `<img>` element of `document`, setting the `width`
+/// and `height` content attributes when those arguments are given. Setting
+/// `src` on the result only updates the attribute: image loading is not
+/// started, and `load`/`error` events are not fired for such images.
+pub(crate) fn register_image_constructor(
+    realm: &mut js::Realm,
+    document: &Arc<Mutex<Document>>,
+) -> JsResult<()> {
+    let document = Arc::clone(document);
+    let construct: js::HostFunction = Arc::new(move |arguments| {
+        let element = document.lock().unwrap().create_element("img")?;
+        let node = element.node;
+        for (index, attribute) in ["width", "height"].into_iter().enumerate() {
+            if let Some(value) = arguments.get(index)
+                && !matches!(value, Value::Undefined)
+            {
+                let number = match value {
+                    Value::Number(number) => *number,
+                    other => other.to_string().trim().parse().unwrap_or(0.0),
+                };
+                let number = if number.is_finite() && number > 0.0 {
+                    number.trunc() as u32
+                } else {
+                    0
+                };
+                document
+                    .lock()
+                    .unwrap()
+                    .set_attribute(node, attribute, &number.to_string())?;
+            }
+        }
+        wrap_element(&document, node)
+    });
+    let constructor =
+        js::Function::from_host_constructor("Image", Arc::clone(&construct), construct);
+    realm.register_global_value("Image", Value::Function(constructor.clone()))?;
+    if let Some(Value::Object(window)) = realm.registered_global_value("window") {
+        window.set("Image", Value::Function(constructor));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_constructor_creates_detached_img_elements() {
+        let realm = realm_with(PAGE);
+        assert_eq!(
+            eval(
+                &realm,
+                "var i = new Image(3, 4); i.src = '/x.png';\
+                 i.tagName + ',' + i.width + ',' + i.height + ',' + i.getAttribute('src') + ',' +\
+                 document.images.length + ',' + Image().tagName"
+            ),
+            Value::String("IMG,3,4,/x.png,1,IMG".into())
+        );
+    }
+
     use html::parse_raw_html;
     use js::{Realm, Value};
 

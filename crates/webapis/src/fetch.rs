@@ -401,6 +401,12 @@ pub fn register_fetch_with_document_policy(
     document_policy: Option<net::DocumentPolicy>,
 ) -> JsResult<()> {
     crate::request::register(realm, base_url)?;
+    crate::xhr::register(
+        realm,
+        Arc::clone(&controller),
+        base_url,
+        document_policy.clone(),
+    )?;
     let base_url = base_url.map(str::to_owned);
     let function: HostFunction = Arc::new(move |arguments| {
         fetch_with_observer(

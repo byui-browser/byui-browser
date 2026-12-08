@@ -20,9 +20,6 @@ use crate::element::{Element, wrap_element};
 /// owner is this form, in document tree order. Its indexed properties and
 /// methods are live and reflect later DOM mutations.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
-    if is_listed_element(&element.local_name) {
-        install_form_owner(object, element.node, document);
-    }
     if element.local_name != "form" {
         return;
     }
@@ -33,28 +30,6 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         Value::Object(elements_collection(form, document)),
     );
     install_form_named_access(object, form, document);
-}
-
-/// Installs the read-only `form` attribute of listed form controls: the
-/// control's form owner, or `null`.
-fn install_form_owner(object: &Object, control: NodeID, document: &Arc<Mutex<Document>>) {
-    let document = Arc::clone(document);
-    object.define_accessor(
-        "form",
-        Arc::new(move || {
-            let owner = {
-                let locked = document.lock().unwrap();
-                locked
-                    .html_document()
-                    .and_then(|source| form_owner(source, control))
-            };
-            match owner {
-                Some(form) => wrap_element(&document, form),
-                None => Ok(Value::Null),
-            }
-        }),
-        None,
-    );
 }
 
 /// Exposes the form's controls as indexed and named properties of the form

@@ -52,6 +52,7 @@ mod query_selector;
 mod reset;
 mod select;
 mod select_selected_index;
+mod style;
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -118,15 +119,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     let node = element.node;
     object.set("__nodeId", Value::Number(node.get() as f64));
     object.set("localName", Value::String(element.local_name.clone()));
-    let style_value = element
-        .get_attribute("style")
-        .map_or_else(String::new, str::to_owned);
-    let style = Object::new();
-    style.set("cssText", Value::String(style_value.clone()));
-    for (name, value) in parse_inline_style(&style_value) {
-        style.set(css_property_to_js(&name), Value::String(value));
-    }
-    object.set("style", Value::Object(style));
+    object.set_read_only("style", Value::Object(style::style_object(node, &document)));
     let get_attribute_document = document.clone();
     object.set_method(
         "getAttribute",

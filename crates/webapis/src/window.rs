@@ -963,7 +963,6 @@ fn register_window_object(
     if let Some(console) = realm.registered_global_value("console") {
         window.set("console", console);
     }
-    let self_window = window.clone();
     let navigator = Object::new();
     navigator.set_read_only("userAgent", Value::String(common::USER_AGENT.into()));
     navigator.set_read_only(
@@ -1007,14 +1006,7 @@ fn register_window_object(
     let timer_this = Value::Object(window.clone());
     let nesting_context = Arc::new(AtomicU32::new(0));
 
-    window.set_method(
-        "self",
-        Arc::new(move |_| Ok(Value::Object(self_window.clone()))),
-    );
-    window.set_method(
-        "navigator",
-        Arc::new(move |_| Ok(Value::Object(navigator_for_window.clone()))),
-    );
+    window.set_read_only("navigator", Value::Object(navigator_for_window));
     // A Window without an associated Document has no selection. Document
     // registration replaces this with the document's singleton Selection.
     window.set_method("getSelection", Arc::new(|_| Ok(Value::Null)));
@@ -2924,6 +2916,7 @@ fn register_window_object(
         }),
     );
 
+    crate::browsing_context::install(realm, &window)?;
     crate::event_handler::define_missing_window_handlers(
         &window,
         &event_target,
