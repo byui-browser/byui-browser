@@ -50,6 +50,11 @@ pub(crate) const CSS_WIDE_KEYWORDS: [&str; 5] =
 /// expands its line component; style, thickness, and explicit color are not
 /// interpreted.
 ///
+/// `gap` sets `row-gap` and `column-gap` from one or two values and is also
+/// kept itself, since flex layout reads it directly. `grid-row` and
+/// `grid-column` expand to their `-start` and `-end` longhands; the `grid`,
+/// `grid-template`, and `grid-area` shorthands are not supported.
+///
 /// Other declarations are returned unchanged. An invalid shorthand value
 /// expands to nothing, matching CSS's rule that invalid declarations are
 /// dropped. CSS-wide keywords such as `inherit` are copied to every longhand.
@@ -184,6 +189,12 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             );
             Vec::new()
         });
+    }
+    if declaration.property == "gap" {
+        return expand_gap(declaration);
+    }
+    if matches!(declaration.property.as_str(), "grid-row" | "grid-column") {
+        return expand_grid_lines(declaration);
     }
     if declaration.property == "overflow" {
         return expand_overflow(&declaration.value);
@@ -500,6 +511,53 @@ fn expand_font(value: &str) -> Option<Vec<Declaration>> {
     values[6] = after;
     log::trace!("expanding font shorthand `{value}`");
     Some(longhands(values))
+}
+
+/// Expands `gap: <row> [<column>]` into `row-gap` and `column-gap`; one value
+/// sets both. The `gap` declaration itself is kept too, since layout falls
+/// back to it when a longhand is missing.
+fn expand_gap(declaration: &Declaration) -> Vec<Declaration> {
+    let parts = split_components(&declaration.value);
+    let (row, column) = match *parts {
+        [both] => (both, both),
+        [row, column] => (row, column),
+        _ => return vec![declaration.clone()],
+    };
+    let longhand = |property: &str, value: &str| Declaration {
+        property: property.to_owned(),
+        value: value.to_owned(),
+    };
+    vec![
+        declaration.clone(),
+        longhand("row-gap", row),
+        longhand("column-gap", column),
+    ]
+}
+
+/// Expands `grid-row` and `grid-column`, `<line> [ / <line> ]`, into their
+/// `-start` and `-end` longhands. An omitted end is `auto`, except that a
+/// CSS-wide keyword sets both. Named lines are passed through but not
+/// supported by layout, so the rule that an omitted end copies a named start
+/// is not implemented.
+fn expand_grid_lines(declaration: &Declaration) -> Vec<Declaration> {
+    let value = declaration.value.trim();
+    let lines: Vec<&str> = value.split('/').map(str::trim).collect();
+    let (start, end) = match *lines {
+        [both] if CSS_WIDE_KEYWORDS.contains(&both.to_ascii_lowercase().as_str()) => (both, both),
+        [start] if !start.is_empty() => (start, "auto"),
+        [start, end] if !start.is_empty() && !end.is_empty() => (start, end),
+        _ => {
+            log::debug!("dropping invalid {} value `{value}`", declaration.property);
+            return Vec::new();
+        }
+    };
+    [("start", start), ("end", end)]
+        .into_iter()
+        .map(|(edge, value)| Declaration {
+            property: format!("{}-{edge}", declaration.property),
+            value: value.to_owned(),
+        })
+        .collect()
 }
 
 /// Expands `overflow: <x> [<y>]` into `overflow-x` and `overflow-y`; one
@@ -932,6 +990,33 @@ mod tests {
         let animation = expanded("-webkit-animation", "fade 1s linear");
         assert_eq!(animation.len(), 8);
         assert_eq!(animation[0], ("animation-name".into(), "fade".into()));
+    }
+
+    #[test]
+    fn gap_sets_its_longhands_and_keeps_itself() {
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            expanded("gap", "1px 2%"),
+            [
+                pair("gap", "1px 2%"),
+                pair("row-gap", "1px"),
+                pair("column-gap", "2%")
+            ]
+        );
+        assert_eq!(expanded("gap", "inherit")[2], pair("column-gap", "inherit"));
+        // An invalid value sets no longhand.
+        assert_eq!(expanded("gap", "1px 2px 3px").len(), 1);
+    }
+
+    #[test]
+    fn grid_line_shorthands_expand_to_start_and_end() {
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let columns = |a, b| [pair("grid-column-start", a), pair("grid-column-end", b)];
+        assert_eq!(expanded("grid-column", "1/span 2"), columns("1", "span 2"));
+        assert_eq!(expanded("grid-column", "3"), columns("3", "auto"));
+        assert_eq!(expanded("grid-column", "unset"), columns("unset", "unset"));
+        assert!(expanded("grid-row", "1 / 2 / 3").is_empty());
+        assert!(expanded("grid-row", "1 /").is_empty());
     }
 
     #[test]
