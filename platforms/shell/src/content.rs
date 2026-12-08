@@ -15,6 +15,8 @@ use tiny_skia::Pixmap;
 use unicode_segmentation::UnicodeSegmentation;
 use webapis::{AlertSink, ConsoleSink, LocationNavigate, ViewportSize};
 
+type ElementBoxModel = ([f32; 2], [f32; 4], [f32; 4], [f32; 4]);
+
 pub(crate) struct DevtoolsConsole(pub(crate) Arc<Mutex<devtools::Console>>);
 
 impl ConsoleSink for DevtoolsConsole {
@@ -553,7 +555,7 @@ impl PageLayout {
             None => {
                 let (document, event) =
                     TimelineEvent::measure(EventCategory::Parse, "Parse HTML", || {
-                        html::parse_raw_html(page.html.to_owned())
+                        html::parse_raw_html(&page.html)
                     });
                 timeline.push(event);
                 document
@@ -802,8 +804,8 @@ impl PageLayout {
         )
     }
 
-    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
-        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<([f32; 2], [f32; 4], [f32; 4])> {
+    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<ElementBoxModel> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<ElementBoxModel> {
             if box_.node == Some(node) {
                 return Some((
                     [box_.rect.width, box_.rect.height],
@@ -819,6 +821,12 @@ impl PageLayout {
                         box_.padding.bottom,
                         box_.padding.left,
                     ],
+                    [
+                        box_.style.border_width.top,
+                        box_.style.border_width.right,
+                        box_.style.border_width.bottom,
+                        box_.style.border_width.left,
+                    ],
                 ));
             }
             for line in &box_.lines {
@@ -827,6 +835,7 @@ impl PageLayout {
                         layout::LineFragment::InlineBox(inline) if inline.node == node => {
                             return Some((
                                 [inline.rect.width, inline.rect.height],
+                                [0.0; 4],
                                 [0.0; 4],
                                 [0.0; 4],
                             ));
@@ -1121,7 +1130,7 @@ pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument) + Send + Sync>;
 enum PageCommand {
     Unload,
     Load {
-        page: Page,
+        page: Box<Page>,
         console: Arc<dyn ConsoleSink>,
         alert_sink: Arc<dyn AlertSink>,
         runtime: BrowserRuntime,
@@ -1135,6 +1144,10 @@ enum PageCommand {
     ScrollY(f64),
     DevicePixelRatio(f64),
     Click(Option<NodeID>),
+    EvaluateConsole {
+        source: String,
+        response: mpsc::Sender<Result<String, String>>,
+    },
     Keydown {
         key: String,
         code: String,
@@ -1159,9 +1172,36 @@ enum PageCommand {
     },
     WatchDom(DomChanged),
     Snapshot(mpsc::Sender<String>),
+    /// Applies `actions` in order to the loaded page's storage, then answers
+    /// with a snapshot of every storage area (`None` when no page is loaded).
+    /// When `origin` is set and differs from the loaded page's origin (the
+    /// tab navigated after the panel was drawn), no action is applied.
+    Storage {
+        origin: Option<String>,
+        actions: Vec<(browser::StorageKind, browser::StorageAction)>,
+        response: mpsc::Sender<Option<Vec<browser::StorageSnapshot>>>,
+    },
     /// Answers once every earlier command has been handled.
     Flush(mpsc::Sender<()>),
+    /// Runs a script for an automation client and answers with its
+    /// completion value or error message. DOM changes are relayed for layout.
+    Evaluate {
+        source: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    /// Answers with a copy of the live DOM, or `None` without a session.
+    Document(mpsc::Sender<Option<html::HTMLDocument>>),
+    /// Clicks `node` for an automation client and answers whether listeners
+    /// left the default action allowed. DOM changes are relayed for layout.
+    ClickNode {
+        node: NodeID,
+        reply: mpsc::Sender<bool>,
+    },
 }
+
+/// How long the UI thread waits for the page session to answer a Storage
+/// panel request before giving up.
+const STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Owns the page's JavaScript session on a thread that is not the UI thread.
 ///
@@ -1177,7 +1217,8 @@ pub(crate) struct PageEvents {
 }
 
 impl PageEvents {
-    /// Drops the old document session after navigation; switching tabs never unloads it.
+    /// Dispatches `window.unload`, then drops the old document session after
+    /// navigation or tab teardown; switching tabs never unloads it.
     pub(crate) fn unload(&self) {
         if self.commands.send(PageCommand::Unload).is_err() {
             log::debug!("page session already stopped");
@@ -1286,7 +1327,7 @@ impl PageEvents {
         if self
             .commands
             .send(PageCommand::Load {
-                page: page.clone(),
+                page: Box::new(page.clone()),
                 console,
                 alert_sink,
                 runtime,
@@ -1321,6 +1362,67 @@ impl PageEvents {
     pub(crate) fn click(&self, target: Option<NodeID>) {
         if self.commands.send(PageCommand::Click(target)).is_err() {
             log::warn!("page session is not running; dropped click");
+        }
+    }
+
+    /// Evaluates a DevTools command in the live page realm and returns its value.
+    pub(crate) fn evaluate_console(
+        &self,
+        source: String,
+    ) -> Result<mpsc::Receiver<Result<String, String>>, String> {
+        let (response, receiver) = mpsc::channel();
+        self.commands
+            .send(PageCommand::EvaluateConsole { source, response })
+            .map_err(|_| "page session is not running".to_owned())?;
+        Ok(receiver)
+    }
+
+    /// Reads every Storage-tab area of the live page and returns the panel
+    /// snapshot. `None` when no page session is loaded, or when the session
+    /// does not answer within [`STORAGE_TIMEOUT`] (a busy page never
+    /// freezes the UI thread).
+    pub(crate) fn storage_snapshot(&self) -> Option<crate::storage_panel::StorageSnapshot> {
+        self.storage_request(None, Vec::new())
+    }
+
+    /// Performs a Storage-tab intent against the live page (with the key and
+    /// value collected by the shell for Add/Edit) and returns the refreshed
+    /// panel snapshot of every category. `None` when no page session is
+    /// loaded or it does not answer within [`STORAGE_TIMEOUT`].
+    ///
+    /// An intent for an origin other than the loaded page's is not applied;
+    /// the current page's snapshot is returned instead. When an action
+    /// fails, the affected category shows the error and later actions of the
+    /// same intent are skipped.
+    pub(crate) fn apply_storage_intent(
+        &self,
+        intent: crate::storage_panel::StorageActionIntent,
+        edit: Option<crate::storage_source::StorageEdit>,
+    ) -> Option<crate::storage_panel::StorageSnapshot> {
+        let origin = crate::storage_source::intent_origin(&intent).map(str::to_owned);
+        let actions = crate::storage_source::bridge_actions(&intent, edit);
+        self.storage_request(origin, actions)
+    }
+
+    fn storage_request(
+        &self,
+        origin: Option<String>,
+        actions: Vec<(browser::StorageKind, browser::StorageAction)>,
+    ) -> Option<crate::storage_panel::StorageSnapshot> {
+        let (response, receiver) = mpsc::channel();
+        self.commands
+            .send(PageCommand::Storage {
+                origin,
+                actions,
+                response,
+            })
+            .ok()?;
+        match receiver.recv_timeout(STORAGE_TIMEOUT) {
+            Ok(snapshots) => snapshots.map(crate::storage_source::panel_snapshot),
+            Err(error) => {
+                log::debug!("page session did not answer the storage request: {error}");
+                None
+            }
         }
     }
 
@@ -1437,6 +1539,75 @@ impl PageEvents {
             .recv_timeout(std::time::Duration::from_millis(250))
             .ok()
     }
+
+    /// A handle that another thread, such as the MCP server, uses to reach
+    /// this tab's page session. It stays valid across navigations: it always
+    /// talks to whichever document the session holds when a command arrives.
+    pub(crate) fn handle(&self) -> PageHandle {
+        PageHandle {
+            commands: self.commands.clone(),
+            script_error: Arc::clone(&self.script_error),
+        }
+    }
+}
+
+/// Blocking access to a tab's page session from a thread other than the UI
+/// thread, for automation clients such as the MCP server.
+///
+/// Every method waits up to `timeout` for the session thread. Never call
+/// these from the UI thread: a script waiting on an `alert` dialog holds the
+/// session until the UI thread shows that dialog, so waiting there would
+/// deadlock.
+#[derive(Clone)]
+pub(crate) struct PageHandle {
+    commands: mpsc::Sender<PageCommand>,
+    script_error: Arc<Mutex<Option<String>>>,
+}
+
+impl PageHandle {
+    fn request<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<T>) -> PageCommand,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (sender, receiver) = mpsc::channel();
+        self.commands
+            .send(command(sender))
+            .map_err(|_| "the page session has stopped".to_owned())?;
+        receiver.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => format!(
+                "the page did not answer within {} seconds; it may be waiting for a dialog \
+                 in the browser window",
+                timeout.as_secs_f64()
+            ),
+            mpsc::RecvTimeoutError::Disconnected => "the page session has stopped".to_owned(),
+        })
+    }
+
+    /// Waits until the session has handled every earlier command, such as a
+    /// queued page load, then returns that page's first startup script error.
+    pub(crate) fn settle(&self, timeout: Duration) -> Result<Option<String>, String> {
+        self.request(PageCommand::Flush, timeout)?;
+        Ok(self.script_error.lock().map_or(None, |error| error.clone()))
+    }
+
+    /// Evaluates `source` in the current document and returns its completion
+    /// value as a string, or the script's error message.
+    pub(crate) fn evaluate(&self, source: &str, timeout: Duration) -> Result<String, String> {
+        let source = source.to_owned();
+        self.request(|reply| PageCommand::Evaluate { source, reply }, timeout)?
+    }
+
+    /// A copy of the live DOM, or `None` when no document has loaded.
+    pub(crate) fn document(&self, timeout: Duration) -> Result<Option<html::HTMLDocument>, String> {
+        self.request(PageCommand::Document, timeout)
+    }
+
+    /// Clicks `node`; returns `false` when a listener called
+    /// `preventDefault()`.
+    pub(crate) fn click(&self, node: NodeID, timeout: Duration) -> Result<bool, String> {
+        self.request(|reply| PageCommand::ClickNode { node, reply }, timeout)
+    }
 }
 
 /// Sends the session's DOM to `watcher` when it differs from `shown`, the
@@ -1459,7 +1630,7 @@ fn report_dom_change(
 }
 
 fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<Option<String>>) {
-    let mut session = None;
+    let mut session: Option<browser::PageSession> = None;
     // The tree the shell lays out and who to tell when scripts change it.
     let mut shown: Option<html::HTMLDocument> = None;
     let mut watcher: Option<DomChanged> = None;
@@ -1474,6 +1645,11 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
     while let Ok(command) = commands.recv() {
         match command {
             PageCommand::Unload => {
+                if let Some(session) = &session
+                    && let Err(error) = session.dispatch_unload()
+                {
+                    log::warn!("page unload failed; discarding the document anyway: {error}");
+                }
                 session = None;
                 shown = None;
                 watcher = None;
@@ -1517,7 +1693,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             .initial_script_errors()
                             .first()
                             .map(ToString::to_string);
-                        shown = Some(html::parse_raw_html(page.html.clone()));
+                        shown = Some(html::parse_raw_html(&page.html));
                         report_dom_change(&loaded, &mut shown, watcher.as_ref());
                         session = Some(loaded);
                         set_script_error(script_error, error);
@@ -1563,6 +1739,19 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     log::warn!("page click failed: {error}");
                 }
                 report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::EvaluateConsole { source, response } => {
+                let result = if let Some(session) = &mut session {
+                    let result = session
+                        .evaluate_script(&source)
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string());
+                    report_dom_change(session, &mut shown, watcher.as_ref());
+                    result
+                } else {
+                    Err("no page is loaded".to_owned())
+                };
+                let _ = response.send(result);
             }
             PageCommand::Keydown {
                 key,
@@ -1638,8 +1827,98 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     .map_or_else(String::new, browser::PageSession::document_html);
                 let _ = sender.send(html);
             }
+            PageCommand::Storage {
+                origin,
+                actions,
+                response,
+            } => {
+                let snapshots = session
+                    .as_ref()
+                    .map(|session| apply_storage_actions(session, origin.as_deref(), actions));
+                let _ = response.send(snapshots);
+            }
+            PageCommand::Evaluate { source, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Automation script", || {
+                        session.evaluate_script(&source)
+                    });
+                record(&performance, event);
+                let _ = reply.send(
+                    result
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string()),
+                );
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::Document(reply) => {
+                let _ = reply.send(session.as_ref().map(browser::PageSession::live_document));
+            }
+            PageCommand::ClickNode { node, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(true);
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Click listeners", || {
+                        session.dispatch_click_at(node)
+                    });
+                record(&performance, event);
+                let allowed = match result {
+                    Ok(js::Value::Boolean(allowed)) => allowed,
+                    Ok(_) => true,
+                    Err(error) => {
+                        log::warn!("page click failed: {error}");
+                        true
+                    }
+                };
+                let _ = reply.send(allowed);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
         }
     }
+}
+
+/// Applies storage `actions` to `session`, stopping at the first failure,
+/// then reads every storage area. A failed area reports the action's error
+/// instead of its re-read contents so the panel shows why the change failed.
+/// When `origin` names a different origin than the session's, nothing is
+/// applied.
+fn apply_storage_actions(
+    session: &browser::PageSession,
+    origin: Option<&str>,
+    actions: Vec<(browser::StorageKind, browser::StorageAction)>,
+) -> Vec<browser::StorageSnapshot> {
+    // Every snapshot carries the session's origin; IndexedDB reads are free
+    // because the runtime does not implement it.
+    let session_origin = session
+        .storage_snapshot(browser::StorageKind::IndexedDb)
+        .origin;
+    let mut failure = None;
+    if origin.is_none_or(|origin| origin == session_origin) {
+        for (kind, action) in actions {
+            if matches!(action, browser::StorageAction::Refresh) {
+                continue;
+            }
+            let result = session.apply_storage_action(kind, action);
+            if matches!(result.availability, browser::StorageAvailability::Error(_)) {
+                failure = Some(result);
+                break;
+            }
+        }
+    } else if !actions.is_empty() {
+        log::debug!("storage intent for {origin:?} ignored; page origin is {session_origin}");
+    }
+    crate::storage_source::ALL_KINDS
+        .into_iter()
+        .map(|kind| match failure.take_if(|failed| failed.kind == kind) {
+            Some(failed) => failed,
+            None => session.storage_snapshot(kind),
+        })
+        .collect()
 }
 
 fn set_script_error(slot: &Mutex<Option<String>>, error: Option<String>) {
@@ -1831,6 +2110,233 @@ mod tests {
         BrowserRuntime::in_memory()
     }
 
+    #[test]
+    fn console_commands_share_the_live_page_realm() {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<script>var pageValue = 40;</script>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec!["var pageValue = 40;".into()],
+            resources: Default::default(),
+        };
+        events.load_with_viewport(
+            &page,
+            Arc::new(NoopConsole),
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+            None,
+            Arc::new(|_, _| {}),
+            None,
+        );
+        let first = events.evaluate_console("pageValue + 2".into()).unwrap();
+        assert_eq!(
+            first
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("42".into())
+        );
+        let mutation = events.evaluate_console("pageValue = 100".into()).unwrap();
+        assert_eq!(
+            mutation
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("100".into())
+        );
+        let read_back = events.evaluate_console("pageValue".into()).unwrap();
+        assert_eq!(
+            read_back
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("100".into())
+        );
+    }
+
+    #[test]
+    fn unloading_a_page_dispatches_window_unload_before_discarding_session() {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<main></main>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec![
+                "window.onunload = function () { alert('unloaded'); throw 'unload failure'; };"
+                    .into(),
+            ],
+            resources: Default::default(),
+        };
+        let (alerts, received) = std::sync::mpsc::channel();
+        struct RecordingAlert(std::sync::mpsc::Sender<String>);
+        impl AlertSink for RecordingAlert {
+            fn alert(&self, message: &str) {
+                let _ = self.0.send(message.to_owned());
+            }
+        }
+        events.load(&page, Arc::new(RecordingAlert(alerts)), test_runtime(), 1.0);
+        let settled = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            settled
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("1".into())
+        );
+
+        events.unload();
+        assert_eq!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "unloaded"
+        );
+        let after = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            after
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Err("no page is loaded".into())
+        );
+    }
+
+    /// Loads `script` into a fresh session for `https://storage.example/`
+    /// and waits until the session has run it.
+    fn storage_page(script: &str) -> PageEvents {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://storage.example/".into(),
+            html: "<html><body></body></html>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec![script.into()],
+            resources: Default::default(),
+        };
+        events.load(&page, test_alert_sink(), test_runtime(), 1.0);
+        let settled = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            settled
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("1".into())
+        );
+        events
+    }
+
+    fn local_rows(
+        snapshot: &crate::storage_panel::StorageSnapshot,
+    ) -> Vec<crate::storage_panel::StorageRow> {
+        let local = snapshot
+            .categories
+            .iter()
+            .find(|c| c.category == crate::storage_panel::StorageCategory::LocalStorage)
+            .expect("local storage category");
+        assert_eq!(local.origins.len(), 1);
+        assert_eq!(local.origins[0].origin, "https://storage.example");
+        local.origins[0].rows.clone()
+    }
+
+    #[test]
+    fn storage_snapshot_is_none_without_a_loaded_page() {
+        assert_eq!(PageEvents::new().storage_snapshot(), None);
+    }
+
+    #[test]
+    fn storage_snapshot_reads_and_intents_change_the_live_page() {
+        use crate::storage_panel::{StorageActionIntent, StorageCategory, StorageRow};
+        use crate::storage_source::StorageEdit;
+
+        let events = storage_page("localStorage.setItem('theme', 'dark');");
+        let snapshot = events.storage_snapshot().expect("page is loaded");
+        assert_eq!(snapshot.categories.len(), StorageCategory::ALL.len());
+        assert_eq!(
+            local_rows(&snapshot),
+            vec![StorageRow::new("theme", "dark")]
+        );
+
+        let renamed = events
+            .apply_storage_intent(
+                StorageActionIntent::Edit {
+                    category: StorageCategory::LocalStorage,
+                    origin: "https://storage.example".into(),
+                    row: StorageRow::new("theme", "dark"),
+                },
+                Some(StorageEdit {
+                    key: "mode".into(),
+                    value: "light".into(),
+                }),
+            )
+            .expect("page is loaded");
+        assert_eq!(local_rows(&renamed), vec![StorageRow::new("mode", "light")]);
+        let script_view = events
+            .evaluate_console("localStorage.getItem('mode')".into())
+            .unwrap();
+        assert_eq!(
+            script_view
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("light".into())
+        );
+
+        let deleted = events
+            .apply_storage_intent(
+                StorageActionIntent::Delete {
+                    category: StorageCategory::LocalStorage,
+                    origin: "https://storage.example".into(),
+                    key: "mode".into(),
+                },
+                None,
+            )
+            .expect("page is loaded");
+        assert!(local_rows(&deleted).is_empty());
+    }
+
+    #[test]
+    fn a_failed_storage_action_shows_its_error_on_the_category() {
+        use crate::storage_panel::{StorageActionIntent, StorageCategory, StorageState};
+        use crate::storage_source::StorageEdit;
+
+        // Cookie access is denied until the user grants the permission.
+        let events = storage_page("");
+        let snapshot = events
+            .apply_storage_intent(
+                StorageActionIntent::Add {
+                    category: StorageCategory::Cookies,
+                    origin: "https://storage.example".into(),
+                },
+                Some(StorageEdit {
+                    key: "sid".into(),
+                    value: "abc".into(),
+                }),
+            )
+            .expect("page is loaded");
+        let cookies = snapshot
+            .categories
+            .iter()
+            .find(|c| c.category == StorageCategory::Cookies)
+            .expect("cookie category");
+        assert_eq!(
+            cookies.origins[0].state,
+            StorageState::Error("Storage access is blocked for this site".into())
+        );
+        assert!(cookies.origins[0].rows.is_empty());
+    }
+
+    #[test]
+    fn storage_intents_for_another_origin_are_not_applied() {
+        use crate::storage_panel::{StorageActionIntent, StorageCategory, StorageRow};
+
+        let events = storage_page("localStorage.setItem('keep', 'me');");
+        let snapshot = events
+            .apply_storage_intent(
+                StorageActionIntent::Delete {
+                    category: StorageCategory::LocalStorage,
+                    origin: "https://other.example".into(),
+                    key: "keep".into(),
+                },
+                None,
+            )
+            .expect("page is loaded");
+        assert_eq!(local_rows(&snapshot), vec![StorageRow::new("keep", "me")]);
+    }
+
     /// The color the welcome stylesheet gives `property` in its rule for
     /// `selector`, as RGBA bytes.
     fn welcome_color(page: &Page, selector: &str, property: &str) -> [u8; 4] {
@@ -1937,7 +2443,7 @@ mod tests {
             "/System/Library/Fonts/Helvetica.ttc",
         ])
         .expect("macOS page font");
-        let doc = html::parse_raw_html("<body><p>WiWi</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p></body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -2023,7 +2529,7 @@ mod tests {
                 }
             }
         }
-        let doc = html::parse_raw_html("<body>WiWi</body>".into());
+        let doc = html::parse_raw_html("<body>WiWi</body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -2429,11 +2935,87 @@ mod tests {
     }
 
     #[test]
+    fn page_handle_reads_runs_scripts_and_clicks_from_another_thread() {
+        let events = PageEvents::new();
+        let (dom_sender, relayed) = mpsc::channel();
+        events.watch_dom(Arc::new(move |dom| {
+            let _ = dom_sender.send(dom);
+        }));
+        events.load(
+            &Page {
+                url: String::new(),
+                html: "<main><p id='out'>Ready</p><button id='go'>Go</button>\
+                       <a id='stop' href='/x'>x</a></main>"
+                    .into(),
+                stylesheets: Vec::new(),
+                scripts: vec![
+                    "document.getElementById('go').addEventListener('click', function () {\n\
+                       document.getElementById('out').textContent = 'Clicked';\n\
+                     });\n\
+                     document.getElementById('stop').addEventListener('click', function (e) {\n\
+                       e.preventDefault();\n\
+                     });\n\
+                     throw new Error('late');"
+                        .into(),
+                ],
+                resources: Default::default(),
+            },
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+        );
+        let handle = events.handle();
+        let timeout = Duration::from_secs(5);
+        // The MCP server calls these from its own thread.
+        let (startup_error, allowed, blocked, text, failure) = thread::spawn(move || {
+            let startup_error = handle.settle(timeout).unwrap();
+            let document = handle
+                .document(timeout)
+                .unwrap()
+                .expect("a document loaded");
+            let go = document.get_element_by_id("go").unwrap();
+            let stop = document.get_element_by_id("stop").unwrap();
+            let allowed = handle.click(go, timeout).unwrap();
+            let blocked = handle.click(stop, timeout).unwrap();
+            let text = handle.evaluate("document.getElementById('out').textContent", timeout);
+            let failure = handle.evaluate("throw new Error('nope')", timeout);
+            (startup_error, allowed, blocked, text, failure)
+        })
+        .join()
+        .unwrap();
+
+        assert!(startup_error.is_some_and(|error| error.contains("late")));
+        assert!(allowed, "no listener prevented the button's default action");
+        assert!(!blocked, "the link's listener called preventDefault()");
+        assert_eq!(text, Ok("Clicked".to_owned()));
+        assert!(failure.is_err_and(|error| error.contains("nope")));
+        // The click's DOM change reached the shell for layout.
+        assert!(
+            relayed
+                .try_iter()
+                .any(|dom: html::HTMLDocument| dom.inner_html().contains("Clicked"))
+        );
+    }
+
+    #[test]
+    fn page_handle_without_a_document_reports_it() {
+        let handle = PageEvents::new().handle();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(handle.document(timeout), Ok(None));
+        assert_eq!(handle.settle(timeout), Ok(None));
+        assert!(
+            handle
+                .evaluate("1", timeout)
+                .is_err_and(|error| error.contains("no document"))
+        );
+    }
+
+    #[test]
     fn clicking_the_welcome_oak_toggle_relays_the_changed_dom() {
         let page = browser::welcome_page();
         let (width, height) = (1280, 800);
         let layout = PageLayout::new(&page, width, height);
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let blue = parsed
             .get_element_by_id("pick-blue")
             .expect("welcome page has #pick-blue");
@@ -2552,6 +3134,7 @@ mod tests {
             stylesheets: vec!["body { margin: 0 } img, svg { display: block }".into()],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 images: vec![
                     browser::ImageResource {
                         src: "square.svg".into(),
@@ -2617,6 +3200,7 @@ mod tests {
             ],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![font("Web", &data), font("Bad", b"not a font")].into(),
                 ..Default::default()
             },
@@ -2676,7 +3260,7 @@ mod tests {
         let scrolled = render_page(&layout, 160, 120, 1.0, 400.0).unwrap();
         assert_eq!(pixel(&scrolled, 10, 60), [0, 0, 255, 255]);
 
-        let document = html::parse_raw_html(page.html.clone());
+        let document = html::parse_raw_html(&page.html);
         let bottom = document.get_element_by_id("bottom").unwrap();
         let top_node = document.get_element_by_id("top").unwrap();
         assert_eq!(layout.hit_test(10.0, 60.0, 0.0), Some(top_node));
@@ -2969,6 +3553,7 @@ mod tests {
             stylesheets: vec!["body, p { margin: 0 } .web { font-family: Web } @keyframes grow { from { height: 0px } to { height: 40px } } #spacer { animation: grow 1s linear forwards }".into()],
             scripts: vec![],
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![browser::FontResource { family: "Web".into(), weight: (400,400), italic: false,
                     url: "https://font.test/web.ttf".into(), bytes: bytes.into() }].into(),
                 ..Default::default()
@@ -3120,7 +3705,7 @@ mod tests {
             "loading without script changes reports nothing"
         );
 
-        let target = html::parse_raw_html(page.html.clone())
+        let target = html::parse_raw_html(&page.html)
             .get_element_by_id("box")
             .expect("#box");
         events.click(Some(target));
@@ -3138,7 +3723,7 @@ mod tests {
     #[test]
     fn layout_uses_the_live_document_when_given() {
         let page = toggling_page();
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let target = parsed.get_element_by_id("box").expect("#box");
         let state = css::SelectorState::default();
         let original =

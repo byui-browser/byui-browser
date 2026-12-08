@@ -1,7 +1,10 @@
 use reqwest::{StatusCode, header::HeaderMap};
 
 use super::{InternalResponse, ResponseType, has_null_body};
-use crate::api::{media_type::is_valid_media_type, providers::SchemeResource, request::Request};
+use crate::api::{
+    media_type::is_valid_media_type, providers::SchemeResource, request::Request,
+    services::ServiceWorkerResponse,
+};
 use crate::policy::FetchScheme;
 
 impl InternalResponse {
@@ -70,6 +73,37 @@ impl InternalResponse {
             validation_cookie_headers: None,
             validation_headers: None,
         })
+    }
+
+    /// Converts a browser-owned service-worker response through the same
+    /// internal metadata and body representation as a scheme response.
+    pub(crate) fn from_service_worker_response(
+        response: ServiceWorkerResponse,
+        request: &Request,
+    ) -> Result<Self, crate::RequestError> {
+        let expected_scheme = match response.url.scheme() {
+            "http" => FetchScheme::Http,
+            "https" => FetchScheme::Https,
+            scheme => {
+                log::warn!("service worker returned non-HTTP response URL scheme {scheme:?}");
+                return Err(crate::RequestError::InvalidResponse(
+                    "service worker response URL must use http or https".into(),
+                ));
+            }
+        };
+        Self::from_scheme_resource(
+            SchemeResource {
+                url: response.url,
+                status: response.status,
+                status_text: response.status_text,
+                headers: response.headers,
+                media_type: response.media_type,
+                origin: response.origin,
+                body: response.body,
+            },
+            request,
+            expected_scheme,
+        )
     }
 }
 

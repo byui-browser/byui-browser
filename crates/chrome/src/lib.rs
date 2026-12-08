@@ -32,7 +32,7 @@ pub struct Tab {
 
 /// Owns ordered tab metadata and tracks which tab is active.
 ///
-/// New tabs append in opening order. Closing a tab preserves the relative order
+/// New tabs append to the current order. Closing a tab preserves the relative order
 /// of survivors. This is state only: it does not draw a strip, fetch URLs, manage
 /// per-tab history, or create browser page sessions. The shared shell must supply
 /// those services when it connects this manager to the desktop window.
@@ -82,11 +82,31 @@ impl TabManager {
         true
     }
 
-    /// Borrows tab metadata in opening order, excluding closed tabs.
+    /// Borrows tab metadata in current display order, excluding closed tabs.
     ///
     /// The slice is read-only so callers cannot invalidate IDs or selection.
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
+    }
+
+    /// Moves an existing tab to the zero-based final display position.
+    ///
+    /// Returns `true` for a valid ID and position, including an unchanged
+    /// position. Unknown IDs and positions outside `0..self.tab_count()`
+    /// return `false` without changing state.
+    ///
+    /// Preserves IDs, URLs, active selection, and the relative order of all
+    /// other tabs. Page state and titles held by the shell remain keyed by ID.
+    pub fn move_tab(&mut self, id: TabId, position: usize) -> bool {
+        if position >= self.tabs.len() {
+            return false;
+        }
+        let Some(current) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        let tab = self.tabs.remove(current);
+        self.tabs.insert(position, tab);
+        true
     }
 
     /// Updates address metadata for an existing tab without navigating or activating it.
@@ -132,6 +152,90 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reordering_moves_left_right_first_and_last_and_preserves_metadata() {
+        for (from, to, order) in [
+            (2, 1, [0, 2, 1, 3]),
+            (1, 2, [0, 2, 1, 3]),
+            (3, 0, [3, 0, 1, 2]),
+            (0, 3, [1, 2, 3, 0]),
+        ] {
+            let mut manager = TabManager::new();
+            let ids = ["one", "two", "three", "four"].map(|url| manager.open(url));
+            let original = manager.tabs().to_vec();
+            let active = manager.active();
+            assert!(manager.move_tab(ids[from], to));
+            let expected: Vec<_> = order.iter().map(|index| original[*index].clone()).collect();
+            assert_eq!(manager.tabs(), expected);
+            assert_eq!(manager.active(), active);
+            assert_eq!(manager.open("five"), TabId(4));
+        }
+    }
+
+    #[test]
+    fn moving_active_and_background_tabs_preserves_selection() {
+        let mut manager = TabManager::new();
+        let first = manager.open("first");
+        let active = manager.open("active");
+        let third = manager.open("third");
+        manager.activate(active);
+        assert!(manager.move_tab(active, 0));
+        assert_eq!(manager.active(), Some(active));
+        assert!(manager.move_tab(third, 0));
+        assert_eq!(manager.active(), Some(active));
+        assert_eq!(
+            manager.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [third, active, first]
+        );
+    }
+
+    #[test]
+    fn unchanged_and_single_tab_moves_preserve_all_state() {
+        let mut manager = TabManager::new();
+        let id = manager.open("first");
+        let before = manager.clone();
+        assert!(manager.move_tab(id, 0));
+        assert_eq!(manager, before);
+        manager.open("second");
+        let before = manager.clone();
+        assert!(manager.move_tab(id, 0));
+        assert_eq!(manager, before);
+    }
+
+    #[test]
+    fn invalid_reordering_leaves_empty_or_populated_manager_unchanged() {
+        let mut manager = TabManager::new();
+        assert!(!manager.move_tab(TabId(0), 0));
+        let id = manager.open("first");
+        let closed = manager.open("closed");
+        manager.close(closed);
+        for (id, position) in [(TabId(100), 0), (closed, 0), (id, 1), (id, usize::MAX)] {
+            let before = manager.clone();
+            assert!(!manager.move_tab(id, position));
+            assert_eq!(manager, before);
+        }
+    }
+
+    #[test]
+    fn closing_reordered_tabs_uses_current_neighbors() {
+        let mut manager = TabManager::new();
+        let first = manager.open("first");
+        let second = manager.open("second");
+        let third = manager.open("third");
+        manager.move_tab(third, 0);
+        manager.close(third);
+        assert_eq!(manager.active(), Some(first));
+        assert_eq!(
+            manager.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+        manager.close(second);
+        assert_eq!(manager.active(), Some(first));
+        manager.close(first);
+        assert!(manager.tabs().is_empty());
+        assert_eq!(manager.active(), None);
+    }
 
     #[test]
     fn final_id_is_valid_and_exhaustion_does_not_wrap_or_change_state() {

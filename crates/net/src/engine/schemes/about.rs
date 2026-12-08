@@ -54,6 +54,7 @@ impl RequestController {
             body: allowed_url.body(request.method()),
         };
         self.finalize_scheme_resource(&request, resource, FetchScheme::About)
+            .await
     }
 }
 

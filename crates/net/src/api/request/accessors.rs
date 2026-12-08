@@ -46,6 +46,25 @@ impl Request {
     pub fn body(&self) -> Option<&Body> {
         self.body.as_ref()
     }
+
+    /// Returns an independently consumable copy of this request's buffered
+    /// body, or `None` when the request has no body.
+    pub fn clone_body(&self) -> Result<Option<Body>, crate::RequestError> {
+        self.body
+            .as_ref()
+            .map(Body::try_duplicate_buffered)
+            .transpose()
+    }
+
+    /// Returns the configured cache mode exposed by the Fetch `Request` API.
+    pub fn cache(&self) -> CacheMode {
+        self.cache_mode
+    }
+
+    /// Returns the configured redirect mode exposed by the Fetch `Request` API.
+    pub fn redirect(&self) -> RedirectMode {
+        self.redirect_mode
+    }
     /// Returns the cache mode after applying Fetch's caller-validator rule.
     ///
     /// A default-mode request that already carries a conditional validator must
@@ -62,16 +81,24 @@ impl Request {
     pub(crate) fn redirect_mode(&self) -> RedirectMode {
         self.redirect_mode
     }
-    /// Returns the request destination used by browser policy.
-    pub(crate) fn destination(&self) -> RequestDestination {
+    /// Returns the resource destination used by browser security policy and generated headers.
+    pub fn destination(&self) -> RequestDestination {
         self.destination
+    }
+    /// Returns whether a user activation initiated this request.
+    ///
+    /// Browser policy uses this signal when deciding whether a navigation may
+    /// carry user-activation metadata. It is request-scoped and remains true
+    /// across redirects belonging to the same fetch.
+    pub fn has_user_activation(&self) -> bool {
+        self.user_activation
     }
     /// Returns whether service-worker interception remains enabled.
     pub(crate) fn service_workers_mode(&self) -> ServiceWorkersMode {
         self.service_workers
     }
     /// Returns the request initiator category.
-    pub(crate) fn initiator(&self) -> InitiatorType {
+    pub fn initiator(&self) -> InitiatorType {
         self.initiator
     }
     /// Returns optional subresource-integrity metadata.

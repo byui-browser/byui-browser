@@ -1143,7 +1143,9 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "writing-mode"
             | "cursor"
             | "text-rendering"
+            | "text-decoration-skip-ink"
             | "user-select"
+            | "list-style-type"
             | "border-spacing"
             | "border-collapse"
             | "caption-side"
@@ -1210,6 +1212,14 @@ mod logical_tests {
         assert_eq!(
             map("border-inline-start-color", h, true).as_deref(),
             Some("border-right-color")
+        );
+        assert_eq!(
+            map("border-inline-end-width", h, false).as_deref(),
+            Some("border-right-width")
+        );
+        assert_eq!(
+            map("border-inline-end-width", h, true).as_deref(),
+            Some("border-left-width")
         );
     }
 

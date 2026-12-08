@@ -18,7 +18,7 @@ fn value(
 
 #[test]
 fn applies_matching_stylesheet_rules() {
-    let document = parse_raw_html("<p id='target'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target'>Hello</p>");
     let sheet = parse_stylesheet("p { color: red; margin: 5px; }");
     let styles = style_document(&document, &[sheet]);
 
@@ -34,7 +34,7 @@ fn applies_matching_stylesheet_rules() {
 
 #[test]
 fn inline_styles_override_normal_author_styles() {
-    let document = parse_raw_html("<p id='target' style='color: blue'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target' style='color: blue'>Hello</p>");
     let sheet = parse_stylesheet("p { color: red; }");
     let styles = style_document(&document, &[sheet]);
 
@@ -46,7 +46,7 @@ fn inline_styles_override_normal_author_styles() {
 
 #[test]
 fn important_declarations_override_normal_declarations() {
-    let document = parse_raw_html("<p id='target' class='item'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target' class='item'>Hello</p>");
     let sheet = parse_stylesheet(
         "p { color: green !important; } .item { color: red; } #target { color: blue; }",
     );
@@ -60,7 +60,7 @@ fn important_declarations_override_normal_declarations() {
 
 #[test]
 fn specificity_and_source_order_determine_the_winner() {
-    let document = parse_raw_html("<p id='target' class='item'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target' class='item'>Hello</p>");
     let sheet =
         parse_stylesheet("p { color: green; } .item { color: red; } #target { color: blue; }");
     let styles = style_document(&document, &[sheet]);
@@ -80,7 +80,7 @@ fn specificity_and_source_order_determine_the_winner() {
 
 #[test]
 fn later_stylesheets_override_earlier_stylesheets() {
-    let document = parse_raw_html("<p id='target'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target'>Hello</p>");
     let first = parse_stylesheet("p { color: red; }");
     let second = parse_stylesheet("p { color: blue; }");
     let styles = style_document(&document, &[first, second]);
@@ -94,7 +94,7 @@ fn later_stylesheets_override_earlier_stylesheets() {
 #[test]
 fn inherited_properties_reach_descendants() {
     let document = parse_raw_html(
-        "<div id='parent' style='color: red; font-size: 20px'><p id='child'>Hello</p></div>".into(),
+        "<div id='parent' style='color: red; font-size: 20px'><p id='child'>Hello</p></div>",
     );
     let styles = style_document(&document, &[]);
 
@@ -111,7 +111,7 @@ fn inherited_properties_reach_descendants() {
 #[test]
 fn letter_spacing_resolves_lengths_and_inherits_its_computed_value() {
     let document = parse_raw_html(
-        "<div id='parent' style='font-size: 20px; letter-spacing: .1em'><p id='child' style='font-size: 10px'>Hello</p><p id='override' style='font-size: 10px; letter-spacing: .3em'>World</p></div>".into(),
+        "<div id='parent' style='font-size: 20px; letter-spacing: .1em'><p id='child' style='font-size: 10px'>Hello</p><p id='override' style='font-size: 10px; letter-spacing: .3em'>World</p></div>",
     );
     let styles = style_document(&document, &[]);
 
@@ -131,7 +131,7 @@ fn letter_spacing_resolves_lengths_and_inherits_its_computed_value() {
 
 #[test]
 fn normal_letter_spacing_computes_to_zero() {
-    let document = parse_raw_html("<p id='target' style='letter-spacing: normal'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target' style='letter-spacing: normal'>Hello</p>");
     let styles = style_document(&document, &[]);
 
     assert_eq!(
@@ -143,7 +143,7 @@ fn normal_letter_spacing_computes_to_zero() {
 #[test]
 fn unicode_values_do_not_interrupt_style_computation() {
     let document = parse_raw_html(
-        "<div style='font-size: 20px'><p id='target'>Hello</p></div><p id='other'>World</p>".into(),
+        "<div style='font-size: 20px'><p id='target'>Hello</p></div><p id='other'>World</p>",
     );
     let sheet = parse_stylesheet(
         "#target { font-family: 日本語; font-size: ééé; color: green; } #other { font-size: 24px; }",
@@ -171,7 +171,7 @@ fn unicode_values_do_not_interrupt_style_computation() {
 #[test]
 fn resolves_css_wide_keywords() {
     let document = parse_raw_html(
-        "<div id='parent' style='color: red; margin-left: 5px'><p id='child' style='color: initial; margin-left: inherit'>Hello</p></div>".into()
+        "<div id='parent' style='color: red; margin-left: 5px'><p id='child' style='color: initial; margin-left: inherit'>Hello</p></div>",
     );
     let styles = style_document(&document, &[]);
 
@@ -187,7 +187,7 @@ fn resolves_css_wide_keywords() {
 
 #[test]
 fn applies_styles_to_custom_elements() {
-    let document = parse_raw_html("<my-widget id='custom'></my-widget>".into());
+    let document = parse_raw_html("<my-widget id='custom'></my-widget>");
     let sheet = parse_stylesheet("my-widget { color: red; }");
     let styles = style_document(&document, &[sheet]);
 
@@ -199,7 +199,7 @@ fn applies_styles_to_custom_elements() {
 
 #[test]
 fn computed_styles_expose_declarations_and_parsed_colors() {
-    let document = parse_raw_html("<p id='target'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target'>Hello</p>");
     let sheet = parse_stylesheet("p { color: #ff0000; }");
     let styles = style_document(&document, &[sheet]);
     let node = document
@@ -220,7 +220,7 @@ fn computed_styles_expose_declarations_and_parsed_colors() {
 
 #[test]
 fn viewport_context_applies_media_queries_and_viewport_font_sizes() {
-    let document = parse_raw_html("<p id='target'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target'>Hello</p>");
     let sheet = parse_stylesheet("@media (min-width: 600px) { p { font-size: 2vw; } }");
     let styles = style_document_with_context(
         &document,
@@ -241,7 +241,7 @@ fn viewport_context_applies_media_queries_and_viewport_font_sizes() {
 #[test]
 fn before_and_after_get_their_own_inheriting_styles() {
     let document = parse_raw_html(
-        "<div><h1 id='h' class='result'><span>FAIL</span></h1><p id='p'>x</p></div>".into(),
+        "<div><h1 id='h' class='result'><span>FAIL</span></h1><p id='p'>x</p></div>",
     );
     let sheet = parse_stylesheet(
         "h1 { color: green; margin: 4px } \
@@ -286,7 +286,7 @@ fn before_and_after_get_their_own_inheriting_styles() {
 
 #[test]
 fn resolves_custom_properties_and_var_fallbacks() {
-    let document = parse_raw_html("<p id='target'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target'>Hello</p>");
     let sheet = parse_stylesheet(
         ":root { --accent: rgb(255, 0, 0); --gap: 10px; } p { color: var(--accent); width: calc(20px + var(--gap)); margin-left: var(--missing, 5px); }",
     );
@@ -308,7 +308,7 @@ fn resolves_custom_properties_and_var_fallbacks() {
 
 #[test]
 fn custom_properties_inherit_and_nested_fallbacks_resolve() {
-    let document = parse_raw_html("<div id='parent'><p id='child'>Hello</p></div>".into());
+    let document = parse_raw_html("<div id='parent'><p id='child'>Hello</p></div>");
     let sheet = parse_stylesheet(
         "#parent { --space: 8px; } #child { width: calc(var(--space) + var(--missing, 2px)); }",
     );
@@ -322,7 +322,7 @@ fn custom_properties_inherit_and_nested_fallbacks_resolve() {
 
 #[test]
 fn invalid_variable_cycles_remove_the_invalid_declaration() {
-    let document = parse_raw_html("<p id='target'>Hello</p>".into());
+    let document = parse_raw_html("<p id='target'>Hello</p>");
     let sheet = parse_stylesheet(
         "p { --first: var(--second); --second: var(--first); width: var(--first); }",
     );
@@ -336,8 +336,7 @@ fn presentational_hints_beat_the_user_agent_sheet_but_lose_to_author_rules() {
     let document = parse_raw_html(
         "<table cellspacing=0 cellpadding=3><tr valign=top>\
          <td id=plain width=25% bgcolor=#eee>a</td>\
-         <td id=styled class=c width=10 nowrap>b</td></tr></table>"
-            .into(),
+         <td id=styled class=c width=10 nowrap>b</td></tr></table>",
     );
     let sheet = parse_stylesheet("* { white-space: normal } .c { width: 40px }");
     let styles = style_document(&document, &[sheet]);
@@ -358,8 +357,7 @@ fn presentational_hints_beat_the_user_agent_sheet_but_lose_to_author_rules() {
 
 #[test]
 fn shorthands_using_var_expand_once_variables_are_known() {
-    let document =
-        parse_raw_html("<div id=outer><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>".into());
+    let document = parse_raw_html("<div id=outer><p id=a>x</p><p id=b>y</p><p id=c>z</p></div>");
     let sheet = parse_stylesheet(
         "#outer { --primary: #0b57d0; --box: 3px 4px }\
          #a { background: red; background: var(--missing, #0b57d0) }\
@@ -389,8 +387,7 @@ fn shorthands_using_var_expand_once_variables_are_known() {
 fn author_border_and_background_are_recorded_for_native_appearance() {
     let document = parse_raw_html(
         "<input id=plain><input id=bordered><input id=painted style='background: #eee'>\
-         <input id=rounded>"
-            .into(),
+         <input id=rounded>",
     );
     let sheet = parse_stylesheet("#bordered { border-color: red } #rounded { border-radius: 4px }");
     let styles = style_document(&document, &[sheet]);
@@ -405,7 +402,7 @@ fn author_border_and_background_are_recorded_for_native_appearance() {
 
 #[test]
 fn media_queries_see_the_color_scheme_pixel_ratio_and_input_devices() {
-    let document = parse_raw_html("<p id=t>x</p>".into());
+    let document = parse_raw_html("<p id=t>x</p>");
     let sheet = parse_stylesheet(
         "p { color: black }\
          @media (prefers-color-scheme: dark) { p { color: white } }\
@@ -442,8 +439,7 @@ fn media_queries_see_the_color_scheme_pixel_ratio_and_input_devices() {
 
 #[test]
 fn svg_paint_properties_inherit_into_inline_svg() {
-    let document =
-        parse_raw_html("<span id=icon><svg id=svg><path id=path></path></svg></span>".into());
+    let document = parse_raw_html("<span id=icon><svg id=svg><path id=path></path></svg></span>");
     let sheet = parse_stylesheet("#icon { color: #9aa0a6; fill: currentColor; stroke-width: 2 }");
     let styles = style_document(&document, &[sheet]);
     let get = |id: &str, property: &str| value(&styles, &document, id, property);

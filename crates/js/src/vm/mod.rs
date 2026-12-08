@@ -16,6 +16,7 @@ use crate::runtime::{
 use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
 
+mod osr;
 mod resume;
 mod tier;
 
@@ -39,6 +40,10 @@ pub struct Vm {
     persistent_globals: bool,
     /// Tier policy, code cache, and backend; survives across executions.
     jit: Option<crate::jit::JitEngine>,
+    /// Top-level loop accounting for the current execution, present only
+    /// while a profiling engine with loop OSR enabled is attached. Dropped
+    /// with the execution so no chunk outlives it.
+    osr: Option<crate::jit::OsrSession>,
 }
 
 /// An active exception handler registered by [`Instruction::EnterTry`].
@@ -273,9 +278,11 @@ impl Vm {
         self.call_depth_limit = usize::try_from(limits.call_depth_limit).unwrap_or(usize::MAX);
         self.globals = globals;
         self.persistent_globals = self.globals.is_some();
+        self.start_osr_session();
         if let Err(error) = self.prepare_persistent_globals(chunk) {
             self.globals = None;
             self.persistent_globals = false;
+            self.finish_osr_session();
             return Err(error);
         }
         self.run_and_reset(0)
@@ -316,6 +323,7 @@ impl Vm {
         self.frame = Frame::default();
         self.globals = None;
         self.persistent_globals = false;
+        self.finish_osr_session();
         result
     }
 
@@ -419,6 +427,13 @@ impl Vm {
                     validate_jump(target, &chunk, instruction_pointer - 1)?;
                     if target < instruction_pointer {
                         self.next_loop_iteration()?;
+                        if self.osr.is_some() && self.callers.is_empty() {
+                            match self.loop_back_edge(target)? {
+                                osr::OsrStep::Stay => {}
+                                osr::OsrStep::Finished(value) => return Ok(value),
+                                osr::OsrStep::Resume => switched = true,
+                            }
+                        }
                     }
                     instruction_pointer = target;
                 }
@@ -745,6 +760,15 @@ impl Vm {
                         .cloned()
                         .unwrap_or(Value::Undefined);
                     self.push(argument);
+                }
+                Instruction::LoadArguments => {
+                    let arguments = &self.frame.arguments;
+                    let array = Object::new();
+                    for (index, value) in arguments.iter().cloned().enumerate() {
+                        array.set(index.to_string(), value);
+                    }
+                    array.set("length", Value::Number(arguments.len() as f64));
+                    self.push(Value::Array(array));
                 }
                 Instruction::LoadCapture { index, name } => {
                     let name = self.binding_name(name, &chunk)?.to_owned();
@@ -1253,26 +1277,24 @@ impl Vm {
         let optimizable = function
             .captures()
             .is_none_or(|captures| captures.is_empty());
-        let profile = match self.profile_call(&template, optimizable, &receiver, &arguments)? {
+        let profile = match self.profile_call(
+            &function,
+            &template,
+            optimizable,
+            &receiver,
+            &arguments,
+            resume,
+        )? {
             Profiled::Completed(value) => {
                 self.push(value);
                 return Ok(false);
             }
+            // The optimized call left frames running; switch to them.
+            Profiled::Resumed => return Ok(true),
             Profiled::Run(profile) => profile,
         };
-        let method_without_receiver = template.kind == CallableKind::Function
-            && self
-                .globals
-                .as_ref()
-                .and_then(|globals| globals.host_global_name(&receiver))
-                .is_some_and(|name| name == "object");
-        let call_receiver = if template.kind == CallableKind::Arrow {
-            Some(function.lexical_this().unwrap_or(Value::Undefined))
-        } else if template.kind == CallableKind::Function {
-            (!method_without_receiver).then_some(receiver)
-        } else {
-            Some(receiver)
-        };
+        let (call_receiver, method_without_receiver) =
+            self.call_receiver(&function, &template, receiver);
         let captures = function
             .captures()
             .map(|captures| captures.as_ref().clone())
@@ -1292,6 +1314,30 @@ impl Vm {
             resume,
         )?;
         Ok(true)
+    }
+
+    /// The `this` value and receiver-less flag the frame of a plain call of
+    /// `function` gets, from the call's `receiver`.
+    fn call_receiver(
+        &self,
+        function: &Function,
+        template: &FunctionTemplate,
+        receiver: Value,
+    ) -> (Option<Value>, bool) {
+        let method_without_receiver = template.kind == CallableKind::Function
+            && self
+                .globals
+                .as_ref()
+                .and_then(|globals| globals.host_global_name(&receiver))
+                .is_some_and(|name| name == "object");
+        let call_receiver = if template.kind == CallableKind::Arrow {
+            Some(function.lexical_this().unwrap_or(Value::Undefined))
+        } else if template.kind == CallableKind::Function {
+            (!method_without_receiver).then_some(receiver)
+        } else {
+            Some(receiver)
+        };
+        (call_receiver, method_without_receiver)
     }
 
     /// Starts constructing with `function`, which is `new_target` for `new`

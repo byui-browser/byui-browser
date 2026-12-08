@@ -88,6 +88,10 @@ pub enum JsErrorCategory {
     /// A script threw a value that no `catch` clause handled. The value is in
     /// [`JsError::thrown`].
     Thrown,
+    /// The optimized tier broke its contract, for example by returning an
+    /// inconsistent deoptimization state. The VM refused to run the state,
+    /// so no script code ran in it. Scripts cannot catch this error.
+    Jit,
 }
 
 impl JsErrorCategory {
@@ -231,6 +235,17 @@ fn describe_thrown(value: &Value) -> String {
 
 /// Result type used throughout the engine, failing with [`JsError`].
 pub type JsResult<T> = Result<T, JsError>;
+
+/// Matches a JavaScript regular-expression pattern against an entire string.
+///
+/// The `pattern` uses the engine's supported ECMAScript regular-expression
+/// syntax and is implicitly anchored at both ends, matching HTML's `pattern`
+/// constraint semantics. Invalid patterns return an error so callers can
+/// apply the host API's invalid-pattern behavior. This helper does not expose
+/// mutable `RegExp` state or JavaScript objects.
+pub fn matches_regexp_pattern(pattern: &str, input: &str) -> Result<bool, String> {
+    runtime::regexp::matches_pattern(pattern, input)
+}
 
 /// Selects the execution engine used by [`eval_with_mode`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

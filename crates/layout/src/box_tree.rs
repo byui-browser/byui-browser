@@ -212,6 +212,11 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
     if alpha < 1.0 {
         style.color = fade(style.color, alpha);
         style.background_color = style.background_color.map(|color| fade(color, alpha));
+        style.background_layers = style
+            .background_layers
+            .iter()
+            .map(|layer| layer.map_colors(|color| fade(color, alpha)))
+            .collect();
         style.outline_color = fade(style.outline_color, alpha);
         style.borders.border_color = style.borders.border_color.map(|color| fade(color, alpha));
         style.box_shadow = style
@@ -491,12 +496,78 @@ struct Builder<'a> {
     stats: BuildStats,
 }
 
+/// Formats positive values in the range commonly used by CSS ordered lists.
+fn roman(mut value: usize) -> String {
+    let mut output = String::new();
+    for (amount, numeral) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while value >= amount {
+            output.push_str(numeral);
+            value -= amount;
+        }
+    }
+    output
+}
+
 impl Builder<'_> {
     /// The tag name of an element node, or `""` for other nodes.
     fn tag(&self, node: NodeID) -> &str {
         match self.document.get_node(node).map(|node| node.get_kind()) {
             Some(NodeKind::Element(element)) => element.get_name(),
             _ => "",
+        }
+    }
+
+    /// Returns a basic textual marker for a generated list-item box.
+    ///
+    /// This supports the common built-in marker types only; custom counters,
+    /// reversed/start/value controls, and outside marker positioning are not
+    /// implemented. Markers currently participate in the item's inline flow.
+    fn list_marker(&self, owner: NodeID, kind: &str) -> String {
+        let ordinal = self
+            .document
+            .get_node(owner)
+            .and_then(|node| node.get_parent())
+            .and_then(|parent| self.document.get_node(parent))
+            .map(|parent| {
+                parent
+                    .get_children()
+                    .iter()
+                    .take_while(|sibling| **sibling != owner)
+                    .filter(|sibling| self.tag(**sibling) == "li")
+                    .count()
+                    + 1
+            })
+            .unwrap_or(1);
+        match kind {
+            "circle" => "◦ ".into(),
+            "square" => "▪ ".into(),
+            "decimal" => format!("{ordinal}. "),
+            "decimal-leading-zero" => format!("{ordinal:02}. "),
+            "lower-alpha" | "lower-latin" => {
+                format!("{}. ", (b'a' + ((ordinal - 1) % 26) as u8) as char)
+            }
+            "upper-alpha" | "upper-latin" => {
+                format!("{}. ", (b'A' + ((ordinal - 1) % 26) as u8) as char)
+            }
+            "lower-roman" => format!("{}. ", roman(ordinal).to_ascii_lowercase()),
+            "upper-roman" => format!("{}. ", roman(ordinal)),
+            "disclosure-open" => "▾ ".into(),
+            "disclosure-closed" => "▸ ".into(),
+            _ => "• ".into(),
         }
     }
 
@@ -587,6 +658,20 @@ impl Builder<'_> {
     ) -> BlockContents {
         let mut levels = Vec::new();
         let mut open_inlines = Vec::new();
+        if let Some(owner) = owner
+            && let Some(owner_style) = self.styles.get(owner)
+            && owner_style.list_item
+            && owner_style.list_style_type != "none"
+        {
+            let marker = self.list_marker(owner, &owner_style.list_style_type);
+            levels.push(Level::Inline(InlineItem::Text {
+                node: owner,
+                element: Some(owner),
+                text: marker,
+                style: Rc::clone(owner_style),
+                white_space: WhiteSpace::Pre,
+            }));
+        }
         if let Some(owner) = owner {
             self.generated(owner, PseudoElement::Before, &mut levels, &open_inlines);
         }
