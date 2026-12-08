@@ -764,6 +764,14 @@ pub(crate) struct ComputedStyle {
     pub hidden: bool,
     /// End ellipsis for overflowing LTR text runs; atomic content and bidi placement are unsupported.
     pub ellipsis: bool,
+    /// `-webkit-line-clamp` (or `line-clamp`): the most lines of the box's
+    /// own inline content to show, the last ending in an ellipsis. `None`
+    /// when unset or `none`. Anonymous boxes inherit it from their parent,
+    /// so a clamped `display: -webkit-box` container clamps the anonymous
+    /// flex item holding its text; a clamped vertical `-webkit-box` is laid
+    /// out as a block container, as in Chrome. Lines in nested block
+    /// children are not counted.
+    pub line_clamp: Option<usize>,
     /// Whether text runs are clipped (and ellipsized) at the content edge:
     /// the used `overflow-x` is not `visible`.
     pub clip_overflow: bool,
@@ -1124,6 +1132,7 @@ impl ComputedStyle {
             box_sizing: BoxSizing::ContentBox,
             hidden: false,
             ellipsis: false,
+            line_clamp: parent.and_then(|p| p.line_clamp),
             clip_overflow: false,
             clip_x: false,
             clip_y: false,
@@ -1305,6 +1314,25 @@ impl ComputedStyle {
             v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
         });
         style.ellipsis = get("text-overflow").is_some_and(|v| v.eq_ignore_ascii_case("ellipsis"));
+        style.line_clamp = get("-webkit-line-clamp")
+            .or_else(|| get("line-clamp"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|lines| *lines > 0);
+        // Chrome lays out a clamped `display: -webkit-box` with
+        // `-webkit-box-orient: vertical` (computed here as a flex column) as
+        // a block container, so its inline children share lines.
+        if style.line_clamp.is_some()
+            && get("flex-direction").is_some_and(|v| v.trim().eq_ignore_ascii_case("column"))
+            && let Display::Box {
+                outside,
+                inside: DisplayInside::Flex,
+            } = style.display
+        {
+            style.display = Display::Box {
+                outside,
+                inside: DisplayInside::FlowRoot,
+            };
+        }
         (style.clip_x, style.clip_y) = used_overflow(get("overflow-x"), get("overflow-y"));
         style.clip_overflow = style.clip_x;
         style.scroll_container = [get("overflow-x"), get("overflow-y")].iter().any(|value| {

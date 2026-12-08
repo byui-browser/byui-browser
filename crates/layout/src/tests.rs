@@ -2844,3 +2844,54 @@ fn webkit_box_orient_vertical_lays_out_as_a_flex_column() {
 }
 
 mod grid;
+
+/// Every line's text under `layout_box`, depth first.
+fn all_texts(layout_box: &LayoutBox) -> Vec<String> {
+    let mut lines = texts(layout_box);
+    for child in &layout_box.children {
+        lines.extend(all_texts(child));
+    }
+    lines
+}
+
+const CLAMPED_TEXT: &str = "one two three four five six seven eight nine ten eleven twelve \
+                            thirteen fourteen fifteen sixteen seventeen eighteen";
+
+#[test]
+fn line_clamp_keeps_the_first_lines_and_ends_with_an_ellipsis() {
+    let (document, tree) = lay_out(
+        &format!("<div id=s>{CLAMPED_TEXT}</div>"),
+        "#s { width: 120px; line-clamp: 2; overflow: hidden }",
+        400.0,
+    );
+    let snippet = box_for(&tree, &document, "s");
+    assert_close(snippet.rect.height, 2.0 * LINE);
+    let lines = texts(snippet);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].ends_with('…'), "{lines:?}");
+}
+
+#[test]
+fn webkit_box_line_clamp_clamps_the_anonymous_item_text() {
+    let (document, tree) = lay_out(
+        &format!("<div id=s><span>{CLAMPED_TEXT}</span></div>"),
+        "#s { width: 120px; display: -webkit-box; -webkit-box-orient: vertical; \
+              -webkit-line-clamp: 3; overflow: hidden }",
+        400.0,
+    );
+    let snippet = box_for(&tree, &document, "s");
+    assert_close(snippet.rect.height, 3.0 * LINE);
+    let lines = all_texts(snippet);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[2].ends_with('…'), "{lines:?}");
+}
+
+#[test]
+fn line_clamp_leaves_short_text_alone() {
+    let (document, tree) = lay_out(
+        "<div id=s>short</div>",
+        "#s { width: 120px; -webkit-line-clamp: 2 }",
+        400.0,
+    );
+    assert_eq!(texts(box_for(&tree, &document, "s")), ["short"]);
+}

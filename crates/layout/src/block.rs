@@ -584,6 +584,11 @@ impl Context<'_> {
                         fragments: Vec::new(),
                     });
                 }
+                if let Some(max_lines) = style.line_clamp
+                    && lines.len() > max_lines
+                {
+                    self.clamp_lines(&mut lines, max_lines, content_width);
+                }
                 let height = lines.last().map_or(0.0, |line| line.rect.bottom());
                 FlowResult {
                     height,
