@@ -1030,7 +1030,7 @@ mod tests {
         );
         assert!(
             realm
-                .evaluate_script("document.getElementById('root').querySelectorAll('div > p')")
+                .evaluate_script("document.getElementById('root').querySelectorAll('div >')")
                 .unwrap_err()
                 .to_string()
                 .contains("SyntaxError")

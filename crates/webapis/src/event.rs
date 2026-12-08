@@ -82,6 +82,9 @@ pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) 
     event.set("type", Value::String(event_type));
     event.set("bubbles", Value::Boolean(bubbles));
     event.set("cancelable", Value::Boolean(cancelable));
+    event.set("composed", Value::Boolean(false));
+    event.set("isTrusted", Value::Boolean(false));
+    event.set("timeStamp", Value::Number(0.0));
     event.set("defaultPrevented", Value::Boolean(false));
     event.set("target", Value::Null);
     event.set("currentTarget", Value::Null);

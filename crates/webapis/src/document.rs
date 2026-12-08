@@ -13,12 +13,9 @@ use crate::element::{
     Element, element_object, invoke_attribute_changed_callback, invoke_lifecycle_callback,
     wrap_element,
 };
-use crate::event::{
-    EventTarget, EventTargetRef, abort_controller_constructor, custom_event_constructor,
-    dispatch_event_at, event_constructor, hashchange_event_constructor, input_event_constructor,
-};
+use crate::event::{EventTarget, EventTargetRef, abort_controller_constructor, dispatch_event_at};
 use crate::selection::{document_get_selection, new_selection};
-use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
+use crate::selector::SelectorError;
 
 fn is_value_mode_input(input_type: &str) -> bool {
     !matches!(
@@ -392,10 +389,7 @@ pub(crate) fn register_shared_document(
         }),
     );
     crate::node::register(realm, &shared_document)?;
-    realm.register_global_function("Event", Arc::new(event_constructor))?;
-    realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
-    realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
-    realm.register_global_function("InputEvent", Arc::new(input_event_constructor))?;
+    crate::event_constructors::register(realm)?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
     let document_value = Value::Object(document_object);
     let window_object = match realm.registered_global_value("window") {
@@ -1381,41 +1375,18 @@ impl Document {
     /// and each matching node is returned once even if multiple selectors in
     /// a selector list match it. An invalid or unsupported selector returns a
     /// [`SelectorError`], corresponding to the DOM `SyntaxError` exception.
-    /// Supported selectors are element names, `*`, IDs, classes, compound
-    /// combinations of those forms, and comma-separated selector lists.
+    /// Selector support is the CSS engine's (see the `selector` module):
+    /// compound, attribute, and combinator selectors and selector lists.
     pub fn query_selector_all(&self, selector: &str) -> Result<Vec<NodeID>, SelectorError> {
         log::debug!("querySelectorAll({selector:?})");
-        let selectors = parse_selector_list(selector).inspect_err(|error| {
-            log::debug!("querySelectorAll({selector:?}) rejected: {error:?}");
-        })?;
-        let mut matches = Vec::new();
         let Some(document) = &self.source_document else {
-            return Ok(matches);
+            return Ok(Vec::new());
         };
-
-        fn collect(
-            document: &HTMLDocument,
-            parent: html::NodeID,
-            selectors: &[SimpleSelector],
-            matches: &mut Vec<NodeID>,
-        ) {
-            let Some(parent_node) = document.get_node(parent) else {
-                return;
-            };
-            for child in parent_node.get_children() {
-                let Some(node) = document.get_node(*child) else {
-                    continue;
-                };
-                if let NodeKind::Element(element) = node.get_kind() {
-                    if selectors.iter().any(|selector| selector.matches(element)) {
-                        matches.push(*child);
-                    }
-                    collect(document, *child, selectors, matches);
-                }
-            }
-        }
-
-        collect(document, *document.get_root(), &selectors, &mut matches);
+        let matches =
+            crate::selector::query_all(document, *document.get_root(), selector, self.focused)
+                .inspect_err(|error| {
+                    log::debug!("querySelectorAll({selector:?}) rejected: {error:?}");
+                })?;
         log::debug!(
             "querySelectorAll({selector:?}) matched {} nodes",
             matches.len()

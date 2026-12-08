@@ -16,6 +16,7 @@ mod document;
 mod dom_exception;
 mod element;
 mod event;
+mod event_constructors;
 mod fetch;
 mod headers;
 pub mod local_storage;

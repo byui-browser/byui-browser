@@ -41,7 +41,7 @@ pub use cascade::{
 pub use color::{CssColor, parse_color};
 pub use computed::{ComputedStyles, PseudoElement};
 pub use fonts::{FontFaceRule, FontSource, font_face_rules, parse_font_family_list};
-pub use matching::SelectorState;
+pub use matching::{SelectorMatcher, SelectorState};
 pub use parser::{parse_stylesheet, parse_stylesheet_with_errors};
 pub use selector::{
     AttributeOperator, AttributeSelector, Combinator, ComplexSelector, CompoundSelector,

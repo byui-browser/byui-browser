@@ -10,10 +10,9 @@ use std::{
 use crate::crypto::register_crypto;
 use crate::custom_elements::CustomElementRegistry;
 use crate::event::{
-    EventTarget, EventTargetRef, add_event_listener_to_target, custom_event_constructor,
-    dispatch_event_target, dispatch_event_target_preserving_target,
-    dispatch_event_target_with_target, event_constructor, event_object,
-    hashchange_event_constructor, remove_event_listener_from_target,
+    EventTarget, EventTargetRef, add_event_listener_to_target, dispatch_event_target,
+    dispatch_event_target_preserving_target, dispatch_event_target_with_target, event_constructor,
+    event_object, remove_event_listener_from_target,
 };
 use js::{Function, JsError, JsResult, Object, Realm, Value};
 use net::Url;
@@ -130,48 +129,6 @@ fn keyboard_event(
         }),
     );
     event
-}
-
-/// Implements the callable subset of the UI Events `KeyboardEvent` constructor.
-fn keyboard_event_constructor(arguments: &[Value]) -> JsResult<Value> {
-    let event_type = arguments.first().map_or_else(String::new, Value::to_string);
-    let options = match arguments.get(1) {
-        Some(Value::Object(options) | Value::Array(options)) => Some(options),
-        _ => None,
-    };
-    let string = |name: &str| {
-        options
-            .and_then(|options| options.get(name))
-            .map_or_else(String::new, |value| value.to_string())
-    };
-    let number = |name: &str| {
-        options
-            .and_then(|options| options.get(name))
-            .and_then(|value| match value {
-                Value::Number(value) => Some(value as u32),
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
-    let boolean = |name: &str| {
-        options
-            .and_then(|options| options.get(name))
-            .is_some_and(|value| matches!(value, Value::Boolean(true)))
-    };
-    let event = keyboard_event(
-        &event_type,
-        &string("key"),
-        &string("code"),
-        number("location"),
-        boolean("ctrlKey"),
-        boolean("shiftKey"),
-        boolean("altKey"),
-        boolean("metaKey"),
-        boolean("repeat"),
-    );
-    event.set("type", Value::String(event_type));
-    event.set("isComposing", Value::Boolean(boolean("isComposing")));
-    Ok(Value::Object(event))
 }
 
 /// Per-Window state for the `scroll` event handler attribute.
@@ -2618,11 +2575,6 @@ fn register_window_object(
             )
         }),
     );
-    window.set_method("HashChangeEvent", Arc::new(hashchange_event_constructor));
-    window.set_method("CustomEvent", Arc::new(custom_event_constructor));
-    window.set_method("KeyboardEvent", Arc::new(keyboard_event_constructor));
-    realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
-    realm.register_global_function("KeyboardEvent", Arc::new(keyboard_event_constructor))?;
 
     let report_window_event_target = event_target.clone();
     let report_window = window.clone();
@@ -2973,7 +2925,7 @@ fn register_window_object(
     );
 
     realm.register_global_value("window", Value::Object(window.clone()))?;
-    realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
+    crate::event_constructors::register(realm)?;
     realm.register_global_value("self", Value::Object(window.clone()))?;
     realm.register_global_value("history", Value::Object(history.clone()))?;
     realm.register_global_value(

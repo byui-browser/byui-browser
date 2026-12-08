@@ -10,7 +10,7 @@ use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::document::{Document, collect_elements};
 use crate::dom_exception::DomException;
-use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
+use crate::selector::SelectorError;
 
 /// One argument to a DOM method that accepts `(Node or DOMString)...`, such as
 /// `Element.before()` and `Element.replaceChildren()`.
@@ -43,48 +43,21 @@ impl Document {
     ///
     /// Returns a static snapshot of the matching descendants of `root` in tree
     /// order; `root` itself is never a candidate. Supported selector syntax is
-    /// the same as [`Document::query_selector_all`]: type selectors, `*`, IDs,
-    /// classes, compound combinations of those, and comma-separated lists.
-    /// Selectors are matched against each element alone, so (unlike the DOM)
-    /// no combinator can reach outside `root` because combinators are not
-    /// supported. An invalid or unsupported selector returns a
-    /// [`SelectorError`], which bindings surface as a `SyntaxError`.
+    /// the same as [`Document::query_selector_all`]. As in the DOM,
+    /// combinators may match ancestors outside `root` (`div span` matches a
+    /// span inside `root` when a `div` encloses `root`). An invalid or
+    /// unsupported selector returns a [`SelectorError`], which bindings
+    /// surface as a `SyntaxError`.
     pub fn query_selector_all_within(
         &self,
         root: NodeID,
         selector: &str,
     ) -> Result<Vec<NodeID>, SelectorError> {
         log::debug!("Element.querySelectorAll({selector:?})");
-        let selectors = parse_selector_list(selector)?;
-        let mut matches = Vec::new();
         let Some(document) = &self.source_document else {
-            return Ok(matches);
+            return Ok(Vec::new());
         };
-
-        fn collect(
-            document: &HTMLDocument,
-            parent: NodeID,
-            selectors: &[SimpleSelector],
-            matches: &mut Vec<NodeID>,
-        ) {
-            let Some(parent_node) = document.get_node(parent) else {
-                return;
-            };
-            for child in parent_node.get_children() {
-                let Some(node) = document.get_node(*child) else {
-                    continue;
-                };
-                if let NodeKind::Element(element) = node.get_kind() {
-                    if selectors.iter().any(|selector| selector.matches(element)) {
-                        matches.push(*child);
-                    }
-                    collect(document, *child, selectors, matches);
-                }
-            }
-        }
-
-        collect(document, root, &selectors, &mut matches);
-        Ok(matches)
+        crate::selector::query_all(document, root, selector, self.focused_element())
     }
 
     /// Implements `Node.removeChild(child)`.
