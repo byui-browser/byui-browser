@@ -1279,7 +1279,7 @@ impl App {
         let Ok(base) = Url::parse(url) else {
             return;
         };
-        let document = html::parse_raw_html(page.html.clone());
+        let document = html::parse_raw_html(&page.html);
         let mut stylesheet_index = 0;
         let mut script_index = 0;
         let nodes = (0..)

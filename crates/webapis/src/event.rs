@@ -1062,7 +1062,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_document_add_event_listener_to_javascript() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let document = Document::from_html_document(&html_document);
         let target = document.event_target.clone();
         let mut realm = Realm::new();
@@ -1080,7 +1080,7 @@ mod tests {
     #[test]
     fn dispatch_click_invokes_a_document_listener() {
         let sink = Arc::new(TestAlert::default());
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let document = Document::from_html_document(&html_document);
         let retained = document.clone();
         let mut realm = Realm::new();
@@ -1100,7 +1100,7 @@ mod tests {
 
     #[test]
     fn javascript_event_dispatch_invokes_callbacks_and_remove_works() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -1120,7 +1120,7 @@ mod tests {
     #[test]
     fn element_events_capture_target_and_bubble_to_document_ancestors() {
         let html_document =
-            parse_raw_html("<main id='container'><button id='button'></button></main>".to_owned());
+            parse_raw_html("<main id='container'><button id='button'></button></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn user_click_on_element_text_targets_the_element_and_bubbles() {
-        let html_document = parse_raw_html("<main><button id='btn'>Go</button></main>".to_owned());
+        let html_document = parse_raw_html("<main><button id='btn'>Go</button></main>");
         let button = html_document.get_element_by_id("btn").unwrap();
         let text = html_document.get_node(button).unwrap().get_children()[0];
         let document = Document::from_html_document(&html_document);
@@ -1169,7 +1169,7 @@ mod tests {
 
     #[test]
     fn abort_controller_removes_a_signal_bound_listener() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 

@@ -163,7 +163,7 @@ fn collect_rects(layout_box: &LayoutBox, node: html::NodeID, found: &mut Option<
 /// treats as "does not work".
 pub(crate) fn render(html: &str, css: &str) -> Option<Rendered> {
     catch_unwind(AssertUnwindSafe(|| {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let sheet = css::parse_stylesheet(css);
         let styles = css::style_document(&document, &[sheet]);
         let tree = layout::layout_document(&document, &styles, VIEWPORT, &ProbeMetrics);

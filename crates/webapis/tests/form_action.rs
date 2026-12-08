@@ -11,7 +11,7 @@ fn realm(markup: &str) -> Realm {
     );
     register_document_with_location(
         &mut realm,
-        Document::from_html_document(&parse_raw_html(markup.into())),
+        Document::from_html_document(&parse_raw_html(markup)),
         location,
     )
     .unwrap();

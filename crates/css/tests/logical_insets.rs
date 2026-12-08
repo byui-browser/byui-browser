@@ -5,7 +5,7 @@ use css::{parse_stylesheet, style_document};
 use html::parse_raw_html;
 
 fn style(html: &str, sheet: &str, property: &str) -> Option<String> {
-    let document = parse_raw_html(html.into());
+    let document = parse_raw_html(html);
     let styles = style_document(&document, &[parse_stylesheet(sheet)]);
     let node = document.get_element_by_id("t")?;
     styles.value_for(node, property).map(str::to_owned)

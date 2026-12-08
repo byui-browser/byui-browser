@@ -251,8 +251,7 @@ mod tests {
             &mut realm,
             Document::from_html_document(&parse_raw_html(
                 "<form id='f'><input id='first'><div><button id='second'></button></div>\
-                 </form><input id='outside' form='f'><input id='other' form='missing'>"
-                    .to_owned(),
+                 </form><input id='outside' form='f'><input id='other' form='missing'>",
             )),
         )
         .unwrap();

@@ -1648,8 +1648,7 @@ mod tests {
 
     #[test]
     fn window_document_is_the_same_object_as_the_document_global() {
-        let document =
-            Document::from_html_document(&parse_raw_html("<main id='app'></main>".to_owned()));
+        let document = Document::from_html_document(&parse_raw_html("<main id='app'></main>"));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
 
@@ -1670,8 +1669,7 @@ mod tests {
     #[test]
     fn get_computed_style_exposes_cascaded_and_inline_values() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<style>#target { color: red; margin: 1px 2px; }</style><div id='target' style='color: blue; font-size: 2em'></div>"
-                .to_owned(),
+            "<style>#target { color: red; margin: 1px 2px; }</style><div id='target' style='color: blue; font-size: 2em'></div>",
         ));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
@@ -1686,8 +1684,7 @@ mod tests {
 
     #[test]
     fn get_computed_style_rejects_invalid_elements_and_pseudo_elements() {
-        let document =
-            Document::from_html_document(&parse_raw_html("<div id='target'></div>".into()));
+        let document = Document::from_html_document(&parse_raw_html("<div id='target'></div>"));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
 
@@ -1715,16 +1712,14 @@ mod tests {
         let empty = Document::new();
         assert_eq!(empty.text_content(), None);
 
-        let parsed =
-            Document::from_html_document(&parse_raw_html("<main>document text</main>".to_owned()));
+        let parsed = Document::from_html_document(&parse_raw_html("<main>document text</main>"));
         assert_eq!(parsed.text_content(), None);
     }
 
     #[test]
     fn document_get_element_by_id_uses_tree_order_and_exact_matching() {
         let html_document = parse_raw_html(
-            "<section id='target'><span id='nested'></span></section><p id='nested'></p>"
-                .to_owned(),
+            "<section id='target'><span id='nested'></span></section><p id='nested'></p>",
         );
         let document = Document::from_html_document(&html_document);
 
@@ -1739,8 +1734,7 @@ mod tests {
     fn document_get_elements_by_class_name_requires_every_token_in_tree_order() {
         let html_document = parse_raw_html(
             "<div class='card wide' id='a'><p class='wide  card x' id='b'></p></div>\
-             <span class='card' id='c'></span><i class='Card wide' id='d'></i>"
-                .to_owned(),
+             <span class='card' id='c'></span><i class='Card wide' id='d'></i>",
         );
         let document = Document::from_html_document(&html_document);
         let ids = |names: &str| {
@@ -1762,8 +1756,7 @@ mod tests {
     #[test]
     fn get_elements_by_class_name_is_exposed_to_scripts() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<ul><li class='item' id='one'></li><li class='item done' id='two'></li></ul>"
-                .to_owned(),
+            "<ul><li class='item' id='one'></li><li class='item done' id='two'></li></ul>",
         ));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
@@ -1821,7 +1814,7 @@ mod tests {
     #[test]
     fn created_elements_preserve_parsed_nodes_and_stay_out_of_queries() {
         let mut document =
-            Document::from_html_document(&parse_raw_html("<div id='existing'></div>".into()));
+            Document::from_html_document(&parse_raw_html("<div id='existing'></div>"));
         let first = document.create_element("DIV").unwrap();
         let second = document.create_element("span").unwrap();
         assert_eq!(first.node, NodeID::new(2));
@@ -1841,9 +1834,8 @@ mod tests {
 
     #[test]
     fn document_remove_detaches_the_node_from_queries() {
-        let html_document = parse_raw_html(
-            "<section><span id='target'></span></section><p id='other'></p>".to_owned(),
-        );
+        let html_document =
+            parse_raw_html("<section><span id='target'></span></section><p id='other'></p>");
         let mut document = Document::from_html_document(&html_document);
         let section = NodeID::new(1);
 
@@ -1859,7 +1851,7 @@ mod tests {
 
     #[test]
     fn document_remove_of_detached_or_root_nodes_is_a_no_op() {
-        let html_document = parse_raw_html("<div id='target'></div>".to_owned());
+        let html_document = parse_raw_html("<div id='target'></div>");
         let mut document = Document::from_html_document(&html_document);
 
         document.remove(NodeID::new(99));
@@ -1871,8 +1863,7 @@ mod tests {
     #[test]
     fn document_query_selector_all_returns_matching_descendants_in_tree_order() {
         let html_document = parse_raw_html(
-            "<main><article class='post target'><span class='target'></span></article><p class='target'></p></main>"
-                .to_owned(),
+            "<main><article class='post target'><span class='target'></span></article><p class='target'></p></main>",
         );
         let document = Document::from_html_document(&html_document);
 
@@ -1893,7 +1884,7 @@ mod tests {
 
     #[test]
     fn document_query_selector_all_rejects_invalid_selectors() {
-        let document = Document::from_html_document(&parse_raw_html("<div></div>".into()));
+        let document = Document::from_html_document(&parse_raw_html("<div></div>"));
 
         assert!(document.query_selector_all("").is_err());
         assert!(document.query_selector_all("div,").is_err());
@@ -1987,8 +1978,7 @@ mod tests {
     #[test]
     fn document_inner_html_serializes_its_children() {
         let html_document = parse_raw_html(
-            "<!doctype html><main id=\"content\"><p>A &amp; B</p><!-- note --><br></main>"
-                .to_owned(),
+            "<!doctype html><main id=\"content\"><p>A &amp; B</p><!-- note --><br></main>",
         );
         let document = Document::from_html_document(&html_document);
 
@@ -2001,7 +1991,7 @@ mod tests {
     #[test]
     fn inline_style_policy_blocks_existing_and_dynamic_dom_styles() {
         let mut document = Document::from_html_document(&parse_raw_html(
-            "<main id='root'><style>#target { color: red; }</style><p id='target' style='color: green'>text</p></main>".into(),
+            "<main id='root'><style>#target { color: red; }</style><p id='target' style='color: green'>text</p></main>",
         ));
         document.set_inline_style_policy(false, false);
         assert_eq!(document, document.clone());
@@ -2015,8 +2005,7 @@ mod tests {
     #[test]
     fn style_element_and_attribute_permissions_are_independent() {
         let mut document = Document::from_html_document(&parse_raw_html(
-            "<main id='root'><style>#target { color: red; }</style><p id='target'>text</p></main>"
-                .into(),
+            "<main id='root'><style>#target { color: red; }</style><p id='target'>text</p></main>",
         ));
         document.set_inline_style_policy(false, true);
         let mut realm = Realm::new();

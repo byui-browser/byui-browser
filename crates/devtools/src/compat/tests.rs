@@ -11,7 +11,7 @@ impl PageScriptEngine for BareRealm {
     fn evaluate_page(&self, html: &str) -> js::JsResult<js::Value> {
         let realm = js::Realm::new();
         let mut last = js::Value::Undefined;
-        for source in html::parse_raw_html(html.to_owned()).script_sources() {
+        for source in html::parse_raw_html(html).script_sources() {
             last = realm.evaluate_script(&source)?;
         }
         Ok(last)

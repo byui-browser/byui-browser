@@ -64,7 +64,8 @@ impl ElementTree {
 
     /// Parses and builds a tree from an HTML source string.
     pub fn from_html(source: impl Into<String>) -> Self {
-        Self::new(html::parse_raw_html(source.into()))
+        let source = source.into();
+        Self::new(html::parse_raw_html(source))
     }
 
     /// Replaces the document snapshot and rebuilds visible rows.

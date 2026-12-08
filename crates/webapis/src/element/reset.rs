@@ -131,8 +131,7 @@ mod tests {
             &mut realm,
             Document::from_html_document(&parse_raw_html(
                 "<form id='f'><input id='inside' value='initial'></form>\
-                 <input id='outside' value='outside'>"
-                    .to_owned(),
+                 <input id='outside' value='outside'>",
             )),
         )
         .unwrap();
@@ -156,7 +155,7 @@ mod tests {
         register_document(
             &mut realm,
             Document::from_html_document(&parse_raw_html(
-                "<form id='f'><input id='input' value='one'></form>".to_owned(),
+                "<form id='f'><input id='input' value='one'></form>",
             )),
         )
         .unwrap();
