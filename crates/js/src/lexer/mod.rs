@@ -166,7 +166,10 @@ pub enum Token {
     Delete,
     /// `in` keyword.
     In,
-    /// `of` keyword.
+    /// `of`. The lexer never produces this token: `of` is a contextual
+    /// keyword, so it is lexed as [`Token::Identifier`] and the `for`/`of`
+    /// parser recognizes it by name. The variant remains for callers that
+    /// build token streams by hand.
     Of,
     /// `instanceof` keyword.
     InstanceOf,
@@ -953,7 +956,6 @@ fn keyword(name: &str) -> Option<Token> {
         "void" => Token::Void,
         "delete" => Token::Delete,
         "in" => Token::In,
-        "of" => Token::Of,
         "instanceof" => Token::InstanceOf,
         _ => return None,
     })

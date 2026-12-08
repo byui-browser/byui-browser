@@ -22,6 +22,19 @@ pub(in crate::parser) fn parse_expression(parser: &mut Parser<'_>) -> ParseResul
     Ok((Expr::FunctionExpression { name, params, body }, 1))
 }
 
+/// Parses the `(params) { body }` of an object-literal method or accessor
+/// into an anonymous function expression. The method name is not bound
+/// inside the body, as in JavaScript.
+pub(in crate::parser) fn parse_method_function(parser: &mut Parser<'_>) -> ParseResult<Expr> {
+    let params = parse_params(parser)?;
+    let body = parse_body(parser)?;
+    Ok(Expr::FunctionExpression {
+        name: None,
+        params,
+        body,
+    })
+}
+
 fn parse_body(parser: &mut Parser<'_>) -> ParseResult<Vec<Statement>> {
     parser.function_depth += 1;
     // A plain function nested in a method has no home object for `super`.

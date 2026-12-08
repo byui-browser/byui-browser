@@ -1,9 +1,10 @@
 use super::super::{ParseResult, Parser};
-use crate::ast::{Expr, ObjectProperty, PropertyKey};
+use crate::ast::{Expr, ObjectProperty, ObjectPropertyKind, PropertyKey};
 use crate::lexer::Token;
 use crate::runtime::number_to_string;
 
-/// Parses an object literal such as `{ a: 1, 'b': 2, 3: x, [key]: y, a }`.
+/// Parses an object literal such as
+/// `{ a: 1, 'b': 2, 3: x, [key]: y, a, m() {}, get g() {}, set g(v) {} }`.
 /// A trailing comma is allowed, as in JavaScript.
 pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
     parser.expect(&Token::LeftBrace, "object literal")?;
@@ -22,7 +23,8 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
     Ok((Expr::Object(properties), depth))
 }
 
-/// Parses one `key: value` entry, or a shorthand `name` entry.
+/// Parses one entry: `key: value`, shorthand `name`, method `key() {}`,
+/// accessor `get key() {}` / `set key(v) {}`, or spread `...value`.
 fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
     if parser.consume(&Token::Ellipsis) {
         let (value, depth) = parser.parse_expression_with_depth(0)?;
@@ -30,6 +32,7 @@ fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
             ObjectProperty {
                 key: PropertyKey::Spread,
                 value,
+                kind: ObjectPropertyKind::Value,
             },
             depth,
         ));
@@ -41,13 +44,34 @@ fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
             let property = ObjectProperty {
                 key: PropertyKey::Named(name.clone()),
                 value: Expr::Identifier(name),
+                kind: ObjectPropertyKind::Value,
             };
             return Ok((property, 1));
         }
+        let accessor = match name.as_str() {
+            "get" => Some(ObjectPropertyKind::Getter),
+            "set" => Some(ObjectPropertyKind::Setter),
+            _ => None,
+        };
+        // `get`/`set` followed by another key starts an accessor; followed
+        // by `:` or `(` it is an ordinary key named `get` or `set`.
+        if let Some(kind) = accessor
+            && !matches!(parser.peek(), Some(Token::Colon | Token::LeftParen))
+        {
+            let (key, key_depth) = key(parser)?;
+            let value = super::super::statements::parse_method_function(parser)?;
+            return Ok((ObjectProperty { key, value, kind }, key_depth.max(1)));
+        }
         return value(parser, PropertyKey::Named(name), 0);
     }
+    let (key, key_depth) = key(parser)?;
+    value(parser, key, key_depth)
+}
 
-    let (key, key_depth) = match parser.peek() {
+/// Parses a property key: a name (keywords allowed), string, number, or
+/// `[computed]` expression.
+fn key(parser: &mut Parser<'_>) -> ParseResult<(PropertyKey, usize)> {
+    Ok(match parser.peek() {
         Some(Token::String(text)) => {
             let key = PropertyKey::Named(text.clone());
             parser.advance();
@@ -68,17 +92,25 @@ fn property(parser: &mut Parser<'_>) -> ParseResult<(ObjectProperty, usize)> {
             PropertyKey::Named(super::call::property_name(parser, "object literal")?),
             0,
         ),
-    };
-    value(parser, key, key_depth)
+    })
 }
 
-/// Parses the `: value` part of an entry whose key has been read.
+/// Parses the `: value` or method `(params) { body }` part of an entry whose
+/// key has been read.
 fn value(
     parser: &mut Parser<'_>,
     key: PropertyKey,
     key_depth: usize,
 ) -> ParseResult<(ObjectProperty, usize)> {
+    let kind = ObjectPropertyKind::Value;
+    if parser.peek() == Some(&Token::LeftParen) {
+        let value = super::super::statements::parse_method_function(parser)?;
+        return Ok((ObjectProperty { key, value, kind }, key_depth.max(1)));
+    }
     parser.expect(&Token::Colon, "object literal")?;
     let (value, value_depth) = parser.parse_expression_with_depth(0)?;
-    Ok((ObjectProperty { key, value }, key_depth.max(value_depth)))
+    Ok((
+        ObjectProperty { key, value, kind },
+        key_depth.max(value_depth),
+    ))
 }

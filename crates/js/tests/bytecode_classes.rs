@@ -527,9 +527,15 @@ fn functions_cannot_capture_enclosing_locals() {
 }
 
 #[test]
-fn nested_function_declarations_are_not_compiled_yet() {
-    let message = compile_error("{ function inner() { } }");
-    assert!(message.contains("function declarations outside the top level"));
+fn block_function_declarations_compile_and_stay_in_their_block() {
+    assert_eq!(
+        value("var r; { r = inner(); function inner() { return 3; } } r"),
+        Value::Number(3.0)
+    );
+    assert_eq!(
+        value("'use strict'; { function inner() { } } typeof inner"),
+        string("undefined")
+    );
 }
 
 // Parser --------------------------------------------------------------------------------------

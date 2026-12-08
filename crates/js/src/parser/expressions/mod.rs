@@ -97,6 +97,15 @@ pub(super) fn parse(parser: &mut Parser<'_>, minimum_precedence: u8) -> ParseRes
     Ok((left, depth))
 }
 
+/// Builds `target = value` when `target` is an identifier or member
+/// expression, or returns `None` for any other target.
+///
+/// Used by `for (target in ...)` / `for (target of ...)` heads, which
+/// assign each key or value to an existing binding or property.
+pub(in crate::parser) fn simple_assignment(target: Expr, value: Expr) -> Option<Expr> {
+    is_assignment_target(&target).then(|| assignment::build(target, value))
+}
+
 /// Whether `expression` may be assigned to or updated.
 fn is_assignment_target(expression: &Expr) -> bool {
     matches!(expression, Expr::Identifier(_) | Expr::Member { .. })

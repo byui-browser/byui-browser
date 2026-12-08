@@ -78,7 +78,15 @@ fn expressions_bind_dynamic_this_and_can_construct_instances() {
         "var o = {n: 42, get: function () { return this.n; }}; o.get()",
         Value::Number(42.0),
     );
-    assert_value("(function () { return this; })()", Value::Undefined);
+    assert_value(
+        "(function () { 'use strict'; return this; })()",
+        Value::Undefined,
+    );
+    // A sloppy-mode function called without a receiver sees the global object.
+    assert_eq!(
+        Realm::new().evaluate_script("(function () { return this; })() === globalThis"),
+        Ok(Value::Boolean(true))
+    );
     assert_value(
         "var C = function (n) { this.n = n; }; new C(42).n",
         Value::Number(42.0),

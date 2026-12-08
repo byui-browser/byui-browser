@@ -703,7 +703,21 @@ impl Vm {
                 Instruction::LoadComputedProperty => {
                     let key = to_property_key(&self.pop()?);
                     let target = self.pop()?;
-                    self.push(load_property(&target, &key)?);
+                    let getter = match &target {
+                        Value::Object(object) => object.script_getter(&key),
+                        Value::Function(function) => function.script_getter(&key),
+                        _ => None,
+                    };
+                    if let Some(getter) = getter {
+                        switched = self.call(
+                            Value::Function(getter),
+                            target,
+                            Vec::new(),
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        self.push(load_property(&target, &key)?);
+                    }
                 }
                 Instruction::StoreProperty(index) => {
                     let key = property_name(&chunk, index)?;
@@ -730,8 +744,22 @@ impl Vm {
                     let value = self.pop()?;
                     let key = to_property_key(&self.pop()?);
                     let target = self.pop()?;
-                    store_property(&target, key, &value)?;
-                    self.push(value);
+                    let setter = match &target {
+                        Value::Object(object) => object.script_setter(&key),
+                        Value::Function(function) => function.script_setter(&key),
+                        _ => None,
+                    };
+                    if let Some(setter) = setter {
+                        switched = self.call(
+                            Value::Function(setter),
+                            target,
+                            vec![value],
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        store_property(&target, key, &value)?;
+                        self.push(value);
+                    }
                 }
                 Instruction::LoadThis => {
                     if let Some(this) = self.frame.this.clone() {
@@ -853,18 +881,29 @@ impl Vm {
                     let arguments = self.pop_arguments(count)?;
                     let callee = self.pop()?;
                     let receiver = self.pop()?;
-                    if !matches!(callee, Value::Function(_)) {
+                    if matches!(callee, Value::Function(_)) {
+                        switched = self.call(callee, receiver, arguments, instruction_pointer)?;
+                    } else {
                         let name = match chunk.constants.get(usize::from(name)) {
                             Some(Value::String(name)) => name,
                             _ => return Err(JsError::runtime("bytecode property name is invalid")),
                         };
-                        return Err(JsError::with_context(
-                            JsErrorCategory::Runtime,
-                            format!("`object.{name}` is not a function"),
-                            "function call",
-                        ));
+                        // `f.call(...)` / `f.apply(...)` on a function without
+                        // an own property of that name.
+                        let Value::Function(target) = receiver else {
+                            return Err(not_a_method(name));
+                        };
+                        let Some((this, arguments)) = function_call_or_apply(name, arguments)?
+                        else {
+                            return Err(not_a_method(name));
+                        };
+                        switched = self.call(
+                            Value::Function(target),
+                            this,
+                            arguments,
+                            instruction_pointer,
+                        )?;
                     }
-                    switched = self.call(callee, receiver, arguments, instruction_pointer)?;
                 }
                 Instruction::New(count) => {
                     let arguments = self.pop_arguments(count)?;
@@ -1029,6 +1068,29 @@ impl Vm {
                                 .unwrap()
                                 .define_script_accessor(key, Some(accessor), None);
                         }
+                    }
+                }
+                Instruction::DefineObjectAccessor { name, is_setter } => {
+                    let Value::Function(accessor) = self.pop()? else {
+                        return Err(JsError::runtime("object accessor is not a function"));
+                    };
+                    let key = if name == u16::MAX {
+                        to_property_key(&self.pop()?)
+                    } else {
+                        property_name(&chunk, name)?
+                    };
+                    let Some(Value::Object(object)) = self.stack.last() else {
+                        return Err(JsError::runtime(
+                            "object accessor defined without an object literal",
+                        ));
+                    };
+                    // A data property of the same key written earlier in the
+                    // literal is replaced by the accessor.
+                    object.remove(&key);
+                    if is_setter {
+                        object.define_script_accessor(key, None, Some(accessor));
+                    } else {
+                        object.define_script_accessor(key, Some(accessor), None);
                     }
                 }
                 Instruction::NewObject => self.push(Value::Object(Object::new())),
@@ -1333,7 +1395,14 @@ impl Vm {
         let call_receiver = if template.kind == CallableKind::Arrow {
             Some(function.lexical_this().unwrap_or(Value::Undefined))
         } else if template.kind == CallableKind::Function {
-            (!method_without_receiver).then_some(receiver)
+            (!method_without_receiver).then(|| match (&receiver, &self.globals) {
+                // Sloppy-mode functions called without a receiver see the
+                // global object.
+                (Value::Undefined | Value::Null, Some(globals)) if !template.strict => {
+                    globals.global_this()
+                }
+                _ => receiver,
+            })
         } else {
             Some(receiver)
         };
@@ -1705,6 +1774,65 @@ fn load_property(target: &Value, key: &str) -> JsResult<Value> {
         Value::Number(_) => primitives_get_number_property(key),
         Value::Function(function) => Ok(function.get_own(key).unwrap_or(Value::Undefined)),
         _ => Err(non_object(target, "read", key, "property access")),
+    }
+}
+
+/// The error for calling `object.name(...)` when that property is not a
+/// function.
+fn not_a_method(name: &str) -> JsError {
+    JsError::with_context(
+        JsErrorCategory::Runtime,
+        format!("`object.{name}` is not a function"),
+        "function call",
+    )
+}
+
+/// Splits the arguments of `f.call(thisArg, ...args)` or
+/// `f.apply(thisArg, argsArray)` into the receiver and call arguments, or
+/// returns `None` for any other method name.
+///
+/// This models `Function.prototype.call` and `apply` as call syntax: they
+/// work when invoked directly on a function, but are not readable as
+/// properties. `apply` accepts `null`/`undefined`, an array, or an
+/// array-like object with a `length`.
+fn function_call_or_apply(
+    name: &str,
+    arguments: Vec<Value>,
+) -> JsResult<Option<(Value, Vec<Value>)>> {
+    let mut arguments = arguments.into_iter();
+    let this = arguments.next().unwrap_or(Value::Undefined);
+    match name {
+        "call" => Ok(Some((this, arguments.collect()))),
+        "apply" => {
+            let list = match arguments.next().unwrap_or(Value::Undefined) {
+                Value::Undefined | Value::Null => Vec::new(),
+                array @ Value::Array(_) => spread_values(&array)?,
+                Value::Object(object) => {
+                    let length = match object.get_property("length")? {
+                        Some(Value::Number(length)) if length.is_finite() && length > 0.0 => {
+                            length as usize
+                        }
+                        _ => 0,
+                    };
+                    (0..length)
+                        .map(|index| {
+                            Ok(object
+                                .get_property(&index.to_string())?
+                                .unwrap_or(Value::Undefined))
+                        })
+                        .collect::<JsResult<_>>()?
+                }
+                other => {
+                    return Err(JsError::with_context(
+                        JsErrorCategory::Runtime,
+                        format!("CreateListFromArrayLike called on non-object `{other}`"),
+                        "Function.prototype.apply",
+                    ));
+                }
+            };
+            Ok(Some((this, list)))
+        }
+        _ => Ok(None),
     }
 }
 

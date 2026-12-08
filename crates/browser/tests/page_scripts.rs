@@ -97,6 +97,38 @@ fn window_onload_runs_after_page_scripts_finish() {
 }
 
 #[test]
+fn page_scripts_run_with_the_window_as_global_object() {
+    let session = BrowserRuntime::in_memory()
+        .open_page_session(
+            "<script>\
+                this.gbar_ = this.gbar_ || {};\
+                var h = this || self;\
+                var topLevelThisIsWindow = this === window && h === window;\
+             </script>\
+             <script>\
+                (function () { window.google = { kEI: 'k' }; }).call(this);\
+                var sloppyThisIsWindow = (function () { return this; })() === window;\
+                var googleKey = google.kEI;\
+             </script>",
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            browser::request_controller(None),
+            security_context(),
+        )
+        .expect("page session should open");
+
+    assert!(session.initial_script_errors().is_empty());
+    assert_eq!(
+        session.evaluate_script(
+            "topLevelThisIsWindow && sloppyThisIsWindow && globalThis === window && \
+             typeof window.gbar_ === 'object' && window.googleKey === 'k' && \
+             typeof window.document === 'object'"
+        ),
+        Ok(js::Value::Boolean(true))
+    );
+}
+
+#[test]
 fn inline_scripts_continue_after_errors_and_keep_diagnostics_in_order() {
     let session = BrowserRuntime::in_memory().open_page_session(
         "<script>var state = 'before'; throw 'first'; state = 'unreachable';</script>\
