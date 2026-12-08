@@ -167,6 +167,13 @@ impl OutlineFont {
         &self.font
     }
 
+    /// A number that is the same for this font and its clones and differs
+    /// between separately loaded fonts, so a retained frame can tell when
+    /// text switches to another face (a web font finishing loading).
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.glyphs) as usize
+    }
+
     /// The cache of this font's rasterized glyphs, locked for one text run.
     ///
     /// A panic while the lock was held cannot leave a half-written mask

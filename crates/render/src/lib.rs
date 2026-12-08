@@ -18,7 +18,7 @@ mod glyph_cache;
 mod gradient;
 mod images;
 
-pub use compositor::Compositor;
+pub use compositor::{Compositor, Redraw, RetainedCompositor};
 pub use display_item::DisplayItem;
 pub use fonts::{BitmapFont, FontCollection, OutlineFont, generic_family_for};
 pub use frame::Frame;
