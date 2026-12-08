@@ -15,6 +15,7 @@ mod custom_elements;
 mod document;
 mod document_lifecycle;
 mod dom_exception;
+pub mod editing;
 mod element;
 mod event;
 mod fetch;
@@ -44,8 +45,9 @@ pub use document_lifecycle::{DocumentLifecycle, DocumentReadyState, install_docu
 pub use dom_exception::DomException;
 pub use element::{Element, get_attribute};
 pub use event::{
-    abort_controller_constructor, add_event_listener, custom_event_constructor, dispatch_click,
-    dispatch_click_at, dispatch_click_at_live, dispatch_event, event_constructor,
+    ClickModifiers, abort_controller_constructor, add_event_listener, custom_event_constructor,
+    dispatch_click, dispatch_click_at, dispatch_click_at_live,
+    dispatch_click_at_live_with_modifiers, dispatch_event, event_constructor,
     hashchange_event_constructor, input_event_constructor, remove_event_listener,
     report_window_error,
 };

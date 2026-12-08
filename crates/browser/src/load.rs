@@ -108,6 +108,9 @@ struct Fetched<B = String> {
     url: Url,
     body: B,
     policy: Option<net::DocumentPolicy>,
+    /// The `charset` the response's `Content-Type` declared, which decoded
+    /// a text body; `None` for UTF-8 by default.
+    encoding: Option<String>,
 }
 
 // Browser-owned loader metadata. Cross-origin passive/classic subresources
@@ -209,18 +212,36 @@ async fn fetch_document(
     ));
     // Documents honor a BOM and `<meta charset>` as well as the
     // Content-Type charset (Google's basic page is windows-1252).
-    let body = if destination == RequestDestination::Document {
+    let (body, encoding) = if destination == RequestDestination::Document {
         let content_type = response.headers.get("content-type");
         let bytes = response.body.bytes().await?;
-        net::html_encoding::decode_document(&bytes, content_type.as_deref())
+        let encoding = net::html_encoding::document_encoding(&bytes, content_type.as_deref());
+        (
+            net::html_encoding::decode_document(&bytes, content_type.as_deref()),
+            Some(encoding.name().to_owned()),
+        )
     } else {
-        response.body.text().await?
+        let encoding = declared_charset(&response.headers);
+        (response.body.text().await?, encoding)
     };
     log::debug!("fetched {final_url}: {} bytes", body.len());
     Ok(Fetched {
         url: final_url,
         body,
         policy,
+        encoding,
+    })
+}
+
+/// Returns the `charset` parameter of a response's `Content-Type`, which
+/// [`net::Body::text`]-style decoding honors.
+fn declared_charset(headers: &net::Headers) -> Option<String> {
+    let content_type = headers.get("content-type")?;
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.trim().split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"').to_owned())
     })
 }
 
@@ -278,6 +299,7 @@ async fn fetch_bytes(
         url: final_url,
         body,
         policy: None,
+        encoding: None,
     })
 }
 
@@ -622,6 +644,7 @@ where
             document_policy: main.policy.map(Arc::new),
             images: images.into(),
             fonts: fonts.into(),
+            character_encoding: main.encoding,
         },
     })
 }
@@ -1466,6 +1489,7 @@ mod tests {
                 url,
                 body: (*body).to_owned(),
                 policy: None,
+                encoding: None,
             }),
             None => Err(LoadError::Status {
                 status: 404,
@@ -1499,6 +1523,7 @@ mod tests {
                         url: fetched.url,
                         body: fetched.body.into_bytes(),
                         policy: None,
+                        encoding: None,
                     })
                 },
                 &timeline,

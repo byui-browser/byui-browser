@@ -14,6 +14,7 @@ fn local_html_never_discovers_or_downloads_active_or_network_resources() {
             assert_eq!(destination, RequestDestination::Document);
             async move { Ok(Fetched {
                 policy: Some(crate::document_policy::policy_from_headers(&url, &net::Headers::new())),
+                encoding: None,
                 url,
                 body: "<h1>local text</h1><style>@import 'https://outside.test/a.css';</style>\
                     <link rel=stylesheet href=https://outside.test/style.css>\

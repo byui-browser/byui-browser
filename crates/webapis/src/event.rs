@@ -922,7 +922,31 @@ pub fn dispatch_click(document: &Document) -> JsResult<Value> {
 /// Clones share listener lists. Returns `false` when a listener called
 /// `preventDefault()`.
 pub fn dispatch_click_at(document: &Document, node: NodeID) -> JsResult<Value> {
-    dispatch_click_at_in(document, node, Arc::new(Mutex::new(document.clone())))
+    dispatch_click_at_in(
+        document,
+        node,
+        Arc::new(Mutex::new(document.clone())),
+        ClickModifiers::default(),
+    )
+}
+
+/// Keyboard modifiers held during a user click.
+///
+/// They are exposed on the `click` event as `ctrlKey`, `shiftKey`,
+/// `altKey`, and `metaKey`, and choose where a followed hyperlink opens:
+/// Ctrl or Meta (Cmd on macOS) opens a background tab and Shift a
+/// foreground tab, through
+/// [`Document::set_new_context_navigation`](crate::Document::set_new_context_navigation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClickModifiers {
+    /// Whether Control was held.
+    pub ctrl_key: bool,
+    /// Whether Shift was held.
+    pub shift_key: bool,
+    /// Whether Alt (Option on macOS) was held.
+    pub alt_key: bool,
+    /// Whether Meta (Command on macOS, Windows key elsewhere) was held.
+    pub meta_key: bool,
 }
 
 /// Dispatches a user `click` like [`dispatch_click_at`] in the live document
@@ -933,14 +957,32 @@ pub fn dispatch_click_at(document: &Document, node: NodeID) -> JsResult<Value> {
 /// listener's `event.target.setAttribute(...)` changes the live tree. The
 /// lock is released while listeners run, because they lock it themselves.
 pub fn dispatch_click_at_live(document: &Arc<Mutex<Document>>, node: NodeID) -> JsResult<Value> {
+    dispatch_click_at_live_with_modifiers(document, node, ClickModifiers::default())
+}
+
+/// Dispatches a user `click` at the element containing `node` with the
+/// keyboard `modifiers` held, then runs the activation behavior of the
+/// nearest activatable element unless a listener canceled the click.
+///
+/// Activation follows hyperlinks (see [`ClickModifiers`] for new tabs),
+/// submits forms from submit buttons, resets forms from reset buttons, and
+/// toggles checkboxes and radio buttons. Disabled form controls have no
+/// activation behavior. Returns `false` when a listener called
+/// `preventDefault()`.
+pub fn dispatch_click_at_live_with_modifiers(
+    document: &Arc<Mutex<Document>>,
+    node: NodeID,
+    modifiers: ClickModifiers,
+) -> JsResult<Value> {
     let snapshot = document.lock().unwrap().clone();
-    dispatch_click_at_in(&snapshot, node, Arc::clone(document))
+    dispatch_click_at_in(&snapshot, node, Arc::clone(document), modifiers)
 }
 
 fn dispatch_click_at_in(
     document: &Document,
     node: NodeID,
     target_document: Arc<Mutex<Document>>,
+    modifiers: ClickModifiers,
 ) -> JsResult<Value> {
     let Some(element) = nearest_element(document, node) else {
         log::debug!("click target has no element; dispatching at the document");
@@ -950,26 +992,50 @@ fn dispatch_click_at_in(
     options.set("bubbles", Value::Boolean(true));
     options.set("cancelable", Value::Boolean(true));
     let event = event_constructor(&[Value::String("click".into()), Value::Object(options)])?;
+    if let Value::Object(event) = &event {
+        event.set("ctrlKey", Value::Boolean(modifiers.ctrl_key));
+        event.set("shiftKey", Value::Boolean(modifiers.shift_key));
+        event.set("altKey", Value::Boolean(modifiers.alt_key));
+        event.set("metaKey", Value::Boolean(modifiers.meta_key));
+        event.set("button", Value::Number(0.0));
+        event.set("detail", Value::Number(1.0));
+    }
     let target_node = element.node;
     let target = element_object(element.clone(), Arc::clone(&target_document));
-    let result = dispatch_event_at(document, Some(target_node), &target, &[event])?;
-    if matches!(result, Value::Boolean(true)) {
-        follow_link(&target_document, &element, &target)?;
+    let activation = {
+        let live = target_document.lock().unwrap();
+        crate::element::activation_target(&live, target_node)
+    };
+    let pre_activation = activation
+        .map(|node| crate::element::pre_activate(&target_document, node))
+        .unwrap_or(crate::element::PreActivation::None);
+    // Listeners observe the checkedness pre-activation set.
+    let document = target_document.lock().unwrap().clone();
+    let result = dispatch_event_at(&document, Some(target_node), &target, &[event])?;
+    if let Some(activation) = activation {
+        if matches!(result, Value::Boolean(true)) {
+            crate::element::activate(&target_document, activation, pre_activation, modifiers)?;
+        } else {
+            crate::element::cancel_activation(&target_document, activation, pre_activation);
+        }
     }
     Ok(result)
 }
 
-/// Runs the HTML activation default action for a same-context hyperlink.
+/// Runs the HTML activation default action for a hyperlink.
 ///
 /// Navigation is sent through the document's registered `Location` object so
 /// the browser-owned `LocationNavigate` callback remains the single command
 /// path for both script and user navigation. `_top` and `_parent` resolve to
-/// this crate's only browsing context. New named or auxiliary browsing
-/// contexts are not modeled.
-fn follow_link(
+/// this crate's only browsing context. `_blank` and other names, or a
+/// `new_tab` request (`Some(background)`), open a new tab through
+/// [`Document::set_new_context_navigation`](crate::Document::set_new_context_navigation);
+/// without that hook they are ignored.
+pub(crate) fn follow_link(
     target_document: &Arc<Mutex<Document>>,
     element: &Element,
     target: &Object,
+    new_tab: Option<bool>,
 ) -> JsResult<()> {
     let document = target_document.lock().unwrap().clone();
     if element.namespace != html::Namespace::Html
@@ -990,9 +1056,9 @@ fn follow_link(
         .unwrap_or("_self")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(target_name.as_str(), "" | "_self" | "_top" | "_parent") {
-        return Ok(());
-    }
+    let new_tab = new_tab.or_else(|| {
+        (!matches!(target_name.as_str(), "" | "_self" | "_top" | "_parent")).then_some(false)
+    });
     let Some(Value::String(href)) = target.get("href") else {
         return Ok(());
     };
@@ -1003,6 +1069,9 @@ fn follow_link(
         .get(..11)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
     {
+        if new_tab.is_some() {
+            return Ok(());
+        }
         // The runtime can execute javascript URLs in the page realm. A
         // string completion would replace the document in a full browser;
         // document replacement is intentionally unsupported here.
@@ -1011,6 +1080,16 @@ fn follow_link(
             && let Err(error) = evaluator.evaluate_script(source)
         {
             log::warn!("javascript URL execution failed: {error}");
+        }
+        return Ok(());
+    }
+    if let Some(background) = new_tab {
+        match (document.new_context_navigation(), net::Url::parse(&href)) {
+            (Some(navigate), Ok(url)) => {
+                navigate(url, crate::NavigationBehavior::NewTab { background });
+            }
+            (None, _) => log::debug!("link needs a new browsing context; none is available"),
+            (_, Err(error)) => log::debug!("link URL {href:?} is invalid: {error}"),
         }
         return Ok(());
     }

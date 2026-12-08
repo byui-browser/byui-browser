@@ -10,19 +10,16 @@ use crate::document::Document;
 use crate::element::{Element, element_object};
 use crate::event::{dispatch_event_at, event_object};
 
-/// Installs `HTMLFormElement.checkValidity()`, `reportValidity()`, and
-/// `submit()` on form elements.
+/// Installs `HTMLFormElement.checkValidity()` and `reportValidity()` on form
+/// elements.
 ///
 /// Both methods validate the associated controls, dispatching a non-bubbling
 /// `invalid` event at every invalid control before returning the aggregate
 /// result. `reportValidity()` has the same observable behavior as
 /// `checkValidity()` in this engine because it does not yet have a browser UI
-/// validity bubble to display. `submit()` returns `undefined` without
-/// dispatching a `submit` event or performing constraint validation. Form
-/// navigation is not yet connected to the document's page-loader callback, so
-/// this implementation records the method's script-visible behavior without
-/// starting a navigation. Other element types do not expose these form-only
-/// methods.
+/// validity bubble to display. `submit()` and `requestSubmit()` are installed
+/// by the form submission module. Other element types do not expose these
+/// form-only methods.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     if element.local_name != "form" {
         return;
@@ -33,10 +30,11 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
         let document = Arc::clone(document);
         object.set_method(method, Arc::new(move |_| validate_form(&document, form)));
     }
-    object.set_method("submit", Arc::new(|_| Ok(Value::Undefined)));
 }
 
-fn validate_form(document: &Arc<Mutex<Document>>, form: NodeID) -> js::JsResult<Value> {
+/// Validates the controls `form` owns, firing `invalid` at each invalid one,
+/// and returns whether all of them are valid.
+pub(super) fn validate_form(document: &Arc<Mutex<Document>>, form: NodeID) -> js::JsResult<Value> {
     let (snapshot, invalid) = {
         let document = document.lock().unwrap();
         let invalid = invalid_controls(&document, form);

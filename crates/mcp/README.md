@@ -36,8 +36,9 @@ Things to know:
 - If you switch tabs, the next tool call works on the tab you switched to.
 - A minimized window may not run new pages' scripts until it is shown again,
   so tool calls can time out while it is minimized.
-- Clicking a link through MCP follows it. (Mouse clicks on links in the window
-  do not navigate yet; that is a separate shell feature.)
+- Clicking a link through MCP follows it, just as a mouse click in the window
+  does (Cmd/Ctrl-click and `target="_blank"` links open a new tab in the
+  window).
 
 ## Headless mode
 
@@ -82,6 +83,8 @@ During development you can point the client at Cargo instead:
 | `find_elements` | Elements matching a CSS selector or visible text, each with a `[node N]` id. |
 | `get_links` | Links with their text and absolute URLs, optionally filtered. |
 | `click` | Click an element chosen by `selector`, `text`, or `node_id`; runs listeners and follows links. |
+| `type_text` | Focus a field chosen by `selector`, `text`, or `node_id` (or use the focused one) and type `value` key by key; `submit: true` presses Enter afterwards. |
+| `press_key` | Press one key (`Enter`, `Tab`, `ArrowDown`, `a`, ...) with optional `modifiers`; Enter submits forms. |
 | `evaluate_js` | Run JavaScript in the page and return the result. |
 | `get_console` | Console output, `alert()` messages, and script errors. |
 

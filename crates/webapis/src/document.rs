@@ -20,6 +20,10 @@ use crate::event::{
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
 
+mod control_state;
+
+pub(crate) use control_state::{TextControlKind, set_script_textarea_value};
+
 fn is_value_mode_input(input_type: &str) -> bool {
     !matches!(
         input_type,
@@ -756,6 +760,9 @@ pub struct Document {
     /// Browser callback told when a script inserts a `<script>` element into
     /// the connected document; see [`Document::set_script_insertion_hook`].
     script_insertion_hook: Option<ScriptInsertionHook>,
+    /// Encoding, new-tab navigation, and text-control editing state; see
+    /// [`control_state`].
+    browsing: control_state::BrowsingState,
 }
 
 /// Browser callback run when a page script connects a `<script>` element to
@@ -835,6 +842,7 @@ impl Document {
             script_bindings: None,
             event_evaluator: None,
             script_insertion_hook: None,
+            browsing: control_state::BrowsingState::default(),
         }
     }
 
@@ -916,6 +924,7 @@ impl Document {
             script_bindings: None,
             event_evaluator: None,
             script_insertion_hook: None,
+            browsing: control_state::BrowsingState::default(),
         }
     }
 

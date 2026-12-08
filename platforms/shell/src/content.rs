@@ -939,6 +939,298 @@ impl PageLayout {
     pub(crate) fn is_focusable(&self, node: NodeID) -> bool {
         self.focusable.contains(&node)
     }
+
+    /// The caret rectangle and selection rectangles of a focused text
+    /// control, in document CSS pixels, plus the control's border box for
+    /// clipping. `None` when the control is not laid out.
+    ///
+    /// Offsets in `state` index its value; the laid-out text is the value
+    /// (or one bullet per character for passwords) minus line breaks, which
+    /// end lines in a `<textarea>`.
+    pub(crate) fn text_control_overlay(
+        &self,
+        state: &browser::TextControlState,
+    ) -> Option<TextControlOverlay> {
+        let bounds = self.node_rect(state.node)?;
+        let style = self.element_box_model(state.node)?;
+        let (_, _, padding, border) = style;
+        let content_x = bounds.x + border[3] + padding[3];
+        let content_y = bounds.y + border[0] + padding[0];
+        let content_height =
+            (bounds.height - border[0] - border[2] - padding[0] - padding[2]).max(1.0);
+        // The laid-out runs of this control's own text, in order.
+        let fragments: Vec<&layout::TextFragment> = if state.value.is_empty() {
+            Vec::new()
+        } else {
+            self.find_fragments()
+                .into_iter()
+                .map(|(fragment, _, _)| fragment)
+                .filter(|fragment| {
+                    fragment.node == state.node && fragment.element == Some(state.node)
+                })
+                .collect()
+        };
+        // Display text and where each fragment starts in it.
+        let display = |offset: usize| -> usize {
+            if state.password {
+                state.value[..offset.min(state.value.len())].chars().count() * '\u{2022}'.len_utf8()
+            } else {
+                offset
+            }
+        };
+        let shown: String = if state.password {
+            "\u{2022}".repeat(state.value.chars().count())
+        } else {
+            state.value.clone()
+        };
+        let mut runs = Vec::new();
+        let mut cursor = 0;
+        for fragment in fragments {
+            let Some(found) = shown
+                .get(cursor..)
+                .and_then(|rest| rest.find(&fragment.text))
+            else {
+                continue;
+            };
+            let start = cursor + found;
+            cursor = start + fragment.text.len();
+            runs.push((start, fragment));
+        }
+        let point = |offset: usize| -> (f32, f32, f32) {
+            let offset = display(offset);
+            let mut best = None;
+            for (start, fragment) in &runs {
+                let end = start + fragment.text.len();
+                if offset >= *start && offset <= end {
+                    let prefix = &fragment.text[..(offset - start).min(fragment.text.len())];
+                    let x = fragment.rect.x
+                        + self
+                            .fonts
+                            .font_text_width(fragment.font, prefix, fragment.font_size);
+                    best = Some((x, fragment.rect.y, fragment.rect.height));
+                    if offset < end {
+                        break;
+                    }
+                }
+            }
+            if let Some(best) = best {
+                // A caret just after a line break starts the next line.
+                let newline_before = offset > 0 && shown.as_bytes().get(offset - 1) == Some(&b'\n');
+                if !newline_before {
+                    return best;
+                }
+            }
+            // Before any text, or on an empty line of a textarea.
+            let line_height = runs
+                .first()
+                .map_or(content_height.min(20.0), |(_, fragment)| {
+                    fragment.rect.height
+                });
+            if let Some((start, fragment)) = runs.iter().rev().find(|(start, _)| *start < offset) {
+                let lines = shown[*start..offset].matches('\n').count() as f32;
+                return (
+                    content_x,
+                    fragment.rect.y + lines * line_height,
+                    line_height,
+                );
+            }
+            if !state.multiline {
+                let y = content_y + (content_height - line_height).max(0.0) / 2.0;
+                let x = runs
+                    .first()
+                    .map_or(content_x, |(_, fragment)| fragment.rect.x);
+                return (x, y, line_height);
+            }
+            let lines = shown[..offset].matches('\n').count() as f32;
+            (content_x, content_y + lines * line_height, line_height)
+        };
+        let (x, y, height) = point(state.caret());
+        let caret = layout::Rect {
+            x,
+            y,
+            width: 1.0,
+            height,
+        };
+        let mut selection = Vec::new();
+        if !state.selection.is_empty() {
+            let (start_x, start_y, start_height) = point(state.selection.start);
+            let (end_x, end_y, _) = point(state.selection.end);
+            if (start_y - end_y).abs() < 1.0 {
+                selection.push(layout::Rect {
+                    x: start_x,
+                    y: start_y,
+                    width: (end_x - start_x).max(1.0),
+                    height: start_height,
+                });
+            } else {
+                // Multi-line: highlight to the right edge, then from the left.
+                let right = bounds.x + bounds.width - border[1] - padding[1];
+                selection.push(layout::Rect {
+                    x: start_x,
+                    y: start_y,
+                    width: (right - start_x).max(1.0),
+                    height: start_height,
+                });
+                if end_y - start_y > start_height + 0.5 {
+                    selection.push(layout::Rect {
+                        x: content_x,
+                        y: start_y + start_height,
+                        width: right - content_x,
+                        height: end_y - start_y - start_height,
+                    });
+                }
+                selection.push(layout::Rect {
+                    x: content_x,
+                    y: end_y,
+                    width: (end_x - content_x).max(1.0),
+                    height: start_height,
+                });
+            }
+        }
+        Some(TextControlOverlay {
+            caret,
+            selection,
+            clip: bounds,
+        })
+    }
+}
+
+impl PageLayout {
+    /// Measures `text` in the font of single-line control `node`'s laid-out
+    /// text and returns `(text width, content box width)` in CSS pixels.
+    /// `None` when the control shows no text run to take the font from.
+    pub(crate) fn control_text_extent(&self, node: NodeID, text: &str) -> Option<(f32, f32)> {
+        let fragment = self
+            .find_fragments()
+            .into_iter()
+            .map(|(fragment, _, _)| fragment)
+            .find(|fragment| fragment.node == node && fragment.element == Some(node))?;
+        let (_, _, padding, border) = self.element_box_model(node)?;
+        let rect = self.node_rect(node)?;
+        let content = rect.width - border[1] - border[3] - padding[1] - padding[3];
+        Some((
+            self.fonts
+                .font_text_width(fragment.font, text, fragment.font_size),
+            content,
+        ))
+    }
+}
+
+/// Returns the byte offset of the first character a single-line text
+/// control should show so its caret stays visible, given the offset it
+/// showed before (`scroll`). `measure` returns `(text width, content
+/// width)` for a piece of the displayed text, as
+/// [`PageLayout::control_text_extent`] does.
+pub(crate) fn control_scroll_offset(
+    state: &browser::TextControlState,
+    scroll: usize,
+    measure: impl Fn(&str) -> Option<(f32, f32)>,
+) -> usize {
+    if state.multiline || state.value.is_empty() {
+        return 0;
+    }
+    let caret = state.caret();
+    let mut scroll = scroll.min(caret);
+    while !state.value.is_char_boundary(scroll) {
+        scroll -= 1;
+    }
+    let shown = |range: std::ops::Range<usize>| {
+        if state.password {
+            "\u{2022}".repeat(state.value[range].chars().count())
+        } else {
+            state.value[range].to_owned()
+        }
+    };
+    // Scroll left when the whole value fits from an earlier offset.
+    while scroll > 0 {
+        let previous = state.value[..scroll]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        match measure(&shown(previous..state.value.len())) {
+            Some((width, content)) if width <= content - 2.0 => scroll = previous,
+            _ => break,
+        }
+    }
+    // Scroll right until the caret fits.
+    while let Some((width, content)) = measure(&shown(scroll..caret)) {
+        if width <= content - 2.0 || scroll >= caret {
+            break;
+        }
+        scroll += state.value[scroll..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+    }
+    scroll
+}
+
+/// `state` as seen when its control shows its value from byte `scroll`.
+pub(crate) fn scrolled_control_state(
+    state: &browser::TextControlState,
+    scroll: usize,
+) -> browser::TextControlState {
+    let scroll = scroll.min(state.selection.start);
+    browser::TextControlState {
+        value: state.value[scroll..].to_owned(),
+        selection: state.selection.start - scroll..state.selection.end - scroll,
+        ..state.clone()
+    }
+}
+
+/// Where to paint a focused text control's caret and selection, in
+/// document CSS pixels; see [`PageLayout::text_control_overlay`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextControlOverlay {
+    /// The caret: one CSS pixel wide and as tall as the text line.
+    pub(crate) caret: layout::Rect,
+    /// Highlight rectangles for the selected text.
+    pub(crate) selection: Vec<layout::Rect>,
+    /// The control's border box; nothing is painted outside it.
+    pub(crate) clip: layout::Rect,
+}
+
+/// Paints the focused text control's selection highlight and caret over a
+/// rendered page `pixmap`, which shows the document scrolled by `scroll_y`
+/// CSS pixels at `scale` device pixels per CSS pixel.
+pub(crate) fn draw_text_control_overlay(
+    pixmap: &mut Pixmap,
+    layout: &PageLayout,
+    state: &browser::TextControlState,
+    scale: f64,
+    scroll_y: f32,
+) {
+    let Some(overlay) = layout.text_control_overlay(state) else {
+        return;
+    };
+    let scale = scale as f32;
+    let clip = overlay.clip;
+    let mut fill = |rect: layout::Rect, color: tiny_skia::Color| {
+        let left = rect.x.max(clip.x);
+        let right = (rect.x + rect.width).min(clip.x + clip.width);
+        let top = rect.y.max(clip.y);
+        let bottom = (rect.y + rect.height).min(clip.y + clip.height);
+        if right <= left || bottom <= top {
+            return;
+        }
+        let Some(device) = tiny_skia::Rect::from_ltrb(
+            (left * scale).floor(),
+            ((top - scroll_y) * scale).floor(),
+            (right * scale).ceil().max((left * scale).floor() + 1.0),
+            ((bottom - scroll_y) * scale).ceil(),
+        ) else {
+            return;
+        };
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(color);
+        pixmap.fill_rect(device, &paint, tiny_skia::Transform::identity(), None);
+    };
+    for rect in overlay.selection {
+        fill(rect, tiny_skia::Color::from_rgba8(120, 175, 255, 110));
+    }
+    if state.selection.is_empty() {
+        fill(overlay.caret, tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+    }
 }
 
 /// Styles `document` with the pointer and focus `state`, CSS animations
@@ -1028,6 +1320,21 @@ fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: Br
 /// [`PageEvents::watch_dom`].
 pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument) + Send + Sync>;
 
+/// The page's focused element and, when it is a text control, its value and
+/// selection, as the page session last reported them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PageFocus {
+    /// The focused element (`document.activeElement`), if any.
+    pub(crate) node: Option<NodeID>,
+    /// Editing state of the focused text control, for its caret.
+    pub(crate) text: Option<browser::TextControlState>,
+}
+
+/// Receives the page's [`PageFocus`] on the session thread each time focus,
+/// a text control value, or its selection changes. See
+/// [`PageEvents::watch_focus`].
+pub(crate) type FocusChanged = Arc<dyn Fn(PageFocus) + Send + Sync>;
+
 enum PageCommand {
     Unload,
     Load {
@@ -1044,21 +1351,33 @@ enum PageCommand {
     Resize(ViewportSize),
     ScrollY(f64),
     DevicePixelRatio(f64),
-    Click(Option<NodeID>),
+    Click(Option<NodeID>, browser::KeyModifiers),
+    /// A pointer press on the page moves focus to the hit element.
+    PointerDown(Option<NodeID>),
+    /// A key press with its default action; answers with the outcome.
+    Key {
+        input: browser::KeyInput,
+        response: mpsc::Sender<browser::KeyOutcome>,
+    },
+    /// Pastes text into the focused text control.
+    InsertText(String),
+    /// Cuts the focused text control's selection; answers with the text.
+    Cut(mpsc::Sender<Option<String>>),
+    WatchFocus(FocusChanged),
+    /// Focuses `node` (when given) and types `text` for an automation client.
+    TypeText {
+        node: Option<NodeID>,
+        text: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Presses one key for an automation client.
+    PressKey {
+        input: browser::KeyInput,
+        reply: mpsc::Sender<Result<browser::KeyOutcome, String>>,
+    },
     EvaluateConsole {
         source: String,
         response: mpsc::Sender<Result<String, String>>,
-    },
-    Keydown {
-        key: String,
-        code: String,
-        location: u32,
-        ctrl_key: bool,
-        shift_key: bool,
-        alt_key: bool,
-        meta_key: bool,
-        repeat: bool,
-        response: mpsc::Sender<bool>,
     },
     Keyup {
         key: String,
@@ -1115,6 +1434,8 @@ pub(crate) struct PageEvents {
     /// The first startup script error in the most recently loaded page, if
     /// any. Written by the session thread, read by the Compatibility audit.
     script_error: Arc<Mutex<Option<String>>>,
+    /// The page's focus as of the last command the session finished.
+    focus: Arc<Mutex<PageFocus>>,
 }
 
 impl PageEvents {
@@ -1131,10 +1452,13 @@ impl PageEvents {
         let (commands, incoming) = mpsc::channel();
         let script_error = Arc::new(Mutex::new(None));
         let errors = Arc::clone(&script_error);
-        thread::spawn(move || run_page_events(incoming, &errors));
+        let focus = Arc::new(Mutex::new(PageFocus::default()));
+        let focus_slot = Arc::clone(&focus);
+        thread::spawn(move || run_page_events(incoming, &errors, &focus_slot));
         Self {
             commands,
             script_error,
+            focus,
         }
     }
 
@@ -1260,10 +1584,96 @@ impl PageEvents {
     ///
     /// A click sent before the first load finishes is applied after that
     /// load, because the session thread handles one command at a time.
+    #[cfg(test)]
     pub(crate) fn click(&self, target: Option<NodeID>) {
-        if self.commands.send(PageCommand::Click(target)).is_err() {
+        self.click_with_modifiers(target, browser::KeyModifiers::default());
+    }
+
+    /// Dispatches a `click` at `target` (or the document) with keyboard `modifiers`
+    /// held, which choose whether a followed link opens in a new tab.
+    pub(crate) fn click_with_modifiers(
+        &self,
+        target: Option<NodeID>,
+        modifiers: browser::KeyModifiers,
+    ) {
+        if self
+            .commands
+            .send(PageCommand::Click(target, modifiers))
+            .is_err()
+        {
             log::warn!("page session is not running; dropped click");
         }
+    }
+
+    /// Moves page focus for a pointer press on `target` (a hit test, or
+    /// `None` for the page background).
+    pub(crate) fn pointer_down(&self, target: Option<NodeID>) {
+        if self
+            .commands
+            .send(PageCommand::PointerDown(target))
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped pointer press");
+        }
+    }
+
+    /// Delivers a key press (`keydown`, then its default action, such as
+    /// typing into the focused text control) and waits up to a second for
+    /// the outcome. A page that does not answer is treated as allowing the
+    /// key without handling it.
+    pub(crate) fn key(&self, input: browser::KeyInput) -> browser::KeyOutcome {
+        let unhandled = browser::KeyOutcome {
+            allowed: true,
+            handled: false,
+        };
+        let (response, receiver) = mpsc::channel();
+        if self
+            .commands
+            .send(PageCommand::Key { input, response })
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped key press");
+            return unhandled;
+        }
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or(unhandled)
+    }
+
+    /// Pastes `text` into the focused text control.
+    pub(crate) fn insert_text(&self, text: String) {
+        if self.commands.send(PageCommand::InsertText(text)).is_err() {
+            log::warn!("page session is not running; dropped paste");
+        }
+    }
+
+    /// Cuts the focused text control's selection and returns it.
+    pub(crate) fn cut(&self) -> Option<String> {
+        let (response, receiver) = mpsc::channel();
+        self.commands.send(PageCommand::Cut(response)).ok()?;
+        receiver
+            .recv_timeout(Duration::from_millis(250))
+            .ok()
+            .flatten()
+    }
+
+    /// Reports focus and text-control changes of the next loaded page to
+    /// `changed`, like [`Self::watch_dom`] does for the DOM.
+    pub(crate) fn watch_focus(&self, changed: FocusChanged) {
+        if self
+            .commands
+            .send(PageCommand::WatchFocus(changed))
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped focus watcher");
+        }
+    }
+
+    /// The page's focus as of the last command the session finished.
+    pub(crate) fn focus(&self) -> PageFocus {
+        self.focus
+            .lock()
+            .map_or_else(|_| PageFocus::default(), |focus| focus.clone())
     }
 
     /// Evaluates a DevTools command in the live page realm and returns its value.
@@ -1325,43 +1735,6 @@ impl PageEvents {
                 None
             }
         }
-    }
-
-    /// Dispatches a trusted native `keydown` event to the current page.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn keydown(
-        &self,
-        key: String,
-        code: String,
-        location: u32,
-        ctrl_key: bool,
-        shift_key: bool,
-        alt_key: bool,
-        meta_key: bool,
-        repeat: bool,
-    ) -> bool {
-        let (response, receiver) = mpsc::channel();
-        if self
-            .commands
-            .send(PageCommand::Keydown {
-                key,
-                code,
-                location,
-                ctrl_key,
-                shift_key,
-                alt_key,
-                meta_key,
-                repeat,
-                response,
-            })
-            .is_err()
-        {
-            log::warn!("page session is not running; dropped keydown");
-            return true;
-        }
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap_or(true)
     }
 
     /// Dispatches a trusted native `keyup` event to the current page.
@@ -1510,6 +1883,26 @@ impl PageHandle {
     pub(crate) fn click(&self, node: NodeID, timeout: Duration) -> Result<bool, String> {
         self.request(|reply| PageCommand::ClickNode { node, reply }, timeout)
     }
+
+    /// Focuses `node` when given, then types `text` key by key.
+    pub(crate) fn type_text(
+        &self,
+        node: Option<NodeID>,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let text = text.to_owned();
+        self.request(|reply| PageCommand::TypeText { node, text, reply }, timeout)?
+    }
+
+    /// Presses one key and returns what the page did with it.
+    pub(crate) fn press_key(
+        &self,
+        input: browser::KeyInput,
+        timeout: Duration,
+    ) -> Result<browser::KeyOutcome, String> {
+        self.request(|reply| PageCommand::PressKey { input, reply }, timeout)?
+    }
 }
 
 /// Sends the session's DOM to `watcher` when it differs from `shown`, the
@@ -1522,7 +1915,8 @@ fn report_dom_change(
     let Some(watcher) = watcher else {
         return;
     };
-    let live = session.live_document();
+    // Typed and script-set control values are laid out as their markup.
+    let live = session.rendering_document();
     if shown.as_ref() == Some(&live) {
         return;
     }
@@ -1531,11 +1925,41 @@ fn report_dom_change(
     watcher(live);
 }
 
-fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<Option<String>>) {
+/// Publishes the session's focus to `slot` and, when it differs from
+/// `shown`, to `watcher`.
+fn report_focus_change(
+    session: &browser::PageSession,
+    shown: &mut Option<PageFocus>,
+    watcher: Option<&FocusChanged>,
+    slot: &Mutex<PageFocus>,
+) {
+    let focus = PageFocus {
+        node: session.focused_element(),
+        text: session.focused_text_control(),
+    };
+    if let Ok(mut slot) = slot.lock() {
+        slot.clone_from(&focus);
+    }
+    if shown.as_ref() == Some(&focus) {
+        return;
+    }
+    *shown = Some(focus.clone());
+    if let Some(watcher) = watcher {
+        watcher(focus);
+    }
+}
+
+fn run_page_events(
+    commands: mpsc::Receiver<PageCommand>,
+    script_error: &Mutex<Option<String>>,
+    focus_slot: &Mutex<PageFocus>,
+) {
     let mut session: Option<browser::PageSession> = None;
     // The tree the shell lays out and who to tell when scripts change it.
     let mut shown: Option<html::HTMLDocument> = None;
     let mut watcher: Option<DomChanged> = None;
+    let mut shown_focus: Option<PageFocus> = None;
+    let mut focus_watcher: Option<FocusChanged> = None;
     let mut performance: Option<Arc<Mutex<PerformanceLog>>> = None;
     let record = |log: &Option<Arc<Mutex<PerformanceLog>>>, event: TimelineEvent| {
         if let Some(log) = log
@@ -1590,6 +2014,11 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 session = None;
                 shown = None;
                 watcher = None;
+                shown_focus = None;
+                focus_watcher = None;
+                if let Ok(mut slot) = focus_slot.lock() {
+                    *slot = PageFocus::default();
+                }
                 performance = None;
                 set_script_error(script_error, None);
             }
@@ -1632,6 +2061,12 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             .map(ToString::to_string);
                         shown = Some(html::parse_raw_html(&page.html));
                         report_dom_change(&loaded, &mut shown, watcher.as_ref());
+                        report_focus_change(
+                            &loaded,
+                            &mut shown_focus,
+                            focus_watcher.as_ref(),
+                            focus_slot,
+                        );
                         session = Some(loaded);
                         set_script_error(script_error, error);
                     }
@@ -1658,7 +2093,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     log::warn!("could not update window.devicePixelRatio: {error}");
                 }
             }
-            PageCommand::Click(target) => {
+            PageCommand::Click(target, modifiers) => {
                 log::trace!("page click dispatched: {target:?}");
                 let Some(session) = &session else {
                     continue;
@@ -1667,7 +2102,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     EventCategory::Script,
                     "Click listeners",
                     || match target {
-                        Some(node) => session.dispatch_click_at(node),
+                        Some(node) => session.dispatch_click_at_with_modifiers(node, modifiers),
                         None => session.dispatch_click(),
                     },
                 );
@@ -1676,6 +2111,12 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     log::warn!("page click failed: {error}");
                 }
                 report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
             }
             PageCommand::EvaluateConsole { source, response } => {
                 let result = if let Some(session) = &mut session {
@@ -1684,43 +2125,17 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                         .map(|value| value.to_string())
                         .map_err(|error| error.to_string());
                     report_dom_change(session, &mut shown, watcher.as_ref());
+                    report_focus_change(
+                        session,
+                        &mut shown_focus,
+                        focus_watcher.as_ref(),
+                        focus_slot,
+                    );
                     result
                 } else {
                     Err("no page is loaded".to_owned())
                 };
                 let _ = response.send(result);
-            }
-            PageCommand::Keydown {
-                key,
-                code,
-                location,
-                ctrl_key,
-                shift_key,
-                alt_key,
-                meta_key,
-                repeat,
-                response,
-            } => {
-                let Some(session) = &session else {
-                    let _ = response.send(true);
-                    continue;
-                };
-                let (result, event) =
-                    TimelineEvent::measure(EventCategory::Script, "Keydown listeners", || {
-                        session.dispatch_keydown(
-                            &key, &code, location, ctrl_key, shift_key, alt_key, meta_key, repeat,
-                        )
-                    });
-                record(&performance, event);
-                let allowed = match result {
-                    Ok(allowed) => allowed,
-                    Err(error) => {
-                        log::warn!("page keydown failed: {error}");
-                        true
-                    }
-                };
-                let _ = response.send(allowed);
-                report_dom_change(session, &mut shown, watcher.as_ref());
             }
             PageCommand::Keyup {
                 key,
@@ -1753,8 +2168,134 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 };
                 let _ = response.send(allowed);
                 report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
             }
             PageCommand::WatchDom(changed) => watcher = Some(changed),
+            PageCommand::WatchFocus(changed) => focus_watcher = Some(changed),
+            PageCommand::PointerDown(target) => {
+                let Some(session) = &session else {
+                    continue;
+                };
+                if let Err(error) = session.focus_at(target) {
+                    log::warn!("page focus change failed: {error}");
+                }
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::Key { input, response } => {
+                let Some(session) = &session else {
+                    let _ = response.send(browser::KeyOutcome {
+                        allowed: true,
+                        handled: false,
+                    });
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Keydown listeners", || {
+                        session.press_key(&input)
+                    });
+                record(&performance, event);
+                let outcome = result.unwrap_or_else(|error| {
+                    log::warn!("page key press failed: {error}");
+                    browser::KeyOutcome {
+                        allowed: true,
+                        handled: false,
+                    }
+                });
+                // Publish the caret before answering, so the shell paints it.
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+                let _ = response.send(outcome);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::InsertText(text) => {
+                let Some(session) = &session else {
+                    continue;
+                };
+                if let Err(error) = session.insert_text(&text) {
+                    log::warn!("page paste failed: {error}");
+                }
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::Cut(response) => {
+                let Some(session) = &session else {
+                    let _ = response.send(None);
+                    continue;
+                };
+                let text = session.cut_selection().unwrap_or_else(|error| {
+                    log::warn!("page cut failed: {error}");
+                    None
+                });
+                let _ = response.send(text);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::TypeText { node, text, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let result = (|| {
+                    if let Some(node) = node
+                        && !session.focus_element(node)?
+                    {
+                        return Ok(Err("the element cannot take focus".to_owned()));
+                    }
+                    session.type_text(&text).map(Ok)
+                })()
+                .unwrap_or_else(|error| Err(error.to_string()));
+                let _ = reply.send(result);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::PressKey { input, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let result = session
+                    .press_key(&input)
+                    .and_then(|outcome| session.release_key(&input).map(|_| outcome))
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(result);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
             PageCommand::Flush(sender) => {
                 let _ = sender.send(());
             }
@@ -1790,6 +2331,12 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                         .map_err(|error| error.to_string()),
                 );
                 report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
             }
             PageCommand::Document(reply) => {
                 let _ = reply.send(session.as_ref().map(browser::PageSession::live_document));
@@ -1814,6 +2361,12 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 };
                 let _ = reply.send(allowed);
                 report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
             }
         }
     }
@@ -3026,6 +3579,95 @@ mod tests {
         assert!(find(&layout.tree.root, oak(&dom, "oak-blue")).is_none());
         assert!(find(&blue_oak.tree.root, oak(&dom, "oak-blue")).is_some());
         assert!(find(&blue_oak.tree.root, oak(&dom, "oak-green")).is_none());
+    }
+
+    #[test]
+    fn typing_into_a_page_field_relays_its_value_and_moves_the_caret() {
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<body style='margin:0'><input id='q' style='width:200px'></body>".into(),
+            stylesheets: Vec::new(),
+            scripts: Vec::new(),
+            resources: Default::default(),
+        };
+        let field = html::parse_raw_html(&page.html)
+            .get_element_by_id("q")
+            .expect("#q");
+        let (dom_tx, dom_rx) = mpsc::channel();
+        let (focus_tx, focus_rx) = mpsc::channel();
+        let events = PageEvents::new();
+        events.watch_dom(Arc::new(move |dom| {
+            let _ = dom_tx.send(dom);
+        }));
+        events.watch_focus(Arc::new(move |focus| {
+            let _ = focus_tx.send(focus);
+        }));
+        events.load(&page, test_alert_sink(), test_runtime(), 1.0);
+        events.pointer_down(Some(field));
+        for key in ["h", "i"] {
+            let outcome = events.key(browser::KeyInput::new(key));
+            assert!(outcome.allowed && outcome.handled, "{key}");
+        }
+        let focus = events.focus();
+        assert_eq!(focus.node, Some(field));
+        let state = focus.text.expect("the field is a text control");
+        assert_eq!(
+            (state.value.as_str(), state.selection.clone()),
+            ("hi", 2..2)
+        );
+        assert!(
+            std::iter::from_fn(|| focus_rx.recv_timeout(Duration::from_secs(5)).ok())
+                .any(|focus| focus.node == Some(field)),
+            "focus changes are relayed"
+        );
+
+        let dom = std::iter::from_fn(|| dom_rx.recv_timeout(Duration::from_secs(5)).ok())
+            .find(|dom| {
+                matches!(dom.get_node(field).map(|node| node.get_kind()),
+                    Some(NodeKind::Element(element))
+                        if element.get_attribute("value".into())
+                            .is_some_and(|value| value.get_value() == "hi"))
+            })
+            .expect("the typed value is relayed for layout");
+        let layout = layout_with_live(&page, &dom, 400, 100);
+        let typed = layout.text_control_overlay(&state).expect("laid out");
+        let empty = layout
+            .text_control_overlay(&browser::TextControlState {
+                value: String::new(),
+                selection: 0..0,
+                ..state.clone()
+            })
+            .expect("laid out");
+        assert!(
+            typed.caret.x > empty.caret.x + 2.0,
+            "the caret follows the typed text: {typed:?} vs {empty:?}"
+        );
+        assert!(typed.clip.contains(typed.caret.x, typed.caret.y + 1.0));
+    }
+
+    #[test]
+    fn long_field_values_scroll_to_keep_the_caret_visible() {
+        // Ten pixels per character in a 52-pixel-wide field.
+        let measure = |text: &str| Some((text.chars().count() as f32 * 10.0, 52.0));
+        let state = |value: &str, caret: usize| browser::TextControlState {
+            node: NodeID::new(1),
+            value: value.into(),
+            selection: caret..caret,
+            backward: false,
+            multiline: false,
+            password: false,
+        };
+        assert_eq!(control_scroll_offset(&state("abc", 3), 0, measure), 0);
+        assert_eq!(control_scroll_offset(&state("abcdefgh", 8), 0, measure), 3);
+        // Moving the caret left of the visible text scrolls back to it.
+        assert_eq!(control_scroll_offset(&state("abcdefgh", 1), 3, measure), 1);
+        // Deleting text scrolls back once everything fits again.
+        assert_eq!(control_scroll_offset(&state("abcd", 4), 3, measure), 0);
+        let scrolled = scrolled_control_state(&state("abcdefgh", 8), 3);
+        assert_eq!(
+            (scrolled.value.as_str(), scrolled.selection),
+            ("defgh", 5..5)
+        );
     }
 
     fn layout_with_live(

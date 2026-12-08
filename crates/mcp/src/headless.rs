@@ -359,7 +359,9 @@ impl HeadlessBrowser {
             return None;
         }
         let update = match behavior {
-            NavigationBehavior::Auto => HistoryUpdate::Push,
+            // Headless mode has one browsing context; a new-tab request
+            // navigates it like a link without a target.
+            NavigationBehavior::Auto | NavigationBehavior::NewTab { .. } => HistoryUpdate::Push,
             NavigationBehavior::Replace
             | NavigationBehavior::Reload
             | NavigationBehavior::History => HistoryUpdate::Replace,
@@ -462,6 +464,54 @@ impl BrowserBackend for HeadlessBrowser {
                 "the script returned {value} but its navigation failed: {error}"
             ))),
         }
+    }
+
+    fn type_text(&mut self, node: Option<html::NodeID>, text: &str) -> BackendResult<ClickOutcome> {
+        let session = self.session()?;
+        if let Some(node) = node {
+            let focused = session
+                .focus_element(node)
+                .map_err(|error| BackendError::new(error.to_string()))?;
+            if !focused {
+                return Err(BackendError::new(format!(
+                    "node {} cannot take keyboard focus",
+                    node.get()
+                )));
+            }
+        }
+        if let Err(error) = session.type_text(text) {
+            self.console.push(ConsoleLevel::Error, &error.to_string());
+        }
+        if let Some(result) = self.follow_pending() {
+            return result.map(ClickOutcome::Navigated);
+        }
+        Ok(ClickOutcome::Handled {
+            default_allowed: true,
+        })
+    }
+
+    fn press_key(
+        &mut self,
+        key: &str,
+        modifiers: browser::KeyModifiers,
+    ) -> BackendResult<ClickOutcome> {
+        let session = self.session()?;
+        let mut input = browser::KeyInput::new(key);
+        input.modifiers = modifiers;
+        let default_allowed = match session.press_key(&input) {
+            Ok(outcome) => {
+                let _ = session.release_key(&input);
+                outcome.allowed
+            }
+            Err(error) => {
+                self.console.push(ConsoleLevel::Error, &error.to_string());
+                true
+            }
+        };
+        if let Some(result) = self.follow_pending() {
+            return result.map(ClickOutcome::Navigated);
+        }
+        Ok(ClickOutcome::Handled { default_allowed })
     }
 
     fn click(&mut self, node: html::NodeID) -> BackendResult<ClickOutcome> {
