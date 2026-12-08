@@ -20,7 +20,9 @@ use crate::matching::attribute;
 /// (body); `width` and `height` on tables, cells, rows, columns, and `hr`;
 /// `valign` and `nowrap` on table parts; `cellspacing`, `cellpadding`, and
 /// `border` on tables (cell padding and borders apply to the table's own
-/// cells); `border`, `hspace`, `vspace`, and `align` on `img`; `color`,
+/// cells); `width`, `height`, `border`, `hspace`, `vspace`, and `align` on
+/// `img`; `width` and `height` on `video`, `iframe`, `embed`, `canvas`, and
+/// `object`; `color`,
 /// `face`, and `size` on `font`; and `size`, `color`, and `noshade` on `hr`.
 ///
 /// Limitations: `frame` and `rules` on tables, `link`/`vlink`/`alink` on
@@ -85,7 +87,15 @@ pub(crate) fn presentational_hints(document: &HTMLDocument, node: NodeID) -> Str
             hints.dimension("width", attr("width"), true);
             hints.vertical_align(attr("valign"));
         }
+        "video" | "iframe" | "embed" | "canvas" | "object" => {
+            hints.dimension("width", attr("width"), true);
+            hints.dimension("height", attr("height"), true);
+        }
         "img" => {
+            // HTML §15.4.3 maps the dimension attributes to `width` and
+            // `height`, so an author `width: auto` overrides them.
+            hints.dimension("width", attr("width"), true);
+            hints.dimension("height", attr("height"), true);
             if let Some(border) = attr("border").and_then(parse_non_negative_integer) {
                 hints.push("border", format!("{border}px solid"));
             }
@@ -405,6 +415,11 @@ mod tests {
             hints("<img border=0 hspace=4 align=right>", "img"),
             "border:0px solid;margin-left:4px;margin-right:4px;float:right;"
         );
+        assert_eq!(
+            hints("<img width=500 height=0>", "img"),
+            "width:500px;height:0px;"
+        );
+        assert_eq!(hints("<video width=50%>", "video"), "width:50%;");
         assert_eq!(
             hints("<font color=red face='Arial' size=+1>", "font"),
             "color:red;font-family:Arial;font-size:large;"

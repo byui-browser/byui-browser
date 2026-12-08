@@ -217,8 +217,12 @@ impl Context<'_> {
     /// Lays out an atomic inline-level block container (an inline-block):
     /// `auto` margins are zero and an `auto` width shrinks to fit
     /// (CSS 2.2 §10.3.9, §10.6.6).
+    ///
+    /// Percentage heights resolve against [`Context::inline_cb_height`],
+    /// the height of the block container holding the line.
     pub(crate) fn layout_inline_block(&self, block: &BlockBox, cb_width: f32) -> BlockResult {
-        self.layout_shrink_to_fit(block, cb_width, BoxKind::InlineBlock)
+        let cb_height = self.inline_cb_height.get();
+        self.layout_shrink_to_fit_in(block, cb_width, cb_height, BoxKind::InlineBlock)
     }
 
     /// Lays out a box whose `auto` margins are zero and whose `auto` width
@@ -230,13 +234,27 @@ impl Context<'_> {
         cb_width: f32,
         kind: BoxKind,
     ) -> BlockResult {
+        self.layout_shrink_to_fit_in(block, cb_width, None, kind)
+    }
+
+    /// [`Self::layout_shrink_to_fit`] in a containing block whose height is
+    /// `cb_height` when definite, for percentage heights.
+    fn layout_shrink_to_fit_in(
+        &self,
+        block: &BlockBox,
+        cb_width: f32,
+        cb_height: Option<f32>,
+        kind: BoxKind,
+    ) -> BlockResult {
         let style = &block.style;
         let basis = Some(cb_width);
         let padding = style.outer_edges(basis).horizontal();
         let margin_left = style.margin.left.resolve_or_zero(basis);
         let margin_right = style.margin.right.resolve_or_zero(basis);
         let replaced_width = match &block.contents {
-            BlockContents::Replaced(replaced) => Some(replaced.used_size(style, basis, None).0),
+            BlockContents::Replaced(replaced) => {
+                Some(replaced.used_size(style, basis, cb_height).0)
+            }
             _ => None,
         };
         let table_width = crate::table::is_table(block).then(|| {
@@ -275,7 +293,7 @@ impl Context<'_> {
         }
         self.layout_block_container(
             block,
-            ContainingBlock::new(cb_width, None),
+            ContainingBlock::new(cb_width, cb_height),
             kind,
             width,
             (margin_left, margin_right),
@@ -417,6 +435,15 @@ impl Context<'_> {
             _ => FloatScope::new(&mut own_floats),
         };
         let mut floats = scope.offset(padding.left, padding.top);
+        // Atomic inlines resolve percentage heights against this box's
+        // definite height; anonymous blocks are skipped for that (CSS 2.2
+        // §10.1), so they pass their containing block's on.
+        let inline_cb_height = if block.node.is_none() {
+            cb.height
+        } else {
+            specified_height
+        };
+        let outer_inline_cb_height = self.inline_cb_height.replace(inline_cb_height);
         let mut flow = match &block.contents {
             _ if crate::table::is_table(block) => {
                 let (height, has_content, absolutes) =
@@ -538,6 +565,7 @@ impl Context<'_> {
                 absolutes: Vec::new(),
             },
         };
+        self.inline_cb_height.set(outer_inline_cb_height);
         // A formatting context root's `auto` height grows to contain its
         // floats (CSS 2.2 §10.6.7).
         if block.establishes_bfc

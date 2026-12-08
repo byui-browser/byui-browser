@@ -239,6 +239,20 @@ fn flex_shrink_respects_the_automatic_min_content_width() {
 }
 
 #[test]
+fn inline_images_resolve_percentage_max_height_against_the_block() {
+    // The image sits in an anonymous block beside a block child, which
+    // percentage heights look through to the definite 50px parent.
+    let (document, tree) = lay_out(
+        "<body><div id='logo'><div></div><span><img id='img' width=500 height=200></span></div></body>",
+        "body { margin: 0 } #logo { height: 50px } #img { max-height: 100%; max-width: 100%; width: auto }",
+        800.0,
+    );
+    let image = box_for(&tree, &document, "img").rect;
+    assert_close(image.height, 50.0);
+    assert_close(image.width, 125.0);
+}
+
+#[test]
 fn flex_container_margins_collapse_with_its_parent() {
     let (document, tree) = lay_out(
         "<body><div style='height:50px'></div><div id='wrap'>\

@@ -10,6 +10,11 @@ use crate::{FontMetrics, ImageMetrics, LayoutBox, LayoutTree, NoImages, Size};
 /// State shared by the layout algorithms.
 pub(crate) struct Context<'a> {
     pub fonts: &'a dyn FontMetrics,
+    /// The definite height of the containing block of the inline content
+    /// being laid out, which percentage heights of atomic inlines (such as
+    /// `<img style="max-height:100%">`) resolve against. `None` when
+    /// indefinite or outside inline layout.
+    pub inline_cb_height: std::cell::Cell<Option<f32>>,
 }
 
 /// Lays out `document` for a viewport of `viewport` CSS pixels.
@@ -150,7 +155,10 @@ pub fn layout_document_with_images(
     }
     let style_map = StyleMap::new(document, styles, root, viewport, fonts, images);
     let icb = build_initial_containing_block(document, &style_map, images);
-    let context = Context { fonts };
+    let context = Context {
+        fonts,
+        inline_cb_height: std::cell::Cell::new(None),
+    };
     let mut tree = LayoutTree {
         root: context.layout_initial_containing_block(&icb, viewport),
     };

@@ -1110,6 +1110,23 @@ impl Builder<'_> {
             }
             _ => return None,
         };
+        let cascaded_size_hints = *element.get_namespace() == html::Namespace::Html
+            && matches!(
+                element.get_name().as_str(),
+                "img" | "video" | "iframe" | "embed" | "canvas" | "object"
+            );
+        // Without a picture of its own, the box keeps the ratio of its
+        // `width` and `height` attributes (HTML §15.4.3 maps them to
+        // `aspect-ratio: auto w / h`).
+        let mut natural = natural;
+        if cascaded_size_hints
+            && natural.ratio.is_none()
+            && let (Dimension::Px(width), Dimension::Px(height)) = (hint("width"), hint("height"))
+            && width > 0.0
+            && height > 0.0
+        {
+            natural.ratio = Some(width / height);
+        }
         BuildStats::bump(&self.stats.boxes);
         log::trace!(
             "replaced box for node {node:?} <{}>: {key:?}, natural {natural:?}",
@@ -1127,13 +1144,15 @@ impl Builder<'_> {
                 control,
                 natural,
                 // The `width` and `height` attributes do not apply to
-                // checkbox and radio inputs.
-                width_hint: if control.is_some() {
+                // checkbox and radio inputs. On HTML pictures, videos, and
+                // frames they are presentational hints the cascade already
+                // applied, so an author `width: auto` can override them.
+                width_hint: if control.is_some() || cascaded_size_hints {
                     Dimension::Auto
                 } else {
                     hint("width")
                 },
-                height_hint: if control.is_some() {
+                height_hint: if control.is_some() || cascaded_size_hints {
                     Dimension::Auto
                 } else {
                     hint("height")
