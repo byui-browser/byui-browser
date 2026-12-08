@@ -1,5 +1,5 @@
 use html::{HTMLDocument, NodeID, NodeKind, Query, parse_raw_html};
-#[path = "../../src/html5_entities.rs"]
+#[path = "../../src/parser/html5_entities.rs"]
 mod entity_table;
 
 /// HELPER Functions for the tests below, this isn't supposed to be actual API production code
