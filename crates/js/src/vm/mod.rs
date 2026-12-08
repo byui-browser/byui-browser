@@ -7,11 +7,11 @@
 
 use crate::ast::UnaryOperator;
 use crate::bytecode::{CallableKind, Chunk, FunctionTemplate, Instruction, IterationKind};
+use crate::runtime::intrinsics::{get_value_property, set_value_property};
 use crate::runtime::{
     BytecodeCapture, ExecutionLimits, array_len, binary, builtins, copy_data_properties,
-    delete_property, get_array_property, is_nullish, is_truthy, non_object,
-    primitives_get_number_property, primitives_get_string_property, set_array_property,
-    spread_values, to_property_key, unary,
+    delete_property, get_array_property, is_nullish, is_truthy, set_array_property, spread_values,
+    to_property_key, unary,
 };
 use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
@@ -130,10 +130,10 @@ impl Vm {
 
     /// Constructs an instance by running a bytecode function with `new`.
     ///
-    /// The function's captured realm globals are not available to this
-    /// standalone construction path; constructors that read globals may
-    /// therefore fail. This is intended for host APIs that need to invoke a
-    /// constructor without an active script VM.
+    /// When called from native code running inside a realm evaluation, that
+    /// realm's globals stay visible to the constructor; otherwise a
+    /// constructor that reads globals may fail. This is intended for host
+    /// APIs that need to invoke a constructor without an active script VM.
     pub fn construct_function(function: Function, arguments: &[Value]) -> JsResult<Value> {
         let argument_count = u16::try_from(arguments.len())
             .map_err(|_| JsError::runtime("too many constructor arguments"))?;
@@ -156,14 +156,23 @@ impl Vm {
             names: Vec::new(),
             functions: Vec::new(),
         };
-        Self::new().execute(&chunk)
+        match crate::runtime::intrinsics::current_globals() {
+            Some(globals) => Self::new().execute_with_globals_and_this(
+                &chunk,
+                ExecutionLimits::default(),
+                globals,
+                Value::Undefined,
+            ),
+            None => Self::new().execute(&chunk),
+        }
     }
 
     /// Calls `function` with an explicit receiver and arguments.
     ///
-    /// Bytecode functions execute in a fresh VM without their original global
-    /// environment. This host entry point supports callbacks that only depend
-    /// on their receiver and arguments.
+    /// Bytecode functions execute in a fresh VM. When called from native code
+    /// running inside a realm evaluation (such as a built-in's callback),
+    /// that realm's globals stay visible; otherwise the callback can only
+    /// depend on its receiver and arguments.
     pub fn call_function(
         function: Function,
         receiver: Value,
@@ -212,7 +221,7 @@ impl Vm {
             functions: Vec::new(),
         };
         let mut vm = Self::new();
-        match globals {
+        match globals.or_else(crate::runtime::intrinsics::current_globals) {
             Some(globals) => vm.execute_with_globals_and_this(
                 &chunk,
                 ExecutionLimits::default(),
@@ -285,7 +294,8 @@ impl Vm {
             self.finish_osr_session();
             return Err(error);
         }
-        self.run_and_reset(0)
+        let globals = self.globals.clone();
+        crate::runtime::intrinsics::with_globals(globals, || self.run_and_reset(0))
     }
 
     /// Atomically declares every `DeclareGlobal` in `chunk` against the
@@ -543,7 +553,8 @@ impl Vm {
                                 index: 0,
                             },
                             Value::Object(object) => {
-                                let Some(Value::Function(iterator)) = object.get("@@iterator")
+                                let Some(Value::Function(iterator)) =
+                                    object.get_property("@@iterator")?
                                 else {
                                     return Err(JsError::runtime("object is not iterable"));
                                 };
@@ -569,9 +580,13 @@ impl Vm {
                                 };
                                 IteratorState::Keys {
                                     keys: object
-                                        .keys()
+                                        .enumerable_keys()
                                         .into_iter()
-                                        .filter(|key| !(is_array && key == "length"))
+                                        .filter(|key| {
+                                            !(key.starts_with("@@")
+                                                || key.starts_with("[[")
+                                                || (is_array && key == "length"))
+                                        })
                                         .collect(),
                                     index: 0,
                                 }
@@ -598,7 +613,7 @@ impl Vm {
                             Some(value)
                         }
                         Some(IteratorState::Object { iterator }) => {
-                            let Some(Value::Function(next)) = iterator.get("next") else {
+                            let Some(Value::Function(next)) = iterator.get_property("next")? else {
                                 return Err(JsError::runtime("iterator has no next method"));
                             };
                             let result =
@@ -988,7 +1003,8 @@ impl Vm {
                         .ok_or_else(|| JsError::runtime("class has no prototype"))?;
                     let method =
                         Function::from_template(template, Some(target.clone()), None, None);
-                    target.set(key, Value::Function(method));
+                    target.set(key.clone(), Value::Function(method));
+                    target.set_enumerable(&key, false);
                 }
                 Instruction::DefineStaticMethod { function, name } => {
                     let key = property_name(&chunk, name)?;
@@ -1032,7 +1048,8 @@ impl Vm {
                             .ok_or_else(|| JsError::runtime("class has no prototype"))?;
                         let method =
                             Function::from_template(template, Some(prototype.clone()), None, None);
-                        prototype.set(key, Value::Function(method));
+                        prototype.set(key.clone(), Value::Function(method));
+                        prototype.set_enumerable(&key, false);
                     }
                 }
                 Instruction::DefineAccessor {
@@ -1284,6 +1301,10 @@ impl Vm {
         arguments: Vec<Value>,
         resume: usize,
     ) -> JsResult<bool> {
+        // Bound functions and `Function.prototype.call` / `apply` run their
+        // target in this VM, so the step budget, call depth, and exception
+        // handlers keep applying.
+        let (callee, receiver, arguments) = unwrap_indirect_call(callee, receiver, arguments)?;
         let Value::Function(function) = callee else {
             log::debug!("call target is not a function");
             if let Some(name) = self
@@ -1760,21 +1781,53 @@ fn property_name(chunk: &Chunk, index: u16) -> JsResult<String> {
     }
 }
 
-/// Reads a property of an object, array, string, or number, following
-/// prototype chains where they apply, or an own property of a host/bytecode
-/// function such as a constructor's `prototype`.
+/// Reads a property of any value, following prototype chains and then the
+/// intrinsic prototype for the value's kind (`Array.prototype`,
+/// `Function.prototype`, `String.prototype`, ...).
 ///
-/// A missing property reads as `undefined`. Reading a property of any other
-/// value is an error.
+/// A missing property reads as `undefined`. Reading a property of `null`
+/// or `undefined` is an error.
 fn load_property(target: &Value, key: &str) -> JsResult<Value> {
-    match target {
-        Value::Object(object) => Ok(object.get_property(key)?.unwrap_or(Value::Undefined)),
-        Value::Array(array) => Ok(get_array_property(array, key)),
-        Value::String(text) => primitives_get_string_property(text, key),
-        Value::Number(_) => primitives_get_number_property(key),
-        Value::Function(function) => Ok(function.get_own(key).unwrap_or(Value::Undefined)),
-        _ => Err(non_object(target, "read", key, "property access")),
+    get_value_property(target, key)
+}
+
+/// Resolves bound functions and calls through `Function.prototype.call` /
+/// `apply` to the function they ultimately invoke, with its receiver and
+/// arguments.
+fn unwrap_indirect_call(
+    mut callee: Value,
+    mut receiver: Value,
+    mut arguments: Vec<Value>,
+) -> JsResult<(Value, Value, Vec<Value>)> {
+    // Bounded so a pathological chain cannot loop for long.
+    for _ in 0..64 {
+        let Value::Function(function) = &callee else {
+            break;
+        };
+        if let Some(bound) = function.bound_parts() {
+            let mut all = bound.arguments.clone();
+            all.extend(arguments);
+            arguments = all;
+            receiver = bound.this.clone();
+            callee = Value::Function(bound.target.clone());
+            continue;
+        }
+        let is_call = *function == crate::runtime::function_call_intrinsic();
+        let is_apply = !is_call && *function == crate::runtime::function_apply_intrinsic();
+        if !(is_call || is_apply) || !matches!(receiver, Value::Function(_)) {
+            break;
+        }
+        let target = std::mem::replace(&mut receiver, Value::Undefined);
+        let mut rest = arguments.into_iter();
+        receiver = rest.next().unwrap_or(Value::Undefined);
+        arguments = if is_call {
+            rest.collect()
+        } else {
+            crate::runtime::apply_argument_list(rest.next().as_ref())?
+        };
+        callee = target;
     }
+    Ok((callee, receiver, arguments))
 }
 
 /// The error for calling `object.name(...)` when that property is not a
@@ -1848,11 +1901,5 @@ fn append_to_array(array: &Value, value: Value) -> JsResult<()> {
 }
 
 fn store_property(target: &Value, key: String, value: &Value) -> JsResult<()> {
-    match target {
-        Value::Object(object) => object.set_property(key, value.clone())?,
-        Value::Array(array) => set_array_property(array, &key, value.clone())?,
-        Value::Function(function) if function.set_own(&key, value.clone()) => {}
-        _ => return Err(non_object(target, "set", &key, "property assignment")),
-    }
-    Ok(())
+    set_value_property(target, key, value.clone())
 }

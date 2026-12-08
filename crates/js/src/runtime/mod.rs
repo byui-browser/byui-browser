@@ -17,15 +17,17 @@
 //!
 //! Limitations:
 //! - Assigning to an undeclared name is an error, as in strict mode.
-//! - Member access works on objects, arrays, strings, and numbers. Strings
-//!   expose `length`, character indices, and `String.prototype` methods;
-//!   numbers expose `Number.prototype` methods (including `toFixed`).
-//!   Reading a property of `null`, `undefined`, a boolean, or a bare function
-//!   is a runtime error. Missing properties read as `undefined`. Method calls
-//!   whose callee is a member expression receive the object as `this`.
+//! - Member access works on every value except `null` and `undefined`, which
+//!   are runtime errors. Reads fall back to the built-in prototype of the
+//!   value's kind (`Object.prototype`, `Array.prototype`,
+//!   `Function.prototype`, `String.prototype`, ...); see the `intrinsics`
+//!   module. Missing properties read as `undefined`. Writing a property of a
+//!   primitive is a runtime error. Method calls whose callee is a member
+//!   expression receive the object as `this`.
 //! - Classes and `super` run only through the bytecode compiler and
-//!   [`crate::vm::Vm`]. Ordinary function construction with `new` works here,
-//!   but script functions have no `prototype` property.
+//!   [`crate::vm::Vm`]. Script functions have a `prototype` object, and
+//!   `new` creates instances inheriting from it. `arguments` is a plain array
+//!   (also inside arrow functions, which in JavaScript would inherit it).
 //! - There is no garbage collector yet. A function stored in the scope it
 //!   closes over forms an `Arc` cycle, so its scope is never freed.
 //! - Evaluation runs on a dedicated engine thread with a large stack. Deep
@@ -36,16 +38,26 @@
 //!   endless loops fail with an error instead of running forever.
 
 mod array;
+mod array_methods;
 pub(crate) mod builtins;
+mod collections;
 mod conversions;
 mod core;
-mod errors;
+mod date;
+pub(crate) mod errors;
 mod expressions;
+mod function_builtins;
 mod global_functions;
+pub(crate) mod intrinsics;
+mod json;
 mod object;
+mod object_builtins;
 mod operators;
 mod primitives;
+pub(crate) mod promise;
+mod proxy;
 pub(crate) mod regexp;
+mod string_methods;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -63,15 +75,15 @@ pub use array::MAX_ARRAY_LENGTH;
 pub(crate) use array::{array_len, array_to_string, get_array_property, set_array_property};
 pub(crate) use conversions::{is_truthy, number_to_string, to_property_key};
 pub(crate) use expressions::{copy_data_properties, delete_property, is_nullish, spread_values};
+pub(crate) use function_builtins::{
+    apply_arguments as apply_argument_list, apply_intrinsic as function_apply_intrinsic,
+    call_intrinsic as function_call_intrinsic,
+};
 pub use object::{
     HostGetter, HostPropertyDeleter, HostPropertyGetter, HostPropertyKeys, HostPropertySetter,
     HostSetter, Object, WeakObject,
 };
 pub(crate) use operators::{binary, unary};
-pub(crate) use primitives::{
-    get_number_property as primitives_get_number_property,
-    get_string_property as primitives_get_string_property,
-};
 
 const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
@@ -188,17 +200,10 @@ fn is_declared(scope: &ScopeRef, name: &str) -> bool {
     with_binding(scope, name, |_| Ok(())).is_ok()
 }
 
-/// Reads `target[key]` for an object, array, string, or number; any other
-/// value is an error.
+/// Reads `target[key]` the way a script does; see
+/// [`intrinsics::get_value_property`].
 fn read_member(target: &Value, key: &str) -> JsResult<Value> {
-    match target {
-        Value::Object(target) => Ok(target.get_property(key)?.unwrap_or(Value::Undefined)),
-        Value::Array(target) => Ok(get_array_property(target, key)),
-        Value::String(text) => primitives::get_string_property(text, key),
-        Value::Number(_) => primitives::get_number_property(key),
-        Value::Function(function) => Ok(function.get_own(key).unwrap_or(Value::Undefined)),
-        target => Err(non_object(target, "read", key, "property access")),
-    }
+    intrinsics::get_value_property(target, key)
 }
 
 thread_local! {
@@ -223,15 +228,10 @@ pub fn host_this() -> Value {
     HOST_THIS.with(|slot| slot.borrow().clone())
 }
 
-/// Writes `target[key] = value` for an object or array; any other value is
-/// an error.
+/// Writes `target[key] = value` the way a script does; see
+/// [`intrinsics::set_value_property`].
 fn write_member(target: &Value, key: String, value: Value) -> JsResult<()> {
-    match target {
-        Value::Object(target) => target.set_property(key, value),
-        Value::Array(target) => set_array_property(target, &key, value),
-        Value::Function(function) if function.set_own(&key, value.clone()) => Ok(()),
-        target => Err(non_object(target, "set", &key, "property assignment")),
-    }
+    intrinsics::set_value_property(target, key, value)
 }
 
 fn assign(scope: &ScopeRef, name: &str, value: Value) -> JsResult<()> {
@@ -374,6 +374,8 @@ enum FunctionKind {
         closure: ScopeRef,
         /// Ordinary expressions bind `this` even in legacy interpreter mode.
         ordinary_this: bool,
+        /// Own properties, such as the `prototype` object of a constructor.
+        properties: Object,
     },
     Host {
         name: String,
@@ -381,6 +383,9 @@ enum FunctionKind {
         constructor: Option<HostFunction>,
         /// Own properties such as a constructor's `prototype`.
         properties: Object,
+        /// For functions made by `Function.prototype.bind`: the target, the
+        /// bound `this`, and the bound leading arguments.
+        bound: Option<Box<BoundFunction>>,
     },
     /// A function compiled to bytecode; only the VM can run it.
     Bytecode {
@@ -398,6 +403,48 @@ enum FunctionKind {
 }
 
 impl Function {
+    /// Creates a tree-walk script function. Every script function gets a
+    /// fresh `prototype` object whose `constructor` refers back to it without
+    /// keeping it alive, so `F.prototype.method = ...` and `new F()` work.
+    fn script(
+        name: String,
+        params: Vec<String>,
+        body: Vec<Statement>,
+        closure: ScopeRef,
+        ordinary_this: bool,
+    ) -> Self {
+        let function = Self(Arc::new(FunctionKind::Script {
+            name,
+            params,
+            body,
+            closure,
+            ordinary_this,
+            properties: Object::new(),
+        }));
+        let prototype = Object::new();
+        prototype.set_constructor(&function);
+        function.set_own("prototype", Value::Object(prototype));
+        function.set_enumerable_own("prototype", false);
+        function
+    }
+
+    /// Marks an own property of the function as enumerable or not.
+    pub(crate) fn set_enumerable_own(&self, key: &str, enumerable: bool) {
+        if let Some(table) = self.property_table() {
+            table.set_enumerable(key, enumerable);
+        }
+    }
+}
+
+/// The parts of a bound function, which the VM unwraps so calling one runs
+/// the target in the same VM.
+pub(crate) struct BoundFunction {
+    pub(crate) target: Function,
+    pub(crate) this: Value,
+    pub(crate) arguments: Vec<Value>,
+}
+
+impl Function {
     /// Wraps a Rust host function as a JavaScript function named `name`.
     pub fn from_host(name: impl Into<String>, function: HostFunction) -> Self {
         Self(Arc::new(FunctionKind::Host {
@@ -405,7 +452,65 @@ impl Function {
             function,
             constructor: None,
             properties: Object::new(),
+            bound: None,
         }))
+    }
+
+    /// Creates the result of `target.bind(this, ...arguments)`: calling it
+    /// calls `target` with `this` and the bound arguments followed by the
+    /// call's own arguments, and `new` constructs `target`.
+    pub(crate) fn bound(target: Function, this: Value, arguments: Vec<Value>) -> Self {
+        let name = format!("bound {}", target.name());
+        let call = {
+            let (target, this, arguments) = (target.clone(), this.clone(), arguments.clone());
+            Arc::new(move |args: &[Value]| {
+                let mut all = arguments.clone();
+                all.extend_from_slice(args);
+                intrinsics::call_function(&target, this.clone(), &all)
+            }) as HostFunction
+        };
+        let construct = {
+            let (target, arguments) = (target.clone(), arguments.clone());
+            Arc::new(move |args: &[Value]| {
+                let mut all = arguments.clone();
+                all.extend_from_slice(args);
+                target.construct(&all)
+            }) as HostFunction
+        };
+        Self(Arc::new(FunctionKind::Host {
+            name,
+            function: call,
+            constructor: Some(construct),
+            properties: Object::new(),
+            bound: Some(Box::new(BoundFunction {
+                target,
+                this,
+                arguments,
+            })),
+        }))
+    }
+
+    /// The target, `this`, and leading arguments of a bound function.
+    pub(crate) fn bound_parts(&self) -> Option<&BoundFunction> {
+        match &*self.0 {
+            FunctionKind::Host { bound, .. } => bound.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The number of declared parameters, the function's `length`.
+    pub(crate) fn declared_length(&self) -> usize {
+        match &*self.0 {
+            FunctionKind::Script { params, .. } => params.len(),
+            FunctionKind::Host {
+                bound: Some(bound), ..
+            } => bound
+                .target
+                .declared_length()
+                .saturating_sub(bound.arguments.len()),
+            FunctionKind::Host { .. } => 0,
+            FunctionKind::Bytecode { template, .. } => usize::from(template.param_count),
+        }
     }
 
     /// Wraps a Rust callback as a callable and constructible JavaScript
@@ -421,6 +526,7 @@ impl Function {
             function,
             constructor: Some(constructor),
             properties: Object::new(),
+            bound: None,
         }))
     }
 
@@ -527,42 +633,49 @@ impl Function {
     /// host getter when one is defined. A getter error reads as missing.
     pub(crate) fn get_own(&self, key: &str) -> Option<Value> {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.get_own_or_accessor(key)
-            }
-            _ => None,
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => properties.get_own_or_accessor(key),
         }
     }
 
     /// Returns an own property of a function, such as a constructor's
     /// `prototype`.
     ///
-    /// Host constructors and bytecode functions expose own properties. Script
-    /// functions created by the tree-walk evaluator do not.
+    /// Every function kind has an own property table; script functions start
+    /// with a `prototype` object.
     pub fn get_own_property(&self, key: &str) -> Option<Value> {
         self.get_own(key)
     }
 
-    /// Sets an own property on a host or bytecode function.
-    ///
-    /// Returns `false` for tree-walk script functions, which do not model
-    /// own properties.
+    /// Sets an own property on a function. Returns `true`: every function
+    /// kind has an own property table.
     pub fn set_own_property(&self, key: &str, value: Value) -> bool {
         self.set_own(key, value)
     }
 
-    /// Defines a read-only own property on a host or bytecode function.
+    /// Defines a read-only own property on a function.
     ///
     /// The function retains the supplied value; cloning a value handle preserves
-    /// its identity. Returns false for tree-walk functions, which have no own
-    /// property table. Script assignment cannot replace the property.
+    /// its identity. Always returns `true`. Script assignment cannot replace the
+    /// property.
     pub fn set_read_only_property(&self, key: &str, value: Value) -> bool {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => {
                 properties.set_read_only(key, value);
                 true
             }
-            _ => false,
+        }
+    }
+
+    /// The own property table of a function, shared with the function.
+    pub(crate) fn property_table(&self) -> Option<Object> {
+        match &*self.0 {
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => Some(properties.clone()),
         }
     }
 
@@ -574,11 +687,10 @@ impl Function {
     /// Constructs an instance by applying `new` to this function.
     ///
     /// Host functions use their constructor callback and fail if they have
-    /// none. Bytecode functions run in a fresh VM; that standalone
-    /// construction does not retain the VM's global environment, so a
-    /// constructor that reads global variables may fail. Tree-walk functions
-    /// run in a fresh interpreter with a new plain object as `this`; they have
-    /// no `prototype` property, so the instance has no prototype.
+    /// none. Bytecode functions run in a fresh VM that keeps the current
+    /// realm's globals when called from inside a realm evaluation. Tree-walk
+    /// functions run in a fresh interpreter with a new object inheriting from
+    /// their `prototype` property as `this`.
     pub fn construct(&self, arguments: &[Value]) -> JsResult<Value> {
         match &*self.0 {
             FunctionKind::Host {
@@ -600,6 +712,8 @@ impl Function {
     pub fn call_with_this(&self, receiver: Value, arguments: &[Value]) -> JsResult<Value> {
         if self.template().is_some() {
             crate::Vm::call_function(self.clone(), receiver, arguments)
+        } else if let Some(result) = self.call_host(&receiver, arguments) {
+            result
         } else {
             with_engine_stack(|| {
                 let mut interpreter = Interpreter::new(ExecutionLimits::default());
@@ -609,15 +723,16 @@ impl Function {
         }
     }
 
-    /// Writes an own property, returning `false` for functions that cannot
-    /// hold properties (tree-walk script functions).
+    /// Writes an own property. Every function kind has a property table, so
+    /// this returns `true`.
     pub(crate) fn set_own(&self, key: &str, value: Value) -> bool {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => {
                 properties.set(key, value);
                 true
             }
-            _ => false,
         }
     }
 
@@ -628,29 +743,28 @@ impl Function {
         setter: Option<Function>,
     ) -> bool {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => {
                 properties.define_script_accessor(key, getter, setter);
                 true
             }
-            _ => false,
         }
     }
 
     pub(crate) fn script_getter(&self, key: &str) -> Option<Function> {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.script_getter(key)
-            }
-            _ => None,
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => properties.script_getter(key),
         }
     }
 
     pub(crate) fn script_setter(&self, key: &str) -> Option<Function> {
         match &*self.0 {
-            FunctionKind::Bytecode { properties, .. } | FunctionKind::Host { properties, .. } => {
-                properties.script_setter(key)
-            }
-            _ => None,
+            FunctionKind::Bytecode { properties, .. }
+            | FunctionKind::Host { properties, .. }
+            | FunctionKind::Script { properties, .. } => properties.script_setter(key),
         }
     }
 
@@ -1118,7 +1232,22 @@ impl GlobalState {
         this_enabled: bool,
     ) -> JsResult<Value> {
         log::trace!("evaluating {} top-level statements", program.body.len());
+        let globals = self.clone();
         with_engine_stack(|| {
+            intrinsics::with_globals(Some(globals), || {
+                self.evaluate_on_engine_thread(program, limits, this_value, this_enabled)
+            })
+        })
+    }
+
+    fn evaluate_on_engine_thread(
+        &self,
+        program: &Program,
+        limits: ExecutionLimits,
+        this_value: Value,
+        this_enabled: bool,
+    ) -> JsResult<Value> {
+        {
             self.declare_globals(&program.body)?;
             let mut interpreter = Interpreter::new(limits);
             interpreter.this_value = this_value;
@@ -1129,7 +1258,7 @@ impl GlobalState {
                 Completion::Return(value) => value,
                 Completion::Break | Completion::Continue => Value::Undefined,
             })
-        })
+        }
     }
 
     /// Global declaration instantiation: checks every conflict first, then
@@ -1185,13 +1314,13 @@ impl GlobalState {
                     ..
                 } => declare_lexical(&self.lexical, name, *kind == VarKind::Let, None)?,
                 Statement::FunctionDeclaration { name, params, body } => {
-                    let function = Value::Function(Function(Arc::new(FunctionKind::Script {
-                        name: name.clone(),
-                        params: params.clone(),
-                        body: body.clone(),
-                        closure: Arc::clone(&self.lexical),
-                        ordinary_this: false,
-                    })));
+                    let function = Value::Function(Function::script(
+                        name.clone(),
+                        params.clone(),
+                        body.clone(),
+                        Arc::clone(&self.lexical),
+                        false,
+                    ));
                     initialize(&self.object, name, function);
                 }
                 _ => {}
@@ -1556,13 +1685,13 @@ impl Interpreter {
                 } else {
                     Arc::clone(scope)
                 };
-                let function = Value::Function(Function(Arc::new(FunctionKind::Script {
-                    name: name.clone().unwrap_or_default(),
-                    params: params.clone(),
-                    body: body.clone(),
-                    closure: Arc::clone(&closure),
-                    ordinary_this: true,
-                })));
+                let function = Value::Function(Function::script(
+                    name.clone().unwrap_or_default(),
+                    params.clone(),
+                    body.clone(),
+                    Arc::clone(&closure),
+                    true,
+                ));
                 if let Some(name) = name {
                     declare_lexical(&closure, name, false, None)?;
                     initialize(&closure, name, function.clone());
@@ -1576,13 +1705,13 @@ impl Interpreter {
                     }
                     ArrowBody::Block(statements) => statements.clone(),
                 };
-                Ok(Value::Function(Function(Arc::new(FunctionKind::Script {
-                    name: String::new(),
-                    params: params.clone(),
+                Ok(Value::Function(Function::script(
+                    String::new(),
+                    params.clone(),
                     body,
-                    closure: Arc::clone(scope),
-                    ordinary_this: false,
-                }))))
+                    Arc::clone(scope),
+                    false,
+                )))
             }
             Expr::Assign { name, value } => {
                 let value = self.evaluate(value, scope)?;
@@ -2027,7 +2156,11 @@ impl Interpreter {
         if !matches!(&*function.0, FunctionKind::Script { .. }) {
             return function.construct(arguments);
         }
-        let instance = Value::Object(Object::new());
+        let prototype = match function.get_own("prototype") {
+            Some(Value::Object(prototype)) => Some(prototype),
+            _ => None,
+        };
+        let instance = Value::Object(Object::with_prototype(prototype));
         let previous_this_enabled = std::mem::replace(&mut self.this_enabled, true);
         let result = self.call_with_this(function, instance.clone(), arguments);
         self.this_enabled = previous_this_enabled;
@@ -2049,10 +2182,8 @@ impl Interpreter {
                 with_host_this(receiver, || function(arguments))
             }
             FunctionKind::Bytecode { .. } => {
-                log::debug!("tree-walk interpreter asked to call a bytecode function");
-                Err(JsError::runtime(
-                    "bytecode functions can only be called by the bytecode VM",
-                ))
+                log::debug!("tree-walk interpreter calling a bytecode function in a nested VM");
+                crate::Vm::call_function(function.clone(), receiver, arguments)
             }
             FunctionKind::Script {
                 params,
@@ -2082,6 +2213,16 @@ impl Interpreter {
                 let previous_this = std::mem::replace(&mut interpreter.this_value, receiver);
                 let previous_this_enabled = interpreter.this_enabled;
                 interpreter.this_enabled |= ordinary_this;
+                // Like the VM, `arguments` is an array of the call's
+                // arguments (not a mapped arguments object).
+                if !params.iter().any(|param| param == "arguments") {
+                    declare_var(&scope, "arguments")?;
+                    initialize(
+                        &scope,
+                        "arguments",
+                        array_methods::array_from_values(arguments.to_vec()),
+                    );
+                }
                 for (index, param) in params.iter().enumerate() {
                     declare_var(&scope, param)?;
                     initialize(
@@ -2213,13 +2354,13 @@ fn hoist_lexical_declarations(
                 ..
             } => declare_lexical(scope, name, *kind == VarKind::Let, None)?,
             Statement::FunctionDeclaration { name, params, body } => {
-                let function = Value::Function(Function(Arc::new(FunctionKind::Script {
-                    name: name.clone(),
-                    params: params.clone(),
-                    body: body.clone(),
-                    closure: Arc::clone(scope),
-                    ordinary_this: false,
-                })));
+                let function = Value::Function(Function::script(
+                    name.clone(),
+                    params.clone(),
+                    body.clone(),
+                    Arc::clone(scope),
+                    false,
+                ));
                 if function_body {
                     declare_var(scope, name)?;
                     initialize(scope, name, function);
