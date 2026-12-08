@@ -165,7 +165,15 @@ fn evaluating_scripts_reports_the_first_error_after_attempting_later_scripts() {
         .expect_err("the evaluation helper still reports errors to its caller");
 
     assert_eq!(error.message, "Uncaught first");
-    assert_eq!(console.messages.lock().unwrap().as_slice(), ["later"]);
+    // Uncaught errors are also echoed to the console, with their position.
+    assert_eq!(
+        console.messages.lock().unwrap().as_slice(),
+        [
+            "Uncaught first",
+            "later",
+            "Uncaught second\n    at about:blank (inline script 1):1:12"
+        ]
+    );
 }
 
 #[test]

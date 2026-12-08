@@ -95,7 +95,7 @@ fn event_listener_options(options: Option<&Value>) -> (bool, Option<bool>, bool,
 }
 
 pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) -> Object {
-    let event = Object::new();
+    let event = Object::with_prototype(crate::event_interfaces::prototype("Event"));
     event.set("type", Value::String(event_type));
     event.set("bubbles", Value::Boolean(bubbles));
     event.set("cancelable", Value::Boolean(cancelable));
@@ -111,40 +111,6 @@ pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) 
     event.set("__stopImmediatePropagation", Value::Boolean(false));
     event.set("__passiveListener", Value::Boolean(false));
 
-    let prevent_event = event.clone();
-    event.set_method(
-        "preventDefault",
-        Arc::new(move |_| {
-            let cancelable = matches!(prevent_event.get("cancelable"), Some(Value::Boolean(true)));
-            let passive = matches!(
-                prevent_event.get("__passiveListener"),
-                Some(Value::Boolean(true))
-            );
-            if cancelable && !passive {
-                prevent_event.set("defaultPrevented", Value::Boolean(true));
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-
-    let stop_event = event.clone();
-    event.set_method(
-        "stopPropagation",
-        Arc::new(move |_| {
-            stop_event.set("__stopPropagation", Value::Boolean(true));
-            Ok(Value::Undefined)
-        }),
-    );
-
-    let immediate_event = event.clone();
-    event.set_method(
-        "stopImmediatePropagation",
-        Arc::new(move |_| {
-            immediate_event.set("__stopPropagation", Value::Boolean(true));
-            immediate_event.set("__stopImmediatePropagation", Value::Boolean(true));
-            Ok(Value::Undefined)
-        }),
-    );
     event
 }
 
@@ -351,7 +317,7 @@ pub fn add_event_listener(document: &Document, arguments: &[Value]) -> JsResult<
 }
 
 pub(crate) fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef {
-    match node {
+    let target = match node {
         None => document.event_target.clone(),
         Some(node) => {
             let mut targets = document
@@ -363,7 +329,16 @@ pub(crate) fn event_target_for(document: &Document, node: Option<NodeID>) -> Eve
                 .or_insert_with(|| Arc::new(Mutex::new(EventTarget::default())))
                 .clone()
         }
+    };
+    // Listeners must run with the realm's globals visible, whichever path
+    // created the target.
+    if let Some(evaluator) = &document.event_evaluator {
+        let mut locked = lock_event_target(&target);
+        if locked.evaluator.is_none() {
+            locked.evaluator = Some(evaluator.clone());
+        }
     }
+    target
 }
 
 /// Registers a listener on an arbitrary EventTarget.
@@ -610,7 +585,7 @@ fn invoke_listeners(
             Value::Boolean(listener.passive.unwrap_or(false)),
         );
         if let Err(error) = invoke_event_listener(evaluator, &listener.callback, event) {
-            log::warn!("{event_type} listener threw: {error}");
+            log::warn!("{event_type} listener threw: {}", error.describe());
         }
         event.set("__passiveListener", Value::Boolean(false));
     }
@@ -738,16 +713,41 @@ fn invoke_window_error_handler(
 /// The handler receives the HTML Standard's legacy `(message, source, line,
 /// column, error)` arguments. The original script error remains the returned
 /// host error; returning `true` only suppresses the event's default action.
+///
+/// When the error names its script ([`js::JsError::script`]) that name is
+/// the event's `filename`; otherwise `source` is. Unless a handler cancels
+/// the event, the error is also written to the Window's `console.error` as
+/// `Uncaught <message>` followed by `    at <script>:<line>:<column>` when
+/// the location is known, so it reaches the DevTools console.
 pub fn report_window_error(window: &Object, error: &js::JsError, source: &str) -> JsResult<Value> {
     let value = error.clone().into_caught_value();
-    let (line, column) = error
-        .location
-        .map_or((0, 0), |location| (location.line, location.column));
-    let event = error_event(&error.message, source, line, column, value);
+    let (line, column) = error.location.map_or((0, 0), |location| {
+        (location.line as usize, location.column as usize)
+    });
+    let filename = error.script.as_deref().unwrap_or(source);
+    let event = error_event(&error.message, filename, line, column, value);
     let Some(Value::Function(report)) = window.get("__reportError") else {
         return Err(JsError::new("window error reporter is not installed"));
     };
-    report.call(&[Value::Object(event)])
+    let result = report.call(&[Value::Object(event)]);
+    if matches!(result, Ok(Value::Boolean(true)))
+        && let Some(Value::Object(console)) = window.get("console")
+        && let Some(Value::Function(log_error)) = console.get("error")
+    {
+        let mut text = if error.message.starts_with("Uncaught") {
+            error.message.clone()
+        } else {
+            format!("Uncaught {}", error.message)
+        };
+        if let Some(location) = error.location {
+            text.push_str(&format!(
+                "\n    at {filename}:{}:{}",
+                location.line, location.column
+            ));
+        }
+        let _ = log_error.call_with_this(Value::Object(console), &[Value::String(text)]);
+    }
+    result
 }
 
 fn element_for_node(document: &Document, node: NodeID) -> Option<Element> {
@@ -841,6 +841,16 @@ pub(crate) fn dispatch_event_at(
             }
         })
         .collect();
+    // The propagation path for `Event.composedPath()`: the target, then its
+    // ancestors up to the document.
+    let mut composed = vec![Value::Object(target_object.clone())];
+    composed.extend(
+        ancestors
+            .iter()
+            .map(|(_, object)| Value::Object(object.clone())),
+    );
+    event.set("__composedPath", crate::interfaces::array(composed));
+    event.set_enumerable("__composedPath", false);
     for (target, object) in ancestors.iter().rev() {
         if matches!(event.get("__stopPropagation"), Some(Value::Boolean(true))) {
             break;
@@ -1275,7 +1285,7 @@ mod tests {
         assert_eq!(
             realm.evaluate_script(
                 "var count = 0\n\
-                 var controller = AbortController()\n\
+                 var controller = new AbortController()\n\
                  var options = Event('options')\n\
                  options.signal = controller.signal\n\
                  function callback(event) { count = count + 1 }\n\
@@ -1300,7 +1310,7 @@ mod tests {
                 let Some(Value::Function(prevent_default)) = event.get("preventDefault") else {
                     return Err(JsError::new("event.preventDefault() missing"));
                 };
-                prevent_default.call(&[])?;
+                prevent_default.call_with_this(Value::Object(event.clone()), &[])?;
                 Ok(Value::Undefined)
             }),
         ));

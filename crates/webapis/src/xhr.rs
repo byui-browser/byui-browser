@@ -161,14 +161,26 @@ pub(crate) fn register(
         _ => None,
     };
     let evaluator = realm.script_evaluator();
+    let event_target = crate::node::event_target_prototype(realm)?;
+    let (event_target_constructor, xhr_event_target) =
+        crate::interfaces::define("XMLHttpRequestEventTarget", Some(&event_target), None);
+    crate::interfaces::expose(
+        realm,
+        "XMLHttpRequestEventTarget",
+        Value::Function(event_target_constructor),
+    )?;
+    let prototype = Object::with_prototype(Some(xhr_event_target));
     let constructor_network = network.clone();
     let constructor_timeout = set_timeout.clone();
+    let constructor_prototype = prototype.clone();
     let construct: js::HostFunction = Arc::new(move |_| {
-        Ok(Value::Object(new_request(
+        let request = new_request(
             &constructor_network,
             constructor_timeout.clone(),
             evaluator.clone(),
-        )))
+        );
+        crate::interfaces::adopt(&request, &constructor_prototype);
+        Ok(Value::Object(request))
     });
     let constructor = Function::from_host_constructor(
         "XMLHttpRequest",
@@ -179,6 +191,19 @@ pub(crate) fn register(
         }),
         construct,
     );
+    crate::interfaces::attach(&constructor, &prototype);
+    crate::interfaces::declare_methods(
+        &prototype,
+        &[
+            "open",
+            "send",
+            "abort",
+            "setRequestHeader",
+            "getResponseHeader",
+            "getAllResponseHeaders",
+            "overrideMimeType",
+        ],
+    );
     for (name, value) in [
         ("UNSENT", 0.0),
         ("OPENED", 1.0),
@@ -187,6 +212,7 @@ pub(crate) fn register(
         ("DONE", 4.0),
     ] {
         constructor.set_own_property(name, Value::Number(value));
+        prototype.set_read_only(name, Value::Number(value));
     }
     realm.register_global_value("XMLHttpRequest", Value::Function(constructor.clone()))?;
     let window = match realm.registered_global_value("window") {

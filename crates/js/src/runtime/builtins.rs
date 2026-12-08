@@ -72,6 +72,34 @@ fn reflect_namespace() -> Object {
         }),
     );
     reflect.set_method(
+        "apply",
+        Arc::new(|args| {
+            let Some(Value::Function(target)) = args.first() else {
+                return Err(super::intrinsics::type_error(
+                    "Reflect.apply target is not a function",
+                ));
+            };
+            let this = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let arguments: Vec<Value> = match args.get(2) {
+                Some(Value::Array(list) | Value::Object(list)) => {
+                    let length = match list.get("length") {
+                        Some(Value::Number(length)) if length > 0.0 => length as usize,
+                        _ => 0,
+                    };
+                    (0..length)
+                        .map(|index| list.get(&index.to_string()).unwrap_or(Value::Undefined))
+                        .collect()
+                }
+                _ => {
+                    return Err(super::intrinsics::type_error(
+                        "Reflect.apply argumentsList must be an array-like object",
+                    ));
+                }
+            };
+            super::intrinsics::call_function(target, this, &arguments)
+        }),
+    );
+    reflect.set_method(
         "construct",
         Arc::new(|args| {
             let Some(Value::Function(constructor)) = args.first() else {
@@ -173,6 +201,8 @@ const EXTRA_GLOBALS: &[&str] = &[
     "Proxy",
     "BigInt",
     "TextDecoder",
+    "WeakRef",
+    "FinalizationRegistry",
 ];
 
 fn extra_value(name: &str) -> Option<Value> {
@@ -188,8 +218,38 @@ fn extra_value(name: &str) -> Option<Value> {
         "Proxy" => super::proxy::proxy_constructor(),
         "BigInt" => super::proxy::bigint_function(),
         "TextDecoder" => text_decoder_constructor(),
+        "WeakRef" => super::weak_refs::weak_ref_constructor(),
+        "FinalizationRegistry" => super::weak_refs::finalization_registry_constructor(),
         _ => return None,
     }))
+}
+
+/// The `globalThis` of code running without a realm (the bare VM used by
+/// [`crate::eval`]): one shared object whose missing properties resolve to
+/// the standard globals, so `globalThis.Array === Array` holds.
+///
+/// Limitation: properties written to it are shared by every realm-less
+/// evaluation in the process, and top-level `var` declarations of such code
+/// do not appear on it.
+fn standalone_global_this() -> Object {
+    static GLOBAL: OnceLock<Object> = OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            let global = Object::new();
+            global.set_property_hooks(
+                Arc::new(|name| {
+                    Ok(if name == "globalThis" {
+                        Some(Value::Object(standalone_global_this()))
+                    } else {
+                        value(name)
+                    })
+                }),
+                Arc::new(|_, _| Ok(false)),
+                Arc::new(|| Ok(Vec::new())),
+            );
+            global
+        })
+        .clone()
 }
 
 /// Returns a fresh standalone value for a standard global. The VM uses this
@@ -220,6 +280,7 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         ))),
         "TextEncoder" => Some(Value::Function(text_encoder_constructor())),
         "Reflect" => Some(Value::Object(reflect_namespace())),
+        "globalThis" => Some(Value::Object(standalone_global_this())),
         _ => super::global_functions::value(name).or_else(|| super::errors::value(name)),
     }
 }
@@ -533,8 +594,19 @@ fn index_argument(value: Option<&Value>, default: usize, length: usize) -> usize
 
 /// Well-known symbols that act as property keys, by name after `Symbol.`.
 /// [`super::conversions::to_property_key`] turns each into the key `@@name`.
-pub(crate) const KEYED_WELL_KNOWN_SYMBOLS: [&str; 6] = [
-    "iterator", "match", "matchAll", "replace", "search", "split",
+pub(crate) const KEYED_WELL_KNOWN_SYMBOLS: [&str; 12] = [
+    "iterator",
+    "match",
+    "matchAll",
+    "replace",
+    "search",
+    "split",
+    "asyncIterator",
+    "toStringTag",
+    "hasInstance",
+    "species",
+    "unscopables",
+    "isConcatSpreadable",
 ];
 
 // Well-known symbols share identity across constructors and realms.

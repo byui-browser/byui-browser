@@ -148,6 +148,8 @@ struct PendingScript {
     /// `true` when the page set `async = false`, so the script runs in
     /// insertion order relative to other such scripts.
     ordered: bool,
+    /// The script's URL, which names it in runtime error locations.
+    url: Option<String>,
     /// `None` while downloading; then the source or a failure diagnostic.
     result: Option<Result<String, String>>,
 }
@@ -337,10 +339,13 @@ impl ScriptLoader {
             match script.result {
                 Some(Ok(source)) => {
                     let previous = lifecycle.set_current_script(Some(script.element.clone()));
-                    let result = self.shared.evaluator.evaluate_script(&source);
+                    let result = self
+                        .shared
+                        .evaluator
+                        .evaluate_named_script(&source, script.url.as_deref());
                     lifecycle.set_current_script(previous);
                     if let Err(error) = result {
-                        log::warn!("inserted script failed: {error}");
+                        log::warn!("inserted script failed: {}", error.describe());
                         let _ = webapis::report_window_error(
                             &self.shared.window,
                             &error,
@@ -473,10 +478,13 @@ fn script_inserted(shared: &Arc<LoaderShared>, element: &Object, node: NodeID) {
             let source = property("text").unwrap_or(text);
             let lifecycle = &shared.lifecycle;
             let previous = lifecycle.set_current_script(Some(element.clone()));
-            let result = shared.evaluator.evaluate_script_reentrant(&source);
+            let name = format!("{} (inserted inline script)", shared.document_url);
+            let result = shared
+                .evaluator
+                .evaluate_named_script_reentrant(&source, Some(&name));
             lifecycle.set_current_script(previous);
             if let Err(error) = result {
-                log::warn!("inserted inline script failed: {error}");
+                log::warn!("inserted inline script failed: {}", error.describe());
                 let _ = webapis::report_window_error(
                     &shared.window,
                     &error,
@@ -518,6 +526,7 @@ fn fetch_inserted_script(
                 element: element.clone(),
                 node,
                 ordered,
+                url: url.as_ref().ok().map(ToString::to_string),
                 result: url.as_ref().err().map(|reason| Err(reason.clone())),
             },
         );

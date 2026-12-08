@@ -783,7 +783,7 @@ fn window_dispatch_event_honors_once_and_abort_signal() {
 
     assert_eq!(
         realm.evaluate_script(
-            "var calls = 0; var controller = AbortController(); \
+            "var calls = 0; var controller = new AbortController(); \
              window.addEventListener('ready', () => calls++, {once: true}); \
              window.addEventListener('ready', () => calls += 10, {signal: controller.signal}); \
              controller.abort(); window.dispatchEvent(Event('ready')); window.dispatchEvent(Event('ready')); calls === 1"

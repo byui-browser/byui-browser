@@ -305,7 +305,26 @@ impl<'p> Compiler<'p> {
     fn child(&mut self, kind: CallableKind, flags: FunctionFlags) -> Compiler<'_> {
         let stack = self.stack;
         let strict = self.strict;
-        Compiler::with_parent(Some(self), Some(kind), flags, stack, strict)
+        let source = self.chunk.source.clone();
+        let mut child = Compiler::with_parent(Some(self), Some(kind), flags, stack, strict);
+        child.chunk.source = source;
+        child
+    }
+
+    /// Records the source text this compiler's program was parsed from, so
+    /// the compiled chunks carry a position table for runtime errors.
+    pub fn with_source(mut self, source: Arc<super::ScriptSource>) -> Self {
+        self.chunk.source = Some(source);
+        self
+    }
+
+    /// Records `position` for the instruction just emitted.
+    fn mark(&mut self, position: crate::ast::Position) {
+        if self.chunk.source.is_some()
+            && let Some(offset) = position.offset()
+        {
+            self.chunk.mark_last_instruction(offset);
+        }
     }
 
     /// Whether `scope` is the program's global scope.
@@ -1174,8 +1193,24 @@ impl<'p> Compiler<'p> {
                 self.chunk.emit(Instruction::LoadArgumentsFrom(*index));
                 Ok(())
             }
-            Expr::Call { callee, arguments } => self.compile_call(callee, arguments),
-            Expr::New { callee, arguments } => self.compile_new(callee, arguments),
+            Expr::Call {
+                callee,
+                arguments,
+                position,
+            } => {
+                self.compile_call(callee, arguments)?;
+                self.mark(*position);
+                Ok(())
+            }
+            Expr::New {
+                callee,
+                arguments,
+                position,
+            } => {
+                self.compile_new(callee, arguments)?;
+                self.mark(*position);
+                Ok(())
+            }
             Expr::SuperCall { arguments } => self.compile_super_call(arguments),
             Expr::SuperMember { name } => {
                 self.require_super()?;
@@ -1189,7 +1224,11 @@ impl<'p> Compiler<'p> {
                 self.chunk.emit(Instruction::LoadSuperComputedProperty);
                 Ok(())
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object,
+                property,
+                position,
+            } => {
                 self.compile_expression(object)?;
                 match property {
                     MemberProperty::Named(name) => {
@@ -1201,6 +1240,7 @@ impl<'p> Compiler<'p> {
                         self.chunk.emit(Instruction::LoadComputedProperty);
                     }
                 }
+                self.mark(*position);
                 Ok(())
             }
             Expr::MemberAssign {
@@ -1537,7 +1577,7 @@ impl Enclosing for Compiler<'_> {
 /// moving every later jump target back accordingly.
 fn remove_instructions(chunk: &mut Chunk, at: usize, count: usize) {
     chunk.code.drain(at..at + count);
-    chunk.locations.drain(at..at + count);
+    chunk.remove_locations(at, count);
     for instruction in &mut chunk.code {
         if let Instruction::Jump(target)
         | Instruction::JumpIfFalse(target)

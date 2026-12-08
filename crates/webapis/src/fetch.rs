@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use js::{Function, HostFunction, JsError, JsResult, Object, Realm, Value};
+use js::{Function, HostFunction, JsError, JsResult, Realm, Value};
 use net::{
     CacheMode, CredentialsMode, FetchEnvironment, RedirectMode, Request, RequestController,
     RequestMode, ResponseType,
@@ -329,40 +329,18 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
     Ok(())
 }
 
+/// A promise fulfilled with `value`.
 pub(crate) fn fulfilled(value: Value) -> Value {
-    settled_thenable(Some(value), None)
+    js::runtime::resolved_promise(value)
 }
 
+/// A promise rejected with a `TypeError` carrying `message`.
 pub(crate) fn rejected(message: impl Into<String>) -> JsResult<Value> {
-    Ok(settled_thenable(None, Some(message.into())))
-}
-
-fn settled_thenable(value: Option<Value>, error: Option<String>) -> Value {
-    let promise = Object::new();
-    let then_value = value.clone();
-    promise.set_method(
-        "then",
-        Arc::new(move |arguments| {
-            if let (Some(Value::Function(callback)), Some(value)) =
-                (arguments.first(), then_value.clone())
-            {
-                return callback.call(&[value]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    promise.set_method(
-        "catch",
-        Arc::new(move |arguments| {
-            if let (Some(Value::Function(callback)), Some(error)) =
-                (arguments.first(), error.clone())
-            {
-                return callback.call(&[Value::String(error)]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    Value::Object(promise)
+    let message = message.into();
+    let message = message.strip_prefix("TypeError: ").unwrap_or(&message);
+    Ok(js::runtime::rejected_promise(
+        crate::interfaces::type_error(message),
+    ))
 }
 
 /// Installs the Web API global `fetch` in a JavaScript realm.
@@ -428,6 +406,7 @@ pub fn register_fetch_with_document_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use js::Object;
     use net::{Config, RequestController};
     use std::sync::Mutex;
 

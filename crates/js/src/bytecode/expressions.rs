@@ -126,7 +126,9 @@ impl Compiler<'_> {
     /// operand is evaluated for its effects and the result is `true`.
     pub(super) fn compile_delete(&mut self, operand: &Expr) -> Result<(), CompileError> {
         match operand {
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 match self.compile_key(property)? {
                     Key::Named(index) => self.chunk.emit(Instruction::DeleteProperty(index)),
@@ -208,7 +210,9 @@ impl Compiler<'_> {
                 }
                 Ok(())
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 let key = self.compile_key(property)?;
                 self.emit_read_keeping_reference(key);
@@ -293,7 +297,9 @@ impl Compiler<'_> {
                     }
                 }
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 let key = self.compile_key(property)?;
                 self.emit_read_keeping_reference(key);
@@ -411,7 +417,9 @@ impl Compiler<'_> {
     /// beneath the function, which makes the call a method call.
     fn compile_callee(&mut self, callee: &Expr) -> Result<bool, CompileError> {
         match callee {
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 self.compile_expression(object)?;
                 self.chunk.emit(Instruction::Dup);
                 self.emit_load_property(property)?;

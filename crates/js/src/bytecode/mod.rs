@@ -73,7 +73,11 @@ mod chunk;
 mod compiler;
 mod instruction;
 
-pub use chunk::{CallableKind, CaptureSource, Chunk, FunctionTemplate, SourceLocation};
+use std::sync::Arc;
+
+pub use chunk::{
+    CallableKind, CaptureSource, Chunk, FunctionTemplate, ScriptSource, SourceLocation,
+};
 pub use compiler::{CompileError, Compiler};
 pub use instruction::{Instruction, IterationKind};
 
@@ -85,4 +89,13 @@ pub use instruction::{Instruction, IterationKind};
 /// aborting the process.
 pub fn compile(program: &crate::Program) -> Result<Chunk, CompileError> {
     crate::stack::with_engine_stack(|| Compiler::new().compile(program))
+}
+
+/// Compiles a program parsed from `source`, recording a sparse table of
+/// source positions so runtime errors can report where they happened.
+pub fn compile_script(
+    program: &crate::Program,
+    source: Arc<ScriptSource>,
+) -> Result<Chunk, CompileError> {
+    crate::stack::with_engine_stack(|| Compiler::new().with_source(source).compile(program))
 }

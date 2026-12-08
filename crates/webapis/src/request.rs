@@ -19,6 +19,12 @@ pub(crate) fn register(realm: &mut Realm, base_url: Option<&str>) -> JsResult<()
         }),
         Arc::new(move |arguments| build(arguments, base_url.as_deref())),
     );
+    let prototype = crate::interfaces::shared_prototype("Request");
+    crate::interfaces::attach(&constructor, &prototype);
+    crate::interfaces::declare_methods(
+        &prototype,
+        &["clone", "arrayBuffer", "blob", "formData", "json", "text"],
+    );
     realm.register_global_value("Request", Value::Function(constructor.clone()))?;
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
         window.set("Request", Value::Function(constructor));
@@ -281,6 +287,7 @@ pub(crate) fn request_object(request: NetRequest) -> Object {
             Arc::new(move |_| consume(request.clone(), used.clone(), property.clone(), kind)),
         );
     }
+    crate::interfaces::adopt(&object, &crate::interfaces::shared_prototype("Request"));
     object
 }
 

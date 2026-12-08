@@ -166,6 +166,7 @@ fn parse_template_parts(parser: &mut Parser<'_>) -> ParseResult<TemplateParts> {
 /// calls, so `new a.B().c()` constructs `a.B` and then calls `c` on the
 /// instance. The argument list is optional.
 fn parse_new(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
+    let position = parser.source_position();
     parser.expect(&Token::New, "new expression")?;
     if parser.consume(&Token::Dot) {
         if !matches!(parser.peek(), Some(Token::Identifier(name)) if name == "target") {
@@ -187,6 +188,7 @@ fn parse_new(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
             Expr::New {
                 callee: Box::new(callee),
                 arguments,
+                position,
             },
             depth,
         ))
@@ -243,12 +245,14 @@ fn suffix(
 ) -> ParseResult<(Expr, usize)> {
     let mut optional = false;
     loop {
+        let position = parser.source_position();
         if allow_calls && parser.consume(&Token::LeftParen) {
             let (arguments, arguments_depth) = arguments(parser)?;
             depth = parser.node_depth(depth.max(arguments_depth) + 1, "call arguments")?;
             callee = Expr::Call {
                 callee: Box::new(callee),
                 arguments,
+                position,
             };
         } else if parser.peek() == Some(&Token::QuestionDot) {
             if !allow_calls {
@@ -288,6 +292,7 @@ fn suffix(
             callee = Expr::Member {
                 object: Box::new(callee),
                 property: MemberProperty::Named(name),
+                position,
             };
         } else if parser.consume(&Token::LeftBracket) {
             let (key, key_depth) = parser.parse_sequence_with_depth()?;
@@ -296,6 +301,7 @@ fn suffix(
             callee = Expr::Member {
                 object: Box::new(callee),
                 property: MemberProperty::Computed(Box::new(key)),
+                position,
             };
         } else if matches!(parser.peek(), Some(Token::Template { .. })) {
             if optional {

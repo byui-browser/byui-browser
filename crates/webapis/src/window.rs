@@ -111,24 +111,84 @@ fn keyboard_event(
     event.set("isComposing", Value::Boolean(false));
     event.set("view", Value::Null);
     event.set("detail", Value::Number(0.0));
-    event.set("which", Value::Number(0.0));
-    event.set("keyCode", Value::Number(0.0));
+    // Legacy `keyCode`/`which` for `keydown`/`keyup`, which key-handling
+    // code (arrow navigation, Enter, Escape) still reads.
+    let key_code = f64::from(legacy_key_code(key, code));
+    event.set("keyCode", Value::Number(key_code));
+    event.set("which", Value::Number(key_code));
     event.set("charCode", Value::Number(0.0));
-    event.set_method(
-        "getModifierState",
-        Arc::new(move |arguments| {
-            let modifier = arguments.first().map_or_else(String::new, Value::to_string);
-            let active = match modifier.as_str() {
-                "Control" => ctrl_key,
-                "Shift" => shift_key,
-                "Alt" => alt_key,
-                "Meta" => meta_key,
-                _ => false,
-            };
-            Ok(Value::Boolean(active))
-        }),
-    );
+    crate::event_interfaces::set_interface(&event, "KeyboardEvent");
     event
+}
+
+/// The legacy `KeyboardEvent.keyCode` of a key: the Windows virtual key code
+/// browsers report for `keydown` and `keyup` (uppercase letter and digit
+/// codes for letters and digits, fixed codes for named keys), or 0.
+pub(crate) fn legacy_key_code(key: &str, code: &str) -> u32 {
+    let named = match key {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Control" => 17,
+        "Alt" => 18,
+        "Pause" => 19,
+        "CapsLock" => 20,
+        "Escape" | "Esc" => 27,
+        " " => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" | "Left" => 37,
+        "ArrowUp" | "Up" => 38,
+        "ArrowRight" | "Right" => 39,
+        "ArrowDown" | "Down" => 40,
+        "Insert" => 45,
+        "Delete" | "Del" => 46,
+        "Meta" => 91,
+        _ => 0,
+    };
+    if named != 0 {
+        return named;
+    }
+    if let Some(letter) = code
+        .strip_prefix("Key")
+        .and_then(|rest| rest.chars().next())
+    {
+        return u32::from(letter.to_ascii_uppercase());
+    }
+    if let Some(digit) = code
+        .strip_prefix("Digit")
+        .and_then(|rest| rest.chars().next())
+    {
+        return u32::from(digit);
+    }
+    let mut characters = key.chars();
+    match (characters.next(), characters.next()) {
+        (Some(character), None) if character.is_ascii_alphanumeric() => {
+            u32::from(character.to_ascii_uppercase())
+        }
+        (Some(character), None) => match character {
+            ';' | ':' => 186,
+            '=' | '+' => 187,
+            ',' | '<' => 188,
+            '-' | '_' => 189,
+            '.' | '>' => 190,
+            '/' | '?' => 191,
+            '`' | '~' => 192,
+            '[' | '{' => 219,
+            '\\' | '|' => 220,
+            ']' | '}' => 221,
+            '\'' | '"' => 222,
+            _ => 0,
+        },
+        _ => key
+            .strip_prefix('F')
+            .and_then(|number| number.parse::<u32>().ok())
+            .filter(|number| (1..=24).contains(number))
+            .map_or(0, |number| 111 + number),
+    }
 }
 
 /// Per-Window state for the `scroll` event handler attribute.
@@ -374,7 +434,7 @@ fn drain_microtasks(queue: &Arc<Mutex<MicrotaskQueue>>, evaluator: &js::ScriptEv
             break;
         };
         if let Err(error) = evaluator.call(&callback, &[]) {
-            log::warn!("window microtask callback threw: {error}");
+            log::warn!("window microtask callback threw: {}", error.describe());
         }
         completed += 1;
     }
@@ -736,7 +796,7 @@ fn invoke_message(window: &Object, event_target: &EventTargetRef, data: Value, o
             },
         );
         if let Err(error) = result {
-            log::warn!("message event handler threw: {error}");
+            log::warn!("message event handler threw: {}", error.describe());
         }
     }
     event.set("eventPhase", Value::Number(0.0));
@@ -948,7 +1008,7 @@ fn dispatch_media_query_change(list: &Object, matches: bool, evaluator: &js::Scr
             _ => Ok(Value::Undefined),
         };
         if let Err(error) = result {
-            log::warn!("MediaQueryList change listener threw: {error}");
+            log::warn!("MediaQueryList change listener threw: {}", error.describe());
         }
     }
 }
@@ -1035,163 +1095,7 @@ fn register_window_object(
     // registration replaces this with the document's singleton Selection.
     window.set_method("getSelection", Arc::new(|_| Ok(Value::Null)));
     window.set("customElements", Value::Object(custom_elements.clone()));
-    let url_constructor = Function::from_host_constructor(
-        "URL",
-        Arc::new(|_| Err(JsError::runtime("URL constructor requires 'new'"))),
-        Arc::new(|arguments| {
-            let input = arguments
-                .first()
-                .map(Value::to_string)
-                .ok_or_else(|| JsError::runtime("URL requires an input"))?;
-            let parsed = match arguments.get(1) {
-                Some(base) => Url::parse(&base.to_string()).and_then(|base| base.join(&input)),
-                None => Url::parse(&input),
-            }
-            .map_err(|error| JsError::runtime(format!("Invalid URL: {error}")))?;
-            let object = Object::new();
-            object.set_read_only("href", Value::String(parsed.as_str().into()));
-            object.set_read_only(
-                "origin",
-                Value::String(parsed.origin().ascii_serialization()),
-            );
-            object.set_read_only("protocol", Value::String(format!("{}:", parsed.scheme())));
-            let host = parsed.host_str().unwrap_or_default();
-            let host = parsed
-                .port()
-                .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-            object.set_read_only("host", Value::String(host));
-            object.set_read_only("pathname", Value::String(parsed.path().into()));
-            object.set_read_only(
-                "search",
-                Value::String(parsed.query().map_or(String::new(), |q| format!("?{q}"))),
-            );
-            object.set_read_only(
-                "hash",
-                Value::String(parsed.fragment().map_or(String::new(), |f| format!("#{f}"))),
-            );
-            Ok(Value::Object(object))
-        }),
-    );
-    window.set_read_only("URL", Value::Function(url_constructor.clone()));
-    realm.register_global_value("URL", Value::Function(url_constructor))?;
-    let params_constructor = Function::from_host_constructor(
-        "URLSearchParams",
-        Arc::new(|_| {
-            Err(JsError::runtime(
-                "URLSearchParams constructor requires 'new'",
-            ))
-        }),
-        Arc::new(|arguments| {
-            let query = arguments.first().map(Value::to_string).unwrap_or_default();
-            let query = query.strip_prefix('?').unwrap_or(&query);
-            let entries = Arc::new(Mutex::new(
-                query
-                    .split('&')
-                    .filter(|part| !part.is_empty())
-                    .map(|part| {
-                        let (name, value) = part.split_once('=').unwrap_or((part, ""));
-                        (decode_form_component(name), decode_form_component(value))
-                    })
-                    .collect::<Vec<_>>(),
-            ));
-            let object = Object::new();
-            let entries_for_get = entries.clone();
-            object.set_method(
-                "get",
-                Arc::new(move |args| {
-                    let name = args.first().map(Value::to_string).unwrap_or_default();
-                    Ok(entries_for_get
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .find(|(key, _)| *key == name)
-                        .map_or(Value::Null, |(_, value)| Value::String(value.clone())))
-                }),
-            );
-            let entries_for_has = entries.clone();
-            object.set_method(
-                "has",
-                Arc::new(move |args| {
-                    let name = args.first().map(Value::to_string).unwrap_or_default();
-                    Ok(Value::Boolean(
-                        entries_for_has
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .any(|(key, _)| *key == name),
-                    ))
-                }),
-            );
-            let entries_for_append = entries.clone();
-            object.set_method(
-                "append",
-                Arc::new(move |args| {
-                    if args.len() < 2 {
-                        return Err(JsError::runtime("append requires a name and value"));
-                    }
-                    entries_for_append
-                        .lock()
-                        .unwrap()
-                        .push((args[0].to_string(), args[1].to_string()));
-                    Ok(Value::Undefined)
-                }),
-            );
-            let entries_for_set = entries.clone();
-            object.set_method(
-                "set",
-                Arc::new(move |args| {
-                    if args.len() < 2 {
-                        return Err(JsError::runtime("set requires a name and value"));
-                    }
-                    let name = args[0].to_string();
-                    let value = args[1].to_string();
-                    let mut entries = entries_for_set.lock().unwrap();
-                    let first = entries.iter().position(|(key, _)| *key == name);
-                    entries.retain(|(key, _)| *key != name);
-                    let length = entries.len();
-                    entries.insert(first.unwrap_or(length).min(length), (name, value));
-                    Ok(Value::Undefined)
-                }),
-            );
-            let entries_for_delete = entries.clone();
-            object.set_method(
-                "delete",
-                Arc::new(move |args| {
-                    let name = args.first().map(Value::to_string).unwrap_or_default();
-                    entries_for_delete
-                        .lock()
-                        .unwrap()
-                        .retain(|(key, _)| *key != name);
-                    Ok(Value::Undefined)
-                }),
-            );
-            object.set_method(
-                "toString",
-                Arc::new(move |_| {
-                    let query = entries
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .map(|(key, value)| {
-                            format!(
-                                "{}={}",
-                                encode_form_component(key),
-                                encode_form_component(value)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("&");
-                    Ok(Value::String(query))
-                }),
-            );
-            Ok(Value::Object(object))
-        }),
-    );
-    window.set_read_only(
-        "URLSearchParams",
-        Value::Function(params_constructor.clone()),
-    );
-    realm.register_global_value("URLSearchParams", Value::Function(params_constructor))?;
+    crate::url::register(realm)?;
     crate::headers::register(realm, &window)?;
     crate::response::register(realm, &window)?;
     if let Some(console) = realm.registered_global_value("console") {
@@ -1342,7 +1246,7 @@ fn register_window_object(
                     && !matches!(result, Value::Null | Value::Undefined)
                 {
                     if let Some(Value::Function(prevent_default)) = event.get("preventDefault") {
-                        prevent_default.call(&[])?;
+                        prevent_default.call_with_this(Value::Object(event.clone()), &[])?;
                     }
                     if matches!(event.get("returnValue"), Some(Value::String(value)) if value.is_empty())
                     {
@@ -1652,7 +1556,7 @@ fn register_window_object(
                         && let Some(Value::Object(event)) = arguments.first()
                         && let Some(Value::Function(prevent_default)) = event.get("preventDefault")
                     {
-                        prevent_default.call(&[])?;
+                        prevent_default.call_with_this(Value::Object(event.clone()), &[])?;
                     }
                 }
                 Ok(Value::Undefined)
@@ -1733,7 +1637,7 @@ fn register_window_object(
                         && let Some(Value::Object(event)) = arguments.first()
                         && let Some(Value::Function(prevent_default)) = event.get("preventDefault")
                     {
-                        prevent_default.call(&[])?;
+                        prevent_default.call_with_this(Value::Object(event.clone()), &[])?;
                     }
                 }
                 Ok(Value::Undefined)
@@ -2371,7 +2275,7 @@ fn register_window_object(
                     Value::Undefined,
                     &[Value::Number(timestamp)],
                 ) {
-                    log::warn!("requestAnimationFrame callback threw: {error}");
+                    log::warn!("requestAnimationFrame callback threw: {}", error.describe());
                 }
                 fired += 1;
                 drain_microtasks(&microtasks_for_animation, &evaluator_for_animation);
@@ -2447,7 +2351,12 @@ fn register_window_object(
                 };
                 nesting_context.store(previous_nesting, Ordering::Release);
                 if let Err(error) = result {
-                    log::warn!("window timer callback threw: {error}");
+                    log::warn!("window timer callback threw: {}", error.describe());
+                    // An exception escaping a timer callback is reported
+                    // like any uncaught script error.
+                    if let Value::Object(window) = &timer_this {
+                        let _ = crate::event::report_window_error(window, &error, "");
+                    }
                 }
                 fired += 1;
                 drain_microtasks(&microtasks_for_timer, &evaluator_for_timers);
@@ -3055,45 +2964,10 @@ fn register_window_object(
             .get("cancelAnimationFrame")
             .expect("cancelAnimationFrame should be installed on Window"),
     )?;
+    if let Some(Value::Object(navigator)) = window.get("navigator") {
+        crate::window_extras::install(realm, &window, &navigator)?;
+    }
     Ok(window)
-}
-
-fn decode_form_component(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'+' {
-            output.push(b' ');
-            index += 1;
-        } else if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&input[index + 1..index + 3], 16) {
-                output.push(value);
-                index += 3;
-            } else {
-                output.push(bytes[index]);
-                index += 1;
-            }
-        } else {
-            output.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
-fn encode_form_component(input: &str) -> String {
-    let mut output = String::new();
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b'-' | b'.' | b'_') {
-            output.push(char::from(byte));
-        } else if byte == b' ' {
-            output.push('+');
-        } else {
-            output.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    output
 }
 
 /// Runs callbacks whose `setTimeout()` or `setInterval()` deadlines have elapsed.
@@ -3285,14 +3159,33 @@ pub fn run_window_microtasks(window: &Object) -> JsResult<usize> {
     let Some(Value::Function(pump)) = window.get("__runMicrotasks") else {
         return Err(JsError::runtime("window microtask pump is not installed"));
     };
-    match pump.call(&[]) {
-        Ok(Value::Number(completed)) => Ok(completed as usize),
-        Ok(_) => Err(JsError::runtime(
-            "window microtask pump returned a non-number",
-        )),
-        Err(error) => Err(error),
+    let mut total = 0;
+    // Mutation observer callbacks are part of the checkpoint: they run once
+    // the microtask queue is empty, and may queue more microtasks or
+    // mutations, so alternate until both are quiet (bounded, in case a
+    // callback keeps mutating what it observes).
+    for _ in 0..MAX_CHECKPOINT_ROUNDS {
+        total += match pump.call(&[]) {
+            Ok(Value::Number(completed)) => completed as usize,
+            Ok(_) => {
+                return Err(JsError::runtime(
+                    "window microtask pump returned a non-number",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let delivered = crate::observers::checkpoint(window);
+        if delivered == 0 {
+            break;
+        }
+        total += delivered;
     }
+    Ok(total)
 }
+
+/// How many times one microtask checkpoint alternates between draining
+/// microtasks and delivering mutation records.
+const MAX_CHECKPOINT_ROUNDS: usize = 32;
 
 /// Delivers queued `message` events for a Window.
 ///

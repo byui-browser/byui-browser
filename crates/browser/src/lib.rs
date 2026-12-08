@@ -1220,7 +1220,15 @@ impl BrowserRuntime {
             let object =
                 element.and_then(|element| lifecycle.element_object(element.node).ok().flatten());
             let previous = lifecycle.set_current_script(object.clone());
-            let result = realm.evaluate_script(source);
+            // Errors name the script by its URL, or the page and the
+            // script's position among the page's scripts when inline.
+            let name = match element.and_then(|element| element.src.as_deref()) {
+                Some(src) => document_url
+                    .join(src)
+                    .map_or_else(|_| src.to_owned(), |url| url.to_string()),
+                None => format!("{initial_url} (inline script {index})"),
+            };
+            let result = realm.evaluate_named_script(source, Some(&name));
             lifecycle.set_current_script(previous);
             let checkpoint = webapis::run_window_microtasks(&window);
             let hashchange_checkpoint = webapis::run_window_hashchange_events(&window);
@@ -1228,7 +1236,7 @@ impl BrowserRuntime {
                 (Ok(result), Ok(_)) => results[index] = result,
                 (Err(error), _) => {
                     let _ = report_window_error(&window, &error, initial_url);
-                    log::warn!("page script failed: {error}");
+                    log::warn!("page script failed: {}", error.describe());
                     errors.push(error);
                 }
                 (Ok(_), Err(error)) => {

@@ -93,6 +93,9 @@ struct ObjectData {
     flags: Mutex<ObjectFlags>,
     /// Native state of built-in objects such as promises, maps, and sets.
     internal: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Per-instance host methods moved off the object by
+    /// [`Object::hoist_host_methods`], so prototype forwarders can find them.
+    host_methods: Mutex<Option<Arc<std::collections::HashMap<String, Function>>>>,
 }
 
 /// Object-wide attributes that are not tied to one property.
@@ -143,9 +146,15 @@ impl Object {
         object
     }
 
-    /// Attaches native state to a built-in object, replacing any previous
-    /// state.
-    pub(crate) fn set_internal<T: std::any::Any + Send + Sync>(&self, state: Arc<T>) {
+    /// Attaches native state to a built-in or host object, replacing any
+    /// previous state.
+    ///
+    /// The object owns `state`. Built-ins use this slot for promises, maps,
+    /// and sets; host bindings may use it for the Rust state behind a
+    /// platform object (for example an observer's callback and records) and
+    /// read it back with [`Object::internal`] from prototype methods that
+    /// receive the object as `this`.
+    pub fn set_internal<T: std::any::Any + Send + Sync>(&self, state: Arc<T>) {
         *self
             .0
             .internal
@@ -153,8 +162,9 @@ impl Object {
             .unwrap_or_else(PoisonError::into_inner) = Some(state);
     }
 
-    /// The native state of type `T` attached with [`Object::set_internal`].
-    pub(crate) fn internal<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+    /// The native state of type `T` attached with [`Object::set_internal`],
+    /// or `None` when there is none or it has another type.
+    pub fn internal<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         let state = self
             .0
             .internal
@@ -162,6 +172,67 @@ impl Object {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
         state.downcast::<T>().ok()
+    }
+
+    /// Moves the object's own host-function methods into a hidden
+    /// per-object method table and returns their names in insertion order.
+    ///
+    /// Host bindings build platform objects with per-instance closures
+    /// (`object.set_method(...)`). Hoisting removes those own properties so a
+    /// shared prototype can expose one forwarding method per name instead:
+    /// the forwarder looks up [`Object::host_method`] on its `this` value.
+    /// That makes `Interface.prototype.method` real, and lets scripts patch
+    /// the prototype method and still reach the original through
+    /// `original.apply(this, arguments)`.
+    ///
+    /// Only writable data properties holding unbound host functions move;
+    /// script functions, accessors, and read-only methods stay own
+    /// properties. Calling this again merges newly added host methods into
+    /// the existing table.
+    pub fn hoist_host_methods(&self) -> Vec<String> {
+        let read_only = self
+            .0
+            .read_only_properties
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut moved = Vec::new();
+        {
+            let mut properties = self.properties();
+            properties.retain(|(name, value)| match value {
+                Value::Function(function)
+                    if function.is_unbound_host() && !read_only.contains(name) =>
+                {
+                    moved.push((name.clone(), function.clone()));
+                    false
+                }
+                _ => true,
+            });
+        }
+        if moved.is_empty() {
+            return Vec::new();
+        }
+        let names = moved.iter().map(|(name, _)| name.clone()).collect();
+        let mut slot = self
+            .0
+            .host_methods
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut table = slot.as_deref().cloned().unwrap_or_default();
+        table.extend(moved);
+        *slot = Some(Arc::new(table));
+        names
+    }
+
+    /// The host method named `name` that [`Object::hoist_host_methods`]
+    /// moved off this object, if any.
+    pub fn host_method(&self, name: &str) -> Option<Function> {
+        self.0
+            .host_methods
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|table| table.get(name).cloned())
     }
 
     /// Records the engine error this object was made from.
@@ -508,6 +579,24 @@ impl Object {
 
     /// Installs a bytecode getter or setter. The VM invokes these with the
     /// object as `this`; the object layer only stores the callable pair.
+    /// Defines (or replaces) an accessor property `key` whose getter and
+    /// setter are functions run with the object the property was accessed
+    /// through as `this`, like an accessor made by `Object.defineProperty`.
+    ///
+    /// Unlike [`Object::define_accessor`], whose host callbacks receive no
+    /// receiver, this suits accessors on a shared prototype: host functions
+    /// read the instance with [`crate::runtime::host_this`]. The property is
+    /// non-enumerable, as Web IDL attributes are.
+    pub fn define_receiver_accessor(
+        &self,
+        key: &str,
+        getter: Option<Function>,
+        setter: Option<Function>,
+    ) {
+        self.replace_with_script_accessor(key, getter, setter);
+        self.set_enumerable(key, false);
+    }
+
     pub(crate) fn define_script_accessor(
         &self,
         name: impl Into<String>,

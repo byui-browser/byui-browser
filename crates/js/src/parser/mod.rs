@@ -171,6 +171,15 @@ impl<'tokens> Parser<'tokens> {
         }
     }
 
+    /// The source position of the current token, when parsing source text.
+    fn source_position(&self) -> crate::ast::Position {
+        self.offsets
+            .get(self.position)
+            .map_or(crate::ast::Position::UNKNOWN, |offset| {
+                crate::ast::Position::at(*offset)
+            })
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.position)
     }

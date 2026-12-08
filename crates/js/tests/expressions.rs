@@ -1395,6 +1395,7 @@ fn parser_builds_the_new_expression_nodes() {
 #[test]
 fn parser_wraps_each_optional_chain_once() {
     let member = |object: Expr, name: &str| Expr::Member {
+        position: Default::default(),
         object: Box::new(object),
         property: MemberProperty::Named(name.into()),
     };
@@ -1446,6 +1447,7 @@ fn parser_builds_update_template_and_spread_nodes() {
         expression("--a.b"),
         Expr::Update {
             target: Box::new(Expr::Member {
+                position: Default::default(),
                 object: Box::new(id("a")),
                 property: MemberProperty::Named("b".into()),
             }),
@@ -1467,6 +1469,7 @@ fn parser_builds_update_template_and_spread_nodes() {
     assert_eq!(
         expression("f(...a)"),
         Expr::Call {
+            position: Default::default(),
             callee: Box::new(id("f")),
             arguments: vec![Expr::Spread(Box::new(id("a")))],
         }

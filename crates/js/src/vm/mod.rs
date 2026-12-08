@@ -48,6 +48,9 @@ pub struct Vm {
     /// Set by `Yield` or `Await` when the coroutine frame at the bottom of
     /// this VM suspends: why, and the instruction to resume at.
     suspended: Option<(coroutine::Suspend, usize)>,
+    /// The offset of the instruction running in the current frame, so an
+    /// error can be mapped to a source location after it unwinds.
+    pc: usize,
 }
 
 thread_local! {
@@ -164,11 +167,12 @@ impl Vm {
         code.push(Instruction::New(argument_count));
         code.push(Instruction::Return);
         let chunk = Chunk {
-            locations: vec![None; code.len()],
+            locations: Vec::new(),
             code,
             constants,
             names: Vec::new(),
             functions: Vec::new(),
+            source: None,
         };
         match crate::runtime::intrinsics::current_globals() {
             Some(globals) => Self::new().execute_with_globals_and_this(
@@ -228,11 +232,12 @@ impl Vm {
         code.push(Instruction::CallMethod(argument_count));
         code.push(Instruction::Return);
         let chunk = Chunk {
-            locations: vec![None; code.len()],
+            locations: Vec::new(),
             code,
             constants,
             names: Vec::new(),
             functions: Vec::new(),
+            source: None,
         };
         let mut vm = Self::new();
         match globals.or_else(crate::runtime::intrinsics::current_globals) {
@@ -369,8 +374,25 @@ impl Vm {
         loop {
             match self.run_from(start) {
                 Ok(value) => return Ok(value),
-                Err(error) => start = self.unwind(error)?,
+                Err(mut error) => {
+                    self.locate(&mut error);
+                    start = self.unwind(error)?;
+                }
             }
+        }
+    }
+
+    /// Attaches the running instruction's source location (and its script
+    /// name) to an error that does not have one yet. The lookup only runs
+    /// on this error path.
+    fn locate(&self, error: &mut JsError) {
+        if error.location.is_some() {
+            return;
+        }
+        let chunk = &self.frame.chunk;
+        if let Some(location) = chunk.error_location(self.pc) {
+            error.location = Some(location);
+            error.script = chunk.source.as_ref().and_then(|source| source.name.clone());
         }
     }
 
@@ -419,6 +441,7 @@ impl Vm {
                 ));
             }
             self.steps_remaining -= 1;
+            self.pc = instruction_pointer;
             instruction_pointer += 1;
             // Set when the instruction pushed or popped a frame.
             let mut switched = false;

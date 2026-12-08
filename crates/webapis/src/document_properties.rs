@@ -426,6 +426,13 @@ pub(crate) fn register_image_constructor(
     });
     let constructor =
         js::Function::from_host_constructor("Image", Arc::clone(&construct), construct);
+    // `new Image()` creates an `HTMLImageElement`, so the legacy factory
+    // shares that interface's prototype.
+    if let Some(Value::Function(image_element)) = realm.registered_global_value("HTMLImageElement")
+        && let Some(prototype) = image_element.get_own_property("prototype")
+    {
+        constructor.set_read_only_property("prototype", prototype);
+    }
     realm.register_global_value("Image", Value::Function(constructor.clone()))?;
     if let Some(Value::Object(window)) = realm.registered_global_value("window") {
         window.set("Image", Value::Function(constructor));

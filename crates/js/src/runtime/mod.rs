@@ -58,6 +58,7 @@ pub(crate) mod promise;
 mod proxy;
 pub(crate) mod regexp;
 mod string_methods;
+mod weak_refs;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -231,6 +232,27 @@ pub(crate) fn with_host_this<T>(this: Value, body: impl FnOnce() -> T) -> T {
 /// call this is undefined; nested calls restore the previous receiver.
 pub fn host_this() -> Value {
     HOST_THIS.with(|slot| slot.borrow().clone())
+}
+
+/// `Promise.resolve(value)` for host code: a real promise (so `then`,
+/// `catch`, and `finally` chain normally) fulfilled with `value`, or `value`
+/// itself when it already is a promise. Reactions run as promise jobs.
+pub fn resolved_promise(value: Value) -> Value {
+    Value::Object(promise::promise_resolve(value))
+}
+
+/// `Promise.reject(reason)` for host code: a real promise rejected with
+/// `reason`.
+pub fn rejected_promise(reason: Value) -> Value {
+    Value::Object(promise::promise_reject(reason))
+}
+
+/// The shared intrinsic prototype of the native error constructor `kind`
+/// (`"Error"`, `"TypeError"`, `"RangeError"`, ...), so host code can build
+/// error objects for which `instanceof TypeError` holds. Unknown names
+/// return `Error.prototype`.
+pub fn error_prototype(kind: &str) -> Object {
+    errors::kind_prototype(kind)
 }
 
 /// Writes `target[key] = value` the way a script does; see
@@ -662,6 +684,12 @@ impl Function {
             | FunctionKind::Host { properties, .. }
             | FunctionKind::Script { properties, .. } => Some(properties.clone()),
         }
+    }
+
+    /// Returns whether this is a host (Rust) function that is not the result
+    /// of `Function.prototype.bind`.
+    pub fn is_unbound_host(&self) -> bool {
+        matches!(&*self.0, FunctionKind::Host { bound: None, .. })
     }
 
     /// Returns whether this function was compiled for the bytecode VM.
@@ -1652,7 +1680,9 @@ impl Interpreter {
             // any other undeclared name.
             Expr::This if self.this_enabled => Ok(self.this_value.clone()),
             Expr::This => Err(JsError::new("`this` is not defined")),
-            Expr::New { callee, arguments } => {
+            Expr::New {
+                callee, arguments, ..
+            } => {
                 let constructor = self.evaluate(callee, scope)?;
                 let Value::Function(function) = constructor else {
                     return Err(JsError::with_context(
@@ -1766,12 +1796,16 @@ impl Interpreter {
                     Ok(left)
                 }
             }
-            Expr::Call { callee, arguments } => {
+            Expr::Call {
+                callee, arguments, ..
+            } => {
                 let (function, receiver) = self.evaluate_callee(callee, scope)?;
                 let arguments = self.evaluate_arguments(arguments, scope)?;
                 self.call_value_with_this(function, callee, receiver, &arguments)
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let target = self.evaluate(object, scope)?;
                 let key = self.property_key(property, scope)?;
                 read_member(&target, &key)
@@ -1886,7 +1920,9 @@ impl Interpreter {
                 value,
             } => self.evaluate_compound(target, *operator, value, scope),
             Expr::Delete(operand) => match &**operand {
-                Expr::Member { object, property } => {
+                Expr::Member {
+                    object, property, ..
+                } => {
                     let target = self.evaluate(object, scope)?;
                     let key = self.property_key(property, scope)?;
                     delete_property(&target, &key).map(Value::Boolean)
@@ -1958,7 +1994,9 @@ impl Interpreter {
     /// receiver when the callee is a member expression.
     fn evaluate_callee(&mut self, callee: &Expr, scope: &ScopeRef) -> JsResult<(Value, Value)> {
         match callee {
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let receiver = self.evaluate(object, scope)?;
                 let key = self.property_key(property, scope)?;
                 let function = read_member(&receiver, &key)?;
@@ -1985,7 +2023,9 @@ impl Interpreter {
         scope: &ScopeRef,
     ) -> JsResult<Option<(Value, Value)>> {
         match callee {
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let Some(receiver) = self.evaluate_chain(object, scope)? else {
                     return Ok(None);
                 };
@@ -2027,7 +2067,9 @@ impl Interpreter {
                 let key = self.property_key(property, scope)?;
                 read_member(&target, &key).map(Some)
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let Some(target) = self.evaluate_chain(object, scope)? else {
                     return Ok(None);
                 };
@@ -2045,7 +2087,9 @@ impl Interpreter {
                 self.call_value_with_this(function, callee, receiver, &arguments)
                     .map(Some)
             }
-            Expr::Call { callee, arguments } => {
+            Expr::Call {
+                callee, arguments, ..
+            } => {
                 let Some((function, receiver)) = self.evaluate_chain_callee(callee, scope)? else {
                     return Ok(None);
                 };
@@ -2076,7 +2120,9 @@ impl Interpreter {
                 assign(scope, name, new.clone())?;
                 Ok(if prefix { new } else { old })
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let target = self.evaluate(object, scope)?;
                 let key = self.property_key(property, scope)?;
                 let old = unary(UnaryOperator::Plus, &read_member(&target, &key)?);
@@ -2105,7 +2151,9 @@ impl Interpreter {
                 assign(scope, name, new.clone())?;
                 Ok(new)
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let target = self.evaluate(object, scope)?;
                 let key = self.property_key(property, scope)?;
                 let old = read_member(&target, &key)?;
@@ -2278,6 +2326,7 @@ fn describe(expression: &Expr) -> Option<String> {
         Expr::Member {
             object,
             property: MemberProperty::Named(name),
+            ..
         } => describe(object).map(|path| format!("{path}.{name}")),
         _ => None,
     }
