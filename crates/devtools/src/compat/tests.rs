@@ -427,6 +427,23 @@ fn new_css_layout_and_paint_properties_are_not_flagged_as_missing() {
 }
 
 #[test]
+fn flex_alignment_properties_are_probed_with_cross_axis_space() {
+    let report = audit(
+        "",
+        &[".a { align-items:center; -webkit-align-items:center; -webkit-box-align:center }"],
+        &[],
+        None,
+    );
+    for property in ["align-items", "-webkit-align-items", "-webkit-box-align"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
 fn visual_paint_properties_are_not_flagged_as_missing() {
     let report = audit(
         "",

@@ -902,8 +902,17 @@ pub(crate) struct ComputedStyle {
     /// The computed `box-shadow` list, first (topmost) shadow first.
     pub box_shadow: Arc<[BoxShadow]>,
     pub flex_column: bool,
-    /// Cross-axis placement for flex items; partial support includes start,
-    /// center, and end alignment when the container has a definite cross size.
+    /// Whether flex items use the reversed main-axis direction.
+    pub flex_main_reverse: bool,
+    /// Whether the computed inline direction is right-to-left.
+    pub direction_rtl: bool,
+    /// Whether the writing mode is vertical.
+    pub writing_mode_vertical: bool,
+    /// Whether a vertical writing mode progresses from right to left.
+    pub writing_mode_vertical_rl: bool,
+    /// Cross-axis placement for flex items; support includes start, center,
+    /// end, and first-line baseline alignment when the container has a
+    /// definite cross size.
     pub flex_align_items: String,
     /// This flex item's `align-self`; `auto` defers to the container's
     /// `align-items`.
@@ -1184,6 +1193,10 @@ impl ComputedStyle {
             border_radius: BorderRadius::default(),
             box_shadow: Arc::from(Vec::new()),
             flex_column: false,
+            flex_main_reverse: false,
+            direction_rtl: false,
+            writing_mode_vertical: false,
+            writing_mode_vertical_rl: false,
             flex_align_items: "stretch".to_owned(),
             flex_align_self: "auto".to_owned(),
             flex_justify_content: "flex-start".to_owned(),
@@ -1479,8 +1492,21 @@ impl ComputedStyle {
                 log::debug!("ignoring invalid background-color value {value:?}; using transparent");
             }
         }
-        style.flex_column =
-            get("flex-direction").is_some_and(|value| value.eq_ignore_ascii_case("column"));
+        let flex_direction = get("flex-direction").map(str::to_ascii_lowercase);
+        style.flex_column = matches!(flex_direction.as_deref(), Some("column" | "column-reverse"));
+        style.flex_main_reverse = matches!(
+            flex_direction.as_deref(),
+            Some("row-reverse" | "column-reverse")
+        );
+        style.direction_rtl =
+            get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
+        let writing_mode = get("writing-mode").map(str::to_ascii_lowercase);
+        style.writing_mode_vertical = matches!(
+            writing_mode.as_deref(),
+            Some("vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
+        );
+        style.writing_mode_vertical_rl =
+            matches!(writing_mode.as_deref(), Some("vertical-rl" | "sideways-rl"));
         style.flex_align_self = get("align-self")
             .filter(|value| {
                 matches!(
@@ -1496,6 +1522,22 @@ impl ComputedStyle {
                         | "end"
                         | "self-end"
                         | "baseline"
+                        | "first baseline"
+                        | "last baseline"
+                        | "safe center"
+                        | "unsafe center"
+                        | "safe flex-end"
+                        | "unsafe flex-end"
+                        | "safe end"
+                        | "unsafe end"
+                        | "safe start"
+                        | "unsafe start"
+                        | "safe self-start"
+                        | "unsafe self-start"
+                        | "safe self-end"
+                        | "unsafe self-end"
+                        | "left"
+                        | "right"
                 )
             })
             .unwrap_or("auto")
@@ -1514,6 +1556,22 @@ impl ComputedStyle {
                         | "end"
                         | "self-end"
                         | "baseline"
+                        | "first baseline"
+                        | "last baseline"
+                        | "safe center"
+                        | "unsafe center"
+                        | "safe flex-end"
+                        | "unsafe flex-end"
+                        | "safe end"
+                        | "unsafe end"
+                        | "safe start"
+                        | "unsafe start"
+                        | "safe self-start"
+                        | "unsafe self-start"
+                        | "safe self-end"
+                        | "unsafe self-end"
+                        | "left"
+                        | "right"
                 )
             })
             .unwrap_or("stretch")
@@ -2065,6 +2123,13 @@ mod tests {
             Display::Box {
                 inside: DisplayInside::Table,
                 ..
+            }
+        ));
+        assert!(matches!(
+            style(&[("display", "inline-grid")]).display,
+            Display::Box {
+                outside: DisplayOutside::Inline,
+                inside: DisplayInside::Grid,
             }
         ));
     }

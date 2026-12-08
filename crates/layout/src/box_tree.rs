@@ -728,15 +728,42 @@ impl Builder<'_> {
             return BlockContents::Blocks(self.grid_items(levels, style));
         }
         if !levels.iter().any(|level| matches!(level, Level::Block(_))) {
-            return BlockContents::Inlines(
-                levels
-                    .into_iter()
-                    .filter_map(|level| match level {
-                        Level::Inline(item) => Some(item),
-                        Level::Block(_) => None,
-                    })
-                    .collect(),
-            );
+            let inline_items = levels
+                .into_iter()
+                .filter_map(|level| match level {
+                    Level::Inline(item) => Some(item),
+                    Level::Block(_) => None,
+                })
+                .collect::<Vec<_>>();
+            if matches!(
+                style.display,
+                Display::Box {
+                    inside: DisplayInside::Flex,
+                    ..
+                }
+            ) {
+                // Direct text in a flex container forms one anonymous flex
+                // item. Without this wrapper the container is incorrectly
+                // treated as an inline formatting context and align-items
+                // never gets a chance to position the text.
+                if inline_items
+                    .iter()
+                    .any(|item| !is_collapsible_whitespace(item) && !is_out_of_flow(item))
+                {
+                    BuildStats::bump(&self.stats.anonymous);
+                    return BlockContents::Blocks(vec![BlockBox {
+                        node: None,
+                        style: Rc::new(ComputedStyle::anonymous(Some(style))),
+                        establishes_bfc: false,
+                        clips_contents: false,
+                        centers_lines: false,
+                        contents: BlockContents::Inlines(inline_items),
+                        control: None,
+                    }]);
+                }
+                return BlockContents::Blocks(Vec::new());
+            }
+            return BlockContents::Inlines(inline_items);
         }
         let mut blocks = Vec::new();
         let mut run = Vec::new();
@@ -817,12 +844,18 @@ impl Builder<'_> {
         };
         for level in levels {
             match level {
-                Level::Block(mut block)
-                | Level::Inline(InlineItem::Atomic(mut block) | InlineItem::OutOfFlow(mut block)) =>
-                {
+                Level::Block(mut block) | Level::Inline(InlineItem::OutOfFlow(mut block)) => {
                     flush(&mut run, &mut items);
                     block.establishes_bfc = true;
                     items.push(block);
+                }
+                Level::Inline(InlineItem::Atomic(block)) => {
+                    if run.iter().any(|item| !is_collapsible_whitespace(item)) {
+                        run.push(InlineItem::Atomic(block));
+                    } else {
+                        flush(&mut run, &mut items);
+                        items.push(block);
+                    }
                 }
                 // A broken image's `alt` text stands for the element, so it
                 // is an item of its own.

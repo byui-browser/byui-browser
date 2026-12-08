@@ -22,10 +22,10 @@
 //! - `justify-items` on the container is honored: `start`/`left`,
 //!   `center`, and `end`/`right` shrink `auto`-width items to fit their
 //!   content and position them in their area; `normal` and `stretch` fill it.
-//!   `justify-content`, `align-content`, `align-items`, `justify-self`,
-//!   `align-self`, and baseline alignment are ignored and act as `normal`:
-//!   `auto` tracks stretch, and items without a definite height fill their
-//!   area, except replaced elements.
+//!   `align-content` supports centered and end offsets, while `align-items`
+//!   and `align-self` support start, center, end, and stretch placement inside
+//!   grid areas. Baseline alignment and full content-distribution modes are
+//!   not implemented.
 //! - Absolutely positioned children use the container's content-box origin
 //!   as their static position and ignore the grid placement properties.
 
@@ -684,6 +684,7 @@ fn size_tracks(
     items: &[Contribution],
     gap: f32,
     available: Available,
+    stretch_auto: bool,
 ) -> Vec<f32> {
     let basis = match available {
         Available::Definite(size) => Some(size),
@@ -776,7 +777,7 @@ fn size_tracks(
         .iter()
         .filter(|track| track.max == Breadth::Auto)
         .count();
-    if free > 0.0 && autos > 0 {
+    if stretch_auto && free > 0.0 && autos > 0 {
         for track in &mut result {
             if track.max == Breadth::Auto {
                 track.base += free / autos as f32;
@@ -1030,6 +1031,36 @@ fn total(sizes: &[f32], gap: f32) -> f32 {
     sizes.iter().sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32
 }
 
+/// Returns the offset for the supported `align-content` values.
+fn grid_content_offset(value: &str, height: Option<f32>, rows: &[f32], gap: f32) -> f32 {
+    let Some(height) = height else { return 0.0 };
+    let free = height - total(rows, gap);
+    match value {
+        "center" | "safe center" | "unsafe center" => free / 2.0,
+        "flex-end" | "end" | "safe flex-end" | "safe end" | "unsafe flex-end" | "unsafe end" => {
+            free
+        }
+        value if value.starts_with("safe ") => free.max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Returns the offset for the supported per-item cross-axis alignment values.
+fn grid_item_offset(value: &str, free: f32) -> f32 {
+    let offset = match value {
+        "center" | "safe center" | "unsafe center" => free / 2.0,
+        "flex-end" | "end" | "safe flex-end" | "safe end" | "unsafe flex-end" | "unsafe end" => {
+            free
+        }
+        _ => 0.0,
+    };
+    if value.starts_with("safe ") {
+        offset.max(0.0)
+    } else {
+        offset
+    }
+}
+
 /// An item's tracks on an axis as indexes into the sized tracks, which start
 /// at `tracks.start`.
 fn indexes(span: Span, tracks: Span) -> (usize, usize) {
@@ -1077,6 +1108,7 @@ impl Context<'_> {
             &self.column_contributions(&items, &placements),
             column_gap,
             Available::Definite(width),
+            true,
         );
 
         let row_gap = grid.row_gap.resolve_or_zero(height);
@@ -1098,6 +1130,7 @@ impl Context<'_> {
                 self.row_contribution(item, *area_width, (start, len), shrink)
             })
             .collect();
+        let stretch_rows = matches!(style.flex_align_content.as_str(), "normal" | "stretch");
         let rows = size_tracks(
             &track_sizes(&grid.rows, &grid.auto_rows, placements.rows),
             &contributions,
@@ -1108,14 +1141,31 @@ impl Context<'_> {
                 },
                 Available::Definite,
             ),
+            stretch_rows,
         );
         log::trace!("grid columns {columns:?}, rows {rows:?}");
 
+        let row_offset =
+            grid_content_offset(style.flex_align_content.as_str(), height, &rows, row_gap);
         for ((item, (_, row)), (x, area_width)) in items.iter().zip(&placements.items).zip(areas) {
             let (start, len) = indexes(*row, placements.rows);
             let (y, area_height) = area(&rows, row_gap, start, len);
+            // Anonymous inline wrappers already position their inline content
+            // inside their own line box. Applying a second grid-area offset
+            // would double-count that internal vertical geometry.
+            let alignment = if item.node.is_none() {
+                "start"
+            } else if item.style.flex_align_self != "auto" {
+                item.style.flex_align_self.as_str()
+            } else {
+                style.flex_align_items.as_str()
+            };
+            let stretch = matches!(alignment, "normal" | "stretch")
+                && item.style.height == Dimension::Auto
+                && item.style.margin.top != Dimension::Auto
+                && item.style.margin.bottom != Dimension::Auto;
             let result = self.layout_block_level(
-                &self.fitted(item, area_width, Some(area_height), shrink),
+                &self.fitted(item, area_width, stretch.then_some(area_height), shrink),
                 ContainingBlock::new(area_width, Some(area_height)),
                 None,
             );
@@ -1125,7 +1175,7 @@ impl Context<'_> {
             let top = match (item.style.margin.top, item.style.margin.bottom) {
                 (Dimension::Auto, Dimension::Auto) => free.max(0.0) / 2.0,
                 (Dimension::Auto, _) => free.max(0.0),
-                _ => margin.top,
+                _ => margin.top + grid_item_offset(alignment, free),
             };
             // `auto` horizontal margins already center the item.
             let left = if item.style.margin.left == Dimension::Auto
@@ -1140,7 +1190,7 @@ impl Context<'_> {
                 // An oversized item stays at the area's start.
                 grid.justify_items.offset(free.max(0.0))
             };
-            let (mut fragment, nested) = result.place(x + margin.left + left, y + top);
+            let (mut fragment, nested) = result.place(x + margin.left + left, row_offset + y + top);
             fragment.margin.top = top;
             children.push(fragment);
             absolutes.extend(nested);
@@ -1167,7 +1217,12 @@ impl Context<'_> {
         let sizes = track_sizes(&grid.columns, &grid.auto_columns, placements.columns);
         let contributions = self.column_contributions(&items, &placements);
         let gap = grid.column_gap.resolve_or_zero(None);
-        let size = |available| total(&size_tracks(&sizes, &contributions, gap, available), gap);
+        let size = |available| {
+            total(
+                &size_tracks(&sizes, &contributions, gap, available, true),
+                gap,
+            )
+        };
         let min = size(Available::MinContent);
         (min, size(Available::MaxContent).max(min))
     }

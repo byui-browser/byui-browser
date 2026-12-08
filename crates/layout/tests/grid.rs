@@ -484,12 +484,12 @@ fn unsupported_track_lists_fall_back_to_one_column() {
 }
 
 #[test]
-fn align_items_does_not_affect_grid_items_yet() {
+fn align_items_centers_grid_items() {
     page(
         "<div id=g><div id=a>x</div></div>",
         "#g { display: grid; height: 100px; align-items: center }",
     )
-    .check(&[("a", [0.0, 0.0, 400.0, 100.0])]);
+    .check(&[("a", [0.0, 40.0, 400.0, 20.0])]);
 }
 
 /// `justify-items` other than `normal`/`stretch` shrinks an `auto`-width
