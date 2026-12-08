@@ -9,15 +9,19 @@
 #![forbid(unsafe_code)]
 
 mod alert;
+mod browsing_context;
 mod console;
 mod crypto;
 mod custom_elements;
 mod document;
 mod document_lifecycle;
+mod document_properties;
 mod dom_exception;
 pub mod editing;
 mod element;
 mod event;
+mod event_constructors;
+mod event_handler;
 mod fetch;
 mod headers;
 pub mod local_storage;
@@ -31,6 +35,7 @@ mod selector;
 pub mod session_storage;
 mod timer;
 mod window;
+mod xhr;
 
 pub use alert::{AlertSink, alert, register_alert};
 pub use console::{ConsoleSink, print, register_console, register_print};

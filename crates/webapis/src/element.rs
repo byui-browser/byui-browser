@@ -35,6 +35,7 @@ mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+mod html_element;
 mod input;
 mod input_type;
 #[cfg(test)]
@@ -53,6 +54,7 @@ mod query_selector;
 mod reset;
 mod select;
 mod select_selected_index;
+mod style;
 mod textarea;
 
 pub(crate) use activation::{
@@ -125,15 +127,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     let node = element.node;
     object.set("__nodeId", Value::Number(node.get() as f64));
     object.set("localName", Value::String(element.local_name.clone()));
-    let style_value = element
-        .get_attribute("style")
-        .map_or_else(String::new, str::to_owned);
-    let style = Object::new();
-    style.set("cssText", Value::String(style_value.clone()));
-    for (name, value) in parse_inline_style(&style_value) {
-        style.set(css_property_to_js(&name), Value::String(value));
-    }
-    object.set("style", Value::Object(style));
+    object.set_read_only("style", Value::Object(style::style_object(node, &document)));
     let get_attribute_document = document.clone();
     object.set_method(
         "getAttribute",
@@ -237,6 +231,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     reset::install(&object, &element, &document);
     select_selected_index::install(&object, &element, &document);
     select::install(&object, &element, &document);
+    html_element::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
@@ -1041,7 +1036,7 @@ mod tests {
         );
         assert!(
             realm
-                .evaluate_script("document.getElementById('root').querySelectorAll('div > p')")
+                .evaluate_script("document.getElementById('root').querySelectorAll('div >')")
                 .unwrap_err()
                 .to_string()
                 .contains("SyntaxError")

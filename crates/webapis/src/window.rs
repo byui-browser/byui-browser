@@ -10,10 +10,9 @@ use std::{
 use crate::crypto::register_crypto;
 use crate::custom_elements::CustomElementRegistry;
 use crate::event::{
-    EventTarget, EventTargetRef, add_event_listener_to_target, custom_event_constructor,
-    dispatch_event_target, dispatch_event_target_preserving_target,
-    dispatch_event_target_with_target, event_constructor, event_object,
-    hashchange_event_constructor, remove_event_listener_from_target,
+    EventTarget, EventTargetRef, add_event_listener_to_target, dispatch_event_target,
+    dispatch_event_target_preserving_target, dispatch_event_target_with_target, event_constructor,
+    event_object, remove_event_listener_from_target,
 };
 use js::{Function, JsError, JsResult, Object, Realm, Value};
 use net::Url;
@@ -130,48 +129,6 @@ fn keyboard_event(
         }),
     );
     event
-}
-
-/// Implements the callable subset of the UI Events `KeyboardEvent` constructor.
-fn keyboard_event_constructor(arguments: &[Value]) -> JsResult<Value> {
-    let event_type = arguments.first().map_or_else(String::new, Value::to_string);
-    let options = match arguments.get(1) {
-        Some(Value::Object(options) | Value::Array(options)) => Some(options),
-        _ => None,
-    };
-    let string = |name: &str| {
-        options
-            .and_then(|options| options.get(name))
-            .map_or_else(String::new, |value| value.to_string())
-    };
-    let number = |name: &str| {
-        options
-            .and_then(|options| options.get(name))
-            .and_then(|value| match value {
-                Value::Number(value) => Some(value as u32),
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
-    let boolean = |name: &str| {
-        options
-            .and_then(|options| options.get(name))
-            .is_some_and(|value| matches!(value, Value::Boolean(true)))
-    };
-    let event = keyboard_event(
-        &event_type,
-        &string("key"),
-        &string("code"),
-        number("location"),
-        boolean("ctrlKey"),
-        boolean("shiftKey"),
-        boolean("altKey"),
-        boolean("metaKey"),
-        boolean("repeat"),
-    );
-    event.set("type", Value::String(event_type));
-    event.set("isComposing", Value::Boolean(boolean("isComposing")));
-    Ok(Value::Object(event))
 }
 
 /// Per-Window state for the `scroll` event handler attribute.
@@ -1006,7 +963,6 @@ fn register_window_object(
     if let Some(console) = realm.registered_global_value("console") {
         window.set("console", console);
     }
-    let self_window = window.clone();
     let navigator = Object::new();
     navigator.set_read_only("userAgent", Value::String(common::USER_AGENT.into()));
     navigator.set_read_only(
@@ -1050,14 +1006,7 @@ fn register_window_object(
     let timer_this = Value::Object(window.clone());
     let nesting_context = Arc::new(AtomicU32::new(0));
 
-    window.set_method(
-        "self",
-        Arc::new(move |_| Ok(Value::Object(self_window.clone()))),
-    );
-    window.set_method(
-        "navigator",
-        Arc::new(move |_| Ok(Value::Object(navigator_for_window.clone()))),
-    );
+    window.set_read_only("navigator", Value::Object(navigator_for_window));
     // A Window without an associated Document has no selection. Document
     // registration replaces this with the document's singleton Selection.
     window.set_method("getSelection", Arc::new(|_| Ok(Value::Null)));
@@ -2649,11 +2598,6 @@ fn register_window_object(
             )
         }),
     );
-    window.set_method("HashChangeEvent", Arc::new(hashchange_event_constructor));
-    window.set_method("CustomEvent", Arc::new(custom_event_constructor));
-    window.set_method("KeyboardEvent", Arc::new(keyboard_event_constructor));
-    realm.register_global_function("CustomEvent", Arc::new(custom_event_constructor))?;
-    realm.register_global_function("KeyboardEvent", Arc::new(keyboard_event_constructor))?;
 
     let report_window_event_target = event_target.clone();
     let report_window = window.clone();
@@ -3003,8 +2947,14 @@ fn register_window_object(
         }),
     );
 
+    crate::browsing_context::install(realm, &window)?;
+    crate::event_handler::define_missing_window_handlers(
+        &window,
+        &event_target,
+        Some(evaluator.clone()),
+    );
     realm.register_global_value("window", Value::Object(window.clone()))?;
-    realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
+    crate::event_constructors::register(realm)?;
     realm.register_global_value("self", Value::Object(window.clone()))?;
     // The window is the global object: top-level `this`, sloppy-mode
     // functions called without a receiver, and `globalThis` all see it, and

@@ -1,10 +1,8 @@
 //! `Element.querySelector()` on script element wrappers.
 //!
-//! Limitation: selector support is whatever
-//! [`Document::query_selector_all_within`] accepts today: type selectors, `*`,
-//! `#id`, `.class`, compounds of those, and comma-separated selector lists.
-//! Combinators (descendant, child, sibling), attribute selectors, and
-//! pseudo-classes are not supported and are reported as `SyntaxError`.
+//! Selector support is whatever [`Document::query_selector_all_within`]
+//! accepts: the CSS engine's selectors, including attribute selectors and
+//! combinators. Invalid selectors are reported as `SyntaxError`.
 
 use std::sync::{Arc, Mutex};
 

@@ -1,5 +1,6 @@
 //! DOM event construction, listener registration, and dispatch.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use html::NodeID;
@@ -22,6 +23,10 @@ struct EventListener {
 pub(crate) struct EventTarget {
     listeners: Vec<EventListener>,
     pub(crate) evaluator: Option<ScriptEvaluator>,
+    /// Event handler values keyed by event type (see `event_handler`): a
+    /// callable value, `Null` when cleared, or the uncompiled source of a
+    /// content attribute.
+    pub(crate) handlers: HashMap<String, Value>,
 }
 
 pub(crate) type EventTargetRef = Arc<Mutex<EventTarget>>;
@@ -34,9 +39,21 @@ impl EventTarget {
     fn listeners_mut(&mut self) -> &mut Vec<EventListener> {
         &mut self.listeners
     }
+
+    /// Appends the bubble-phase listener that runs an event handler.
+    pub(crate) fn push_handler_listener(&mut self, event_type: &str, listener: js::Function) {
+        self.listeners.push(EventListener {
+            event_type: event_type.to_owned(),
+            callback: Value::Function(listener),
+            capture: false,
+            passive: None,
+            once: false,
+            signal: None,
+        });
+    }
 }
 
-fn lock_event_target(target: &Mutex<EventTarget>) -> MutexGuard<'_, EventTarget> {
+pub(crate) fn lock_event_target(target: &Mutex<EventTarget>) -> MutexGuard<'_, EventTarget> {
     target.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -82,6 +99,9 @@ pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) 
     event.set("type", Value::String(event_type));
     event.set("bubbles", Value::Boolean(bubbles));
     event.set("cancelable", Value::Boolean(cancelable));
+    event.set("composed", Value::Boolean(false));
+    event.set("isTrusted", Value::Boolean(false));
+    event.set("timeStamp", Value::Number(0.0));
     event.set("defaultPrevented", Value::Boolean(false));
     event.set("target", Value::Null);
     event.set("currentTarget", Value::Null);
@@ -330,7 +350,7 @@ pub fn add_event_listener(document: &Document, arguments: &[Value]) -> JsResult<
     add_event_listener_at(document, None, arguments)
 }
 
-fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef {
+pub(crate) fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef {
     match node {
         None => document.event_target.clone(),
         Some(node) => {
