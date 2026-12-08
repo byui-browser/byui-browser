@@ -64,7 +64,7 @@ mod tests {
         let mut realm = Realm::new();
         register_document(
             &mut realm,
-            Document::from_html_document(&parse_raw_html(markup.to_owned())),
+            Document::from_html_document(&parse_raw_html(markup)),
         )
         .unwrap();
         realm

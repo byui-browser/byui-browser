@@ -145,7 +145,7 @@ pub(crate) fn page_title(page: &browser::Page, address: &str) -> String {
     }) {
         return "Welcome".into();
     }
-    let document = html::parse_raw_html(page.html.clone());
+    let document = html::parse_raw_html(&page.html);
     if let Some((index,_))=document.get_nodes().iter().enumerate().find(|(_,node)| {
         matches!(node.get_kind(),html::NodeKind::Element(element) if element.get_name().eq_ignore_ascii_case("title"))
     }) {

@@ -46,6 +46,25 @@ impl Request {
     pub fn body(&self) -> Option<&Body> {
         self.body.as_ref()
     }
+
+    /// Returns an independently consumable copy of this request's buffered
+    /// body, or `None` when the request has no body.
+    pub fn clone_body(&self) -> Result<Option<Body>, crate::RequestError> {
+        self.body
+            .as_ref()
+            .map(Body::try_duplicate_buffered)
+            .transpose()
+    }
+
+    /// Returns the configured cache mode exposed by the Fetch `Request` API.
+    pub fn cache(&self) -> CacheMode {
+        self.cache_mode
+    }
+
+    /// Returns the configured redirect mode exposed by the Fetch `Request` API.
+    pub fn redirect(&self) -> RedirectMode {
+        self.redirect_mode
+    }
     /// Returns the cache mode after applying Fetch's caller-validator rule.
     ///
     /// A default-mode request that already carries a conditional validator must
