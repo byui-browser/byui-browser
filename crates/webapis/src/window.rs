@@ -1097,6 +1097,7 @@ fn register_window_object(
     window.set("customElements", Value::Object(custom_elements.clone()));
     crate::url::register(realm)?;
     crate::headers::register(realm, &window)?;
+    crate::blob::register(realm)?;
     crate::response::register(realm, &window)?;
     if let Some(console) = realm.registered_global_value("console") {
         window.set_read_only("console", console);

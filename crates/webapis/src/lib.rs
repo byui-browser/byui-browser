@@ -11,6 +11,7 @@
 mod abort;
 mod alert;
 mod base64;
+mod blob;
 mod browsing_context;
 mod console;
 mod crypto;
