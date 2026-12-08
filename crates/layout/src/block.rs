@@ -1753,6 +1753,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         user_select: style.user_select.clone(),
         background_color: style.background_color,
         background_layers: Arc::clone(&style.background_layers),
+        background_color_clip: style.background_color_clip,
         text_color: style.color,
         border_width: style.borders.border_width,
         border_color: style.borders.border_color,

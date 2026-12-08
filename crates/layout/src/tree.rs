@@ -33,6 +33,11 @@ pub struct BoxStyle {
     /// (the rounded border box by default). On the viewport box they
     /// are the canvas's, positioned against the root element's box.
     pub background_layers: Arc<[BackgroundLayer]>,
+    /// The box the background color is painted within: the bottom
+    /// background layer's `background-clip` (CSS Backgrounds 3 §3.2),
+    /// `border-box` by default. Boxes other than the border box paint with
+    /// square corners.
+    pub background_color_clip: crate::BackgroundBox,
     /// The computed `color`, used for text.
     pub text_color: CssColor,
     /// The computed `border-*-radius` values. The background is clipped to
@@ -101,6 +106,7 @@ impl Default for BoxStyle {
             hidden: false,
             background_color: None,
             background_layers: Arc::from(Vec::new()),
+            background_color_clip: crate::BackgroundBox::BorderBox,
             text_color: css::user_agent_default_color("color")
                 .expect("user-agent stylesheet must define html color"),
             border_radius: BorderRadius::default(),

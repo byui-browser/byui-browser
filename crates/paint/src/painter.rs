@@ -469,7 +469,14 @@ fn decorations(
     } else {
         let mut items = Vec::new();
         if let Some(color) = style.background_color {
-            items.push(background(rect, style, color.into()));
+            if style.background_color_clip == layout::BackgroundBox::BorderBox {
+                items.push(background(rect, style, color.into()));
+            } else {
+                items.push(DisplayItem::FillRect {
+                    rect: boxes(style.background_color_clip),
+                    color: color.into(),
+                });
+            }
         }
         items.extend(crate::background::layers(
             &style.background_layers,
@@ -582,7 +589,11 @@ fn rounded_ring(
     ]
     .iter()
     .all(|(width, line, side_color)| *width > 0.0 && *line == "solid" && *side_color == color);
-    if radii.is_zero() || !uniform || color.a != 255 {
+    if radii.is_zero()
+        || !uniform
+        || color.a != 255
+        || style.background_color_clip == layout::BackgroundBox::ContentBox
+    {
         return None;
     }
     let inner = style.background_area(rect);
@@ -825,6 +836,37 @@ mod tests {
             &TestFont,
         );
         paint_document(&tree)
+    }
+
+    #[test]
+    fn background_clip_bounds_the_background_color() {
+        let fills = |clip: &str| {
+            let list = paint(
+                "<body><div id=t></div></body>",
+                &format!(
+                    "body {{ margin: 0 }} #t {{ width: 20px; height: 10px; padding: 5px; \
+                     border: 2px dashed blue; background: red; background-clip: {clip} }}"
+                ),
+            );
+            let red = Color::from(css::parse_color("red").unwrap());
+            list.items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::FillRect { rect, color } if *color == red => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{:#?}", list.items))
+        };
+        assert_eq!(
+            (fills("border-box").x, fills("border-box").width),
+            (0.0, 34.0)
+        );
+        assert_eq!(
+            (fills("padding-box").x, fills("padding-box").width),
+            (2.0, 30.0)
+        );
+        let content = fills("content-box");
+        assert_eq!((content.x, content.y, content.width), (7.0, 7.0, 20.0));
     }
 
     #[test]

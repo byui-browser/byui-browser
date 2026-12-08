@@ -892,6 +892,9 @@ pub(crate) struct ComputedStyle {
     pub background_color: Option<CssColor>,
     /// The computed `background-image` list, first (topmost) layer first.
     pub background_layers: Arc<[BackgroundLayer]>,
+    /// The bottom layer's `background-clip`, which bounds the background
+    /// color.
+    pub background_color_clip: crate::BackgroundBox,
     pub borders: crate::BoxStyle,
     /// Outline color; `currentcolor` resolves to the computed text color.
     pub outline_color: CssColor,
@@ -1183,6 +1186,7 @@ impl ComputedStyle {
             native_appearance: true,
             background_color: None,
             background_layers: Arc::from(Vec::new()),
+            background_color_clip: crate::BackgroundBox::BorderBox,
             content: None,
             borders: crate::BoxStyle::default(),
             outline_color: css::user_agent_default_color("color")
@@ -1941,6 +1945,13 @@ impl ComputedStyle {
                 None => {
                     log::debug!("ignoring invalid box-sizing value {value:?}; using content-box")
                 }
+            }
+        }
+        if let Some(value) = get("background-clip") {
+            match crate::background::parse_color_clip(value) {
+                Some(clip) => style.background_color_clip = clip,
+                None if is_css_wide_keyword(value) => {}
+                None => log::debug!("ignoring invalid background-clip value {value:?}"),
             }
         }
         if let Some(value) = get("background-image") {

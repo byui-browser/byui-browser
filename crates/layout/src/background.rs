@@ -448,6 +448,17 @@ impl Default for Clip {
     }
 }
 
+/// The box a `background-clip` list clips the background color to: its
+/// last (bottom layer's) entry. `None` when an entry is not a box keyword.
+pub(crate) fn parse_color_clip(value: &str) -> Option<BackgroundBox> {
+    let lower = value.to_ascii_lowercase();
+    let mut last = None;
+    for entry in split(&lower, ',') {
+        last = Some(parse_box(&split(entry, ' '))?);
+    }
+    last
+}
+
 /// Parses one lowercase `<visual-box>`.
 fn parse_box(tokens: &[&str]) -> Option<BackgroundBox> {
     Some(match tokens {
