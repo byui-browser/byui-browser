@@ -240,6 +240,168 @@ fn install_modifier_state(prototype: &Object) {
     );
 }
 
+/// Sets the base `Event` fields shared by the legacy `init*Event()` methods
+/// from their first three arguments (`type`, `bubbles`, `cancelable`).
+/// Returns `None` while the event is being dispatched, when the DOM Standard
+/// makes these methods do nothing.
+fn legacy_init(arguments: &[Value]) -> Option<Object> {
+    let event = receiver().filter(|event| !flag(event, "__dispatchFlag"))?;
+    let event_type = arguments.first().map(Value::to_string).unwrap_or_default();
+    event.set("type", Value::String(event_type));
+    for (index, name) in [(1, "bubbles"), (2, "cancelable")] {
+        event.set(
+            name,
+            Value::Boolean(arguments.get(index).is_some_and(crate::interfaces::truthy)),
+        );
+    }
+    event.set("defaultPrevented", Value::Boolean(false));
+    Some(event)
+}
+
+/// Reads legacy init argument `index` as a number, defaulting to zero.
+fn number_argument(arguments: &[Value], index: usize) -> Value {
+    Value::Number(match arguments.get(index) {
+        Some(Value::Number(number)) => *number,
+        Some(Value::Boolean(value)) => f64::from(u8::from(*value)),
+        Some(Value::String(value)) => value.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    })
+}
+
+/// Reads legacy init argument `index` as a boolean.
+fn boolean_argument(arguments: &[Value], index: usize) -> Value {
+    Value::Boolean(arguments.get(index).is_some_and(crate::interfaces::truthy))
+}
+
+/// Reads legacy init argument `index` as an object or `null`.
+fn nullable_argument(arguments: &[Value], index: usize) -> Value {
+    match arguments.get(index) {
+        Some(value @ (Value::Object(_) | Value::Function(_) | Value::Array(_))) => value.clone(),
+        _ => Value::Null,
+    }
+}
+
+/// `UIEvent.prototype.initUIEvent(type, bubbles, cancelable, view, detail)`.
+fn install_init_ui_event(prototype: &Object) {
+    prototype.set_method(
+        "initUIEvent",
+        Arc::new(|arguments| {
+            if let Some(event) = legacy_init(arguments) {
+                event.set("view", nullable_argument(arguments, 3));
+                event.set("detail", number_argument(arguments, 4));
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+}
+
+/// `MouseEvent.prototype.initMouseEvent(type, bubbles, cancelable, view,
+/// detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey,
+/// metaKey, button, relatedTarget)`. `pageX`/`pageY` and `x`/`y` mirror the
+/// client coordinates, as in [`constructors::mouse_event_constructor`].
+fn install_init_mouse_event(prototype: &Object) {
+    prototype.set_method(
+        "initMouseEvent",
+        Arc::new(|arguments| {
+            let Some(event) = legacy_init(arguments) else {
+                return Ok(Value::Undefined);
+            };
+            event.set("view", nullable_argument(arguments, 3));
+            event.set("detail", number_argument(arguments, 4));
+            for (index, names) in [
+                (5, &["screenX"][..]),
+                (6, &["screenY"][..]),
+                (7, &["clientX", "pageX", "x"][..]),
+                (8, &["clientY", "pageY", "y"][..]),
+            ] {
+                for name in names {
+                    event.set(*name, number_argument(arguments, index));
+                }
+            }
+            for (index, name) in [
+                (9, "ctrlKey"),
+                (10, "altKey"),
+                (11, "shiftKey"),
+                (12, "metaKey"),
+            ] {
+                event.set(name, boolean_argument(arguments, index));
+            }
+            event.set("button", number_argument(arguments, 13));
+            event.set("relatedTarget", nullable_argument(arguments, 14));
+            Ok(Value::Undefined)
+        }),
+    );
+}
+
+/// `KeyboardEvent.prototype.initKeyboardEvent(type, bubbles, cancelable,
+/// view, key, location, ctrlKey, altKey, shiftKey, metaKey)`.
+fn install_init_keyboard_event(prototype: &Object) {
+    prototype.set_method(
+        "initKeyboardEvent",
+        Arc::new(|arguments| {
+            let Some(event) = legacy_init(arguments) else {
+                return Ok(Value::Undefined);
+            };
+            event.set("view", nullable_argument(arguments, 3));
+            event.set(
+                "key",
+                Value::String(arguments.get(4).map(Value::to_string).unwrap_or_default()),
+            );
+            event.set("location", number_argument(arguments, 5));
+            for (index, name) in [
+                (6, "ctrlKey"),
+                (7, "altKey"),
+                (8, "shiftKey"),
+                (9, "metaKey"),
+            ] {
+                event.set(name, boolean_argument(arguments, index));
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+}
+
+/// The interface `document.createEvent(name)` creates, from the DOM
+/// Standard's case-insensitive table of legacy names.
+fn create_event_interface(name: &str) -> Option<&'static str> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "event" | "events" | "htmlevents" | "svgevents" => "Event",
+        "customevent" => "CustomEvent",
+        "uievent" | "uievents" => "UIEvent",
+        "focusevent" => "FocusEvent",
+        "mouseevent" | "mouseevents" => "MouseEvent",
+        "dragevent" => "DragEvent",
+        "keyboardevent" => "KeyboardEvent",
+        "compositionevent" => "CompositionEvent",
+        "touchevent" => "TouchEvent",
+        "hashchangeevent" => "HashChangeEvent",
+        "messageevent" => "MessageEvent",
+        "storageevent" => "StorageEvent",
+        "beforeunloadevent" => "BeforeUnloadEvent",
+        _ => return None,
+    })
+}
+
+/// Implements `document.createEvent(interface)`: a new, untrusted event of
+/// the named interface with an empty `type`, to be set up with
+/// `initEvent()`, `initCustomEvent()`, `initUIEvent()`, `initMouseEvent()`,
+/// or `initKeyboardEvent()` before dispatch. Unknown names throw a
+/// `NotSupportedError` `DOMException`.
+///
+/// Limitation: the DOM Standard's "initialized" flag is not tracked, so
+/// dispatching an event that was never initialized does not throw
+/// `InvalidStateError`; it dispatches with an empty type instead.
+pub(crate) fn create_event(name: &str) -> JsResult<Value> {
+    let Some(interface) = create_event_interface(name) else {
+        return Err(crate::element::thrown_exception(
+            "NotSupportedError",
+            &format!("Document.createEvent(): the event interface {name:?} is not supported"),
+        ));
+    };
+    let (constructor, _) = &interfaces().interfaces[interface];
+    constructor.construct(&[Value::String(String::new())])
+}
+
 /// Builds an event of interface `name` with only the base `Event` members
 /// and any init dictionary members copied over, for interfaces without a
 /// dedicated constructor.
@@ -287,7 +449,15 @@ fn build() -> EventInterfaces {
                     constructor.set_read_only_property(phase, Value::Number(value));
                 }
             }
-            "MouseEvent" | "KeyboardEvent" => install_modifier_state(&prototype),
+            "UIEvent" => install_init_ui_event(&prototype),
+            "MouseEvent" => {
+                install_modifier_state(&prototype);
+                install_init_mouse_event(&prototype);
+            }
+            "KeyboardEvent" => {
+                install_modifier_state(&prototype);
+                install_init_keyboard_event(&prototype);
+            }
             _ => {}
         }
         interfaces.insert(name, (constructor, prototype));

@@ -81,6 +81,47 @@ fn install_get_elements_by_tag_name(object: &Object, document: &Arc<Mutex<Docume
     );
 }
 
+/// Installs `document.getElementsByName(name)`.
+///
+/// Returns the HTML-namespace elements whose `name` attribute equals the
+/// argument exactly (case-sensitive), in tree order, as shared wrappers. The
+/// argument is converted with `ToString`; calling it without one throws a
+/// `TypeError`.
+///
+/// Limitation: the DOM returns a live `NodeList`; this returns a snapshot
+/// array-like (with `item()`) taken when the method is called.
+fn install_get_elements_by_name(object: &Object, document: &Arc<Mutex<Document>>) {
+    use crate::element::get_elements_by_tag_name::{collection, matching_descendants};
+    let document = Arc::clone(document);
+    object.set_method(
+        "getElementsByName",
+        Arc::new(move |arguments| {
+            let argument = arguments.first().ok_or_else(|| {
+                crate::element::thrown_exception(
+                    "TypeError",
+                    "Document.getElementsByName() requires 1 argument, but 0 were present",
+                )
+            })?;
+            let name = argument.to_string();
+            let matches = {
+                let locked = document.lock().unwrap();
+                locked
+                    .html_document()
+                    .map(|source| matching_descendants(source, *source.get_root(), "*"))
+                    .unwrap_or_default()
+            };
+            let mut entries = Vec::new();
+            for (id, names) in matches {
+                // `matching_descendants` reports `name` only for HTML elements.
+                if names.1.as_deref() == Some(name.as_str()) {
+                    entries.push((crate::element::wrap_element(&document, id)?, names));
+                }
+            }
+            Ok(Value::Array(collection(entries)))
+        }),
+    );
+}
+
 /// Registers the DOM methods, the shared Node interface, and the Event constructor supported by this crate
 /// on the global JavaScript environment.
 ///
@@ -342,6 +383,20 @@ pub(crate) fn register_shared_document(
         }),
     );
     install_get_elements_by_tag_name(&document_object, &shared_document);
+    install_get_elements_by_name(&document_object, &shared_document);
+    // `document.createEvent(interface)`; see `event_interfaces::create_event`.
+    document_object.set_method(
+        "createEvent",
+        Arc::new(|arguments| {
+            let Some(interface) = arguments.first() else {
+                return Err(crate::element::thrown_exception(
+                    "TypeError",
+                    "Document.createEvent() requires 1 argument, but 0 were present",
+                ));
+            };
+            crate::event_interfaces::create_event(&interface.to_string())
+        }),
+    );
     crate::style_sheets::install_document(realm, &document_object, &shared_document)?;
     let by_class_document = shared_document.clone();
     let by_class_registry = custom_elements_registry.clone();
