@@ -389,9 +389,10 @@ pub(crate) fn register_shared_document(
         }),
     );
     crate::node::register(realm, &shared_document)?;
+    crate::document_properties::install(&document_object, &shared_document);
     crate::event_constructors::register(realm)?;
     realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
-    let document_value = Value::Object(document_object);
+    let document_value = Value::Object(document_object.clone());
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
         _ => Object::new(),
@@ -408,6 +409,8 @@ pub(crate) fn register_shared_document(
             window_object.set(name, constructor);
         }
     }
+    document_object.set("defaultView", Value::Object(window_object.clone()));
+    crate::event_handler::install_content_attribute_handlers(&shared_document, &window_object);
     // A trusted keydown targets the focused element first, then bubbles to
     // the document and Window. Window registration happens before Document
     // registration, so install the document-aware dispatcher here.

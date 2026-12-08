@@ -33,6 +33,7 @@ mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+mod html_element;
 mod input;
 mod input_type;
 #[cfg(test)]
@@ -227,6 +228,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     reset::install(&object, &element, &document);
     select_selected_index::install(&object, &element, &document);
     select::install(&object, &element, &document);
+    html_element::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }

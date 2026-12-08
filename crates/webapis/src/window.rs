@@ -2924,6 +2924,11 @@ fn register_window_object(
         }),
     );
 
+    crate::event_handler::define_missing_window_handlers(
+        &window,
+        &event_target,
+        Some(evaluator.clone()),
+    );
     realm.register_global_value("window", Value::Object(window.clone()))?;
     crate::event_constructors::register(realm)?;
     realm.register_global_value("self", Value::Object(window.clone()))?;
