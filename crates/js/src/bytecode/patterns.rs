@@ -122,7 +122,10 @@ impl Compiler<'_> {
     /// Stores the value on top of the stack into a member expression target,
     /// popping it.
     fn compile_target_store(&mut self, target: &Expr) -> Result<(), CompileError> {
-        let Expr::Member { object, property } = target else {
+        let Expr::Member {
+            object, property, ..
+        } = target
+        else {
             return Err(CompileError::invalid("invalid destructuring target"));
         };
         self.compile_expression(object)?;

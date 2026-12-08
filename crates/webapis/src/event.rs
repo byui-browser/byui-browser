@@ -704,16 +704,41 @@ fn invoke_window_error_handler(
 /// The handler receives the HTML Standard's legacy `(message, source, line,
 /// column, error)` arguments. The original script error remains the returned
 /// host error; returning `true` only suppresses the event's default action.
+///
+/// When the error names its script ([`js::JsError::script`]) that name is
+/// the event's `filename`; otherwise `source` is. Unless a handler cancels
+/// the event, the error is also written to the Window's `console.error` as
+/// `Uncaught <message>` followed by `    at <script>:<line>:<column>` when
+/// the location is known, so it reaches the DevTools console.
 pub fn report_window_error(window: &Object, error: &js::JsError, source: &str) -> JsResult<Value> {
     let value = error.clone().into_caught_value();
-    let (line, column) = error
-        .location
-        .map_or((0, 0), |location| (location.line, location.column));
-    let event = error_event(&error.message, source, line, column, value);
+    let (line, column) = error.location.map_or((0, 0), |location| {
+        (location.line as usize, location.column as usize)
+    });
+    let filename = error.script.as_deref().unwrap_or(source);
+    let event = error_event(&error.message, filename, line, column, value);
     let Some(Value::Function(report)) = window.get("__reportError") else {
         return Err(JsError::new("window error reporter is not installed"));
     };
-    report.call(&[Value::Object(event)])
+    let result = report.call(&[Value::Object(event)]);
+    if matches!(result, Ok(Value::Boolean(true)))
+        && let Some(Value::Object(console)) = window.get("console")
+        && let Some(Value::Function(log_error)) = console.get("error")
+    {
+        let mut text = if error.message.starts_with("Uncaught") {
+            error.message.clone()
+        } else {
+            format!("Uncaught {}", error.message)
+        };
+        if let Some(location) = error.location {
+            text.push_str(&format!(
+                "\n    at {filename}:{}:{}",
+                location.line, location.column
+            ));
+        }
+        let _ = log_error.call_with_this(Value::Object(console), &[Value::String(text)]);
+    }
+    result
 }
 
 fn element_for_node(document: &Document, node: NodeID) -> Option<Element> {

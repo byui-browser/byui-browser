@@ -2074,7 +2074,7 @@ fn run_page_events(
                         let error = loaded
                             .initial_script_errors()
                             .first()
-                            .map(ToString::to_string);
+                            .map(js::JsError::describe);
                         // The first layout used the loaded markup and sheets.
                         shown = Some((
                             html::parse_raw_html(&page.html),

@@ -7,7 +7,7 @@
 
 use super::{ParseResult, Parser};
 use crate::ast::{
-    BinaryOperator, Expr, ObjectPropertyKind, Pattern, PatternElement, PatternProperty,
+    BinaryOperator, Expr, ObjectPropertyKind, Pattern, PatternElement, PatternProperty, Position,
     PropertyKey, Statement, VarKind,
 };
 use crate::lexer::Token;
@@ -335,7 +335,11 @@ fn element_with_default(expression: Expr) -> Option<(Pattern, Option<Expr>)> {
             property,
             value,
         } => Some((
-            Pattern::Expression(Box::new(Expr::Member { object, property })),
+            Pattern::Expression(Box::new(Expr::Member {
+                object,
+                property,
+                position: Position::UNKNOWN,
+            })),
             Some(*value),
         )),
         Expr::DestructuringAssign { pattern, value } => Some((*pattern, Some(*value))),

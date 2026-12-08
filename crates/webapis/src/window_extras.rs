@@ -8,7 +8,7 @@
 //! - the performance timeline: `performance.mark()`, `measure()`,
 //!   `getEntries()`, `getEntriesByType()`, `getEntriesByName()`,
 //!   `clearMarks()`, `clearMeasures()`, `toJSON()`, a `navigation` entry,
-//!   legacy `performance.timing`/`navigation`, and `PerformanceObserver`;
+//!   and `PerformanceObserver`;
 //! - `navigator.userAgentData` (User-Agent Client Hints), `onLine`,
 //!   `cookieEnabled`, `hardwareConcurrency`, `platform`, `vendor`,
 //!   `maxTouchPoints`, `webdriver`, `doNotTrack`, `pdfViewerEnabled`, and
@@ -403,48 +403,6 @@ fn install_timeline(
     for method in ["clearResourceTimings", "setResourceTimingBufferSize"] {
         performance_object.set_method(method, Arc::new(|_| Ok(Value::Undefined)));
     }
-    let time_origin = performance_object
-        .get("timeOrigin")
-        .and_then(|value| match value {
-            Value::Number(origin) => Some(origin),
-            _ => None,
-        })
-        .unwrap_or(0.0);
-    let timing = Object::new();
-    for name in [
-        "navigationStart",
-        "fetchStart",
-        "domainLookupStart",
-        "domainLookupEnd",
-        "connectStart",
-        "connectEnd",
-        "requestStart",
-        "responseStart",
-        "responseEnd",
-        "domLoading",
-        "domInteractive",
-        "domContentLoadedEventStart",
-        "domContentLoadedEventEnd",
-        "domComplete",
-        "loadEventStart",
-        "loadEventEnd",
-    ] {
-        timing.set(name, Value::Number(time_origin.floor()));
-    }
-    for name in [
-        "unloadEventStart",
-        "unloadEventEnd",
-        "redirectStart",
-        "redirectEnd",
-        "secureConnectionStart",
-    ] {
-        timing.set(name, Value::Number(0.0));
-    }
-    performance_object.set("timing", Value::Object(timing));
-    let navigation = Object::new();
-    navigation.set("type", Value::Number(0.0));
-    navigation.set("redirectCount", Value::Number(0.0));
-    performance_object.set("navigation", Value::Object(navigation));
     let json_object = performance_object.downgrade();
     performance_object.set_method(
         "toJSON",

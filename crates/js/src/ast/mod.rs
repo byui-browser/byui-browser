@@ -7,6 +7,48 @@ pub struct Program {
     pub body: Vec<Statement>,
 }
 
+/// A UTF-8 byte offset into the script source, recorded on the expressions
+/// that most often fail at run time (calls, `new`, and member reads) so the
+/// bytecode compiler can map failing instructions back to source.
+///
+/// Positions are metadata: two syntax trees that differ only in positions
+/// compare equal. [`Position::UNKNOWN`] (the default) marks trees built
+/// without source text.
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct Position(u32);
+
+impl Position {
+    /// The position of a node that was not parsed from source text.
+    pub const UNKNOWN: Self = Self(u32::MAX);
+
+    /// The position at byte `offset`; offsets beyond `u32::MAX - 1` are
+    /// unknown.
+    pub fn at(offset: usize) -> Self {
+        u32::try_from(offset)
+            .ok()
+            .filter(|offset| *offset != u32::MAX)
+            .map_or(Self::UNKNOWN, Self)
+    }
+
+    /// The byte offset, if known.
+    pub fn offset(self) -> Option<usize> {
+        (self.0 != u32::MAX).then_some(self.0 as usize)
+    }
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self::UNKNOWN
+    }
+}
+
+impl PartialEq for Position {
+    /// Always `true`: positions never distinguish syntax trees.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// An owned expression tree; grouping and precedence are encoded by nesting.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -111,6 +153,8 @@ pub enum Expr {
         callee: Box<Expr>,
         /// Owned arguments in evaluation order.
         arguments: Vec<Expr>,
+        /// Source position of the call's `(`, for runtime error locations.
+        position: Position,
     },
     /// Property read such as `object.name` or `object[key]`.
     ///
@@ -122,6 +166,8 @@ pub enum Expr {
         object: Box<Expr>,
         /// Property name, fixed or computed.
         property: MemberProperty,
+        /// Source position of the `.` or `[`, for runtime error locations.
+        position: Position,
     },
     /// The `this` keyword: the receiver of the running method or constructor.
     This,
@@ -133,6 +179,8 @@ pub enum Expr {
         callee: Box<Expr>,
         /// Owned arguments in evaluation order; empty for `new Callee`.
         arguments: Vec<Expr>,
+        /// Source position of the `new` keyword, for runtime error locations.
+        position: Position,
     },
     /// `super(arguments)` inside a derived class constructor: runs the parent
     /// constructor and binds `this` to the instance it produces.

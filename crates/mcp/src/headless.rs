@@ -254,7 +254,7 @@ impl HeadlessBrowser {
         let mut errors: Vec<String> = session
             .initial_script_errors()
             .iter()
-            .map(ToString::to_string)
+            .map(js::JsError::describe)
             .collect();
         // Let timer chains, animation frames, and inserted scripts queued
         // during load run, so content scripts render "later" is present.

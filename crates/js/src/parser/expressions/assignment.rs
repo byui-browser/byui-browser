@@ -6,7 +6,9 @@ use crate::lexer::Token;
 pub(super) fn build(target: Expr, value: Expr) -> Expr {
     let value = Box::new(value);
     match target {
-        Expr::Member { object, property } => Expr::MemberAssign {
+        Expr::Member {
+            object, property, ..
+        } => Expr::MemberAssign {
             object,
             property,
             value,

@@ -107,7 +107,12 @@ impl JsErrorCategory {
 }
 
 /// Errors raised while parsing, evaluating, or invoking host functions.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares what failed (category, message, context, and thrown
+/// value), not where: [`Self::location`] and [`Self::script`] are
+/// diagnostics that depend on the execution engine, so an error from the
+/// bytecode VM equals the same error from the tree-walk interpreter.
+#[derive(Clone, Debug)]
 pub struct JsError {
     /// The broad category of the failure.
     pub category: JsErrorCategory,
@@ -116,11 +121,29 @@ pub struct JsError {
     /// The interpreter operation that failed, when known.
     pub context: Option<String>,
     /// Bytecode source location where the failure occurred, when available.
+    ///
+    /// Runtime errors raised while running bytecode compiled from source get
+    /// the location of the nearest call, `new`, or property read at or
+    /// before the failing instruction.
     pub location: Option<bytecode::SourceLocation>,
+    /// The name (usually the URL) of the script [`Self::location`] refers
+    /// to, when the host named it (see [`Realm::evaluate_named_script`]).
+    ///
+    /// Shared rather than owned to keep the error small.
+    pub script: Option<Arc<str>>,
     /// The exact value a script threw, for [`JsErrorCategory::Thrown`]
     /// errors, so the host can inspect it. It is `None` for every other
     /// category.
     pub thrown: Option<Value>,
+}
+
+impl PartialEq for JsError {
+    fn eq(&self, other: &Self) -> bool {
+        self.category == other.category
+            && self.message == other.message
+            && self.context == other.context
+            && self.thrown == other.thrown
+    }
 }
 
 impl JsError {
@@ -134,6 +157,7 @@ impl JsError {
             message: format!("Uncaught {}", describe_thrown(&value)),
             context: Some("throw statement".into()),
             location: None,
+            script: None,
             thrown: Some(value),
         }
     }
@@ -142,7 +166,8 @@ impl JsError {
     ///
     /// A thrown value is returned unchanged. Any other catchable error
     /// becomes a new object with a string `name` (`"Error"` for runtime
-    /// errors, `"HostError"` for host errors) and a string `message`, which
+    /// errors, `"HostError"` for host errors), a string `message`, and a
+    /// `stack` naming the source position when known, which
     /// inherits from `Error.prototype` so `e instanceof Error` holds.
     pub fn into_caught_value(self) -> Value {
         if let Some(value) = self.thrown {
@@ -155,6 +180,12 @@ impl JsError {
         };
         object.set("name", Value::String(name.into()));
         object.set("message", Value::String(self.message.clone()));
+        let mut stack = format!("{name}: {}", self.message);
+        if let Some(position) = self.source_position() {
+            stack.push_str(&format!("\n    at {position}"));
+        }
+        object.set("stack", Value::String(stack));
+        object.set_enumerable("stack", false);
         object.set_origin(self);
         Value::Object(object)
     }
@@ -186,6 +217,7 @@ impl JsError {
             message: message.into(),
             context: None,
             location: None,
+            script: None,
             thrown: None,
         }
     }
@@ -201,6 +233,7 @@ impl JsError {
             message: message.into(),
             context: Some(context.into()),
             location: None,
+            script: None,
             thrown: None,
         }
     }
@@ -209,6 +242,25 @@ impl JsError {
     pub fn with_location(mut self, location: bytecode::SourceLocation) -> Self {
         self.location = Some(location);
         self
+    }
+
+    /// Where the error happened as `script:line:column` (or `line:column`
+    /// for an unnamed script), when known.
+    pub fn source_position(&self) -> Option<String> {
+        let location = self.location?;
+        Some(match &self.script {
+            Some(script) => format!("{script}:{}:{}", location.line, location.column),
+            None => format!("{}:{}", location.line, location.column),
+        })
+    }
+
+    /// The message followed by ` (at script:line:column)` when the
+    /// location is known, for logs and consoles.
+    pub fn describe(&self) -> String {
+        match self.source_position() {
+            Some(position) => format!("{} (at {position})", self.message),
+            None => self.message.clone(),
+        }
     }
 }
 
@@ -528,6 +580,13 @@ impl Realm {
     /// redeclaration rules and [`Realm::reset_script_state`] to clear them.
     /// Top-level `this` is the global object, as in a classic script.
     pub fn evaluate_script(&self, source: &str) -> JsResult<Value> {
+        self.evaluate_named_script(source, None)
+    }
+
+    /// Like [`Self::evaluate_script`], naming the script (usually by its
+    /// URL) so runtime errors report it in [`JsError::script`] with their
+    /// line and column.
+    pub fn evaluate_named_script(&self, source: &str, name: Option<&str>) -> JsResult<Value> {
         let _execution = self
             .execution_lock
             .lock()
@@ -542,7 +601,7 @@ impl Realm {
                     &self.globals,
                     &self.vm,
                     &program,
-                    source,
+                    ScriptText { source, name },
                     self.limits,
                     Value::Undefined,
                     false,
@@ -568,7 +627,7 @@ impl Realm {
                     &self.globals,
                     &self.vm,
                     &program,
-                    source,
+                    ScriptText { source, name: None },
                     self.limits,
                     this_value,
                     true,
@@ -591,6 +650,12 @@ impl Realm {
 impl ScriptEvaluator {
     /// Parses and evaluates source in the originating realm's global scope.
     pub fn evaluate_script(&self, source: &str) -> JsResult<Value> {
+        self.evaluate_named_script(source, None)
+    }
+
+    /// Like [`Self::evaluate_script`], naming the script for error
+    /// locations; see [`Realm::evaluate_named_script`].
+    pub fn evaluate_named_script(&self, source: &str, name: Option<&str>) -> JsResult<Value> {
         let _execution = self
             .execution_lock
             .lock()
@@ -604,7 +669,7 @@ impl ScriptEvaluator {
                     &self.globals,
                     &self.vm,
                     &program,
-                    source,
+                    ScriptText { source, name },
                     runtime::ExecutionLimits::default(),
                     Value::Undefined,
                     false,
@@ -629,7 +694,7 @@ impl ScriptEvaluator {
                     &self.globals,
                     &self.vm,
                     &program,
-                    source,
+                    ScriptText { source, name: None },
                     runtime::ExecutionLimits::default(),
                     this_value,
                     true,
@@ -651,6 +716,16 @@ impl ScriptEvaluator {
     /// callers on other threads are not excluded; use
     /// [`Self::evaluate_script`] there.
     pub fn evaluate_script_reentrant(&self, source: &str) -> JsResult<Value> {
+        self.evaluate_named_script_reentrant(source, None)
+    }
+
+    /// Like [`Self::evaluate_script_reentrant`], naming the script for
+    /// error locations; see [`Realm::evaluate_named_script`].
+    pub fn evaluate_named_script_reentrant(
+        &self,
+        source: &str,
+        name: Option<&str>,
+    ) -> JsResult<Value> {
         let result = parse(source)
             .map_err(|error| {
                 JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
@@ -661,7 +736,7 @@ impl ScriptEvaluator {
                     &self.globals,
                     &vm,
                     &program,
-                    source,
+                    ScriptText { source, name },
                     runtime::ExecutionLimits::default(),
                     Value::Undefined,
                     false,
@@ -800,13 +875,20 @@ pub fn eval_with_mode(source: &str, mode: ExecutionMode) -> JsResult<Value> {
     eval_with_mode_and_limits(source, mode, runtime::ExecutionLimits::default())
 }
 
+/// The text of a script being evaluated and the name it is reported under.
+#[derive(Clone, Copy)]
+struct ScriptText<'a> {
+    source: &'a str,
+    name: Option<&'a str>,
+}
+
 /// Runs a parsed realm script through the persistent VM, retaining the
 /// interpreter only for syntax the compiler has not lowered yet.
 fn evaluate_realm_program(
     globals: &runtime::GlobalState,
     vm: &Arc<std::sync::Mutex<Vm>>,
     program: &Program,
-    source: &str,
+    script: ScriptText<'_>,
     limits: runtime::ExecutionLimits,
     this_value: Value,
     this_enabled: bool,
@@ -815,7 +897,7 @@ fn evaluate_realm_program(
         globals,
         vm,
         program,
-        source,
+        script,
         limits,
         this_value,
         this_enabled,
@@ -830,7 +912,7 @@ fn evaluate_realm_program_once(
     globals: &runtime::GlobalState,
     vm: &Arc<std::sync::Mutex<Vm>>,
     program: &Program,
-    _source: &str,
+    script: ScriptText<'_>,
     limits: runtime::ExecutionLimits,
     this_value: Value,
     this_enabled: bool,
@@ -846,7 +928,11 @@ fn evaluate_realm_program_once(
     // `instantiate_bytecode_bindings` keep typeof / top-level let/const on
     // this path; the tree-walk remains only for constructs the compiler has
     // not lowered yet.
-    match bytecode::compile(program) {
+    let script = Arc::new(bytecode::ScriptSource::new(
+        script.name.map(str::to_owned),
+        script.source,
+    ));
+    match bytecode::compile_script(program, script) {
         Ok(chunk) => vm
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -876,20 +962,22 @@ pub fn eval_with_mode_and_limits(
     let program = parse(source).map_err(|error| {
         JsError::with_context(JsErrorCategory::Syntax, error.to_string(), "parsing script")
     })?;
-    let result = eval_program(&program, mode, limits);
+    let result = eval_program(&program, source, mode, limits);
     runtime::promise::run_pending_jobs();
     result
 }
 
 fn eval_program(
     program: &Program,
+    source: &str,
     mode: ExecutionMode,
     limits: runtime::ExecutionLimits,
 ) -> JsResult<Value> {
     if mode == ExecutionMode::Interpreter {
         return runtime::evaluate_program_with_limits(program, limits);
     }
-    match bytecode::compile(program) {
+    let script = Arc::new(bytecode::ScriptSource::new(None, source));
+    match bytecode::compile_script(program, script) {
         Ok(chunk) => Vm::new().execute_with_limits(&chunk, limits),
         Err(error) if error.is_limit() => Err(JsError::with_context(
             JsErrorCategory::Limit,

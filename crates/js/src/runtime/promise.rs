@@ -270,6 +270,13 @@ pub(crate) fn then(
     derived
 }
 
+/// A new promise already rejected with `reason`.
+pub(crate) fn promise_reject(reason: Value) -> Object {
+    let promise = new_promise();
+    settle(&promise, State::Rejected(reason));
+    promise
+}
+
 /// `Promise.resolve(value)`: `value` itself if it is a promise, otherwise a
 /// new promise resolved with it.
 pub(crate) fn promise_resolve(value: Value) -> Object {

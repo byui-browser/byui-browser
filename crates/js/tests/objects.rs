@@ -28,6 +28,7 @@ fn expression(source: &str) -> Expr {
 
 fn named(object: Expr, name: &str) -> Expr {
     Expr::Member {
+        position: Default::default(),
         object: Box::new(object),
         property: MemberProperty::Named(name.into()),
     }
@@ -101,6 +102,7 @@ fn parses_dot_and_computed_member_chains_left_to_right() {
         expression("a.b[c].d"),
         named(
             Expr::Member {
+                position: Default::default(),
                 object: Box::new(named(id("a"), "b")),
                 property: MemberProperty::Computed(Box::new(id("c"))),
             },
@@ -115,6 +117,7 @@ fn parses_member_calls_and_calls_on_members() {
         expression("console.log(1).x"),
         named(
             Expr::Call {
+                position: Default::default(),
                 callee: Box::new(named(id("console"), "log")),
                 arguments: vec![Expr::Number(1.0)],
             },
@@ -150,6 +153,7 @@ fn member_binds_tighter_than_unary_and_binary_operators() {
             }),
             operator: js::ast::BinaryOperator::Add,
             right: Box::new(Expr::Member {
+                position: Default::default(),
                 object: Box::new(id("c")),
                 property: MemberProperty::Computed(Box::new(Expr::Number(0.0))),
             }),

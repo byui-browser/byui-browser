@@ -65,6 +65,7 @@ fn parses_representative_complete_program() {
                     body: Box::new(S::Block(vec![S::Expression(Expr::Assign {
                         name: "x".into(),
                         value: Box::new(Expr::Call {
+                            position: Default::default(),
                             callee: Box::new(id("add")),
                             arguments: vec![id("x"), Expr::Number(1.0)]
                         })
@@ -152,7 +153,9 @@ fn assignments_are_right_associative_and_calls_bind_before_unary() {
                 value: Box::new(Expr::Unary {
                     operator: U::Not,
                     operand: Box::new(Expr::Call {
+                        position: Default::default(),
                         callee: Box::new(Expr::Call {
+                            position: Default::default(),
                             callee: Box::new(id("factory")),
                             arguments: vec![]
                         }),

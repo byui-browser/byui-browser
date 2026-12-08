@@ -196,6 +196,34 @@ fn extra_value(name: &str) -> Option<Value> {
     }))
 }
 
+/// The `globalThis` of code running without a realm (the bare VM used by
+/// [`crate::eval`]): one shared object whose missing properties resolve to
+/// the standard globals, so `globalThis.Array === Array` holds.
+///
+/// Limitation: properties written to it are shared by every realm-less
+/// evaluation in the process, and top-level `var` declarations of such code
+/// do not appear on it.
+fn standalone_global_this() -> Object {
+    static GLOBAL: OnceLock<Object> = OnceLock::new();
+    GLOBAL
+        .get_or_init(|| {
+            let global = Object::new();
+            global.set_property_hooks(
+                Arc::new(|name| {
+                    Ok(if name == "globalThis" {
+                        Some(Value::Object(standalone_global_this()))
+                    } else {
+                        value(name)
+                    })
+                }),
+                Arc::new(|_, _| Ok(false)),
+                Arc::new(|| Ok(Vec::new())),
+            );
+            global
+        })
+        .clone()
+}
+
 /// Returns a fresh standalone value for a standard global. The VM uses this
 /// for its intentionally short-lived, non-persistent global environment.
 pub(crate) fn value(name: &str) -> Option<Value> {
@@ -224,6 +252,7 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         ))),
         "TextEncoder" => Some(Value::Function(text_encoder_constructor())),
         "Reflect" => Some(Value::Object(reflect_namespace())),
+        "globalThis" => Some(Value::Object(standalone_global_this())),
         _ => super::global_functions::value(name).or_else(|| super::errors::value(name)),
     }
 }
