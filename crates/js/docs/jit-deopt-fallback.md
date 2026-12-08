@@ -81,7 +81,9 @@ mid-call").
 
 ## Current limitations
 
-- No production native backend exists; tests play the backend by filling a
+- The production native backend never deoptimizes mid-call (its subset has no
+  effects, so it declines and the VM restarts the call); tests play a
+  mid-call backend by filling a
   `RuntimeEnv`. Lowering does not yet emit speculative guards.
 - Iterators cannot be represented: a safe point may not be inside one.
 - Captured mutable bindings are out of the first subset, so a frame's
