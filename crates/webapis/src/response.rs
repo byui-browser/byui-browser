@@ -1,5 +1,7 @@
 //! JavaScript binding for the Fetch `Response` interface.
 
+mod form_data;
+
 use std::sync::{Arc, Mutex};
 
 use js::{Function, JsError, JsResult, Object, Realm, Value};
@@ -145,6 +147,8 @@ fn body_methods(
             Ok(fulfilled(Value::Object(array)))
         }),
     );
+    form_data::install(object, Arc::clone(&body), Arc::clone(&used), &headers);
+
     let body_for_clone = Arc::clone(&body);
     let used_for_clone = Arc::clone(&used);
     object.set_method(
