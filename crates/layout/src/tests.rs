@@ -239,6 +239,19 @@ fn flex_shrink_respects_the_automatic_min_content_width() {
 }
 
 #[test]
+fn flex_container_margins_collapse_with_its_parent() {
+    let (document, tree) = lay_out(
+        "<body><div style='height:50px'></div><div id='wrap'>\
+         <div id='row'><div style='height:40px;width:10px'></div></div></div></body>",
+        "body { margin: 0 } #row { display: flex; margin: 30px 0 20px }",
+        800.0,
+    );
+    // The row's top margin collapses through its wrapper, moving both.
+    assert_eq!(box_for(&tree, &document, "wrap").rect.y, 80.0);
+    assert_eq!(box_for(&tree, &document, "row").rect.y, 80.0);
+}
+
+#[test]
 fn flex_automatic_minimum_is_capped_by_the_specified_width() {
     // An icon wrapper with a fixed width keeps it even though its SVG child
     // (100% wide, no natural size) has a 300px max-content width.
@@ -1503,6 +1516,21 @@ mod form_controls {
         let (document, tree) = lay_out(&format!("<body>{html}</body>"), css, 800.0);
         let rect = box_for(&tree, &document, "x").rect;
         (rect.width, rect.height)
+    }
+
+    #[test]
+    fn button_contents_are_centered_vertically_in_a_taller_button() {
+        let (document, tree) = lay_out(
+            "<body><button id=b style='display:block'><div id=inner></div></button>\
+             <button id=f style='display:flex'><div id=item></div></button></body>",
+            &format!("{CSS} button {{ height: 40px }} #inner, #item {{ height: 10px }}"),
+            800.0,
+        );
+        // (40 - 10) / 2 below the top of the button.
+        assert_close(box_for(&tree, &document, "inner").rect.y, 15.0);
+        // A flex button aligns its items with `align-items` instead.
+        let flex = box_for(&tree, &document, "f").rect.y;
+        assert_close(box_for(&tree, &document, "item").rect.y - flex, 0.0);
     }
 
     #[test]

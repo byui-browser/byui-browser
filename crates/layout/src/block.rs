@@ -437,7 +437,20 @@ impl Context<'_> {
                         ..
                     }
                 ) {
-                    self.layout_flex(list, content_width, specified_height, style, &mut children)
+                    // A flex container's own margins still collapse with
+                    // its parent's and siblings' (CSS Flexbox 1 §3); only
+                    // its items' margins stay inside.
+                    FlowResult {
+                        margin_top: edges.own_top,
+                        margin_bottom: edges.own_bottom,
+                        ..self.layout_flex(
+                            list,
+                            content_width,
+                            specified_height,
+                            style,
+                            &mut children,
+                        )
+                    }
                 } else {
                     let mut flow = self.layout_flow(
                         list,
@@ -555,13 +568,33 @@ impl Context<'_> {
             && padding.vertical() == 0.0
             && content_height == 0.0;
 
+        // A `<button>` laid out as a block container centers its contents
+        // vertically when it is taller than they are, as browsers' anonymous
+        // button content box does (HTML §15.5.13). Flex and grid buttons
+        // align their items themselves.
+        let centers_button = matches!(block.control, Some(crate::control::FormControl::Button))
+            && !matches!(
+                style.display,
+                crate::style::Display::Box {
+                    inside: crate::style::DisplayInside::Flex | crate::style::DisplayInside::Grid,
+                    ..
+                }
+            );
+        let child_offset = if centers_button {
+            (content_height - flow.height) / 2.0
+        } else {
+            0.0
+        };
         for child in &mut children {
-            child.translate(padding.left, padding.top);
+            let positioned =
+                child.placement == Placement::Absolute || child.placement == Placement::Fixed;
+            let shift = if positioned { 0.0 } else { child_offset };
+            child.translate(padding.left, padding.top + shift);
         }
         // Single-line controls center their text vertically (CSS Basic UI
         // leaves this to the user agent; Chrome centers it). In a box shorter
         // than its line the text overflows both edges equally and is clipped.
-        let line_offset = if block.centers_lines {
+        let line_offset = if block.centers_lines || centers_button {
             (content_height - flow.height) / 2.0
         } else {
             0.0
