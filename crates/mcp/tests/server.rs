@@ -336,7 +336,7 @@ fn element_targets_are_validated() {
     assert!(is_error && text.contains("matches 2 elements"), "{text}");
     let (text, is_error) = client.call("click", json!({ "node_id": 999_999 }));
     assert!(is_error && text.contains("not an element"), "{text}");
-    let (text, is_error) = client.call("find_elements", json!({ "selector": "body > p" }));
+    let (text, is_error) = client.call("find_elements", json!({ "selector": "p[" }));
     assert!(is_error && text.contains("selector"), "{text}");
 
     // Node ids from a listing can be clicked directly.

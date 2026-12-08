@@ -107,9 +107,6 @@ protocol.
 ## Limitations
 
 - No screenshots or coordinate clicks yet, in either mode.
-- Selectors are the engine's `querySelectorAll` subset: tag, `*`, `#id`,
-  `.class`, compound selectors, and comma lists. No combinators or attribute
-  selectors yet.
 - Visibility comes from markup (`hidden`, `<script>`, `<head>`, ...); CSS such
   as `display: none` is not applied to `get_page_text`.
 - Headless: `file:` URLs are not served. After each load the page's event

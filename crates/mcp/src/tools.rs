@@ -72,9 +72,7 @@ fn target_properties(action: &str) -> Value {
         "selector": {
             "type": "string",
             "description": format!(
-                "CSS selector of the element to {action}. Supported: tag names, *, #id, .class, \
-                 compound selectors like a.nav, and comma lists. No combinators or attribute \
-                 selectors."
+                "CSS selector of the element to {action}, for example form input[name=q] or a.nav."
             ),
         },
         "text": {
@@ -218,8 +216,7 @@ pub fn definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string",
-                                  "description": "CSS selector (tag, *, #id, .class, compound, \
-                                                  comma lists; no combinators)." },
+                                  "description": "CSS selector, for example form > input[name=q]." },
                     "text": { "type": "string",
                               "description": "Visible text to look for (case-insensitive)." },
                     "limit": { "type": "integer", "minimum": 1, "default": DEFAULT_ELEMENT_LIMIT,
