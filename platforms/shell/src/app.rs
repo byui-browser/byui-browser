@@ -612,8 +612,14 @@ impl App {
         }
         if self.tabs.tab_count() == 1 {
             log::info!("last tab closed, exiting");
+            self.tab.page_events.unload();
             self.exit_requested = true;
             return;
+        }
+        if self.tab.id == id {
+            self.tab.page_events.unload();
+        } else if let Some(tab) = self.inactive.get(&id) {
+            tab.page_events.unload();
         }
         self.tabs.close(id);
         self.alerts.close_tab(id);
@@ -4640,6 +4646,10 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.tab.page_events.unload();
+        for tab in self.inactive.values() {
+            tab.page_events.unload();
+        }
         self.alerts.shutdown();
     }
 }

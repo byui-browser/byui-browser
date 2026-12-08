@@ -28,6 +28,14 @@ built-in error page. Reload fetches the current address again, bypasses the
 response cache, and preserves history. Internal `byui://welcome` uses the
 embedded page provider, not HTTP or disk.
 
+When navigation replaces a live scripted document, the page session dispatches
+`window.unload` (including its microtask checkpoint) before the old session is
+dropped. Unload is best-effort: a listener error is logged, but the browser
+still discards the old JavaScript realm and cannot salvage it or roll back
+effects that happened before teardown. Switching tabs does not unload a page;
+only document replacement and the currently supported page-session teardown
+path do so.
+
 The address field is an editable shell surface: click it or press `Ctrl+L`,
 use normal text editing plus Backspace, press Enter to navigate, or Escape to
 restore the previous value. `Ctrl+R` triggers Reload. Submitted HTTP and HTTPS
