@@ -170,6 +170,7 @@ fn attach_policy(
 ///
 /// `on_request`, when given, receives the request's ID before it is sent so a
 /// caller can match the request's network events (such as redirects).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_document(
     controller: &RequestController,
     url: Url,
@@ -178,10 +179,12 @@ async fn fetch_document(
     document_url: Option<&Url>,
     is_main: bool,
     policy: Option<net::DocumentPolicy>,
+    integrity: Option<String>,
 ) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
     let mut request = resource_request(&url, document_url, is_main);
     request.set_destination(destination);
+    request.set_integrity(integrity);
     attach_policy(&mut request, document_url, policy, destination);
     if let Some(on_request) = on_request {
         on_request(request.id());
@@ -318,7 +321,7 @@ async fn load_page_observed_from(
     let document_policy: Mutex<Option<net::DocumentPolicy>> = Mutex::new(None);
     let result = load_page_with(
         address,
-        |url, destination| {
+        |url, destination, integrity| {
             let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
             let document_url = &document_url;
             let document_policy = &document_policy;
@@ -340,6 +343,7 @@ async fn load_page_observed_from(
                     },
                     is_main,
                     policy,
+                    integrity,
                 )
                 .await?;
                 if is_main {
@@ -397,7 +401,7 @@ async fn load_page_with<F, Fut, G, GFut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Result<Page, LoadError>
 where
-    F: Fn(Url, RequestDestination) -> Fut + Sync,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut + Sync,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send,
     G: Fn(Url, RequestDestination) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
@@ -410,7 +414,7 @@ where
     let download_started = Instant::now();
     // The page itself is a navigation, whose destination is `document`
     // (Fetch §2.2.5); servers' `Accept-CH` opt-ins apply to it.
-    let main = fetch(url.clone(), RequestDestination::Document).await;
+    let main = fetch(url.clone(), RequestDestination::Document, None).await;
     push_event(
         timeline,
         TimelineEvent::since(
@@ -460,8 +464,20 @@ where
                     attribute(attributes, "href"),
                     attribute(attributes, "disabled").is_some(),
                 ) {
+                    let integrity = attribute(attributes, "integrity").map(str::to_owned);
+                    let requires_integrity = main.policy.as_ref().is_some_and(|policy| {
+                        crate::document_policy::requires_subresource_integrity(
+                            policy,
+                            RequestDestination::Style,
+                        )
+                    });
                     sheet_slots.push((
-                        Slot::Remote(subresource_url(&main.url, href)),
+                        remote_slot(
+                            subresource_url(&main.url, href),
+                            integrity,
+                            requires_integrity,
+                            "style",
+                        ),
                         media_condition(attribute(attributes, "media")),
                     ));
                 }
@@ -493,24 +509,38 @@ where
                     image_sources.push(src.to_owned());
                 }
             }
-            "script" => script_slots.push((
-                match attribute(attributes, "src") {
-                    Some(src) => Slot::Remote(subresource_url(&main.url, src)),
-                    None => Slot::Inline(
-                        if main.policy.as_ref().is_none_or(|policy| {
-                            crate::document_policy::allows_inline(
-                                policy,
-                                RequestDestination::Script,
-                            )
-                        }) {
-                            inline()
-                        } else {
-                            String::new()
-                        },
-                    ),
-                },
-                None,
-            )),
+            "script" => {
+                let integrity = attribute(attributes, "integrity").map(str::to_owned);
+                let requires_integrity = main.policy.as_ref().is_some_and(|policy| {
+                    crate::document_policy::requires_subresource_integrity(
+                        policy,
+                        RequestDestination::Script,
+                    )
+                });
+                script_slots.push((
+                    match attribute(attributes, "src") {
+                        Some(src) => remote_slot(
+                            subresource_url(&main.url, src),
+                            integrity,
+                            requires_integrity,
+                            "script",
+                        ),
+                        None => Slot::Inline(
+                            if main.policy.as_ref().is_none_or(|policy| {
+                                crate::document_policy::allows_inline(
+                                    policy,
+                                    RequestDestination::Script,
+                                )
+                            }) {
+                                inline()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    },
+                    None,
+                ))
+            }
             _ => {}
         }
     }
@@ -581,7 +611,7 @@ fn expand_imports<'a, F, Fut>(
     timeline: &'a Mutex<Vec<TimelineEvent>>,
 ) -> LoaderFuture<'a, Vec<LoadedSheet>>
 where
-    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -603,7 +633,7 @@ fn expand_one<'a, F, Fut>(
     output: &'a mut Vec<LoadedSheet>,
 ) -> LoaderFuture<'a, ()>
 where
-    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -629,7 +659,7 @@ where
                     }
                 };
                 let started = Instant::now();
-                let result = fetch(url.clone(), RequestDestination::Style).await;
+                let result = fetch(url.clone(), RequestDestination::Style, None).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -816,7 +846,27 @@ fn media_condition(media: Option<&str>) -> Option<String> {
 enum Slot {
     Inline(String),
     /// `Err` holds a diagnostic for a link that could not be resolved.
-    Remote(Result<Url, String>),
+    Remote {
+        url: Result<Url, String>,
+        integrity: Option<String>,
+    },
+}
+
+fn remote_slot(
+    url: Result<Url, String>,
+    integrity: Option<String>,
+    integrity_required: bool,
+    kind: &str,
+) -> Slot {
+    if integrity_required && integrity.is_none() {
+        return Slot::Remote {
+            url: Err(format!(
+                "CSP require-sri-for requires integrity metadata for {kind}"
+            )),
+            integrity: None,
+        };
+    }
+    Slot::Remote { url, integrity }
 }
 
 /// Resolves `reference` against `base`, rejecting local schemes a remote page
@@ -848,17 +898,22 @@ async fn resolve_slots<F, Fut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Vec<LoadedSheet>
 where
-    F: Fn(Url, RequestDestination) -> Fut,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut,
     Fut: Future<Output = Result<Fetched, LoadError>>,
 {
     let fetched = join_all(slots.into_iter().map(|(slot, media)| async move {
         match slot {
             Slot::Inline(text) => Some((document.clone(), text, media)),
-            Slot::Remote(Err(reason)) => {
+            Slot::Remote {
+                url: Err(reason), ..
+            } => {
                 log::warn!("skipping {kind}: {reason}");
                 None
             }
-            Slot::Remote(Ok(url)) => {
+            Slot::Remote {
+                url: Ok(url),
+                integrity,
+            } => {
                 let started = Instant::now();
                 let fetched = fetch(
                     url.clone(),
@@ -867,6 +922,7 @@ where
                     } else {
                         RequestDestination::Style
                     },
+                    integrity,
                 )
                 .await;
                 push_event(
@@ -1352,7 +1408,7 @@ mod tests {
             .unwrap()
             .block_on(load_page_with(
                 address,
-                |url, _| serve(&pages, &requested, url),
+                |url, _, _| serve(&pages, &requested, url),
                 |url, _| async {
                     let fetched = serve(&pages, &requested, url).await?;
                     Ok(Fetched {
