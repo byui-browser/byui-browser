@@ -95,7 +95,7 @@ fn event_listener_options(options: Option<&Value>) -> (bool, Option<bool>, bool,
 }
 
 pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) -> Object {
-    let event = Object::new();
+    let event = Object::with_prototype(crate::event_interfaces::prototype("Event"));
     event.set("type", Value::String(event_type));
     event.set("bubbles", Value::Boolean(bubbles));
     event.set("cancelable", Value::Boolean(cancelable));
@@ -111,40 +111,6 @@ pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) 
     event.set("__stopImmediatePropagation", Value::Boolean(false));
     event.set("__passiveListener", Value::Boolean(false));
 
-    let prevent_event = event.clone();
-    event.set_method(
-        "preventDefault",
-        Arc::new(move |_| {
-            let cancelable = matches!(prevent_event.get("cancelable"), Some(Value::Boolean(true)));
-            let passive = matches!(
-                prevent_event.get("__passiveListener"),
-                Some(Value::Boolean(true))
-            );
-            if cancelable && !passive {
-                prevent_event.set("defaultPrevented", Value::Boolean(true));
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-
-    let stop_event = event.clone();
-    event.set_method(
-        "stopPropagation",
-        Arc::new(move |_| {
-            stop_event.set("__stopPropagation", Value::Boolean(true));
-            Ok(Value::Undefined)
-        }),
-    );
-
-    let immediate_event = event.clone();
-    event.set_method(
-        "stopImmediatePropagation",
-        Arc::new(move |_| {
-            immediate_event.set("__stopPropagation", Value::Boolean(true));
-            immediate_event.set("__stopImmediatePropagation", Value::Boolean(true));
-            Ok(Value::Undefined)
-        }),
-    );
     event
 }
 
@@ -1275,7 +1241,7 @@ mod tests {
         assert_eq!(
             realm.evaluate_script(
                 "var count = 0\n\
-                 var controller = AbortController()\n\
+                 var controller = new AbortController()\n\
                  var options = Event('options')\n\
                  options.signal = controller.signal\n\
                  function callback(event) { count = count + 1 }\n\
@@ -1300,7 +1266,7 @@ mod tests {
                 let Some(Value::Function(prevent_default)) = event.get("preventDefault") else {
                     return Err(JsError::new("event.preventDefault() missing"));
                 };
-                prevent_default.call(&[])?;
+                prevent_default.call_with_this(Value::Object(event.clone()), &[])?;
                 Ok(Value::Undefined)
             }),
         ));

@@ -148,7 +148,95 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
         }
     });
     if let [Some(node), Some(node_list), Some(element), Some(doc)] = existing {
-        return finish_registration(document, node, node_list, element, doc);
+        let interfaces = crate::dom_interfaces::register(realm, &node, &element, &doc)?;
+        return finish_registration(document, node, node_list, element, doc, interfaces);
+    }
+    let event_target = event_target_prototype(realm)?;
+    let prototype = Object::with_prototype(Some(event_target.clone()));
+    for (name, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
+        prototype.set_read_only(name, Value::Number(f64::from(value)));
+    }
+    for name in [
+        "getRootNode",
+        "hasChildNodes",
+        "contains",
+        "isSameNode",
+        "isEqualNode",
+        "compareDocumentPosition",
+        "appendChild",
+        "insertBefore",
+        "removeChild",
+        "replaceChild",
+        "normalize",
+        "cloneNode",
+        "lookupPrefix",
+        "lookupNamespaceURI",
+        "isDefaultNamespace",
+    ] {
+        prototype.set_method(name, Arc::new(move |arguments| call(name, arguments)));
+    }
+    let element = Object::with_prototype(Some(prototype.clone()));
+    let node_list = Object::new();
+    let doc_prototype = Object::with_prototype(Some(prototype.clone()));
+    for (name, object) in [
+        ("Node", prototype.clone()),
+        ("NodeList", node_list.clone()),
+        ("Element", element.clone()),
+        ("Document", doc_prototype.clone()),
+    ] {
+        let constructor_document = document.clone();
+        let constructor = Function::from_host_constructor(
+            name,
+            Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
+            Arc::new(move |_| match name {
+                "Document" => {
+                    let bindings = constructor_document
+                        .lock()
+                        .unwrap()
+                        .script_bindings()
+                        .unwrap();
+                    new_document(
+                        &HTMLDocument::new(),
+                        bindings,
+                        Value::String("about:blank".into()),
+                    )
+                }
+                _ => Err(exception("TypeError", "Illegal constructor")),
+            }),
+        );
+        constructor.set_read_only_property("prototype", Value::Object(object.clone()));
+        object.set_read_only("constructor", Value::Function(constructor.clone()));
+        if name == "Node" {
+            for (key, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
+                constructor.set_read_only_property(key, Value::Number(f64::from(value)));
+            }
+        }
+        let value = Value::Function(constructor);
+        realm.register_global_value(name, value.clone())?;
+        if let Some(Value::Object(window)) = realm.registered_global_value("window") {
+            window.set(name, value);
+        }
+    }
+    let interfaces = crate::dom_interfaces::register(realm, &prototype, &element, &doc_prototype)?;
+    finish_registration(
+        document,
+        prototype,
+        node_list,
+        element,
+        doc_prototype,
+        interfaces,
+    )
+}
+
+/// Returns the realm's `EventTarget.prototype`, registering the
+/// `EventTarget` interface first if needed. Non-node targets (constructed
+/// `EventTarget`s, `XMLHttpRequest`, ...) inherit from it, and its methods
+/// dispatch on the receiver.
+pub(crate) fn event_target_prototype(realm: &mut Realm) -> JsResult<Object> {
+    if let Some(Value::Function(constructor)) = realm.registered_global_value("EventTarget")
+        && let Some(Value::Object(prototype)) = constructor.get_own_property("prototype")
+    {
+        return Ok(prototype);
     }
     let evaluator = realm.script_evaluator();
     let event_target = Object::new();
@@ -211,84 +299,28 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
             }),
         );
     }
-    let prototype = Object::with_prototype(Some(event_target.clone()));
-    for (name, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
-        prototype.set_read_only(name, Value::Number(f64::from(value)));
+    let constructor_prototype = event_target.clone();
+    let constructor = Function::from_host_constructor(
+        "EventTarget",
+        Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
+        Arc::new(move |_| {
+            let object = Object::with_prototype(Some(constructor_prototype.clone()));
+            let mut target = crate::event::EventTarget::default();
+            target.evaluator = Some(evaluator.clone());
+            let mut targets = EVENT_TARGETS.lock().unwrap();
+            targets.retain(|(weak, _)| weak.upgrade().is_some());
+            targets.push((object.downgrade(), Arc::new(Mutex::new(target))));
+            Ok(Value::Object(object))
+        }),
+    );
+    constructor.set_read_only_property("prototype", Value::Object(event_target.clone()));
+    event_target.set_read_only("constructor", Value::Function(constructor.clone()));
+    let value = Value::Function(constructor);
+    realm.register_global_value("EventTarget", value.clone())?;
+    if let Some(Value::Object(window)) = realm.registered_global_value("window") {
+        window.set("EventTarget", value);
     }
-    for name in [
-        "getRootNode",
-        "hasChildNodes",
-        "contains",
-        "isSameNode",
-        "isEqualNode",
-        "compareDocumentPosition",
-        "appendChild",
-        "insertBefore",
-        "removeChild",
-        "replaceChild",
-        "normalize",
-        "cloneNode",
-        "lookupPrefix",
-        "lookupNamespaceURI",
-        "isDefaultNamespace",
-    ] {
-        prototype.set_method(name, Arc::new(move |arguments| call(name, arguments)));
-    }
-    let element = Object::with_prototype(Some(prototype.clone()));
-    let node_list = Object::new();
-    let doc_prototype = Object::with_prototype(Some(prototype.clone()));
-    for (name, object) in [
-        ("EventTarget", event_target),
-        ("Node", prototype.clone()),
-        ("NodeList", node_list.clone()),
-        ("Element", element.clone()),
-        ("Document", doc_prototype.clone()),
-    ] {
-        let constructor_document = document.clone();
-        let constructor_prototype = object.clone();
-        let constructor_evaluator = evaluator.clone();
-        let constructor = Function::from_host_constructor(
-            name,
-            Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
-            Arc::new(move |_| match name {
-                "Document" => {
-                    let bindings = constructor_document
-                        .lock()
-                        .unwrap()
-                        .script_bindings()
-                        .unwrap();
-                    new_document(
-                        &HTMLDocument::new(),
-                        bindings,
-                        Value::String("about:blank".into()),
-                    )
-                }
-                "EventTarget" => {
-                    let object = Object::with_prototype(Some(constructor_prototype.clone()));
-                    let mut target = crate::event::EventTarget::default();
-                    target.evaluator = Some(constructor_evaluator.clone());
-                    let mut targets = EVENT_TARGETS.lock().unwrap();
-                    targets.retain(|(weak, _)| weak.upgrade().is_some());
-                    targets.push((object.downgrade(), Arc::new(Mutex::new(target))));
-                    Ok(Value::Object(object))
-                }
-                _ => Err(exception("TypeError", "Illegal constructor")),
-            }),
-        );
-        constructor.set_read_only_property("prototype", Value::Object(object.clone()));
-        object.set_read_only("constructor", Value::Function(constructor.clone()));
-        if name == "Node" {
-            for (key, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
-                constructor.set_read_only_property(key, Value::Number(f64::from(value)));
-            }
-        }
-        let value = Value::Function(constructor);
-        realm.register_global_value(name, value.clone())?;
-        if let Some(Value::Object(window)) = realm.registered_global_value("window") {
-            window.set(name, value);
-        }
-    }
-    finish_registration(document, prototype, node_list, element, doc_prototype)
+    Ok(event_target)
 }
 
 fn finish_registration(
@@ -297,6 +329,7 @@ fn finish_registration(
     node_list: Object,
     element: Object,
     doc_prototype: Object,
+    interfaces: crate::dom_interfaces::DomInterfaces,
 ) -> JsResult<()> {
     let root = *document.lock().unwrap().html_document().unwrap().get_root();
     let object = {
@@ -306,6 +339,7 @@ fn finish_registration(
         bindings.node_list_prototype = node_list;
         bindings.element_prototype = element;
         bindings.document_prototype = doc_prototype;
+        bindings.interfaces = interfaces;
         bindings.document.clone()
     };
     install(&object, root, document);
@@ -365,12 +399,32 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
         )
     };
     if let Some(bindings) = &bindings {
-        let prototype = match kind {
-            Some(NodeKind::Element(_)) => &bindings.element_prototype,
-            Some(NodeKind::Document) => &bindings.document_prototype,
-            _ => &bindings.node_prototype,
-        };
-        object.set_prototype(Some(prototype.clone()));
+        let interfaces = &bindings.interfaces;
+        let prototype = match &kind {
+            Some(NodeKind::Element(element)) => Some(
+                interfaces
+                    .element(element.get_name(), *element.get_namespace())
+                    .unwrap_or_else(|| bindings.element_prototype.clone()),
+            ),
+            Some(NodeKind::Document) => Some(
+                interfaces
+                    .get("HTMLDocument")
+                    .unwrap_or_else(|| bindings.document_prototype.clone()),
+            ),
+            Some(NodeKind::Text(_)) => interfaces.get("Text"),
+            Some(NodeKind::Comment(_)) => interfaces.get("Comment"),
+            Some(NodeKind::DocumentFragment) => interfaces.get("DocumentFragment"),
+            Some(NodeKind::Doctype(_)) => interfaces.get("DocumentType"),
+            _ => None,
+        }
+        .unwrap_or_else(|| bindings.node_prototype.clone());
+        if matches!(kind, Some(NodeKind::Document)) {
+            // The document's methods stay own properties: host code reads
+            // some of them back from the document object directly.
+            object.set_prototype(Some(prototype));
+        } else {
+            crate::interfaces::adopt(object, &prototype);
+        }
     }
     object.set_read_only("__nodeId", Value::Number(id.get() as f64));
     {
@@ -1994,6 +2048,7 @@ fn new_document(
     bindings.node_list_prototype = original.node_list_prototype;
     bindings.element_prototype = original.element_prototype;
     bindings.document_prototype = original.document_prototype;
+    bindings.interfaces = original.interfaces;
     bindings
         .document
         .set_prototype(Some(bindings.document_prototype.clone()));

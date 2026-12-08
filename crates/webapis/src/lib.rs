@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod abort;
 mod alert;
 mod base64;
 mod browsing_context;
@@ -18,17 +19,21 @@ mod document;
 mod document_lifecycle;
 mod document_properties;
 mod dom_exception;
+mod dom_interfaces;
 pub mod editing;
 mod element;
 mod event;
 mod event_constructors;
 mod event_handler;
+mod event_interfaces;
 mod fetch;
 mod headers;
+mod interfaces;
 pub mod local_storage;
 mod location;
 mod node;
 mod node_tree;
+mod observers;
 mod request;
 mod response;
 mod selection;
@@ -36,7 +41,9 @@ mod selector;
 pub mod session_storage;
 mod style_sheets;
 mod timer;
+mod url;
 mod window;
+mod window_extras;
 mod xhr;
 
 pub use alert::{AlertSink, alert, register_alert};

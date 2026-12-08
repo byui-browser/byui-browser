@@ -5,16 +5,12 @@
 //! compatibility with older scripts in this repository, although the DOM
 //! Standard throws a `TypeError` in that case.
 //!
-//! Limitation: constructed events are plain objects, so `instanceof Event`
-//! and prototype inspection do not reflect the interface hierarchy.
+//! The interface objects and prototype chain live in
+//! [`crate::event_interfaces`], which wraps these constructors.
 
-use std::sync::Arc;
+use js::{JsError, JsResult, Object, Realm, Value};
 
-use js::{Function, HostFunction, JsError, JsResult, Object, Realm, Value};
-
-use crate::event::{
-    custom_event_constructor, event_object, hashchange_event_constructor, input_event_constructor,
-};
+use crate::event::event_object;
 
 /// Reads a dictionary member, treating `undefined` as absent.
 fn member(init: Option<&Object>, name: &str) -> Option<Value> {
@@ -98,19 +94,6 @@ fn add_modifier_members(event: &Object, init: Option<&Object>) {
     event.set("shiftKey", Value::Boolean(shift));
     event.set("altKey", Value::Boolean(alt));
     event.set("metaKey", Value::Boolean(meta));
-    event.set_method(
-        "getModifierState",
-        Arc::new(move |arguments| {
-            let key = arguments.first().map_or_else(String::new, Value::to_string);
-            Ok(Value::Boolean(match key.as_str() {
-                "Control" => ctrl,
-                "Shift" => shift,
-                "Alt" => alt,
-                "Meta" => meta,
-                _ => false,
-            }))
-        }),
-    );
 }
 
 /// Implements the UI Events `UIEvent(type, eventInitDict)` constructor.
@@ -210,28 +193,6 @@ pub(crate) fn keyboard_event_constructor(arguments: &[Value]) -> JsResult<Value>
     Ok(Value::Object(event))
 }
 
-/// Wraps `constructor` as a JavaScript function usable with and without `new`.
-fn interface(name: &str, constructor: Constructor) -> Function {
-    let function: HostFunction = Arc::new(constructor);
-    Function::from_host_constructor(name, Arc::clone(&function), function)
-}
-
-/// The event interfaces installed by [`register`], in registration order.
-/// A host event constructor.
-type Constructor = fn(&[Value]) -> JsResult<Value>;
-
-const INTERFACES: &[(&str, Constructor)] = &[
-    ("Event", plain_event_constructor),
-    ("CustomEvent", custom_event_constructor),
-    ("UIEvent", ui_event_constructor),
-    ("FocusEvent", focus_event_constructor),
-    ("MouseEvent", mouse_event_constructor),
-    ("PointerEvent", pointer_event_constructor),
-    ("KeyboardEvent", keyboard_event_constructor),
-    ("InputEvent", input_event_constructor),
-    ("HashChangeEvent", hashchange_event_constructor),
-];
-
 /// Registers the constructible event interfaces as realm globals and, when
 /// a `window` global exists, as properties of that Window object.
 ///
@@ -239,18 +200,7 @@ const INTERFACES: &[(&str, Constructor)] = &[
 /// registrations, so callers may run this after both Window and Document
 /// registration.
 pub(crate) fn register(realm: &mut Realm) -> JsResult<()> {
-    let window = match realm.registered_global_value("window") {
-        Some(Value::Object(window)) => Some(window),
-        _ => None,
-    };
-    for (name, constructor) in INTERFACES {
-        let function = interface(name, *constructor);
-        realm.register_global_value(*name, Value::Function(function.clone()))?;
-        if let Some(window) = &window {
-            window.set(*name, Value::Function(function));
-        }
-    }
-    Ok(())
+    crate::event_interfaces::register(realm)
 }
 
 #[cfg(test)]

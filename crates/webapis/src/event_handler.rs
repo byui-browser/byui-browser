@@ -240,7 +240,7 @@ fn run_handler(
         result == Value::Boolean(false)
     };
     if cancel && let Some(Value::Function(prevent)) = event.get("preventDefault") {
-        prevent.call(&[])?;
+        prevent.call_with_this(Value::Object(event.clone()), &[])?;
     }
     Ok(Value::Undefined)
 }

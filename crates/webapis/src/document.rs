@@ -13,7 +13,7 @@ use crate::element::{
     Element, element_object, invoke_attribute_changed_callback, invoke_lifecycle_callback,
     wrap_element,
 };
-use crate::event::{EventTarget, EventTargetRef, abort_controller_constructor, dispatch_event_at};
+use crate::event::{EventTarget, EventTargetRef, dispatch_event_at};
 use crate::selection::{document_get_selection, new_selection};
 use crate::selector::SelectorError;
 
@@ -310,6 +310,7 @@ pub(crate) fn register_shared_document(
         node_list_prototype: Object::new(),
         element_prototype: Object::new(),
         document_prototype: Object::new(),
+        interfaces: Default::default(),
     });
     let get_element_document = shared_document.clone();
     let get_element_registry = custom_elements_registry.clone();
@@ -397,7 +398,8 @@ pub(crate) fn register_shared_document(
     crate::document_properties::install(&document_object, &shared_document);
     crate::document_properties::register_image_constructor(realm, &shared_document)?;
     crate::event_constructors::register(realm)?;
-    realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
+    crate::abort::register(realm)?;
+    crate::observers::register(realm, &shared_document)?;
     let document_value = Value::Object(document_object.clone());
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
@@ -886,6 +888,9 @@ pub(crate) struct ScriptBindings {
     pub(crate) node_list_prototype: Object,
     pub(crate) element_prototype: Object,
     pub(crate) document_prototype: Object,
+    /// Prototypes of `HTMLElement`, its subclasses, and the other DOM
+    /// interfaces below `Node`.
+    pub(crate) interfaces: crate::dom_interfaces::DomInterfaces,
 }
 
 impl PartialEq for Document {
