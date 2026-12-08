@@ -615,7 +615,10 @@ fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Objec
                 let value = if property.starts_with("-internal-") {
                     ""
                 } else {
-                    styles.value_for(node, &property).unwrap_or("")
+                    styles
+                        .value_for(node, &property)
+                        .or_else(|| initial_computed_value(&property))
+                        .unwrap_or("")
                 };
                 Ok(Value::String(value.to_owned()))
             }
@@ -662,7 +665,92 @@ fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Objec
         }
     }
     object.set_read_only("__nodeId", Value::Number(node_id));
+    // Properties without a cascaded value still read as their initial value
+    // when the engine knows it, so `getComputedStyle(el).visibility` is
+    // "visible" rather than `undefined`.
+    let hook_document = document.clone();
+    object.set_property_hooks(
+        Arc::new(move |name| {
+            let is_property_name = name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name.chars().all(|c| c.is_ascii_alphanumeric());
+            if !is_property_name {
+                return Ok(None);
+            }
+            let property = js_property_to_css(name);
+            let styles = hook_document.lock().unwrap().computed_styles();
+            Ok(styles
+                .value_for(node, &property)
+                .or_else(|| initial_computed_value(&property))
+                .map(|value| Value::String(value.to_owned())))
+        }),
+        Arc::new(|_, _| Ok(false)),
+        Arc::new(|| Ok(Vec::new())),
+    );
     object
+}
+
+/// The computed value of `property` (CSS name) on an element the cascade
+/// gave no value, for commonly read properties whose initial value is a
+/// keyword.
+fn initial_computed_value(property: &str) -> Option<&'static str> {
+    Some(match property {
+        "visibility" => "visible",
+        "position" => "static",
+        "float"
+        | "clear"
+        | "transform"
+        | "box-shadow"
+        | "text-transform"
+        | "max-width"
+        | "max-height"
+        | "background-image"
+        | "text-decoration-line"
+        | "animation-name" => "none",
+        "opacity" => "1",
+        "z-index" | "width" | "height" | "top" | "right" | "bottom" | "left" | "pointer-events"
+        | "cursor" | "overflow-anchor" => "auto",
+        "overflow" | "overflow-x" | "overflow-y" => "visible",
+        "box-sizing" => "content-box",
+        "direction" => "ltr",
+        "white-space" | "font-style" | "letter-spacing" | "word-spacing" => "normal",
+        "font-weight" => "400",
+        "background-color" => "rgba(0, 0, 0, 0)",
+        "text-align" => "start",
+        "vertical-align" => "baseline",
+        "content" => "normal",
+        "transition-duration" | "animation-duration" => "0s",
+        _ if property.starts_with("margin-")
+            || property.starts_with("padding-")
+            || (property.starts_with("border-") && property.ends_with("-width")) =>
+        {
+            "0px"
+        }
+        _ => return None,
+    })
+}
+
+/// Converts a camelCase IDL attribute name (`backgroundColor`,
+/// `webkitTransform`) to its CSS property name.
+fn js_property_to_css(name: &str) -> String {
+    let mut property = String::with_capacity(name.len() + 4);
+    for character in name.chars() {
+        if character.is_ascii_uppercase() {
+            property.push('-');
+            property.push(character.to_ascii_lowercase());
+        } else {
+            property.push(character);
+        }
+    }
+    for prefix in ["webkit-", "moz-", "ms-"] {
+        if property.starts_with(prefix) {
+            property.insert(0, '-');
+            break;
+        }
+    }
+    if property == "css-float" {
+        property = "float".into();
+    }
+    property
 }
 
 fn normalize_css_property(property: &str) -> String {

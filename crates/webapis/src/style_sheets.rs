@@ -1704,6 +1704,22 @@ mod tests {
     }
 
     #[test]
+    fn computed_style_reads_cascaded_and_initial_values() {
+        let realm = realm_with(Document::from_html_document(&html::parse_raw_html(
+            "<style>#p { z-index: 3 }</style><p id=p>text</p>",
+        )));
+        assert_eq!(
+            eval(
+                &realm,
+                "var s = getComputedStyle(document.getElementById('p'));\
+                 [s.zIndex, s.visibility, s.getPropertyValue('position'), typeof s.getPropertyValue,\
+                  s.length > 0, s.notAProperty].join()"
+            ),
+            Value::String("3,visible,static,function,true,".into())
+        );
+    }
+
+    #[test]
     fn fixed_style_sheets_replace_the_document_sheets() {
         let mut document = Document::from_html_document(&html::parse_raw_html(
             "<style>p { color: red }</style><p>text</p>",
