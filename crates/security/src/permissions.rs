@@ -1,8 +1,9 @@
 //! In-memory permission decisions for web origins.
 //!
-//! This is the first, intentionally small permission layer. Decisions last
-//! only as long as the policy exists; persistence, user prompts, and IPC will
-//! be added later when the surrounding browser infrastructure is ready.
+//! Decisions last only as long as the browser-owned policy exists. The browser
+//! integration layer owns the policy's session/profile lifetime and any user
+//! prompt or persistence work; this crate only evaluates the current policy.
+//! Revocation is an explicit denial so existing renderer contexts fail closed.
 
 use std::collections::HashMap;
 
@@ -99,18 +100,18 @@ impl PermissionPolicy {
             .insert((origin, permission), PermissionState::Denied);
     }
 
-    /// Removes the recorded decision for `origin` and `permission`.
+    /// Revokes `permission` for `origin` with an explicit denial.
     ///
-    /// After removal, [`Self::check`] returns [`PermissionState::Denied`].
-    /// A renderer bound to this policy instead falls back to its initial
-    /// decisions, which may allow storage. Use [`Self::deny`] to block access
-    /// regardless of those defaults.
+    /// Unlike removing an override, an explicit denial prevents a renderer
+    /// bound to this policy from falling back to an initially granted
+    /// permission. A later [`Self::grant`] is required to restore access.
     pub fn revoke(&mut self, origin: &Origin, permission: PermissionKind) {
         log::debug!(
             "revoking {permission:?} for {}",
             crate::origin_label(origin)
         );
-        self.decisions.remove(&(origin.clone(), permission));
+        self.decisions
+            .insert((origin.clone(), permission), PermissionState::Denied);
     }
 }
 
@@ -180,6 +181,10 @@ mod tests {
         assert_eq!(
             policy.check(&site, PermissionKind::Cookies),
             PermissionState::Denied
+        );
+        assert_eq!(
+            policy.decision(&site, PermissionKind::Cookies),
+            Some(PermissionState::Denied)
         );
     }
 
