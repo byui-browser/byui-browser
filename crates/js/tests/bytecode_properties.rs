@@ -160,11 +160,16 @@ fn non_object_targets_match_the_evaluator() {
         Vm::new().execute(&compile_source("'text'[0]")),
         Ok(Value::String("t".into()))
     );
+    // Booleans read through Boolean.prototype, like other primitives.
+    assert_eq!(
+        Vm::new().execute(&compile_source("true.a")),
+        Ok(Value::Undefined)
+    );
+    assert_eq!(eval("true.toString()"), Ok(Value::String("true".into())));
 
     for source in [
         "null.a",
         "undefined.a",
-        "true.a",
         "null.a = 1",
         "'text'.length = 1",
         "(1)[0] = 2",

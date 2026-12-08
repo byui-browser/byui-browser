@@ -488,7 +488,6 @@ fn property_access_on_non_objects_is_a_runtime_error() {
     for (source, message) in [
         ("undefined.x", "Cannot read property `x` of undefined"),
         ("null.x", "Cannot read property `x` of null"),
-        ("true.x", "Cannot read property `x` of a boolean"),
         ("let n = null; n.x = 1", "Cannot set property `x` of null"),
         (
             "let s = 's'; s['x'] = 1",
@@ -499,7 +498,11 @@ fn property_access_on_non_objects_is_a_runtime_error() {
         assert_eq!(error.category, JsErrorCategory::Runtime, "{source}");
         assert_eq!(error.message, message, "{source}");
     }
-    assert_eq!(eval("function f() {} f.name"), Ok(Value::Undefined));
+    assert_eq!(eval("true.x"), Ok(Value::Undefined));
+    assert_eq!(
+        eval("function f() {} f.name"),
+        Ok(Value::String("f".into()))
+    );
     let error = eval("null.x = 1").unwrap_err();
     assert_eq!(error.context.as_deref(), Some("property assignment"));
 }

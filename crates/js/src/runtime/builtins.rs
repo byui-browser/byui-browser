@@ -4,9 +4,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{Function, JsError, JsResult, Object, Value};
 
-type Entries = Arc<Mutex<Vec<(Value, Value)>>>;
-type Values = Arc<Mutex<Vec<Value>>>;
-
 /// Installs the standard-library objects supported by the engine.
 pub(super) fn install(state: &super::GlobalState) {
     super::core::install(state);
@@ -14,10 +11,6 @@ pub(super) fn install(state: &super::GlobalState) {
     super::errors::install(state);
     state.install_host("RegExp", Value::Function(super::regexp::constructor()));
 
-    state.install_host("Map", Value::Function(map_constructor()));
-    state.install_host("Set", Value::Function(set_constructor()));
-    state.install_host("WeakMap", Value::Function(map_constructor()));
-    state.install_host("WeakSet", Value::Function(set_constructor()));
     state.install_host("Symbol", Value::Function(symbol_constructor()));
     state.install_host("ArrayBuffer", Value::Function(array_buffer_constructor()));
     state.install_host("Uint8Array", Value::Function(uint8_array_constructor()));
@@ -32,6 +25,11 @@ pub(super) fn install(state: &super::GlobalState) {
     state.install_host("TextEncoder", Value::Function(text_encoder_constructor()));
 
     state.install_host("Reflect", Value::Object(reflect_namespace()));
+    for name in EXTRA_GLOBALS {
+        if let Some(value) = extra_value(name) {
+            state.install_host(name, value);
+        }
+    }
     state.install_global_this();
 }
 
@@ -160,9 +158,46 @@ fn reflect_namespace() -> Object {
     reflect
 }
 
+/// Standard globals backed by shared intrinsics, so every lookup returns
+/// the same constructor.
+const EXTRA_GLOBALS: &[&str] = &[
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Array",
+    "Function",
+    "eval",
+    "Date",
+    "Promise",
+    "Proxy",
+    "BigInt",
+    "TextDecoder",
+];
+
+fn extra_value(name: &str) -> Option<Value> {
+    if let Some(collection) = super::collections::constructor(name) {
+        return Some(Value::Function(collection));
+    }
+    Some(Value::Function(match name {
+        "Array" => super::array_methods::array_constructor(),
+        "Function" => super::function_builtins::function_constructor(),
+        "eval" => super::function_builtins::eval_function(),
+        "Date" => super::date::date_constructor(),
+        "Promise" => super::promise::promise_constructor(),
+        "Proxy" => super::proxy::proxy_constructor(),
+        "BigInt" => super::proxy::bigint_function(),
+        "TextDecoder" => text_decoder_constructor(),
+        _ => return None,
+    }))
+}
+
 /// Returns a fresh standalone value for a standard global. The VM uses this
 /// for its intentionally short-lived, non-persistent global environment.
 pub(crate) fn value(name: &str) -> Option<Value> {
+    if let Some(value) = extra_value(name) {
+        return Some(value);
+    }
     if let Some(value) = super::core::value(name) {
         return Some(value);
     }
@@ -174,10 +209,6 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         "Number" => Some(Value::Function(
             super::primitives::number_constructor_value(),
         )),
-        "Map" => Some(Value::Function(map_constructor())),
-        "Set" => Some(Value::Function(set_constructor())),
-        "WeakMap" => Some(Value::Function(map_constructor())),
-        "WeakSet" => Some(Value::Function(set_constructor())),
         "Symbol" => Some(Value::Function(symbol_constructor())),
         "ArrayBuffer" => Some(Value::Function(array_buffer_constructor())),
         "Uint8Array" => Some(Value::Function(uint8_array_constructor())),
@@ -193,8 +224,22 @@ pub(crate) fn value(name: &str) -> Option<Value> {
     }
 }
 
+/// The prototype shared by every typed array. It inherits from
+/// `Array.prototype`, so the generic array methods (`slice`, `indexOf`,
+/// `forEach`, ...) work on typed arrays.
+///
+/// Limitation: all typed-array kinds share this one prototype, so
+/// `new Int8Array(1) instanceof Uint8Array` holds, and methods such as
+/// `slice` return plain arrays rather than typed arrays.
+fn typed_array_prototype() -> Object {
+    static PROTOTYPE: OnceLock<Object> = OnceLock::new();
+    PROTOTYPE
+        .get_or_init(|| Object::with_prototype(Some(super::intrinsics::array_prototype())))
+        .clone()
+}
+
 fn typed_array_constructor(name: &'static str) -> Function {
-    Function::from_host_constructor(
+    let function = Function::from_host_constructor(
         name,
         Arc::new(move |_| Err(JsError::new(format!("Constructor {name} requires 'new'")))),
         Arc::new(move |args| {
@@ -225,7 +270,7 @@ fn typed_array_constructor(name: &'static str) -> Function {
                     *slot = convert_typed(name, *slot);
                 }
             }
-            let object = Object::new();
+            let object = Object::with_prototype(Some(typed_array_prototype()));
             object.set_read_only("length", Value::Number(count as f64));
             object.set_read_only(
                 "byteLength",
@@ -256,7 +301,9 @@ fn typed_array_constructor(name: &'static str) -> Function {
             );
             Ok(Value::Object(object))
         }),
-    )
+    );
+    function.set_own("prototype", Value::Object(typed_array_prototype()));
+    function
 }
 
 fn numeric_value(value: &Value) -> f64 {
@@ -315,6 +362,54 @@ fn text_encoder_constructor() -> Function {
     )
 }
 
+/// The shared `TextDecoder` constructor. Only UTF-8 is supported; invalid
+/// sequences decode to U+FFFD (the `fatal` option is ignored). `decode`
+/// accepts typed arrays and other array-likes of byte values; an
+/// `ArrayBuffer` decodes as empty because its bytes are not readable.
+fn text_decoder_constructor() -> Function {
+    static CONSTRUCTOR: OnceLock<Function> = OnceLock::new();
+    CONSTRUCTOR
+        .get_or_init(|| {
+            Function::from_host_constructor(
+                "TextDecoder",
+                Arc::new(|_| Err(JsError::new("Constructor TextDecoder requires 'new'"))),
+                Arc::new(|args| {
+                    let label = match args.first() {
+                        None | Some(Value::Undefined) => "utf-8".to_owned(),
+                        Some(value) => super::conversions::to_js_string(value)
+                            .trim()
+                            .to_ascii_lowercase(),
+                    };
+                    if !matches!(label.as_str(), "utf-8" | "utf8" | "unicode-1-1-utf-8") {
+                        return Err(super::intrinsics::range_error(&format!(
+                            "The encoding label provided ('{label}') is invalid."
+                        )));
+                    }
+                    let object = Object::new();
+                    object.set_read_only("encoding", Value::String("utf-8".into()));
+                    object.set_read_only("fatal", Value::Boolean(false));
+                    object.set_read_only("ignoreBOM", Value::Boolean(false));
+                    object.set_method(
+                        "decode",
+                        Arc::new(|args| {
+                            let bytes: Vec<u8> = match args.first() {
+                                None | Some(Value::Undefined) => Vec::new(),
+                                Some(source) => super::array_methods::elements(source)?
+                                    .iter()
+                                    .map(|value| super::conversions::to_number(value) as u8)
+                                    .collect(),
+                            };
+                            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                            Ok(Value::String(String::from_utf8_lossy(bytes).into_owned()))
+                        }),
+                    );
+                    Ok(Value::Object(object))
+                }),
+            )
+        })
+        .clone()
+}
+
 fn array_buffer_constructor() -> Function {
     Function::from_host_constructor(
         "ArrayBuffer",
@@ -345,7 +440,7 @@ fn array_buffer_constructor() -> Function {
 }
 
 fn uint8_array_constructor() -> Function {
-    Function::from_host_constructor(
+    let function = Function::from_host_constructor(
         "Uint8Array",
         Arc::new(|_| Err(JsError::new("Constructor Uint8Array requires 'new'"))),
         Arc::new(|args| {
@@ -369,7 +464,7 @@ fn uint8_array_constructor() -> Function {
                     }
                 }
             }
-            let object = Object::new();
+            let object = Object::with_prototype(Some(typed_array_prototype()));
             object.set_read_only("length", Value::Number(length as f64));
             object.set_read_only("byteLength", Value::Number(length as f64));
             let read = bytes.clone();
@@ -403,7 +498,9 @@ fn uint8_array_constructor() -> Function {
             );
             Ok(Value::Object(object))
         }),
-    )
+    );
+    function.set_own("prototype", Value::Object(typed_array_prototype()));
+    function
 }
 
 fn checked_length(number: f64) -> JsResult<usize> {
@@ -434,194 +531,6 @@ fn index_argument(value: Option<&Value>, default: usize, length: usize) -> usize
     }
 }
 
-fn map_constructor() -> Function {
-    let create = Arc::new(|args: &[Value]| {
-        let entries: Entries = Arc::new(Mutex::new(Vec::new()));
-        if let Some(Value::Array(array)) = args.first() {
-            let length = array
-                .get("length")
-                .and_then(|value| match value {
-                    Value::Number(n) => Some(n as usize),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            for index in 0..length {
-                if let Some(Value::Array(pair)) = array.get(&index.to_string()) {
-                    let key = pair.get("0").unwrap_or(Value::Undefined);
-                    let value = pair.get("1").unwrap_or(Value::Undefined);
-                    entries.lock().unwrap().push((key, value));
-                }
-            }
-        }
-        let object = Object::new();
-        let self_reference = object.downgrade();
-        let length = entries.clone();
-        object.define_accessor(
-            "size",
-            Arc::new(move || Ok(Value::Number(length.lock().unwrap().len() as f64))),
-            None,
-        );
-        let get_entries = entries.clone();
-        object.set_method(
-            "set",
-            Arc::new(move |args| {
-                let key = args.first().cloned().unwrap_or(Value::Undefined);
-                let value = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let mut entries = get_entries.lock().unwrap();
-                if let Some((_, current)) = entries
-                    .iter_mut()
-                    .find(|(current, _)| same_value_zero(current, &key))
-                {
-                    *current = value;
-                } else {
-                    entries.push((key, value));
-                }
-                Ok(self_reference
-                    .upgrade()
-                    .map(Value::Object)
-                    .unwrap_or(Value::Undefined))
-            }),
-        );
-        let get_entries = entries.clone();
-        object.set_method(
-            "get",
-            Arc::new(move |args| {
-                let key = args.first().cloned().unwrap_or(Value::Undefined);
-                Ok(get_entries
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(current, _)| same_value_zero(current, &key))
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or(Value::Undefined))
-            }),
-        );
-        let has_entries = entries.clone();
-        object.set_method(
-            "has",
-            Arc::new(move |args| {
-                let key = args.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Boolean(
-                    has_entries
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|(current, _)| same_value_zero(current, &key)),
-                ))
-            }),
-        );
-        let delete_entries = entries.clone();
-        object.set_method(
-            "delete",
-            Arc::new(move |args| {
-                let key = args.first().cloned().unwrap_or(Value::Undefined);
-                let mut entries = delete_entries.lock().unwrap();
-                let before = entries.len();
-                entries.retain(|(current, _)| !same_value_zero(current, &key));
-                Ok(Value::Boolean(before != entries.len()))
-            }),
-        );
-        let clear_entries = entries.clone();
-        object.set_method(
-            "clear",
-            Arc::new(move |_| {
-                clear_entries.lock().unwrap().clear();
-                Ok(Value::Undefined)
-            }),
-        );
-        Ok(Value::Object(object))
-    });
-    Function::from_host_constructor(
-        "Map",
-        Arc::new(|_| Err(JsError::new("Constructor Map requires 'new'"))),
-        create,
-    )
-}
-
-fn set_constructor() -> Function {
-    let create = Arc::new(|args: &[Value]| {
-        let values: Values = Arc::new(Mutex::new(Vec::new()));
-        if let Some(Value::Array(array)) = args.first() {
-            let length = array
-                .get("length")
-                .and_then(|value| match value {
-                    Value::Number(n) => Some(n as usize),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let mut target = values.lock().unwrap();
-            for index in 0..length {
-                target.push(array.get(&index.to_string()).unwrap_or(Value::Undefined));
-            }
-        }
-        let object = Object::new();
-        let self_reference = object.downgrade();
-        let size = values.clone();
-        object.define_accessor(
-            "size",
-            Arc::new(move || Ok(Value::Number(size.lock().unwrap().len() as f64))),
-            None,
-        );
-        let add_values = values.clone();
-        object.set_method(
-            "add",
-            Arc::new(move |args| {
-                let value = args.first().cloned().unwrap_or(Value::Undefined);
-                let mut values = add_values.lock().unwrap();
-                if !values
-                    .iter()
-                    .any(|current| same_value_zero(current, &value))
-                {
-                    values.push(value);
-                }
-                Ok(self_reference
-                    .upgrade()
-                    .map(Value::Object)
-                    .unwrap_or(Value::Undefined))
-            }),
-        );
-        let has_values = values.clone();
-        object.set_method(
-            "has",
-            Arc::new(move |args| {
-                let value = args.first().cloned().unwrap_or(Value::Undefined);
-                Ok(Value::Boolean(
-                    has_values
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|current| same_value_zero(current, &value)),
-                ))
-            }),
-        );
-        let delete_values = values.clone();
-        object.set_method(
-            "delete",
-            Arc::new(move |args| {
-                let value = args.first().cloned().unwrap_or(Value::Undefined);
-                let mut values = delete_values.lock().unwrap();
-                let before = values.len();
-                values.retain(|current| !same_value_zero(current, &value));
-                Ok(Value::Boolean(before != values.len()))
-            }),
-        );
-        let clear_values = values.clone();
-        object.set_method(
-            "clear",
-            Arc::new(move |_| {
-                clear_values.lock().unwrap().clear();
-                Ok(Value::Undefined)
-            }),
-        );
-        Ok(Value::Object(object))
-    });
-    Function::from_host_constructor(
-        "Set",
-        Arc::new(|_| Err(JsError::new("Constructor Set requires 'new'"))),
-        create,
-    )
-}
-
 /// Well-known symbols that act as property keys, by name after `Symbol.`.
 /// [`super::conversions::to_property_key`] turns each into the key `@@name`.
 pub(crate) const KEYED_WELL_KNOWN_SYMBOLS: [&str; 6] = [
@@ -641,12 +550,50 @@ fn symbol_constructor() -> Function {
     let function = Function::from_host(
         "Symbol",
         Arc::new(|args| {
-            let symbol = Object::new();
-            if let Some(description) = args.first() {
-                symbol.set("description", description.clone());
-            }
-            Ok(Value::Object(symbol))
+            let description = match args.first() {
+                None | Some(Value::Undefined) => None,
+                Some(value) => Some(super::conversions::to_js_string(value)),
+            };
+            Ok(Value::Object(new_symbol(description)))
         }),
+    );
+    function.set_own(
+        "for",
+        Value::Function(Function::from_host(
+            "for",
+            Arc::new(|args| {
+                let key =
+                    super::conversions::to_js_string(args.first().unwrap_or(&Value::Undefined));
+                let mut registry = symbol_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((_, symbol)) = registry.iter().find(|(name, _)| *name == key) {
+                    return Ok(Value::Object(symbol.clone()));
+                }
+                let symbol = new_symbol(Some(key.clone()));
+                registry.push((key, symbol.clone()));
+                Ok(Value::Object(symbol))
+            }),
+        )),
+    );
+    function.set_own(
+        "keyFor",
+        Value::Function(Function::from_host(
+            "keyFor",
+            Arc::new(|args| {
+                let Some(Value::Object(symbol)) = args.first() else {
+                    return Err(super::intrinsics::type_error("Symbol.keyFor: not a symbol"));
+                };
+                let registry = symbol_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(registry
+                    .iter()
+                    .find(|(_, registered)| registered == symbol)
+                    .map(|(key, _)| Value::String(key.clone()))
+                    .unwrap_or(Value::Undefined))
+            }),
+        )),
     );
     let dispose = DISPOSE.get_or_init(|| {
         let symbol = Object::new();
@@ -688,12 +635,67 @@ fn symbol_constructor() -> Function {
             for (name, symbol) in keyed {
                 properties.set_read_only(*name, Value::Object(symbol.clone()));
             }
-            let prototype = Object::new();
-            properties.set_read_only("prototype", Value::Object(prototype));
+            properties.set_read_only("prototype", Value::Object(symbol_prototype()));
         }
         _ => unreachable!(),
     }
     function
+}
+
+/// The process-wide `Symbol.for` registry, in registration order.
+fn symbol_registry() -> &'static Mutex<Vec<(String, Object)>> {
+    static REGISTRY: OnceLock<Mutex<Vec<(String, Object)>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The shared `Symbol.prototype`, with `toString` and `valueOf`.
+fn symbol_prototype() -> Object {
+    static PROTOTYPE: OnceLock<Object> = OnceLock::new();
+    PROTOTYPE
+        .get_or_init(|| {
+            let prototype = Object::new();
+            prototype.set_method(
+                "toString",
+                Arc::new(|_| {
+                    let this = super::host_this();
+                    let description = match &this {
+                        Value::Object(symbol) => match symbol.get_own("description") {
+                            Some(Value::String(text)) => text,
+                            _ => String::new(),
+                        },
+                        _ => String::new(),
+                    };
+                    Ok(Value::String(format!("Symbol({description})")))
+                }),
+            );
+            prototype.set_method("valueOf", Arc::new(|_| Ok(super::host_this())));
+            prototype.set_enumerable("toString", false);
+            prototype.set_enumerable("valueOf", false);
+            prototype
+        })
+        .clone()
+}
+
+/// The hidden own property holding a symbol's unique property key.
+pub(crate) const SYMBOL_KEY: &str = "[[SymbolKey]]";
+
+/// Creates a new unique symbol. Symbols are objects whose hidden
+/// [`SYMBOL_KEY`] property gives each one a distinct property key, so
+/// `object[Symbol('a')]` and `object[Symbol('a')]` name different
+/// properties.
+fn new_symbol(description: Option<String>) -> Object {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let symbol = Object::with_prototype(Some(symbol_prototype()));
+    let key = format!("@@symbol:{id}:{}", description.as_deref().unwrap_or(""));
+    symbol.set_read_only(SYMBOL_KEY, Value::String(key));
+    symbol.set_enumerable(SYMBOL_KEY, false);
+    symbol.set_read_only(
+        "description",
+        description.map(Value::String).unwrap_or(Value::Undefined),
+    );
+    symbol.set_enumerable("description", false);
+    symbol
 }
 
 fn object_argument(args: &[Value], index: usize) -> JsResult<Object> {
@@ -705,11 +707,4 @@ fn object_argument(args: &[Value], index: usize) -> JsResult<Object> {
 
 fn property_key(value: &Value) -> String {
     value.to_string()
-}
-
-fn same_value_zero(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan() => true,
-        _ => left == right,
-    }
 }

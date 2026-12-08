@@ -6,11 +6,9 @@
 //! go through [`set_array_property`] so that `length` stays in step with the
 //! elements.
 
-use std::sync::Arc;
-
+use super::Object;
 use super::conversions::to_number;
-use super::{Function, Object};
-use crate::{HostFunction, JsError, JsErrorCategory, JsResult, Value};
+use crate::{JsError, JsErrorCategory, JsResult, Value};
 
 /// The largest length an array can have.
 ///
@@ -103,46 +101,32 @@ pub(crate) fn set_array_property(array: &Object, key: &str, value: Value) -> JsR
     Ok(())
 }
 
-/// Reads `array[key]`: the stored property, or for `push` and `pop` a
-/// function bound to this array, or `undefined`.
-///
-/// A bound method is created on every read, so `a.push === a.push` is false,
-/// and an own property named `push` or `pop` takes precedence.
+/// Reads `array[key]`: an own element or property, then the explicit
+/// prototype chain, then `Array.prototype` (and through it
+/// `Object.prototype`), or `undefined`. A failing getter reads as
+/// `undefined`; use [`get_array_property_checked`] to see the error.
 pub(crate) fn get_array_property(array: &Object, key: &str) -> Value {
-    if let Some(value) = array.get(key) {
-        return value;
-    }
-    match key {
-        "push" => bound_method(array, "push", |array, arguments| {
-            for argument in arguments {
-                let length = array_len(array);
-                set_array_property(array, &length.to_string(), argument.clone())?;
-            }
-            Ok(Value::Number(array_len(array) as f64))
-        }),
-        "pop" => bound_method(array, "pop", |array, _| {
-            let length = array_len(array);
-            if length == 0 {
-                return Ok(Value::Undefined);
-            }
-            let last = (length - 1).to_string();
-            let value = array.get_own(&last).unwrap_or(Value::Undefined);
-            array.remove(&last);
-            set_len(array, length - 1);
-            Ok(value)
-        }),
-        _ => Value::Undefined,
-    }
+    get_array_property_checked(array, key, &Value::Array(array.clone())).unwrap_or(Value::Undefined)
 }
 
-fn bound_method(
+/// Reads `array[key]` like [`get_array_property`], running getters with
+/// `receiver` as `this` and returning their errors.
+pub(crate) fn get_array_property_checked(
     array: &Object,
-    name: &str,
-    body: impl Fn(&Object, &[Value]) -> JsResult<Value> + Send + Sync + 'static,
-) -> Value {
-    let array = array.clone();
-    let function: HostFunction = Arc::new(move |arguments| body(&array, arguments));
-    Value::Function(Function::from_host(name, function))
+    key: &str,
+    receiver: &Value,
+) -> JsResult<Value> {
+    if let Some(value) = array.get_own_with_receiver(key, receiver)? {
+        return Ok(value);
+    }
+    let prototype = match array.prototype() {
+        Some(prototype) => prototype,
+        None if array.has_null_prototype() => return Ok(Value::Undefined),
+        None => super::intrinsics::array_prototype(),
+    };
+    Ok(prototype
+        .get_property_with_receiver(key, receiver)?
+        .unwrap_or(Value::Undefined))
 }
 
 /// The JavaScript string form of an array: its elements joined by commas,

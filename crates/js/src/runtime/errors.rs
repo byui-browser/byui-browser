@@ -66,7 +66,7 @@ fn error_prototype() -> Object {
 
 /// The intrinsic prototype for `kind`. Subclass prototypes are created once
 /// and inherit from [`error_prototype`].
-fn kind_prototype(kind: &str) -> Object {
+pub(crate) fn kind_prototype(kind: &str) -> Object {
     static RANGE: OnceLock<Object> = OnceLock::new();
     static REFERENCE: OnceLock<Object> = OnceLock::new();
     static URI: OnceLock<Object> = OnceLock::new();

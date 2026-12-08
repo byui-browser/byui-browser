@@ -11,10 +11,31 @@ fn core_globals_are_available_in_fresh_realms_and_bytecode() {
 }
 
 #[test]
-fn unsupported_json_parse_reports_a_clear_runtime_diagnostic() {
+fn json_parse_and_stringify_round_trip_nested_values() {
     let realm = Realm::new();
-    let error = realm.evaluate_script("JSON.parse('{}')").unwrap_err();
-    assert!(error.message.contains("JSON.parse is not supported yet"));
+    let result = realm
+        .evaluate_script(
+            r#"var v = JSON.parse('{"a":[1,2,{"b":null}],"s":"x\\ny","t":true,"n":-1.5e2}');
+            JSON.stringify(v) + '|' + v.a[2].b + '|' + v.n + '|' +
+            JSON.stringify({x: undefined, f: function () {}, d: 1, toJSON: undefined}) + '|' +
+            JSON.stringify([undefined, NaN]) + '|' +
+            JSON.stringify({a: 1, b: [2]}, null, 2) + '|' +
+            JSON.stringify({a: 1, b: 2}, ['b']) + '|' +
+            JSON.parse('[1,2]', function (k, v) { return typeof v === 'number' ? v * 10 : v; })"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.to_string(),
+        "{\"a\":[1,2,{\"b\":null}],\"s\":\"x\\ny\",\"t\":true,\"n\":-150}|null|-150|{\"d\":1}|[null,null]|{\n  \"a\": 1,\n  \"b\": [\n    2\n  ]\n}|{\"b\":2}|10,20"
+    );
+    let error = realm
+        .evaluate_script("try { JSON.parse('{bad'); } catch (e) { e.name }")
+        .unwrap();
+    assert_eq!(error.to_string(), "SyntaxError");
+    let cycle = realm
+        .evaluate_script("var o = {}; o.o = o; try { JSON.stringify(o); } catch (e) { e.name }")
+        .unwrap();
+    assert_eq!(cycle.to_string(), "TypeError");
 }
 
 #[test]
