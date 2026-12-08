@@ -1,6 +1,6 @@
 //! JavaScript `fetch` binding.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use js::{Function, HostFunction, JsError, JsResult, Object, Realm, Value};
@@ -162,7 +162,7 @@ fn fetch_with_observer(
 
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| JsError::new(format!("unable to start network runtime: {error}")))?;
-    let response = match runtime.block_on(controller.fetch(request)) {
+    let mut response = match runtime.block_on(controller.fetch(request)) {
         Ok(response) => response,
         Err(error) => {
             if let Some(observer) = observer {
@@ -183,18 +183,20 @@ fn fetch_with_observer(
             return rejected(error.to_string());
         }
     };
-    let net::Response {
-        response_type,
-        status,
-        status_text,
-        headers,
-        url,
-        redirected,
-        body: response_body,
-        ..
-    } = response;
+    let response_type = response.response_type;
+    let status = response.status;
+    let status_text = response.status_text.clone();
+    let headers = response.headers.clone();
+    let url = response.url.clone();
+    let redirected = response.redirected;
     let response_headers = capture_headers(&headers);
-    let body = match runtime.block_on(response_body.bytes()) {
+    // Keep the response body for the Web API object. The observer gets a
+    // separate tee branch so instrumentation cannot consume page-visible data.
+    let observer_preview = response
+        .try_clone()
+        .ok()
+        .and_then(|clone| runtime.block_on(clone.body.bytes()).ok());
+    let body = match runtime.block_on(response.body.bytes()) {
         Ok(body) => body,
         Err(error) => {
             if let Some(observer) = observer {
@@ -224,20 +226,27 @@ fn fetch_with_observer(
             status: Some(status),
             status_text: Some(status_text.clone()),
             response_headers,
-            response_payload: preview(&body),
-            response_size: Some(body.len()),
+            response_payload: preview(observer_preview.as_deref().unwrap_or(&body)),
+            response_size: Some(observer_preview.as_ref().map_or(body.len(), Vec::len)),
             duration_ms: started.elapsed().as_millis() as u64,
             failure: None,
         });
     }
-    Ok(fulfilled(Value::Object(response_object(
-        response_type,
+    Ok(fulfilled(Value::Object(crate::response::make_response(
+        body,
         status,
         status_text,
         headers,
         url,
         redirected,
-        body,
+        match response_type {
+            ResponseType::Basic => "basic",
+            ResponseType::Cors => "cors",
+            ResponseType::Opaque => "opaque",
+            ResponseType::OpaqueRedirect => "opaqueredirect",
+            ResponseType::Error => "error",
+        }
+        .into(),
     ))))
 }
 
@@ -321,79 +330,6 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
         });
     }
     Ok(())
-}
-
-fn response_object(
-    response_type: ResponseType,
-    status: u16,
-    status_text: String,
-    response_headers: net::Headers,
-    url: String,
-    redirected: bool,
-    body: Vec<u8>,
-) -> Object {
-    let object = Object::new();
-    object.set("status", Value::Number(status as f64));
-    object.set("statusText", Value::String(status_text));
-    object.set("ok", Value::Boolean((200..=299).contains(&status)));
-    object.set("url", Value::String(url));
-    object.set("redirected", Value::Boolean(redirected));
-    object.set(
-        "type",
-        Value::String(response_type_name(response_type).into()),
-    );
-
-    let headers = Object::new();
-    for (name, value) in response_headers.iter() {
-        headers.set(name.as_str(), Value::String(value));
-    }
-    let headers_for_get = headers.clone();
-    headers.set_method(
-        "get",
-        Arc::new(move |arguments| {
-            let Some(Value::String(name)) = arguments.first() else {
-                return Ok(Value::Null);
-            };
-            Ok(headers_for_get
-                .get(&name.to_ascii_lowercase())
-                .unwrap_or(Value::Null))
-        }),
-    );
-    object.set("headers", Value::Object(headers));
-
-    let body = Arc::new(Mutex::new(Some(body)));
-    let text_body = Arc::clone(&body);
-    object.set_method(
-        "text",
-        Arc::new(move |_| {
-            let bytes = text_body.lock().unwrap().take().unwrap_or_default();
-            String::from_utf8(bytes)
-                .map(|body| fulfilled(Value::String(body)))
-                .map_err(|_| JsError::new("TypeError: response body is not valid UTF-8"))
-        }),
-    );
-    let json_body = Arc::clone(&body);
-    object.set_method(
-        "json",
-        Arc::new(move |_| {
-            let bytes = json_body.lock().unwrap().take().unwrap_or_default();
-            let text =
-                String::from_utf8(bytes).map_err(|_| JsError::new("SyntaxError: invalid JSON"))?;
-            let realm = Realm::new();
-            realm.evaluate_script(&format!("({text})")).map(fulfilled)
-        }),
-    );
-    object
-}
-
-fn response_type_name(response_type: ResponseType) -> &'static str {
-    match response_type {
-        ResponseType::Basic => "basic",
-        ResponseType::Cors => "cors",
-        ResponseType::Opaque => "opaque",
-        ResponseType::OpaqueRedirect => "opaqueredirect",
-        ResponseType::Error => "error",
-    }
 }
 
 pub(crate) fn fulfilled(value: Value) -> Value {

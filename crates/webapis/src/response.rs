@@ -84,8 +84,23 @@ fn header_object(headers: &Headers) -> Object {
     object
 }
 
-fn body_methods(object: &Object, body: Arc<Mutex<Option<Vec<u8>>>>) {
+fn body_methods(
+    object: &Object,
+    body: Arc<Mutex<Option<Vec<u8>>>>,
+    status: u16,
+    status_text: String,
+    headers: Headers,
+    url: String,
+    redirected: bool,
+    response_type: String,
+) {
     let used = Arc::new(Mutex::new(false));
+    let used_for_getter = Arc::clone(&used);
+    object.define_accessor(
+        "bodyUsed",
+        Arc::new(move || Ok(Value::Boolean(*used_for_getter.lock().unwrap()))),
+        None,
+    );
     for (name, json) in [("text", false), ("json", true)] {
         let body = Arc::clone(&body);
         let used = Arc::clone(&used);
@@ -127,26 +142,109 @@ fn body_methods(object: &Object, body: Arc<Mutex<Option<Vec<u8>>>>) {
             Ok(fulfilled(Value::Object(array)))
         }),
     );
+    let body_for_clone = Arc::clone(&body);
+    let used_for_clone = Arc::clone(&used);
+    object.set_method(
+        "clone",
+        Arc::new(move |_| {
+            if *used_for_clone.lock().unwrap() {
+                return Err(JsError::new("TypeError: response body is unusable"));
+            }
+            let bytes = body_for_clone
+                .lock()
+                .unwrap()
+                .as_ref()
+                .cloned()
+                .unwrap_or_default();
+            Ok(Value::Object(make_response(
+                bytes,
+                status,
+                status_text.clone(),
+                headers.clone(),
+                url.clone(),
+                redirected,
+                response_type.clone(),
+            )))
+        }),
+    );
 }
 
-fn make_response(
+pub(crate) fn make_response(
     body: Vec<u8>,
     status: u16,
     status_text: String,
     headers: Headers,
     url: String,
+    redirected: bool,
+    response_type: String,
 ) -> Object {
     let object = Object::new();
     object.set_read_only("status", Value::Number(status as f64));
-    object.set_read_only("statusText", Value::String(status_text));
+    object.set_read_only("statusText", Value::String(status_text.clone()));
     object.set_read_only("ok", Value::Boolean((200..=299).contains(&status)));
-    object.set_read_only("url", Value::String(url));
-    object.set_read_only("redirected", Value::Boolean(false));
-    object.set_read_only("type", Value::String("default".into()));
+    object.set_read_only("url", Value::String(url.clone()));
+    object.set_read_only("redirected", Value::Boolean(redirected));
+    object.set_read_only("type", Value::String(response_type.clone()));
     object.set_read_only("headers", Value::Object(header_object(&headers)));
-    object.set_read_only("bodyUsed", Value::Boolean(false));
-    body_methods(&object, Arc::new(Mutex::new(Some(body))));
+    // The JS engine has no ReadableStream implementation yet. `body` is
+    // intentionally null until that API exists; consumption helpers remain
+    // fully supported for buffered responses.
+    object.set_read_only("body", Value::Null);
+    body_methods(
+        &object,
+        Arc::new(Mutex::new(Some(body))),
+        status,
+        status_text,
+        headers,
+        url,
+        redirected,
+        response_type,
+    );
     object
+}
+
+fn status_text(value: Option<&Value>) -> JsResult<String> {
+    let text = value.map_or_else(String::new, Value::to_string);
+    if text
+        .chars()
+        .any(|character| character <= '\u{001f}' || character == '\u{007f}')
+    {
+        return Err(JsError::new(
+            "TypeError: statusText must not contain control characters",
+        ));
+    }
+    Ok(text)
+}
+
+fn json_body(value: Option<&Value>) -> JsResult<Vec<u8>> {
+    let Some(value) = value else {
+        return Ok(b"null".to_vec());
+    };
+    let text = match value {
+        Value::Null => "null".to_owned(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Number(value) if value.is_finite() => value.to_string(),
+        Value::Number(_) => "null".to_owned(),
+        Value::String(value) => format!(
+            "\"{}\"",
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        ),
+        Value::Array(_) => {
+            return Err(JsError::new(
+                "TypeError: Response.json does not support array values yet",
+            ));
+        }
+        Value::Object(_) | Value::Function(_) | Value::Undefined => {
+            return Err(JsError::new(
+                "TypeError: Response.json does not support object values yet",
+            ));
+        }
+    };
+    Ok(text.into_bytes())
 }
 
 fn construct(arguments: &[Value]) -> JsResult<Value> {
@@ -167,9 +265,7 @@ fn construct(arguments: &[Value]) -> JsResult<Value> {
             "RangeError: status must be between 200 and 599",
         ));
     }
-    let status_text = init
-        .and_then(|value| value.get("statusText"))
-        .map_or_else(String::new, |value| value.to_string());
+    let status_text = status_text(init.and_then(|value| value.get("statusText")).as_ref())?;
     let headers_value = init.and_then(|value| value.get("headers"));
     let headers = header_list(headers_value.as_ref())?;
     Ok(Value::Object(make_response(
@@ -178,6 +274,8 @@ fn construct(arguments: &[Value]) -> JsResult<Value> {
         status_text,
         headers,
         String::new(),
+        false,
+        "default".into(),
     )))
 }
 
@@ -201,6 +299,8 @@ pub(crate) fn register(realm: &mut Realm, window: &Object) -> JsResult<()> {
                 String::new(),
                 Headers::new(),
                 String::new(),
+                false,
+                "error".into(),
             )))
         }),
     );
@@ -223,17 +323,41 @@ pub(crate) fn register(realm: &mut Realm, window: &Object) -> JsResult<()> {
                 String::new(),
                 Headers::new(),
                 url,
+                false,
+                "default".into(),
+            )))
+        }),
+    );
+    let json = Function::from_host(
+        "json",
+        Arc::new(|args| {
+            let body = json_body(args.first())?;
+            let mut headers = Headers::new();
+            headers
+                .set_str("content-type", "application/json")
+                .map_err(|error| JsError::new(error.to_string()))?;
+            Ok(Value::Object(make_response(
+                body,
+                200,
+                "OK".into(),
+                headers,
+                String::new(),
+                false,
+                "default".into(),
             )))
         }),
     );
     constructor.set_own_property("error", Value::Function(error));
     constructor.set_own_property("redirect", Value::Function(redirect));
+    constructor.set_own_property("json", Value::Function(json));
     window.set_read_only("Response", Value::Function(constructor.clone()));
     realm.register_global_value("Response", Value::Function(constructor))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     #[test]
