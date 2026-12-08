@@ -7,6 +7,10 @@ use crate::{
     gradient::GradientTile,
 };
 
+mod retained;
+
+pub use retained::{Redraw, RetainedCompositor};
+
 /// Which fonts [`Compositor::compose_scaled`] draws text with.
 #[derive(Clone, Copy)]
 enum FontChoice<'a> {
@@ -34,6 +38,10 @@ struct Canvas {
     pixels: Vec<u8>,
     /// The [`paint::DisplayItem::Clip`] in effect, in this canvas's pixels.
     clip: Option<PixelBounds>,
+    /// The only pixels this pass may change, when only part of a retained
+    /// frame is redrawn; every [`paint::DisplayItem::Clip`] is narrowed to
+    /// it. `None` (the default) allows the whole canvas.
+    damage: Option<PixelBounds>,
     /// The device pixel this canvas's pixel `(0, 0)` shows. The frame's
     /// canvas is at `(0, 0)`; a layer's covers only part of device space.
     origin: (i32, i32),
@@ -47,6 +55,7 @@ impl Canvas {
             height,
             pixels: rgba.repeat(width as usize * height as usize),
             clip: None,
+            damage: None,
             origin,
         }
     }
@@ -330,6 +339,19 @@ struct PixelBounds {
 }
 
 impl PixelBounds {
+    /// The pixels both bounds allow, where `None` allows every pixel.
+    fn intersect(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(Self {
+                left: a.left.max(b.left),
+                top: a.top.max(b.top),
+                right: a.right.min(b.right),
+                bottom: a.bottom.min(b.bottom),
+            }),
+            (bounds, None) | (None, bounds) => bounds,
+        }
+    }
+
     /// Whether text clipped to `bounds` (if any) may draw pixel `(x, y)`.
     fn allows(bounds: Option<Self>, x: u32, y: u32) -> bool {
         bounds.is_none_or(|bounds| {
@@ -880,7 +902,7 @@ impl Compositor {
                 }
                 paint::DisplayItem::EndLayer => log::debug!("ignoring unmatched end of layer"),
                 paint::DisplayItem::Clip { rect } => {
-                    canvas.clip = rect.map(|rect| {
+                    let clip = rect.map(|rect| {
                         let rect = rect.translate(dx, dy);
                         let edge = |value: f32, limit: u32| {
                             (value * scale).round().clamp(0.0, limit as f32) as u32
@@ -892,6 +914,7 @@ impl Compositor {
                             bottom: edge(rect.bottom(), canvas.height),
                         }
                     });
+                    canvas.clip = PixelBounds::intersect(clip, canvas.damage);
                 }
                 paint::DisplayItem::BackdropBlur { rect, blur } => {
                     let rect = rect.translate(dx, dy);
