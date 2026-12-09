@@ -524,6 +524,23 @@ impl Document {
         }
     }
 
+    /// Implements the CSSOM View `Element.clientTop` getter for `node`.
+    ///
+    /// The result is the top border width in CSS pixels. Detached elements and
+    /// elements without a supported CSS box return `0`, as required by
+    /// CSSOM View. The Command Node layout bridge currently supports only
+    /// absolute `px` border widths.
+    pub fn client_top(&self, node: NodeID) -> f64 {
+        let Some(_source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+        style_px(&styles, node, "border-top-width").round()
+    }
+
     /// Returns the supported client-rect fragments for `node`.
     ///
     /// The result is the connected element's border box.  `display:none`,
