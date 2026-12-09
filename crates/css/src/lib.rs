@@ -41,7 +41,7 @@ mod user_agent;
 mod validate;
 pub mod values;
 
-pub use background::{background_image_urls, rewrite_urls, url_argument};
+pub use background::{background_image_urls, image_set_choice, rewrite_urls, url_argument};
 pub use cascade::{
     AUTHOR_STYLED_PROPERTY, PreparedStyles, media_query_matches, style_document, style_document_at,
     style_document_with_context, style_document_with_state, style_document_with_state_at,

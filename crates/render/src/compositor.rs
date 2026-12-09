@@ -1296,14 +1296,19 @@ impl Compositor {
                 start,
                 end,
                 stops,
+                shape,
             } => {
                 let edge = |value: f32| (value * scale).round();
                 let (left, top) = (edge(rect.x), edge(rect.y));
                 let (right, bottom) = (edge(rect.right()), edge(rect.bottom()));
                 let radii = Self::device_radii(radii, scale, right - left, bottom - top);
-                if let Some(tile) =
-                    GradientTile::new(tile, [*repeat_x, *repeat_y], *start, *end, stops, scale)
-                {
+                if let Some(tile) = GradientTile::shaped(
+                    tile,
+                    [*repeat_x, *repeat_y],
+                    (shape, *start, *end),
+                    stops,
+                    scale,
+                ) {
                     self.fill_rounded_rect(frame, [left, top, right, bottom], radii, |x, y| {
                         tile.color_at(x, y)
                     });
@@ -3008,6 +3013,7 @@ mod strip_tests {
                     color: color(0, 255, 255, 40),
                 },
             ],
+            shape: paint::GradientShape::Linear,
         });
         items.push(paint::DisplayItem::Image {
             rect: rect(20.0, 480.0, 64.0, 90.0),

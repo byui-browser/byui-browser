@@ -1,6 +1,26 @@
-//! Linear gradient sampling.
+//! Linear, radial, and conic gradient sampling.
 
-/// A linear gradient tile in device pixels, sampled per pixel.
+/// Where a gradient's color offset comes from at a point, in device pixels
+/// relative to the tile's top-left corner.
+enum Geometry {
+    /// Fraction along a line.
+    Linear {
+        /// The gradient line's start.
+        start: (f32, f32),
+        /// The gradient line's vector divided by its squared length, so a
+        /// dot product with it gives the fraction along the line.
+        step: (f32, f32),
+    },
+    /// Distance from `center` in units of the radii.
+    Radial {
+        center: (f32, f32),
+        radius: (f32, f32),
+    },
+    /// Clockwise angle from straight up, as a fraction of a turn.
+    Conic { center: (f32, f32), from: f32 },
+}
+
+/// A gradient tile in device pixels, sampled per pixel.
 pub(crate) struct GradientTile {
     left: f32,
     top: f32,
@@ -8,11 +28,7 @@ pub(crate) struct GradientTile {
     height: f32,
     /// Whether the tile repeats horizontally and vertically.
     repeat: [bool; 2],
-    /// The gradient line's start, relative to the tile's top-left corner.
-    start: (f32, f32),
-    /// The gradient line's vector divided by its squared length, so a dot
-    /// product with it gives the fraction along the line.
-    step: (f32, f32),
+    geometry: Geometry,
     /// Offsets, never decreasing, with premultiplied colors from 0 to 255.
     stops: Vec<(f32, [f32; 4])>,
 }
@@ -22,6 +38,7 @@ impl GradientTile {
     /// `scale`, snapping the tile's edges. A tile is at least one device
     /// pixel wide and tall unless it is empty. Returns `None` when there is
     /// nothing to draw.
+    #[cfg(test)]
     pub(crate) fn new(
         tile: &paint::Rect,
         repeat: [bool; 2],
@@ -30,6 +47,26 @@ impl GradientTile {
         stops: &[paint::GradientStop],
         scale: f32,
     ) -> Option<Self> {
+        Self::shaped(
+            tile,
+            repeat,
+            (&paint::GradientShape::Linear, start, end),
+            stops,
+            scale,
+        )
+    }
+
+    /// Like [`Self::new`] for any [`paint::GradientShape`]; `line` is the
+    /// shape with the linear gradient line's start and end, which only a
+    /// linear shape uses.
+    pub(crate) fn shaped(
+        tile: &paint::Rect,
+        repeat: [bool; 2],
+        line: (&paint::GradientShape, (f32, f32), (f32, f32)),
+        stops: &[paint::GradientStop],
+        scale: f32,
+    ) -> Option<Self> {
+        let (shape, start, end) = line;
         let edge = |value: f32| (value * scale).round();
         let (left, top) = (edge(tile.x), edge(tile.y));
         let (width, height) = (
@@ -38,7 +75,35 @@ impl GradientTile {
         );
         let (dx, dy) = ((end.0 - start.0) * scale, (end.1 - start.1) * scale);
         let squared = dx * dx + dy * dy;
-        if !(tile.width > 0.0 && tile.height > 0.0 && squared > 0.0) || stops.is_empty() {
+        let scaled = |point: (f32, f32)| (point.0 * scale, point.1 * scale);
+        let geometry = match *shape {
+            paint::GradientShape::Linear => {
+                if squared <= 0.0 {
+                    return None;
+                }
+                Geometry::Linear {
+                    start: scaled(start),
+                    step: (dx / squared, dy / squared),
+                }
+            }
+            paint::GradientShape::Radial { center, radius } => {
+                let radius = scaled(radius);
+                // A zero radius is a hard edge at the center; keep the
+                // division finite.
+                Geometry::Radial {
+                    center: scaled(center),
+                    radius: (radius.0.max(1e-3), radius.1.max(1e-3)),
+                }
+            }
+            paint::GradientShape::Conic {
+                center,
+                from_degrees,
+            } => Geometry::Conic {
+                center: scaled(center),
+                from: from_degrees / 360.0,
+            },
+        };
+        if !(tile.width > 0.0 && tile.height > 0.0) || stops.is_empty() {
             return None;
         }
         let stops = stops
@@ -58,8 +123,7 @@ impl GradientTile {
             width,
             height,
             repeat,
-            start: (start.0 * scale, start.1 * scale),
-            step: (dx / squared, dy / squared),
+            geometry,
             stops,
         })
     }
@@ -73,7 +137,16 @@ impl GradientTile {
             return [0; 4];
         }
         let (x, y) = (x.rem_euclid(self.width), y.rem_euclid(self.height));
-        let t = (x - self.start.0) * self.step.0 + (y - self.start.1) * self.step.1;
+        let t = match self.geometry {
+            Geometry::Linear { start, step } => (x - start.0) * step.0 + (y - start.1) * step.1,
+            Geometry::Radial { center, radius } => {
+                ((x - center.0) / radius.0).hypot((y - center.1) / radius.1)
+            }
+            Geometry::Conic { center, from } => {
+                let turns = (x - center.0).atan2(center.1 - y) / std::f32::consts::TAU;
+                (turns - from).rem_euclid(1.0)
+            }
+        };
         let [r, g, b, a] = self.premultiplied(t);
         if a <= 0.0 {
             return [0; 4];
@@ -102,7 +175,7 @@ impl GradientTile {
 #[cfg(test)]
 mod tests {
     use super::GradientTile;
-    use paint::{Color, GradientStop, Rect};
+    use paint::{Color, GradientShape, GradientStop, Rect};
 
     const RED: Color = color(255, 0, 0, 255);
     const BLUE: Color = color(0, 0, 255, 255);
@@ -180,6 +253,68 @@ mod tests {
         for (x, alpha) in [(0, 0), (4, 0), (5, 255), (14, 255), (15, 0)] {
             assert_eq!(tile.color_at(x, 5)[3], alpha, "x {x}");
         }
+    }
+
+    /// A 20 by 20 CSS pixel tile with red at offset 0 and blue at 1.
+    fn shaped(shape: GradientShape) -> GradientTile {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        };
+        let stops = [
+            GradientStop {
+                offset: 0.0,
+                color: RED,
+            },
+            GradientStop {
+                offset: 1.0,
+                color: BLUE,
+            },
+        ];
+        GradientTile::shaped(
+            &rect,
+            [false, false],
+            (&shape, (0.0, 0.0), (0.0, 0.0)),
+            &stops,
+            1.0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn radial_gradients_run_from_the_center_outward() {
+        let tile = shaped(GradientShape::Radial {
+            center: (10.0, 10.0),
+            radius: (10.0, 10.0),
+        });
+        // The center pixel is nearly red; the edge midpoint nearly blue.
+        assert!(tile.color_at(10, 10)[0] > 225);
+        assert!(tile.color_at(19, 10)[2] > 200);
+        assert!(tile.color_at(10, 19)[2] > 200);
+        // Same distance, same color.
+        assert_eq!(tile.color_at(5, 10)[..3], tile.color_at(10, 5)[..3]);
+    }
+
+    #[test]
+    fn conic_gradients_sweep_clockwise_from_the_top() {
+        let tile = shaped(GradientShape::Conic {
+            center: (10.0, 10.0),
+            from_degrees: 0.0,
+        });
+        // Just right of straight up is the start (red); just left, the end
+        // (blue); straight down is the halfway point.
+        assert!(tile.color_at(11, 2)[0] > 240);
+        assert!(tile.color_at(9, 2)[2] > 240);
+        let bottom = tile.color_at(10, 17);
+        assert!((i32::from(bottom[0]) - 128).abs() < 20, "{bottom:?}");
+        // `from` rotates the start clockwise: a quarter turn puts it right.
+        let rotated = shaped(GradientShape::Conic {
+            center: (10.0, 10.0),
+            from_degrees: 90.0,
+        });
+        assert!(rotated.color_at(17, 11)[0] > 240);
     }
 
     #[test]

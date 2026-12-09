@@ -105,13 +105,14 @@ pub(crate) struct Context<'a> {
 /// replaced elements, ordinary blocks, and flex items on their main axis;
 /// cross-axis flex item minimums and other `min-*`/`max-*` constraints are
 /// incomplete.
-/// `background-image` paints `linear-gradient()` and `url()` layers, placed
+/// `background-image` paints linear, radial, and conic gradients (and their
+/// `repeating-` forms), `image-set()`, and `url()` layers, placed
 /// by `background-size`, `background-position`, `background-repeat`,
 /// `background-origin`, and `background-clip`; see
 /// [`BackgroundLayer`](crate::BackgroundLayer). A `url()` layer draws the
 /// picture `images` has under [`ImageKey::Src`](crate::ImageKey::Src) of its
 /// URL text, so [`layout_document`] (which has no images) leaves it empty.
-/// Other image functions, `background-attachment`, and standards-complete
+/// `cross-fade()`, `background-attachment`, and standards-complete
 /// `vertical-align` are not implemented.
 /// Content may overflow the viewport; the root box's rect stays viewport-sized.
 ///
