@@ -522,32 +522,53 @@ fn text_decoder_constructor() -> Function {
 }
 
 fn array_buffer_constructor() -> Function {
-    Function::from_host_constructor(
-        "ArrayBuffer",
-        Arc::new(|_| Err(JsError::new("Constructor ArrayBuffer requires 'new'"))),
-        Arc::new(|args| {
-            let length = byte_length(args.first().unwrap_or(&Value::Number(0.0)))?;
-            let bytes = Arc::new(Mutex::new(vec![0; length]));
-            let object = Object::new();
-            object.set_read_only("byteLength", Value::Number(length as f64));
-            let view = bytes.clone();
-            object.set_method(
-                "slice",
-                Arc::new(move |args| {
-                    let source = view.lock().unwrap();
-                    let start = index_argument(args.first(), 0, source.len());
-                    let end = index_argument(args.get(1), source.len(), source.len());
-                    let copied = source[start.min(source.len())
-                        ..end.min(source.len()).max(start.min(source.len()))]
-                        .to_vec();
-                    let result = Object::new();
-                    result.set_read_only("byteLength", Value::Number(copied.len() as f64));
-                    Ok(Value::Object(result))
+    static CONSTRUCTOR: OnceLock<Function> = OnceLock::new();
+    CONSTRUCTOR
+        .get_or_init(|| {
+            let constructor = Function::from_host_constructor(
+                "ArrayBuffer",
+                Arc::new(|_| Err(JsError::new("Constructor ArrayBuffer requires 'new'"))),
+                Arc::new(|args| {
+                    let length = byte_length(args.first().unwrap_or(&Value::Number(0.0)))?;
+                    Ok(Value::Object(Object::from_array_buffer_bytes(vec![
+                        0;
+                        length
+                    ])))
                 }),
             );
-            Ok(Value::Object(object))
-        }),
-    )
+            let prototype = array_buffer_prototype();
+            prototype.set_constructor(&constructor);
+            constructor.set_own_property("prototype", Value::Object(prototype));
+            constructor
+        })
+        .clone()
+}
+
+pub(super) fn array_buffer_prototype() -> Object {
+    static PROTOTYPE: OnceLock<Object> = OnceLock::new();
+    PROTOTYPE
+        .get_or_init(|| {
+            let prototype = Object::new();
+            prototype.set_method(
+                "slice",
+                Arc::new(move |args| {
+                    let Value::Object(buffer) = super::host_this() else {
+                        return Err(JsError::new("TypeError: ArrayBuffer receiver required"));
+                    };
+                    let Some(bytes) = buffer.array_buffer_bytes() else {
+                        return Err(JsError::new("TypeError: ArrayBuffer receiver required"));
+                    };
+                    let source = bytes.lock().unwrap();
+                    let start = index_argument(args.first(), 0, source.len());
+                    let end = index_argument(args.get(1), source.len(), source.len());
+                    Ok(Value::Object(Object::from_array_buffer_bytes(
+                        source[start..end.max(start)].to_vec(),
+                    )))
+                }),
+            );
+            prototype
+        })
+        .clone()
 }
 
 fn uint8_array_constructor() -> Function {
@@ -555,22 +576,48 @@ fn uint8_array_constructor() -> Function {
         "Uint8Array",
         Arc::new(|_| Err(JsError::new("Constructor Uint8Array requires 'new'"))),
         Arc::new(|args| {
-            let source = array_like_source(args.first())?;
-            let length = match (&source, args.first()) {
-                (Some(values), _) => values.len(),
-                (None, Some(Value::Number(number))) => checked_length(*number)?,
-                _ => 0,
-            };
-            let bytes = Arc::new(Mutex::new(vec![0_u8; length]));
-            if let Some(values) = &source {
-                let mut target = bytes.lock().unwrap();
-                for (byte, value) in target.iter_mut().zip(values) {
-                    *byte = to_byte(super::conversions::to_number(value));
+            let (buffer, offset, length) = match args.first() {
+                Some(Value::Object(buffer)) if buffer.array_buffer_bytes().is_some() => {
+                    let bytes = buffer
+                        .array_buffer_bytes()
+                        .expect("checked the buffer brand");
+                    let available = bytes.lock().unwrap().len();
+                    let offset = view_index(args.get(1), available)?;
+                    let remaining = available - offset;
+                    let length = match args.get(2) {
+                        None | Some(Value::Undefined) => remaining,
+                        value => view_index(value, remaining)?,
+                    };
+                    (buffer.clone(), offset, length)
                 }
-            }
-            let object = Object::with_prototype(Some(typed_array_prototype()));
+                _ => {
+                    let source = array_like_source(args.first())?;
+                    let length = match (&source, args.first()) {
+                        (Some(values), _) => values.len(),
+                        (None, Some(Value::Number(number))) => checked_length(*number)?,
+                        _ => 0,
+                    };
+                    let mut bytes = vec![0; length];
+                    if let Some(values) = source {
+                        for (byte, value) in bytes.iter_mut().zip(values) {
+                            *byte = to_byte(super::conversions::to_number(&value));
+                        }
+                    }
+                    (Object::from_array_buffer_bytes(bytes), 0, length)
+                }
+            };
+            let object = Object::from_uint8_view(
+                typed_array_prototype(),
+                buffer.clone(),
+                offset..offset + length,
+            );
             object.set_read_only("length", Value::Number(length as f64));
             object.set_read_only("byteLength", Value::Number(length as f64));
+            object.set_read_only("byteOffset", Value::Number(offset as f64));
+            object.set_read_only("buffer", Value::Object(buffer.clone()));
+            let bytes = buffer
+                .array_buffer_bytes()
+                .expect("typed array has a backing buffer");
             let read = bytes.clone();
             let write = bytes.clone();
             object.set_property_hooks(
@@ -578,24 +625,21 @@ fn uint8_array_constructor() -> Function {
                     let Ok(index) = key.parse::<usize>() else {
                         return Ok(None);
                     };
-                    Ok(read
-                        .lock()
-                        .unwrap()
-                        .get(index)
-                        .map(|byte| Value::Number(f64::from(*byte))))
+                    Ok((index < length)
+                        .then(|| Value::Number(f64::from(read.lock().unwrap()[offset + index]))))
                 }),
                 Arc::new(move |key, value| {
                     let Ok(index) = key.parse::<usize>() else {
                         return Ok(false);
                     };
                     let mut bytes = write.lock().unwrap();
-                    let Some(byte) = bytes.get_mut(index) else {
+                    if index >= length {
                         return Err(JsError::new("typed-array index out of bounds"));
-                    };
+                    }
                     let Value::Number(number) = value else {
                         return Err(JsError::new("typed-array value is not a number"));
                     };
-                    *byte = to_byte(number);
+                    bytes[offset + index] = to_byte(number);
                     Ok(true)
                 }),
                 Arc::new(move || Ok((0..length).map(|index| index.to_string()).collect())),
@@ -605,6 +649,16 @@ fn uint8_array_constructor() -> Function {
     );
     function.set_own("prototype", Value::Object(typed_array_prototype()));
     function
+}
+
+fn view_index(value: Option<&Value>, maximum: usize) -> JsResult<usize> {
+    let index = value.map_or(0.0, super::conversions::to_number).trunc();
+    if index < 0.0 || index > maximum as f64 {
+        return Err(super::intrinsics::range_error(
+            "typed-array view exceeds the ArrayBuffer bounds",
+        ));
+    }
+    Ok(index as usize)
 }
 
 fn checked_length(number: f64) -> JsResult<usize> {
@@ -629,9 +683,14 @@ fn byte_length(value: &Value) -> JsResult<usize> {
 }
 
 fn index_argument(value: Option<&Value>, default: usize, length: usize) -> usize {
-    match value {
-        Some(Value::Number(number)) if *number >= 0.0 => (*number as usize).min(length),
-        _ => default.min(length),
+    let Some(value) = value.filter(|value| !matches!(value, Value::Undefined)) else {
+        return default;
+    };
+    let offset = super::conversions::to_number(value).trunc();
+    if offset < 0.0 {
+        length.saturating_sub((-offset) as usize)
+    } else {
+        (offset as usize).min(length)
     }
 }
 

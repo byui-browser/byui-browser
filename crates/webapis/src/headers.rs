@@ -3,11 +3,27 @@
 use std::sync::{Arc, Mutex};
 
 use js::{Function, JsError, JsResult, Object, Realm, Value};
-use net::Headers as HeaderList;
+use net::{HeaderGuard, Headers as HeaderList, RequestError};
 
 fn build(arguments: &[Value]) -> JsResult<Value> {
-    let mut headers = HeaderList::new();
-    if let Some(init) = arguments.first() {
+    let headers = parse(arguments.first(), HeaderGuard::None)?;
+    Ok(Value::Object(wrap(Arc::new(Mutex::new(headers)))))
+}
+
+fn header_result(result: Result<(), RequestError>, guard: HeaderGuard) -> JsResult<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(RequestError::ForbiddenHeader(_)) if guard == HeaderGuard::Response => Ok(()),
+        Err(error) => Err(JsError::thrown(crate::interfaces::type_error(
+            &error.to_string(),
+        ))),
+    }
+}
+
+/// Reads the supported Headers initialization forms with the given guard.
+pub(crate) fn parse(value: Option<&Value>, guard: HeaderGuard) -> JsResult<HeaderList> {
+    let mut headers = HeaderList::with_guard(guard);
+    if let Some(init) = value {
         match init {
             Value::Null | Value::Undefined => {}
             Value::Array(pairs) => {
@@ -32,17 +48,19 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
                         .get("1")
                         .ok_or_else(|| JsError::runtime("Header pair requires a value"))?
                         .to_string();
-                    headers
-                        .append_str(&name, &value)
-                        .map_err(|error| JsError::runtime(error.to_string()))?;
+                    header_result(headers.append_str(&name, &value), guard)?;
                 }
             }
             Value::Object(object) => {
+                if let Some(source) = object.internal::<Mutex<HeaderList>>() {
+                    for (name, value) in source.lock().unwrap().iter() {
+                        header_result(headers.append_str(name.as_str(), &value), guard)?;
+                    }
+                    return Ok(headers);
+                }
                 for name in object.keys() {
                     if let Some(value) = object.get(&name) {
-                        headers
-                            .append_str(&name, &value.to_string())
-                            .map_err(|error| JsError::runtime(error.to_string()))?;
+                        header_result(headers.append_str(&name, &value.to_string()), guard)?;
                     }
                 }
             }
@@ -53,8 +71,13 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
             }
         }
     }
-    let headers = Arc::new(Mutex::new(headers));
+    Ok(headers)
+}
+
+/// Wraps a header list shared with its owning Response, if any.
+pub(crate) fn wrap(headers: Arc<Mutex<HeaderList>>) -> Object {
     let object = Object::new();
+    object.set_internal(Arc::clone(&headers));
     for (method, operation) in [
         ("append", 0),
         ("set", 1),
@@ -84,15 +107,13 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
                         } else {
                             headers.set_str(&name, &value)
                         };
-                        result.map_err(|error| JsError::runtime(error.to_string()))?;
+                        header_result(result, headers.guard())?;
                         Ok(Value::Undefined)
                     }
                     2 => {
-                        headers
-                            .lock()
-                            .unwrap()
-                            .delete(&name)
-                            .map_err(|error| JsError::runtime(error.to_string()))?;
+                        let mut headers = headers.lock().unwrap();
+                        let result = headers.delete(&name);
+                        header_result(result, headers.guard())?;
                         Ok(Value::Undefined)
                     }
                     3 => Ok(Value::Boolean(headers.lock().unwrap().has(&name))),
@@ -106,7 +127,7 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
         );
     }
     let headers_for_entries = headers;
-    let for_each_this = object.clone();
+    let for_each_this = object.downgrade();
     object.set_method(
         "forEach",
         Arc::new(move |args| {
@@ -122,14 +143,16 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
                 callback.call(&[
                     Value::String(value),
                     Value::String(name.to_string()),
-                    Value::Object(for_each_this.clone()),
+                    for_each_this
+                        .upgrade()
+                        .map_or(Value::Undefined, Value::Object),
                 ])?;
             }
             Ok(Value::Undefined)
         }),
     );
     crate::interfaces::adopt(&object, &crate::interfaces::shared_prototype("Headers"));
-    Ok(Value::Object(object))
+    object
 }
 
 /// Registers the JavaScript `Headers` global and its `window` alias.

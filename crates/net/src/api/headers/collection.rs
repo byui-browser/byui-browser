@@ -74,12 +74,18 @@ impl Headers {
         headers.clone()
     }
 
-    /// Creates an empty collection with an internal Fetch guard.
-    pub(crate) fn with_guard(guard: HeaderGuard) -> Self {
+    /// Creates an empty collection whose mutations follow the given Fetch guard.
+    pub fn with_guard(guard: HeaderGuard) -> Self {
         Self {
             store: HeaderStore::default(),
             guard,
         }
+    }
+
+    /// Keeps the current entries and prevents further mutations.
+    pub fn into_immutable(mut self) -> Self {
+        self.guard = HeaderGuard::Immutable;
+        self
     }
 
     /// Creates a header collection for browser-owned generated request fields.

@@ -69,6 +69,8 @@ pub struct Object(Arc<ObjectData>);
 
 #[derive(Default)]
 struct ObjectData {
+    array_buffer: Option<Arc<Mutex<Vec<u8>>>>,
+    uint8_view: Option<(Object, std::ops::Range<usize>)>,
     regexp: Mutex<Option<Arc<super::regexp::RegExpData>>>,
     properties: Mutex<Vec<(String, Value)>>,
     accessors: Mutex<Vec<(String, HostGetter, Option<HostSetter>)>>,
@@ -122,6 +124,49 @@ impl WeakObject {
 }
 
 impl Object {
+    /// Moves owned bytes into a fixed-length JavaScript `ArrayBuffer`.
+    ///
+    /// The returned object supports `byteLength`, `slice()`, and bounded
+    /// views through `new Uint8Array(buffer, offset, length)`. Resizing and
+    /// transferring are not supported.
+    pub fn from_array_buffer_bytes(bytes: Vec<u8>) -> Self {
+        let length = bytes.len();
+        let object = Self(Arc::new(ObjectData {
+            array_buffer: Some(Arc::new(Mutex::new(bytes))),
+            prototype: Mutex::new(Some(super::builtins::array_buffer_prototype())),
+            ..ObjectData::default()
+        }));
+        object.set_read_only("byteLength", Value::Number(length as f64));
+        object
+    }
+
+    pub(super) fn array_buffer_bytes(&self) -> Option<&Arc<Mutex<Vec<u8>>>> {
+        self.0.array_buffer.as_ref()
+    }
+
+    pub(super) fn from_uint8_view(
+        prototype: Object,
+        buffer: Object,
+        range: std::ops::Range<usize>,
+    ) -> Self {
+        Self(Arc::new(ObjectData {
+            uint8_view: Some((buffer, range)),
+            prototype: Mutex::new(Some(prototype)),
+            ..ObjectData::default()
+        }))
+    }
+
+    /// Copies the bytes of a branded JavaScript `ArrayBuffer` or the portion
+    /// covered by a `Uint8Array` view. Returns `None` for other objects.
+    pub fn copy_buffer_source_bytes(&self) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.array_buffer_bytes() {
+            return Some(bytes.lock().unwrap().clone());
+        }
+        let (buffer, range) = self.0.uint8_view.as_ref()?;
+        let bytes = buffer.array_buffer_bytes()?.lock().unwrap();
+        Some(bytes[range.clone()].to_vec())
+    }
+
     pub(crate) fn regexp_data(&self) -> Option<Arc<super::regexp::RegExpData>> {
         self.0
             .regexp

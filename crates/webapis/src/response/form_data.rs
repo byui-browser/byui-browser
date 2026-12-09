@@ -5,39 +5,32 @@ use std::sync::{Arc, Mutex};
 use js::{JsError, JsResult, Object, Value};
 use net::{Blob, FormData, FormDataEntry, Headers};
 
-use super::{fulfilled, rejected};
+use super::{ResponseBody, fulfilled, rejected};
 
 /// Adds the form-data reader using the same consumption state as the other
 /// response body readers.
 ///
-/// Results use the engine's synchronous thenable convention. The resolved
-/// object supports `get`, `getAll`, and `has`. It has no global FormData
+/// The returned Promise resolves to an object that
+/// supports `get`, `getAll`, and `has`. It has no global FormData
 /// constructor, mutation methods, or iterator protocol. File parts expose
 /// `name`, `size`, `type`, and `text()`.
 pub(super) fn install(
     response: &Object,
-    body: Arc<Mutex<Option<Vec<u8>>>>,
-    used: Arc<Mutex<bool>>,
-    headers: &Headers,
+    body: Arc<Mutex<ResponseBody>>,
+    headers: Arc<Mutex<Headers>>,
 ) {
-    let content_type = headers.get("content-type");
     response.set_method(
         "formData",
         Arc::new(move |_| {
-            let bytes = {
-                let mut used = used.lock().unwrap();
-                if *used {
-                    return Ok(rejected("TypeError: body is unusable"));
-                }
-                *used = true;
-                body.lock().unwrap().take().unwrap_or_default()
+            let Some(bytes) = body.lock().unwrap().consume() else {
+                return rejected("body is unusable");
             };
-            let Some(content_type) = content_type.as_deref() else {
-                return Ok(rejected("TypeError: missing Content-Type"));
+            let Some(content_type) = headers.lock().unwrap().get("content-type") else {
+                return rejected("missing Content-Type");
             };
-            match FormData::from_bytes(content_type, &bytes) {
+            match FormData::from_bytes(&content_type, &bytes) {
                 Ok(form) => Ok(fulfilled(Value::Object(form_object(&form)))),
-                Err(error) => Ok(rejected(format!("TypeError: {error}"))),
+                Err(error) => rejected(error.to_string()),
             }
         }),
     );
@@ -131,8 +124,10 @@ mod tests {
 
     fn evaluate(script: &str) -> Value {
         let mut realm = Realm::new();
-        crate::register_window(&mut realm).unwrap();
-        realm.evaluate_script(script).unwrap()
+        let window = crate::register_window_with_url(&mut realm, "https://example.test/").unwrap();
+        realm.evaluate_script(script).unwrap();
+        crate::run_window_microtasks(&window).unwrap();
+        realm.evaluate_script("result()").unwrap()
     }
 
     #[test]
@@ -154,8 +149,8 @@ mod tests {
                         form.get('absent') === null && form.getAll('absent').length === 0;
                 });
                 let rejected = false;
-                response.text().catch(error => { rejected = error === 'TypeError: body is unusable'; });
-                wasUnused && checked && response.bodyUsed && rejected;
+                response.text().catch(error => { rejected = error instanceof TypeError; });
+                const result = () => wasUnused && checked && response.bodyUsed && rejected;
                 "#,
             ),
             Value::Boolean(true),
@@ -181,7 +176,7 @@ mod tests {
                             file.type === 'text/plain' && file.size === 5 && text === 'hello';
                     });
                 });
-                checked;
+                const result = () => checked;
                 "#,
             ),
             Value::Boolean(true),
@@ -189,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_unusable_body_rejects_the_thenable() {
+    fn invalid_or_unusable_body_rejects_the_promise() {
         assert_eq!(
             evaluate(
                 r#"
@@ -205,9 +200,10 @@ mod tests {
                 unsupported.formData().catch(error => { rejections += 1; });
                 malformed.formData().catch(error => { rejections += 1; });
                 malformed.formData().catch(error => {
-                    if (error === 'TypeError: body is unusable') { rejections += 1; }
+                    if (error instanceof TypeError) { rejections += 1; }
                 });
-                rejections === 4 && missing.bodyUsed && unsupported.bodyUsed && malformed.bodyUsed;
+                const result = () => rejections === 4 && missing.bodyUsed &&
+                    unsupported.bodyUsed && malformed.bodyUsed;
                 "#,
             ),
             Value::Boolean(true),
