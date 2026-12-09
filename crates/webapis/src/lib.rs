@@ -30,6 +30,8 @@ mod event_constructors;
 mod event_handler;
 mod event_interfaces;
 mod fetch;
+mod file_reader;
+mod form_data;
 mod headers;
 mod interfaces;
 pub mod local_storage;

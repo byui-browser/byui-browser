@@ -398,6 +398,23 @@ pub(crate) fn implicit_submission(
     }
 }
 
+/// The entry list of the `<form>` element wrapper `value`, as the
+/// `FormData(form)` constructor builds it (no submitter). Returns `None` when
+/// `value` is not an HTML form element.
+pub(crate) fn form_entries(value: &Value) -> Option<Vec<(String, String)>> {
+    let (document, form) = crate::node::node_of(value).ok()?;
+    let mut locked = document.lock().unwrap();
+    let is_form = locked.element_snapshot(form).is_some_and(|element| {
+        element.namespace == html::Namespace::Html && element.local_name == "form"
+    });
+    if !is_form {
+        return None;
+    }
+    let source = locked.html_document()?.clone();
+    let encoding = locked.encoding().output_encoding();
+    Some(entry_list(&mut locked, &source, form, None, encoding))
+}
+
 /// Builds the form's entry list in tree order.
 fn entry_list(
     document: &mut Document,
@@ -674,10 +691,10 @@ pub(crate) fn is_submit_button(source: &HTMLDocument, node: NodeID) -> bool {
             _ => {
                 attribute(source, node, "command").is_none()
                     && attribute(source, node, "commandfor").is_none()
-                    && !source
+                    && source
                         .get_node(node)
                         .and_then(|node| node.get_parent())
-                        .is_some_and(|parent| element_name(source, parent) == Some("select"))
+                        .is_none_or(|parent| element_name(source, parent) != Some("select"))
             }
         },
         Some("input") => matches!(kind.as_deref(), Some("submit" | "image")),

@@ -146,10 +146,21 @@ fn this_params() -> JsResult<Arc<ParamsState>> {
     .ok_or_else(|| type_error("Illegal invocation"))
 }
 
+/// The urlencoded serialization of `object` when it is a `URLSearchParams`,
+/// used as a request body.
+pub(crate) fn encode_search_params(object: &Object) -> Option<String> {
+    let state = object.internal::<ParamsState>()?;
+    let entries = state.entries.lock().unwrap();
+    Some(serialize(&entries))
+}
+
 /// The `URLSearchParams` entries for a constructor argument.
 fn initial_entries(init: Option<&Value>) -> JsResult<Vec<(String, String)>> {
     Ok(match init {
         None | Some(Value::Undefined | Value::Null) => Vec::new(),
+        Some(Value::Object(object)) if crate::form_data::string_entries(object).is_some() => {
+            crate::form_data::string_entries(object).unwrap_or_default()
+        }
         Some(Value::Object(object)) if object.internal::<ParamsState>().is_some() => object
             .internal::<ParamsState>()
             .map(|state| state.entries.lock().unwrap().clone())

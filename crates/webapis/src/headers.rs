@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use js::{Function, JsError, JsResult, Object, Realm, Value};
 use net::{HeaderGuard, Headers as HeaderList, RequestError};
 
-fn iterator(items: Vec<Value>) -> Value {
+pub(crate) fn iterator(items: Vec<Value>) -> Value {
     let iterator = Object::new();
     let position = Arc::new(Mutex::new(0_usize));
     iterator.set_method(
