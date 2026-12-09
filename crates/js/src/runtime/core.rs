@@ -17,6 +17,7 @@ pub(super) fn install(state: &super::GlobalState) {
     state.install_host("Infinity", Value::Number(f64::INFINITY));
     state.install_host("Math", Value::Object(math_namespace()));
     state.install_host("JSON", Value::Object(json_namespace()));
+    state.install_host("Intl", Value::Object(super::intl::intl_namespace()));
 }
 
 /// Returns a fresh standard global for the standalone VM environment.
@@ -26,6 +27,7 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         "Boolean" => Some(Value::Function(boolean_constructor())),
         "Math" => Some(Value::Object(math_namespace())),
         "JSON" => Some(Value::Object(json_namespace())),
+        "Intl" => Some(Value::Object(super::intl::intl_namespace())),
         "NaN" => Some(Value::Number(f64::NAN)),
         "Infinity" => Some(Value::Number(f64::INFINITY)),
         _ => None,
