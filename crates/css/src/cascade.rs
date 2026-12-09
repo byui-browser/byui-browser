@@ -1314,6 +1314,8 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "visibility"
             | "white-space"
             | "word-break"
+            | "overflow-wrap"
+            | "word-wrap"
             | "direction"
             | "writing-mode"
             | "cursor"

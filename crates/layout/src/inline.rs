@@ -403,11 +403,19 @@ impl Context<'_> {
                                 after_space = true;
                             }
                         } else {
+                            // `anywhere` also lets min-content sizing break the
+                            // word; `break-word` only breaks a word wider than
+                            // the line, so it leaves min-content untouched.
+                            let overflows = || {
+                                cb_width.is_some_and(|width| {
+                                    self.measured_text_width(style, run) > width
+                                })
+                            };
                             let break_all = style.word_break == "break-all"
-                                || (style.word_break == "break-word"
-                                    && cb_width.is_some_and(|width| {
-                                        self.measured_text_width(style, run) > width
-                                    }));
+                                || style.overflow_wrap == "anywhere"
+                                || ((style.word_break == "break-word"
+                                    || style.overflow_wrap == "break-word")
+                                    && overflows());
                             let mut start = 0;
                             for (offset, grapheme) in run.grapheme_indices(true) {
                                 let character = grapheme.chars().next().expect("nonempty grapheme");
