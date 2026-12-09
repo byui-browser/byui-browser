@@ -616,7 +616,7 @@ fn structured_clone_value(value: &Value, memory: &mut Vec<(Object, Object)>) -> 
     }
 }
 
-fn structured_clone(value: &Value, options: Option<&Value>) -> JsResult<Value> {
+pub(crate) fn structured_clone(value: &Value, options: Option<&Value>) -> JsResult<Value> {
     if let Some(Value::Object(options) | Value::Array(options)) = options
         && let Some(transfer) = options.get_property("transfer")?
     {
@@ -756,6 +756,7 @@ fn message_origin(window: &Object) -> String {
 
 fn invoke_message(window: &Object, event_target: &EventTargetRef, data: Value, origin: String) {
     let event = event_object("message".into(), false, false);
+    crate::event_interfaces::set_interface(&event, "MessageEvent");
     event.set("data", data);
     event.set("origin", Value::String(origin));
     event.set("source", Value::Object(window.clone()));
