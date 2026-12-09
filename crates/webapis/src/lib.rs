@@ -34,6 +34,7 @@ mod headers;
 mod interfaces;
 pub mod local_storage;
 mod location;
+mod message_channel;
 mod node;
 mod node_tree;
 mod observers;
