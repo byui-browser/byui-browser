@@ -179,6 +179,21 @@ fn border_left_color_paints_only_the_left_side() {
 }
 
 #[test]
+fn transparent_border_shorthand_keeps_its_width_and_bottom_color_shows() {
+    // `border: ... transparent` used to be dropped as invalid, so the box had
+    // no border and `border-bottom-color` had nothing to paint. The content
+    // box ends at y = 20, so red at y = 26 is the 4px bottom border.
+    let frame = render(
+        "<div></div>",
+        "div { width: 20px; height: 20px; border: 4px solid transparent;
+               border-bottom-color: red }",
+    );
+    assert_pixel(&frame, 14, 26, RED);
+    assert_pixel(&frame, 14, 1, WHITE);
+    assert_pixel(&frame, 1, 14, WHITE);
+}
+
+#[test]
 fn font_shorthand_sets_size_line_height_weight_and_style() {
     let (_, tree) = lay_out(
         "<p>Hi</p>",
@@ -362,6 +377,18 @@ fn transform_moves_scales_and_rotates_without_affecting_layout() {
 }
 
 #[test]
+fn individual_rotate_renders_like_transform_rotation() {
+    let html = "<div id=t></div>";
+    let base = "#t { width: 20px; height: 20px; background-color: red;";
+    let individual = render(html, &format!("{base} rotate: 45deg }}"));
+    let transform = render(html, &format!("{base} transform: rotate(45deg) }}"));
+    assert_eq!(individual, transform);
+
+    let none = render(html, &format!("{base} rotate: none }}"));
+    assert_pixel(&none, 1, 1, RED);
+}
+
+#[test]
 fn prefixed_transforms_render_like_transform() {
     let html = "<div id=t></div>";
     let base = "#t { width: 20px; height: 20px; background-color: red; ";
@@ -428,4 +455,48 @@ fn transformed_content_scrolled_into_view_is_painted() {
     let list = paint::paint_document_scrolled(&tree, 0.0);
     let frame = Compositor::new(WIDTH, HEIGHT).compose_paint(&list);
     assert_pixel(&frame, 10, 30, RED);
+}
+
+#[test]
+fn individual_translate_and_scale_render_like_transform_functions() {
+    let html = "<div id=t></div>";
+    let base = "#t { width: 20px; height: 20px; background-color: red;";
+    let render_with = |decl: &str| render(html, &format!("{base} {decl} }}"));
+    assert_eq!(
+        render_with("translate: 30px 10px"),
+        render_with("transform: translate(30px, 10px)")
+    );
+    assert_eq!(
+        render_with("scale: 2; transform-origin: left top"),
+        render_with("transform: scale(2); transform-origin: left top")
+    );
+    assert_eq!(
+        render_with("scale: 2 1; transform-origin: left top"),
+        render_with("transform: scale(2, 1); transform-origin: left top")
+    );
+    assert_pixel(&render_with("translate: none"), 1, 1, RED);
+    // Spec order: translate, rotate, scale, then transform.
+    assert_eq!(
+        render_with("transform: rotate(10deg); scale: 2; rotate: 30deg; translate: 5px"),
+        render_with("transform: translate(5px) rotate(30deg) scale(2) rotate(10deg)")
+    );
+}
+
+#[test]
+fn contain_paint_clips_to_the_padding_box_and_holds_absolutes() {
+    let html = "<div id=t><div id=c></div></div>";
+    let css = |contain: &str| {
+        format!(
+            "#t {{ width: 20px; height: 20px; {contain} }}
+             #c {{ position: absolute; left: 0; top: 0; width: 60px; height: 60px; background-color: red }}"
+        )
+    };
+    assert_pixel(&render(html, &css("")), 50, 50, RED);
+    for contain in ["contain: paint", "contain: strict", "contain: content"] {
+        let frame = render(html, &css(contain));
+        assert_pixel(&frame, 10, 10, RED);
+        assert_pixel(&frame, 50, 50, WHITE);
+    }
+    // `layout` alone is the containing block but does not clip.
+    assert_pixel(&render(html, &css("contain: layout")), 50, 50, RED);
 }

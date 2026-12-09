@@ -46,6 +46,25 @@ impl Request {
     pub fn body(&self) -> Option<&Body> {
         self.body.as_ref()
     }
+
+    /// Returns an independently consumable copy of this request's buffered
+    /// body, or `None` when the request has no body.
+    pub fn clone_body(&self) -> Result<Option<Body>, crate::RequestError> {
+        self.body
+            .as_ref()
+            .map(Body::try_duplicate_buffered)
+            .transpose()
+    }
+
+    /// Returns the configured cache mode exposed by the Fetch `Request` API.
+    pub fn cache(&self) -> CacheMode {
+        self.cache_mode
+    }
+
+    /// Returns the configured redirect mode exposed by the Fetch `Request` API.
+    pub fn redirect(&self) -> RedirectMode {
+        self.redirect_mode
+    }
     /// Returns the cache mode after applying Fetch's caller-validator rule.
     ///
     /// A default-mode request that already carries a conditional validator must
@@ -62,21 +81,44 @@ impl Request {
     pub(crate) fn redirect_mode(&self) -> RedirectMode {
         self.redirect_mode
     }
-    /// Returns the request destination used by browser policy.
-    pub(crate) fn destination(&self) -> RequestDestination {
+    /// Returns the resource destination used by browser security policy and generated headers.
+    pub fn destination(&self) -> RequestDestination {
         self.destination
+    }
+    /// Returns whether a user activation initiated this request.
+    ///
+    /// Browser policy uses this signal when deciding whether a navigation may
+    /// carry user-activation metadata. It is request-scoped and remains true
+    /// across redirects belonging to the same fetch.
+    pub fn has_user_activation(&self) -> bool {
+        self.user_activation
+    }
+    /// Returns whether the user started this request from browser UI (such
+    /// as an address typed in the toolbar) rather than a page.
+    ///
+    /// Fetch Metadata reports such navigations as `Sec-Fetch-Site: none`.
+    pub fn is_browser_initiated(&self) -> bool {
+        self.browser_initiated
     }
     /// Returns whether service-worker interception remains enabled.
     pub(crate) fn service_workers_mode(&self) -> ServiceWorkersMode {
         self.service_workers
     }
     /// Returns the request initiator category.
-    pub(crate) fn initiator(&self) -> InitiatorType {
+    pub fn initiator(&self) -> InitiatorType {
         self.initiator
     }
     /// Returns optional subresource-integrity metadata.
     pub(crate) fn integrity(&self) -> Option<&str> {
         self.integrity.as_deref()
+    }
+    /// Returns the request's cryptographic nonce metadata: the `nonce` of the
+    /// element that started it, such as a `<script nonce>`, or `None`.
+    ///
+    /// Content Security Policy checks compare it with the policy's
+    /// `'nonce-…'` sources.
+    pub fn cryptographic_nonce(&self) -> Option<&str> {
+        self.cryptographic_nonce.as_deref()
     }
     /// Returns whether Fetch keepalive lifetime was requested.
     pub(crate) fn keepalive(&self) -> bool {
@@ -101,6 +143,24 @@ impl Request {
     /// Returns the configured request mode.
     pub fn mode(&self) -> RequestMode {
         self.context.mode
+    }
+    /// Returns whether trusted loader metadata identifies a GET navigation.
+    ///
+    /// Requires Navigate mode, Document destination and initiator, GET, and a
+    /// nonopaque client origin. JavaScript Fetch bindings must never populate
+    /// these document fields from page input. This is in-process bookkeeping,
+    /// not an authorization token for future untrusted renderer IPC. POST/frame
+    /// navigations and document lifecycle handling remain unsupported here.
+    pub fn is_document_navigation(&self) -> bool {
+        self.mode() == RequestMode::Navigate
+            && self.method == Method::GET
+            && self.destination == RequestDestination::Document
+            && self.initiator == InitiatorType::Document
+            && self
+                .environment()
+                .origin
+                .as_ref()
+                .is_some_and(|origin| !origin.is_opaque())
     }
     /// Returns the configured credentials mode.
     pub fn credentials_mode(&self) -> CredentialsMode {

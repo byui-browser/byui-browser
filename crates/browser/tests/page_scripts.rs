@@ -97,6 +97,38 @@ fn window_onload_runs_after_page_scripts_finish() {
 }
 
 #[test]
+fn page_scripts_run_with_the_window_as_global_object() {
+    let session = BrowserRuntime::in_memory()
+        .open_page_session(
+            "<script>\
+                this.gbar_ = this.gbar_ || {};\
+                var h = this || self;\
+                var topLevelThisIsWindow = this === window && h === window;\
+             </script>\
+             <script>\
+                (function () { window.google = { kEI: 'k' }; }).call(this);\
+                var sloppyThisIsWindow = (function () { return this; })() === window;\
+                var googleKey = google.kEI;\
+             </script>",
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            browser::request_controller(None),
+            security_context(),
+        )
+        .expect("page session should open");
+
+    assert!(session.initial_script_errors().is_empty());
+    assert_eq!(
+        session.evaluate_script(
+            "topLevelThisIsWindow && sloppyThisIsWindow && globalThis === window && \
+             typeof window.gbar_ === 'object' && window.googleKey === 'k' && \
+             typeof window.document === 'object'"
+        ),
+        Ok(js::Value::Boolean(true))
+    );
+}
+
+#[test]
 fn inline_scripts_continue_after_errors_and_keep_diagnostics_in_order() {
     let session = BrowserRuntime::in_memory().open_page_session(
         "<script>var state = 'before'; throw 'first'; state = 'unreachable';</script>\
@@ -133,7 +165,15 @@ fn evaluating_scripts_reports_the_first_error_after_attempting_later_scripts() {
         .expect_err("the evaluation helper still reports errors to its caller");
 
     assert_eq!(error.message, "Uncaught first");
-    assert_eq!(console.messages.lock().unwrap().as_slice(), ["later"]);
+    // Uncaught errors are also echoed to the console, with their position.
+    assert_eq!(
+        console.messages.lock().unwrap().as_slice(),
+        [
+            "Uncaught first",
+            "later",
+            "Uncaught second\n    at about:blank (inline script 1):1:12"
+        ]
+    );
 }
 
 #[test]
@@ -178,6 +218,14 @@ fn runtime_policy_is_shared_by_cloned_handles_and_can_be_revoked() {
     assert!(!denied.can_write_storage());
 
     runtime.revoke_permission(&example, PermissionKind::Storage);
+    assert!(
+        !runtime
+            .security_context_for_url("https://example.com/")
+            .can_read_storage()
+    );
+
+    runtime.reset_permission(&example, PermissionKind::Storage);
+    assert!(denied.can_read_storage());
 
     let restored = runtime.security_context_for_url("https://example.com/other");
     assert!(restored.can_read_storage());
@@ -648,5 +696,94 @@ fn page_scripts_use_regular_expressions_to_build_and_update_the_dom() {
             .evaluate_script("document.getElementById('status').textContent")
             .unwrap(),
         js::Value::String("SIGN IN: two".into()),
+    );
+}
+
+#[test]
+fn open_page_storage_observes_denial_revocation_and_reset() {
+    let runtime = BrowserRuntime::in_memory();
+    let origin = Origin::new("https", "example.com", None);
+    let page = browser::Page {
+        url: "https://example.com/".into(),
+        html: "<main></main>".into(),
+        scripts: Vec::new(),
+        stylesheets: Vec::new(),
+        resources: Default::default(),
+    };
+    // Even callers supplying a standalone context receive the runtime policy.
+    let session = runtime
+        .open_page(
+            &page,
+            Arc::new(TestConsole::default()),
+            Arc::new(TestAlert::default()),
+            browser::request_controller_with_observer_and_policy(
+                None,
+                None,
+                runtime.permission_policy(),
+            ),
+            security_context(),
+        )
+        .expect("page session");
+    session.evaluate_script("var savedLocal = localStorage; var savedSession = sessionStorage; savedLocal.setItem('key', 'local'); savedSession.setItem('key', 'session')").unwrap();
+
+    runtime
+        .clone()
+        .deny_permission(origin.clone(), PermissionKind::Storage);
+    for source in [
+        "savedLocal.getItem('key')",
+        "savedLocal.setItem('key', 'changed')",
+        "savedLocal.removeItem('key')",
+        "savedLocal.clear()",
+        "savedLocal.key(0)",
+        "savedLocal.length",
+        "savedSession.getItem('key')",
+        "savedSession.setItem('key', 'changed')",
+        "savedSession.removeItem('key')",
+        "savedSession.clear()",
+        "savedSession.key(0)",
+        "savedSession.length",
+    ] {
+        assert!(
+            session.evaluate_script(source).is_err(),
+            "denied operation: {source}"
+        );
+    }
+    runtime.grant_permission(origin.clone(), PermissionKind::Storage);
+    assert_eq!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .unwrap(),
+        js::Value::String("local".into())
+    );
+    assert_eq!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .unwrap(),
+        js::Value::String("session".into())
+    );
+
+    runtime.revoke_permission(&origin, PermissionKind::Storage);
+    assert!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .is_err()
+    );
+    assert!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .is_err()
+    );
+    runtime.reset_permission(&origin, PermissionKind::Storage);
+    assert_eq!(
+        session
+            .evaluate_script("savedLocal.getItem('key')")
+            .unwrap(),
+        js::Value::String("local".into())
+    );
+    assert_eq!(
+        session
+            .evaluate_script("savedSession.getItem('key')")
+            .unwrap(),
+        js::Value::String("session".into())
     );
 }

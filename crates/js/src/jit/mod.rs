@@ -59,13 +59,22 @@
 //! stay in program order; lowering never reorders or removes them.
 
 mod deopt;
+mod engine;
 mod guard;
 mod ir;
 mod lower;
+pub mod native;
+mod osr;
+mod profile;
+mod select;
 
 pub use deopt::{
-    DeoptError, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState, HandlerState,
-    MaterializedFrame, RemainingBudget, ReturnKind, SlotState,
+    DeoptError, DeoptExit, DeoptReason, DeoptSite, DeoptState, FrameContext, FrameState,
+    HandlerState, MaterializedFrame, RemainingBudget, ReturnKind, SafePoint, SlotState,
+};
+pub use engine::{
+    ArtifactState, BackendOutcome, BackendSlot, CallPlan, CallRequest, CodeKey, CompiledArtifact,
+    ExecutionTier, JitEngine, JitStats, OptimizedBackend, TierDecision, TierInput, TierPolicy,
 };
 pub use guard::{
     CodeValidity, Guard, GuardFailure, GuardFailureReason, GuardPoint, PropertyAssumption,
@@ -76,3 +85,11 @@ pub use ir::{
     Terminator, ValueId, VerifyError,
 };
 pub use lower::{LowerError, MalformedReason, lower_chunk, lower_function};
+pub use native::{
+    BackendError, Budget, Charge, CodeMemory, Exit, ExitReason, MAX_CODE_BYTES, MemoryState,
+    NativeBackend, NativeCode, NativeStats, TargetArch,
+};
+pub(crate) use osr::OsrSession;
+pub use osr::{LoopKey, LoopRecord, OsrArtifact, OsrEntry, OsrOutcome, OsrRejection, ScriptId};
+pub use profile::{FunctionCounters, ProfileSnapshot, TierUpReason, TierUpRequest};
+pub use select::{BACKEND_ENV, BackendReport, BackendRequest, Unavailable, select_backend};

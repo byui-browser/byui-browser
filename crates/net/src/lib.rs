@@ -58,6 +58,7 @@ mod tests;
 pub use api::{
     body::{Blob, Body, BodyStatus, FormData, FormDataEntry},
     cancellation::{AbortController, AbortSignal},
+    client_hints::ClientHints,
     config::Config,
     diagnostics::{NetworkEvent, NetworkObserver, NetworkPhase},
     error::{ProviderErrorKind, RequestError},
@@ -67,16 +68,18 @@ pub use api::{
         SchemeProviders, SchemeResource,
     },
     request::{
-        CacheMode, CredentialsMode, FetchContext, FetchEnvironment, InitiatorType,
+        CacheMode, CredentialsMode, DocumentPolicy, FetchContext, FetchEnvironment, InitiatorType,
         NetworkPartitionKey, Origin, RedirectMode, Referrer, ReferrerPolicy, Request,
         RequestDestination, RequestDuplex, RequestMode, RequestPriority, ServiceWorkersMode,
     },
     response::{Response, ResponseType},
     services::{
         CachePartitionService, CookieService, RequestPolicyService, ResponseInfo,
-        ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerService,
+        ResponsePolicyService, ServiceWorkerDecision, ServiceWorkerRefusal, ServiceWorkerResponse,
+        ServiceWorkerService,
     },
 };
+pub use api::{fetch_metadata, html_encoding};
 pub use engine::{RequestController, RequestControllerBuilder};
 pub use http::{HeaderName, HeaderValue, Method};
 pub use url::Url;

@@ -1,5 +1,4 @@
-#[path = "html5_entities.rs"]
-mod html5_entities;
+use super::html5_entities;
 
 /// Decodes HTML named and numeric character references in text or attribute values.
 pub(crate) fn decode_html_entities(input: &str, in_attribute: bool) -> String {

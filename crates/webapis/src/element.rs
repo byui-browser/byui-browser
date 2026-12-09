@@ -9,7 +9,9 @@ use crate::document::{Document, script_element_object};
 use crate::node_tree::NodeInput;
 
 // One submodule per Element API; each installs its members on the wrapper.
+mod activation;
 mod append;
+mod check_validity;
 mod children;
 mod class_list;
 mod class_name;
@@ -24,19 +26,42 @@ mod first_child;
 #[cfg(test)]
 mod first_element_child;
 mod focus;
+mod form;
+mod form_action;
+mod form_elements;
+mod form_enctype;
+pub(crate) mod form_submission;
+mod form_target;
 mod get_elements_by_class_name;
 pub(crate) mod get_elements_by_tag_name;
 mod has_attribute;
+mod html_element;
+mod input;
+mod input_type;
 #[cfg(test)]
 mod last_element_child;
+mod link;
+mod matches;
 #[cfg(test)]
 mod node_type;
+mod options;
 #[cfg(test)]
 mod parent_element;
 #[cfg(test)]
 mod parent_node;
 mod prepend;
 mod query_selector;
+mod reset;
+mod select;
+mod select_selected_index;
+mod shadow_root;
+pub(crate) mod style;
+mod textarea;
+
+pub(crate) use activation::{
+    PreActivation, activate, activation_target, cancel_activation, pre_activate,
+};
+pub(crate) use focus::{blur_element, focus_node, is_focusable};
 
 /// Script-visible view of a DOM element.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
@@ -103,15 +128,18 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     let node = element.node;
     object.set("__nodeId", Value::Number(node.get() as f64));
     object.set("localName", Value::String(element.local_name.clone()));
-    let style_value = element
-        .get_attribute("style")
-        .map_or_else(String::new, str::to_owned);
-    let style = Object::new();
-    style.set("cssText", Value::String(style_value.clone()));
-    for (name, value) in parse_inline_style(&style_value) {
-        style.set(css_property_to_js(&name), Value::String(value));
-    }
-    object.set("style", Value::Object(style));
+    object.set_read_only(
+        "namespaceURI",
+        Value::String(
+            match element.namespace {
+                html::Namespace::Html => "http://www.w3.org/1999/xhtml",
+                html::Namespace::Svg => "http://www.w3.org/2000/svg",
+                html::Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+            }
+            .into(),
+        ),
+    );
+    object.set_read_only("style", Value::Object(style::style_object(node, &document)));
     let get_attribute_document = document.clone();
     object.set_method(
         "getAttribute",
@@ -129,12 +157,17 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     object.set_method(
         "setAttribute",
         Arc::new(move |arguments| {
-            let [Value::String(qualified_name), Value::String(value)] = arguments else {
-                log::debug!("Element.setAttribute() called with invalid arguments; ignored");
-                return Err(JsError::new(
-                    "Element.setAttribute() expects a qualified name and value string",
+            // Both arguments are DOMStrings: WebIDL converts numbers,
+            // booleans, null, and objects with ToString.
+            let [qualified_name, value, ..] = arguments else {
+                log::debug!("Element.setAttribute() called with fewer than 2 arguments");
+                return Err(thrown_exception(
+                    "TypeError",
+                    "Element.setAttribute() requires 2 arguments",
                 ));
             };
+            let qualified_name = &qualified_name.to_string();
+            let value = &value.to_string();
             let old_value = {
                 let document = set_attribute_document.lock().unwrap();
                 document
@@ -166,44 +199,86 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
         }),
     );
     let remove_document = document.clone();
-    let remove_target = object.clone();
+    let is_select = element.namespace == Namespace::Html && element.local_name == "select";
     object.set_method(
         "remove",
-        Arc::new(move |_| {
-            let was_connected = remove_document.lock().unwrap().is_connected(node);
-            let evaluator = remove_document.lock().unwrap().event_evaluator.clone();
-            remove_document.lock().unwrap().remove(node);
-            if was_connected {
-                invoke_lifecycle_callback(
-                    &remove_target,
-                    "disconnectedCallback",
-                    evaluator.as_ref(),
-                );
+        Arc::new(move |arguments| {
+            if is_select && !arguments.is_empty() {
+                let index = select_remove_index(arguments.first().unwrap());
+                if index >= 0
+                    && let Some(option) = options::option_nodes(&remove_document, node)
+                        .get(index as usize)
+                        .copied()
+                {
+                    crate::node::remove_node(&remove_document, option);
+                }
+                return Ok(Value::Undefined);
             }
+            crate::node::remove_node(&remove_document, node);
             Ok(Value::Undefined)
         }),
     );
     define_element_properties(&object, &element, &document);
+    form_enctype::install(&object, &element, &document);
     define_tree_methods(&object, node, &document);
     append::install(&object, &element, &document);
     children::install(&object, &element, &document);
+    options::install(&object, &element, &document);
     class_list::install(&object, &element, &document);
     class_name::install(&object, &element, &document);
+    shadow_root::install(&object, &element, &document);
     closest::install(&object, &element, &document);
     dataset::install(&object, &element, &document);
     focus::install(&object, &element, &document);
+    form::install(&object, &element, &document);
+    form_action::install(&object, &element, &document);
+    form_target::install(&object, &element, &document);
     get_elements_by_class_name::install(&object, &element, &document);
     get_elements_by_tag_name::install(&object, &element, &document);
     has_attribute::install(&object, &element, &document);
+    matches::install(&object, &element, &document);
     query_selector::install(&object, &element, &document);
     prepend::install(&object, &element, &document);
+    check_validity::install(&object, &element, &document);
+    form_submission::install(&object, &element, &document);
+    textarea::install(&object, &element, &document);
+    form_elements::install(&object, &element, &document);
+    input::install(&object, &element, &document);
+    input_type::install(&object, &element, &document);
+    link::install(&object, &element, &document);
+    link::install_style_sheet_owner(&object, &element, &document);
+    reset::install(&object, &element, &document);
+    select_selected_index::install(&object, &element, &document);
+    select::install(&object, &element, &document);
+    html_element::install(&object, &element, &document);
     crate::node::install(&object, node, &document);
     object
 }
 
-/// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`,
-/// `clientHeight`, `ownerDocument`, and `querySelectorAll` on an element
-/// wrapper.
+/// Converts an argument using Web IDL's signed 32-bit `long` conversion.
+fn select_remove_index(value: &Value) -> i32 {
+    let number = match value {
+        Value::Number(number) => *number,
+        Value::Boolean(value) => f64::from(u8::from(*value)),
+        Value::String(value) => value.trim().parse::<f64>().unwrap_or(f64::NAN),
+        Value::Null => 0.0,
+        Value::Undefined => f64::NAN,
+        _ => value.to_string().trim().parse::<f64>().unwrap_or(f64::NAN),
+    };
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
+    if modulo >= 2_147_483_648.0 {
+        (modulo - 4_294_967_296.0) as i32
+    } else {
+        modulo as i32
+    }
+}
+
+/// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`, `clientHeight`,
+/// `clientTop`, `offsetHeight`, `ownerDocument`, and `querySelectorAll` on an
+/// element wrapper.
 fn define_element_properties(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     let node = element.node;
     // An element's qualified name never changes, so `tagName` is a constant:
@@ -213,6 +288,7 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         Namespace::Svg | Namespace::MathMl => element.local_name.clone(),
     };
     object.set_read_only("tagName", Value::String(tag_name));
+    crate::scroll::define_scroll_properties(object, node, document);
     let offset_parent_document = document.clone();
     object.define_accessor(
         "offsetParent",
@@ -294,6 +370,28 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         None,
     );
 
+    // `innerHTML`: see `Document::set_inner_html` for the parsing limits.
+    let inner_html_document = document.clone();
+    let inner_html_setter_document = document.clone();
+    object.define_accessor(
+        "innerHTML",
+        Arc::new(move || {
+            let html = inner_html_document.lock().unwrap().inner_html_of(node);
+            Ok(Value::String(html.unwrap_or_default()))
+        }),
+        Some(Arc::new(move |value| {
+            let markup = match value {
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            inner_html_setter_document
+                .lock()
+                .unwrap()
+                .set_inner_html(node, &markup)
+                .map_err(|error| JsError::new(error.to_string()))
+        })),
+    );
+
     let outer_html_document = document.clone();
     object.define_accessor(
         "outerHTML",
@@ -325,6 +423,58 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         );
     }
 
+    // CSSOM View: clientTop is the top border edge width, or zero when the
+    // element has no associated CSS box.
+    let client_top_document = document.clone();
+    object.define_accessor(
+        "clientTop",
+        Arc::new(move || {
+            let client_top = client_top_document.lock().unwrap().client_top(node);
+            Ok(Value::Number(client_top))
+        }),
+        None,
+    );
+
+    // CSSOM View §6: clientLeft is the physical left border width plus any
+    // scrollbar occupying the space between the left padding and border
+    // edges. The Command Node bridge does not currently model scrollbars.
+    let client_left_document = document.clone();
+    object.define_accessor(
+        "clientLeft",
+        Arc::new(move || {
+            let client_left = client_left_document.lock().unwrap().client_left(node);
+            Ok(Value::Number(client_left))
+        }),
+        None,
+    );
+
+    // CSSOM View §7: offsetHeight is the integer height of the first border
+    // box. The Command Node bridge supplies the supported border-box model;
+    // detached, display:none, and inline elements have no associated box.
+    let offset_height_document = document.clone();
+    object.define_accessor(
+        "offsetHeight",
+        Arc::new(move || {
+            let height = offset_height_document.lock().unwrap().offset_height(node);
+            Ok(Value::Number(height))
+        }),
+        None,
+    );
+
+    // CSSOM View §7: offsetLeft is zero for the body and for elements without
+    // an associated box. The webapis command-node path does not expose layout
+    // box positions yet, so the supported result is zero for all snapshots.
+    let offset_left_document = document.clone();
+    object.define_accessor(
+        "offsetLeft",
+        Arc::new(move || {
+            let document = offset_left_document.lock().unwrap();
+            let _ = document.element_snapshot(node);
+            Ok(Value::Number(0.0))
+        }),
+        None,
+    );
+
     let query_document = document.clone();
     object.set_method(
         "querySelectorAll",
@@ -351,7 +501,8 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
     );
 }
 
-/// Defines `removeChild`, `replaceChild`, `replaceChildren`, and `before`.
+/// Defines `removeChild`, `replaceChild`, `replaceChildren`, `before`, and
+/// `replaceWith`.
 fn define_tree_methods(object: &Object, node: NodeID, document: &Arc<Mutex<Document>>) {
     let replace_children_document = document.clone();
     object.set_method(
@@ -409,6 +560,24 @@ fn define_tree_methods(object: &Object, node: NodeID, document: &Arc<Mutex<Docum
             }
             mutate_tree(&after_document, &inserted, &[], |document| {
                 document.after(node, &inputs)
+            })?;
+            Ok(Value::Undefined)
+        }),
+    );
+
+    let replace_with_document = document.clone();
+    object.set_method(
+        "replaceWith",
+        Arc::new(move |arguments| {
+            let (inputs, inserted) = node_inputs(arguments);
+            let target = replace_with_document
+                .lock()
+                .unwrap()
+                .cached_script_element(node)
+                .into_iter()
+                .collect::<Vec<_>>();
+            mutate_tree(&replace_with_document, &inserted, &target, |document| {
+                document.replace_with(node, &inputs)
             })?;
             Ok(Value::Undefined)
         }),
@@ -551,6 +720,7 @@ fn mutate_tree(
             }
             if is_connected {
                 invoke_lifecycle_callback(object, "connectedCallback", evaluator.as_ref());
+                crate::document::notify_script_connected(document, object);
             }
         } else if was_connected && !is_connected {
             invoke_lifecycle_callback(object, "disconnectedCallback", evaluator.as_ref());
@@ -577,7 +747,7 @@ pub(crate) fn wrap_element(document: &Arc<Mutex<Document>>, node: NodeID) -> JsR
 
 /// Builds a thrown exception object whose `name` and `message` a `catch`
 /// clause can read.
-pub(super) fn thrown_exception(name: &str, message: &str) -> JsError {
+pub(crate) fn thrown_exception(name: &str, message: &str) -> JsError {
     let exception = Object::new();
     exception.set("name", Value::String(name.to_owned()));
     exception.set("message", Value::String(message.to_owned()));
@@ -727,7 +897,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_element_get_attribute_to_javascript() {
-        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -748,8 +918,7 @@ mod tests {
     #[test]
     fn element_style_exposes_inline_css2_declarations_as_camel_case_properties() {
         let html_document = parse_raw_html(
-            "<main id='app' style='color: red; background-color: blue; color: green; broken'></main>"
-                .to_owned(),
+            "<main id='app' style='color: red; background-color: blue; color: green; broken'></main>",
         );
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
@@ -776,7 +945,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_element_set_attribute_to_javascript() {
-        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='app' data-state='ready'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -802,7 +971,7 @@ mod tests {
 
     #[test]
     fn javascript_can_create_and_append_an_element_to_the_document_tree() {
-        let html_document = parse_raw_html("<main id='root'></main>".to_owned());
+        let html_document = parse_raw_html("<main id='root'></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -815,9 +984,86 @@ mod tests {
     }
 
     #[test]
+    fn select_remove_without_an_argument_removes_the_select_element() {
+        let mut realm =
+            realm_with("<main id='root'><select id='choice'><option>A</option></select></main>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(); document.getElementById('choice') === null && document.getElementById('root').children.length === 0",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_with_an_index_removes_only_that_option() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='first'>A</option><optgroup><option id='second'>B</option></optgroup><option id='third'>C</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var select = document.getElementById('choice'); select.remove(1); document.getElementById('first') !== null && document.getElementById('second') === null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "select.remove(99); document.getElementById('first') !== null && document.getElementById('third') !== null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_converts_long_indices_and_options_remove_uses_same_path() {
+        let mut realm = realm_with(
+            "<select id='choice'><option id='a'>A</option><option id='b'>B</option><option id='c'>C</option><option id='d'>D</option></select>",
+        );
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); s.remove(true); s.remove(Infinity); s.remove(-4294967295); s.options.remove(0); s.options.length === 0 && document.getElementById('a') === null && document.getElementById('b') === null && document.getElementById('c') === null && document.getElementById('d') === null",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_options_skip_non_option_subtrees_and_nested_optgroups() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = document.getElementById('choice'); var direct = document.createElement('option'); direct.id = 'direct'; s.appendChild(direct); var group = document.createElement('optgroup'); var grouped = document.createElement('option'); grouped.id = 'grouped'; group.appendChild(grouped); var nestedGroup = document.createElement('optgroup'); var nested = document.createElement('option'); nested.id = 'nested'; nestedGroup.appendChild(nested); group.appendChild(nestedGroup); s.appendChild(group); var list = document.createElement('datalist'); var listed = document.createElement('option'); listed.id = 'listed'; list.appendChild(listed); s.appendChild(list); var innerSelect = document.createElement('select'); var inner = document.createElement('option'); inner.id = 'inner'; innerSelect.appendChild(inner); s.appendChild(innerSelect); s.options.length === 2 && s.options[0] === direct && s.options[1] === grouped",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn select_remove_notifies_lifecycle_for_removed_option_descendants() {
+        let mut realm = realm_with("<select id='choice'></select>");
+
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var log = ''; class XChild { disconnectedCallback() { log += 'out;'; } } customElements.define('x-child', XChild); var s = document.getElementById('choice'); var option = document.createElement('option'); var child = document.createElement('x-child'); option.appendChild(child); s.appendChild(option); s.remove(0); log === 'out;'",
+            ),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
     fn element_get_attribute_matches_html_names_case_insensitively() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<main id='app' data-state='ready' data-state='first'></main>".to_owned(),
+            "<main id='app' data-state='ready' data-state='first'></main>",
         ));
         let element = document.get_element_by_id("app").expect("app element");
 
@@ -848,7 +1094,7 @@ mod tests {
         let mut realm = Realm::new();
         register_document(
             &mut realm,
-            Document::from_html_document(&parse_raw_html(markup.to_owned())),
+            Document::from_html_document(&parse_raw_html(markup)),
         )
         .unwrap();
         realm
@@ -884,7 +1130,7 @@ mod tests {
         );
         assert!(
             realm
-                .evaluate_script("document.getElementById('root').querySelectorAll('div > p')")
+                .evaluate_script("document.getElementById('root').querySelectorAll('div >')")
                 .unwrap_err()
                 .to_string()
                 .contains("SyntaxError")
@@ -972,6 +1218,85 @@ mod tests {
                  created.setAttribute('style', 'width: 10px'); created.clientWidth"
             ),
             Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_client_top_reports_top_border_or_zero_without_a_box() {
+        let mut realm = realm_with(
+            "<div id='box' style='border-top-width: 3px; border-top-style: solid'></div>\
+             <div id='hidden' style='display: none; border-top-width: 7px'></div>\
+             <span id='inline' style='display: inline; border-top-width: 9px'></span>",
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('box').clientTop"),
+            Value::Number(3.0)
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('hidden').clientTop"),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('inline').clientTop"),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            eval(&mut realm, "document.createElement('div').clientTop"),
+            Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_client_left_reports_physical_left_border_or_zero_without_a_box() {
+        let mut realm = realm_with(
+            "<div id='ltr' style='border-left: 3px solid; border-right: 7px solid'></div>\
+             <div id='rtl' style='direction: rtl; border-left: 3px solid; border-right: 7px solid'></div>\
+             <span id='inline' style='display: inline; border-left: 9px solid'></span>",
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('ltr').clientLeft + ':' + \
+                 document.getElementById('rtl').clientLeft + ':' + \
+                 document.getElementById('inline').clientLeft"
+            ),
+            string("3:3:0")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var detached = document.createElement('div'); \
+                 detached.style.borderLeft = '11px solid'; detached.clientLeft"
+            ),
+            Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_offset_height_reports_the_cssom_border_box_height() {
+        let mut realm = realm_with(
+            "<div id='content' style='height: 40px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='border' style='box-sizing: border-box; height: 50px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='fractional' style='height: 10.5px'></div>\
+             <div id='hidden' style='display: none; height: 20px'></div>\
+             <span id='inline' style='display: inline; height: 20px'></span>",
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('content').offsetHeight + ':' + \
+                 document.getElementById('border').offsetHeight + ':' + \
+                 document.getElementById('fractional').offsetHeight"
+            ),
+            string("55:50:11")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('hidden').offsetHeight + ':' + \
+                 document.getElementById('inline').offsetHeight"
+            ),
+            string("0:0")
         );
     }
 
@@ -1065,6 +1390,65 @@ mod tests {
                 "document.createElement('p').before('ignored'); 'ok'"
             ),
             string("ok")
+        );
+    }
+
+    #[test]
+    fn element_replace_with_replaces_with_nodes_strings_and_fragments() {
+        let mut realm = realm_with("<div id='p'><a id='one'></a><a id='two'></a></div>");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var one = document.getElementById('one'); \
+                 var two = document.getElementById('two'); \
+                 var fragment = document.createDocumentFragment(); \
+                 fragment.appendChild(document.createElement('b')); \
+                 fragment.appendChild(document.createTextNode('fragment text')); \
+                 one.replaceWith('before', two, fragment, 7); \
+                 document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">before<a id=\"two\"></a><b></b>fragment text7</div>")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "two.replaceWith(); document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">before<b></b>fragment text7</div>")
+        );
+    }
+
+    #[test]
+    fn element_replace_with_handles_self_and_detached_targets() {
+        let mut realm = realm_with("<div id='p'><a id='one'></a></div>");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var one = document.getElementById('one'); one.replaceWith('x', one, 'y'); \
+                 document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">xy</div>")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "one.replaceWith('ignored'); document.getElementById('p').outerHTML"
+            ),
+            string("<div id=\"p\">xy</div>")
+        );
+    }
+
+    #[test]
+    fn element_replace_with_rejects_invalid_document_content_without_mutation() {
+        let mut realm = realm_with("<div id='p'><span id='target'></span></div>");
+        assert!(realm
+            .evaluate_script(
+                "var target = document.getElementById('target'); target.replaceWith(target.parentNode)"
+            )
+            .is_err());
+        assert_eq!(
+            eval(&mut realm, "target.outerHTML"),
+            string("<span id=\"target\"></span>")
         );
     }
 

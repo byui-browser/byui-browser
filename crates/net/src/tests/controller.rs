@@ -23,6 +23,147 @@ struct EventLog(Mutex<Vec<NetworkEvent>>);
 
 struct TestCachePartition;
 
+#[derive(Default)]
+struct UpgradeTrace(Mutex<Vec<String>>);
+
+impl crate::RequestPolicyService for UpgradeTrace {
+    fn check_request(&self, request: &Request) -> Result<(), RequestError> {
+        assert_eq!(
+            request
+                .environment()
+                .document_policy
+                .as_ref()
+                .unwrap()
+                .content_security_policies,
+            ["upgrade-insecure-requests"]
+        );
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("policy:{}", request.active_url()));
+        Ok(())
+    }
+}
+
+impl crate::ResponsePolicyService for UpgradeTrace {
+    fn check_response(
+        &self,
+        _request: &Request,
+        _info: &crate::ResponseInfo,
+    ) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
+
+impl crate::CookieService for UpgradeTrace {
+    fn cookie_header(&self, _request: &Request) -> Result<Option<String>, RequestError> {
+        Ok(None)
+    }
+
+    fn store_set_cookie(
+        &self,
+        _request: &Request,
+        _values: &[HeaderValue],
+    ) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
+
+impl crate::ServiceWorkerService for UpgradeTrace {
+    fn service_worker(
+        &self,
+        _request: &Request,
+    ) -> Result<crate::ServiceWorkerDecision, RequestError> {
+        Ok(crate::ServiceWorkerDecision::Network)
+    }
+}
+
+impl CachePartitionService for UpgradeTrace {
+    fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
+        Ok(String::new())
+    }
+}
+
+impl crate::transport::Transport for UpgradeTrace {
+    fn send(
+        &self,
+        hop: crate::api::request::ValidatedHop,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::api::response::InternalResponse, RequestError>,
+                > + Send,
+        >,
+    > {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("transport:{}", hop.url));
+        // This transport never opens a socket, even if an HTTP URL reaches it.
+        let mut headers = reqwest::header::HeaderMap::new();
+        let (status, body) = match hop.url.path() {
+            "/start" => {
+                headers.insert(
+                    "location",
+                    HeaderValue::from_static("http://app.test:80/final"),
+                );
+                (StatusCode::FOUND, Body::null())
+            }
+            "/final" => (StatusCode::OK, Body::from_bytes(b"secure body".to_vec())),
+            path => panic!("unexpected fake transport path: {path}"),
+        };
+        let response = crate::api::response::InternalResponse::from_http_parts(
+            status,
+            headers,
+            hop.url.to_string(),
+            hop.request.context(),
+            body,
+            false,
+            false,
+        );
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+#[test]
+fn insecure_request_upgrade_precedes_initial_and_redirect_transport() {
+    let trace = Arc::new(UpgradeTrace::default());
+    let mut controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(trace.clone())
+        .build()
+        .unwrap();
+    Arc::get_mut(&mut controller.inner)
+        .expect("fresh controller has one owner")
+        .scheduler = crate::scheduling::RequestScheduler::new(trace.clone(), 1, None);
+    let document = crate::Url::parse("https://app.test/").unwrap();
+    let mut environment = crate::FetchEnvironment::from_url(document.clone()).unwrap();
+    environment.document_policy = Some(crate::DocumentPolicy {
+        document_url: document,
+        content_security_policies: vec!["upgrade-insecure-requests".into()],
+        block_external_network: false,
+        reporting_endpoints: Vec::new(),
+    });
+    let mut request = Request::get("http://app.test:80/start");
+    request.set_environment(environment);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let response = runtime.block_on(controller.fetch(request)).unwrap();
+    assert_eq!(response.url, "https://app.test/final");
+    assert!(response.redirected);
+    assert_eq!(
+        runtime.block_on(response.body.bytes()).unwrap(),
+        b"secure body"
+    );
+    assert_eq!(
+        *trace.0.lock().unwrap(),
+        [
+            "policy:https://app.test/start",
+            "transport:https://app.test/start",
+            "policy:https://app.test/final",
+            "transport:https://app.test/final",
+        ]
+    );
+}
+
 impl CachePartitionService for TestCachePartition {
     fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
         Ok("controller-cache-test".into())
@@ -93,7 +234,7 @@ fn default_config_sets_pool_and_identity() {
 
     assert_eq!(config.pool_max_idle_per_host, 8);
     assert!(config.pool_idle_timeout.is_some());
-    assert_eq!(config.user_agent.unwrap(), "byui-browser/0.1");
+    assert_eq!(config.user_agent.unwrap(), common::USER_AGENT);
 }
 
 #[test]

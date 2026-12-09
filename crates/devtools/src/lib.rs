@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 pub mod compat;
+pub mod elements;
 pub mod network;
 pub mod performance;
+pub mod storage;
 
 /// Severity of a console entry, mirroring `console.log` / `warn` / `error`.
 // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the

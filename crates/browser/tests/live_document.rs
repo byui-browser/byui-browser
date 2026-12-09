@@ -189,6 +189,23 @@ fn click_listener_changes_reach_the_live_document_with_stable_node_ids() {
 }
 
 #[test]
+fn dispatch_unload_runs_window_listeners_and_microtasks_once() {
+    let (session, _) = open(&inline_page(
+        "<main></main>",
+        "var order = ''; window.addEventListener('unload', () => { order += 'listener'; queueMicrotask(() => { order += '|microtask'; }); }); window.onunload = () => { order += '|attribute'; };",
+    ));
+
+    session.dispatch_unload().expect("unload should dispatch");
+    session
+        .dispatch_unload()
+        .expect("repeated unload should be a no-op");
+    assert_eq!(
+        session.evaluate_script("order"),
+        Ok(js::Value::String("listener|attribute|microtask".into()))
+    );
+}
+
+#[test]
 fn welcome_page_oak_toggle_switches_the_tree_class() {
     let page = browser::welcome_page();
     let (session, navigations) = open(&page);

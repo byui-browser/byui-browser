@@ -1,0 +1,31 @@
+[package]
+name = "mcp"
+description = "Model Context Protocol server that lets AI assistants drive BYUI Browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "byui-browser-mcp"
+path = "src/main.rs"
+
+[dependencies]
+log = { workspace = true }
+common = { workspace = true }
+browser = { workspace = true }
+html = { workspace = true }
+net = { workspace = true }
+webapis = { workspace = true }
+js = { workspace = true }
+serde_json = "1"
+
+[dev-dependencies]
+security = { workspace = true }
+
+[lints]
+workspace = true

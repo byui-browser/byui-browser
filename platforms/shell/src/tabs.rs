@@ -7,6 +7,7 @@ use std::time::Instant;
 use tiny_skia::Pixmap;
 
 use crate::{
+    console_input::ConsoleInput,
     content::{PageEvents, PageLayout},
     elements_panel::ElementsPanel,
     find_in_page::FindInPage,
@@ -29,10 +30,17 @@ pub(crate) struct TabState {
     pub address: String,
     pub address_before_edit: String,
     pub loaded_page: Option<browser::Page>,
+    /// Whether the displayed document is the browser-generated load failure page.
+    pub error_document: bool,
+    /// Saved failing target, independent of edits in the address field.
+    pub failed_address: Option<String>,
     /// The DOM page scripts last changed, tagged with the `document_id` of
     /// the script run that changed it. Layout uses it in place of
     /// `loaded_page.html` while that run is current.
     pub live_document: Option<(u64, html::HTMLDocument)>,
+    /// The author style sheets page scripts last left, for laying out
+    /// [`Self::live_document`]; `None` keeps `loaded_page.stylesheets`.
+    pub live_stylesheets: Option<std::sync::Arc<[String]>>,
     pub page: Option<((u32, u32), Pixmap)>,
     pub page_layout: Option<PageLayout>,
     /// Whether [`Self::page_layout`] was built with an outdated
@@ -45,6 +53,12 @@ pub(crate) struct TabState {
     /// CSS pointer and focus state (`:hover`, `:active`, `:focus`) for this
     /// tab's document; reset when another document is shown.
     pub selector_state: css::SelectorState,
+    /// The page's focused element and text-control caret, as its session
+    /// last reported them.
+    pub page_focus: crate::content::PageFocus,
+    /// A focused single-line field scrolled horizontally to keep its caret
+    /// visible, and the byte offset of the first character it shows.
+    pub control_scroll: Option<(html::NodeID, usize)>,
     /// Wall-clock origin of this document's CSS animation timeline, after its first layout.
     pub animation_clock: Option<Instant>,
     /// Next visible animation sample. Hidden tabs keep their clock without frame wakeups.
@@ -62,6 +76,8 @@ pub(crate) struct TabState {
     pub devtools_panel: Option<ElementsPanel>,
     pub network_log: devtools::network::NetworkLog,
     pub console: Arc<Mutex<devtools::Console>>,
+    /// Prompt and command history belonging to this tab's live page session.
+    pub console_input: ConsoleInput,
     pub performance: Arc<Mutex<devtools::performance::PerformanceLog>>,
     pub history_rollback: Option<BrowserState>,
     pub audit_id: u64,
@@ -88,11 +104,16 @@ impl TabState {
             address: "byui://welcome".into(),
             address_before_edit: "byui://welcome".into(),
             loaded_page: None,
+            error_document: false,
+            failed_address: None,
             live_document: None,
+            live_stylesheets: None,
             page: None,
             page_layout: None,
             page_layout_stale: false,
             selector_state: css::SelectorState::default(),
+            page_focus: crate::content::PageFocus::default(),
+            control_scroll: None,
             animation_clock: None,
             next_animation_frame: None,
             selection: None,
@@ -107,6 +128,7 @@ impl TabState {
             devtools_panel: None,
             network_log: devtools::network::NetworkLog::new(),
             console: Arc::new(Mutex::new(devtools::Console::new())),
+            console_input: ConsoleInput::default(),
             performance: Arc::new(Mutex::new(devtools::performance::PerformanceLog::new())),
             history_rollback: None,
             audit_id: 0,
@@ -135,7 +157,7 @@ pub(crate) fn page_title(page: &browser::Page, address: &str) -> String {
     }) {
         return "Welcome".into();
     }
-    let document = html::parse_raw_html(page.html.clone());
+    let document = html::parse_raw_html(&page.html);
     if let Some((index,_))=document.get_nodes().iter().enumerate().find(|(_,node)| {
         matches!(node.get_kind(),html::NodeKind::Element(element) if element.get_name().eq_ignore_ascii_case("title"))
     }) {

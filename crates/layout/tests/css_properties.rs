@@ -116,7 +116,7 @@ fn text_overflow_ellipsis_reaches_paint_with_a_clip() {
 
 #[test]
 fn animated_minimum_height_changes_layout_and_paint() {
-    let doc = html::parse_raw_html("<html><body><div id='a'></div></body></html>".to_owned());
+    let doc = html::parse_raw_html("<html><body><div id='a'></div></body></html>");
     let sheets = [css::parse_stylesheet(
         "body { margin:0 } @keyframes grow { from { min-height:20px } to { min-height:100px } } #a { background-color:red; animation:grow 2s linear forwards }",
     )];
@@ -183,6 +183,36 @@ fn break_all_wraps_long_words_but_nowrap_disables_it() {
         200.0,
     );
     assert_eq!(find(&tree.root, id(&doc, "a")).unwrap().lines.len(), 1);
+}
+
+#[test]
+fn letter_spacing_expands_inline_advance_and_reaches_paint() {
+    let (_, tree) = lay_out(
+        "<p>ab</p>",
+        "body { margin: 0 } p { margin: 0; font-size: 16px; letter-spacing: 2px; white-space: nowrap }",
+        200.0,
+    );
+    let text = tree
+        .paint_order()
+        .into_iter()
+        .find_map(|item| match item {
+            PaintItem::Text(text) => Some(text),
+            _ => None,
+        })
+        .expect("text fragment");
+
+    assert_eq!(text.letter_spacing, 2.0);
+    assert_eq!(text.rect.width, 20.0);
+    assert!(
+        paint::paint_document(&tree)
+            .items
+            .iter()
+            .any(|item| matches!(
+                item,
+                paint::DisplayItem::Text { text, letter_spacing, .. }
+                    if text == "ab" && *letter_spacing == 2.0
+            ))
+    );
 }
 
 #[test]

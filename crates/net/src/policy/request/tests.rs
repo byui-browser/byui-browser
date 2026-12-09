@@ -133,17 +133,14 @@ fn navigation_mode_is_available_only_to_file_providers() {
 }
 
 #[test]
-/// Verifies unsupported integrity metadata fails before transport.
-fn unsupported_integrity_is_rejected_before_transport() {
+/// Verifies malformed integrity metadata fails before transport.
+fn malformed_integrity_is_rejected_before_transport() {
     let mut request = Request::get("https://example.test/data");
     request.set_integrity(Some("sha256-example".into()));
     let error = RequestPolicy
         .validate_request(&request, 65_536)
         .unwrap_err();
-    assert!(matches!(
-        error,
-        RequestError::UnsupportedFeature("subresource integrity")
-    ));
+    assert!(matches!(error, RequestError::IntegrityMetadata));
 }
 
 #[test]
@@ -169,4 +166,51 @@ fn keepalive_request_is_rejected_until_lifetime_is_supported() {
         error,
         RequestError::UnsupportedFeature("keepalive lifetime")
     ));
+}
+
+#[test]
+fn http_navigation_requires_browser_document_metadata_and_supports_only_get() {
+    let mut request = Request::get("https://example.test/page");
+    request.set_mode(crate::RequestMode::Navigate).unwrap();
+    request.set_environment(
+        crate::FetchEnvironment::from_url(crate::Url::parse("https://example.test/").unwrap())
+            .unwrap(),
+    );
+    request.set_destination(crate::RequestDestination::Document);
+    request.set_initiator(crate::InitiatorType::Document);
+    assert!(RequestPolicy.validate_request(&request, 65_536).is_ok());
+    request.set_initiator(crate::InitiatorType::Fetch);
+    assert!(matches!(
+        RequestPolicy.validate_request(&request, 65_536),
+        Err(RequestError::UnsupportedFeature("navigation fetch"))
+    ));
+    request.set_initiator(crate::InitiatorType::Document);
+    request.set_method("POST").unwrap();
+    assert!(matches!(
+        RequestPolicy.validate_request(&request, 65_536),
+        Err(RequestError::UnsupportedFeature("navigation fetch"))
+    ));
+    request.set_method("GET").unwrap();
+    request.set_destination(crate::RequestDestination::Empty);
+    assert!(matches!(
+        RequestPolicy.validate_request(&request, 65_536),
+        Err(RequestError::UnsupportedFeature("navigation fetch"))
+    ));
+}
+
+#[test]
+fn document_upgrade_precedes_url_validation_and_preserves_original_input() {
+    let mut request = Request::get("http://app.test/script.js");
+    let mut environment =
+        crate::FetchEnvironment::from_url(crate::Url::parse("https://app.test/").unwrap()).unwrap();
+    environment.document_policy = Some(crate::DocumentPolicy {
+        document_url: crate::Url::parse("https://app.test/").unwrap(),
+        content_security_policies: vec!["upgrade-insecure-requests".into()],
+        block_external_network: false,
+        reporting_endpoints: Vec::new(),
+    });
+    request.set_environment(environment);
+    let validated = RequestPolicy.validate_request(&request, 65_536).unwrap();
+    assert_eq!(validated.url.as_str(), "https://app.test/script.js");
+    assert_eq!(request.url(), "http://app.test/script.js");
 }

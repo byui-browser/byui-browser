@@ -12,6 +12,9 @@ fn primary(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
     let expression = match parser.peek() {
         Some(Token::Number(value)) => Expr::Number(*value),
         Some(Token::String(value)) => Expr::String(value.clone()),
+        Some(Token::Identifier(_)) if super::super::statements::at_async_function(parser) => {
+            return super::super::statements::parse_function_expression(parser);
+        }
         Some(Token::Identifier(name)) => Expr::Identifier(name.clone()),
         Some(Token::True) => Expr::Boolean(true),
         Some(Token::False) => Expr::Boolean(false),
@@ -21,7 +24,16 @@ fn primary(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
         Some(Token::Function) => {
             return super::super::statements::parse_function_expression(parser);
         }
+        // `#name in object`: whether the object has the private member.
+        Some(Token::PrivateName(name)) if parser.peek_at(1) == Some(&Token::In) => {
+            Expr::String(super::super::patterns::private_key(name))
+        }
         Some(Token::New) => return parse_new(parser),
+        Some(Token::Class) => {
+            parser.advance();
+            return super::super::statements::class::parse_expression_class(parser)
+                .map(|expression| (expression, 1));
+        }
         Some(Token::Super) => return parse_super(parser),
         Some(Token::LeftBrace) => return super::object::parse(parser),
         Some(Token::LeftBracket) => return parse_array(parser),
@@ -34,6 +46,10 @@ fn primary(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
             let (expression, depth) = parser.parse_sequence_with_depth()?;
             parser.expect(&Token::RightParen, "parenthesized expression")?;
             return Ok((expression, depth));
+        }
+        Some(Token::Invalid(message)) => {
+            let message = message.clone();
+            return Err(parser.error(message, "expression"));
         }
         _ => return Err(parser.error("Expected an expression", "expression")),
     };
@@ -78,14 +94,29 @@ fn argument(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
 ///
 /// An error inside a substitution is reported at the template's own token
 /// index, because the substitution's tokens are not part of the outer stream.
-fn parse_template<'tokens>(parser: &mut Parser<'tokens>) -> ParseResult<(Expr, usize)> {
-    let tokens = parser.tokens.clone();
+fn parse_template(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
+    let (quasis, _, expressions, depth) = parse_template_parts(parser)?;
+    Ok((
+        Expr::Template {
+            quasis,
+            expressions,
+        },
+        depth,
+    ))
+}
+
+/// The decoded quasis, raw quasis, substitutions, and tree depth of the
+/// template literal token at the current position, which is consumed.
+type TemplateParts = (Vec<String>, Vec<String>, Vec<Expr>, usize);
+
+fn parse_template_parts(parser: &mut Parser<'_>) -> ParseResult<TemplateParts> {
     let position = parser.position;
     let Some(Token::Template {
         quasis,
         expressions,
         sources,
-    }) = tokens.get(position)
+        raws,
+    }) = parser.tokens.get(position).cloned()
     else {
         return Err(parser.error("Expected a template literal", "template literal"));
     };
@@ -101,6 +132,8 @@ fn parse_template<'tokens>(parser: &mut Parser<'tokens>) -> ParseResult<(Expr, u
         inner.depth = parser.depth;
         inner.function_depth = parser.function_depth;
         inner.method_depth = parser.method_depth;
+        inner.in_async = parser.in_async;
+        inner.in_generator = parser.in_generator;
         inner.loops = parser.loops.clone();
         inner.breakables = parser.breakables.clone();
         let result = inner.parse_sequence_with_depth().and_then(|parsed| {
@@ -126,20 +159,22 @@ fn parse_template<'tokens>(parser: &mut Parser<'tokens>) -> ParseResult<(Expr, u
         }
     }
     let depth = parser.node_depth(depth + 1, "template literal")?;
-    Ok((
-        Expr::Template {
-            quasis: quasis.clone(),
-            expressions: parsed,
-        },
-        depth,
-    ))
+    Ok((quasis, raws, parsed, depth))
 }
 
 /// Parses `new Callee(arguments)`. The callee takes member accesses but no
 /// calls, so `new a.B().c()` constructs `a.B` and then calls `c` on the
 /// instance. The argument list is optional.
 fn parse_new(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
+    let position = parser.source_position();
     parser.expect(&Token::New, "new expression")?;
+    if parser.consume(&Token::Dot) {
+        if !matches!(parser.peek(), Some(Token::Identifier(name)) if name == "target") {
+            return Err(parser.error("Expected `target` after `new.`", "new.target"));
+        }
+        parser.advance();
+        return suffix(parser, Expr::NewTarget, 1, true);
+    }
     parser.nested("new expression", |parser| {
         let (callee, callee_depth) = primary(parser)?;
         let (callee, callee_depth) = suffix(parser, callee, callee_depth, false)?;
@@ -153,6 +188,7 @@ fn parse_new(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
             Expr::New {
                 callee: Box::new(callee),
                 arguments,
+                position,
             },
             depth,
         ))
@@ -172,6 +208,10 @@ fn parse_super(parser: &mut Parser<'_>) -> ParseResult<(Expr, usize)> {
     } else if parser.consume(&Token::Dot) {
         let name = property_name(parser, "super")?;
         Ok((Expr::SuperMember { name }, 1))
+    } else if parser.consume(&Token::LeftBracket) {
+        let (key, depth) = parser.parse_sequence_with_depth()?;
+        parser.expect(&Token::RightBracket, "super")?;
+        Ok((Expr::SuperComputedMember(Box::new(key)), depth + 1))
     } else {
         Err(parser.error("Expected `(` or `.` after `super`", "super"))
     }
@@ -205,12 +245,14 @@ fn suffix(
 ) -> ParseResult<(Expr, usize)> {
     let mut optional = false;
     loop {
+        let position = parser.source_position();
         if allow_calls && parser.consume(&Token::LeftParen) {
             let (arguments, arguments_depth) = arguments(parser)?;
             depth = parser.node_depth(depth.max(arguments_depth) + 1, "call arguments")?;
             callee = Expr::Call {
                 callee: Box::new(callee),
                 arguments,
+                position,
             };
         } else if parser.peek() == Some(&Token::QuestionDot) {
             if !allow_calls {
@@ -250,6 +292,7 @@ fn suffix(
             callee = Expr::Member {
                 object: Box::new(callee),
                 property: MemberProperty::Named(name),
+                position,
             };
         } else if parser.consume(&Token::LeftBracket) {
             let (key, key_depth) = parser.parse_sequence_with_depth()?;
@@ -258,12 +301,23 @@ fn suffix(
             callee = Expr::Member {
                 object: Box::new(callee),
                 property: MemberProperty::Computed(Box::new(key)),
+                position,
             };
         } else if matches!(parser.peek(), Some(Token::Template { .. })) {
-            return Err(parser.error(
-                "Tagged template literals are not supported",
-                "template literal",
-            ));
+            if optional {
+                return Err(parser.error(
+                    "Tagged templates cannot be used in an optional chain",
+                    "template literal",
+                ));
+            }
+            let (quasis, raws, expressions, template_depth) = parse_template_parts(parser)?;
+            depth = parser.node_depth(depth.max(template_depth) + 1, "tagged template")?;
+            callee = Expr::TaggedTemplate {
+                tag: Box::new(callee),
+                quasis,
+                raws,
+                expressions,
+            };
         } else {
             break;
         }
@@ -284,6 +338,11 @@ pub(in crate::parser) fn property_name(
     context: &'static str,
 ) -> ParseResult<String> {
     let name = match parser.peek() {
+        Some(Token::PrivateName(name)) => {
+            let key = super::super::patterns::private_key(name);
+            parser.advance();
+            return Ok(key);
+        }
         Some(Token::Identifier(name) | Token::EscapedKeyword(name)) => name.as_str(),
         Some(Token::Let) => "let",
         Some(Token::Var) => "var",
@@ -291,8 +350,20 @@ pub(in crate::parser) fn property_name(
         Some(Token::If) => "if",
         Some(Token::Else) => "else",
         Some(Token::While) => "while",
+        Some(Token::Do) => "do",
+        Some(Token::For) => "for",
         Some(Token::Function) => "function",
         Some(Token::Return) => "return",
+        Some(Token::Throw) => "throw",
+        Some(Token::Try) => "try",
+        Some(Token::Catch) => "catch",
+        Some(Token::Finally) => "finally",
+        Some(Token::Break) => "break",
+        Some(Token::Continue) => "continue",
+        Some(Token::Switch) => "switch",
+        Some(Token::Case) => "case",
+        Some(Token::Default) => "default",
+        Some(Token::Of) => "of",
         Some(Token::Class) => "class",
         Some(Token::Extends) => "extends",
         Some(Token::New) => "new",

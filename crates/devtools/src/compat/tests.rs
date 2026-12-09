@@ -11,7 +11,7 @@ impl PageScriptEngine for BareRealm {
     fn evaluate_page(&self, html: &str) -> js::JsResult<js::Value> {
         let realm = js::Realm::new();
         let mut last = js::Value::Undefined;
-        for source in html::parse_raw_html(html.to_owned()).script_sources() {
+        for source in html::parse_raw_html(html).script_sources() {
             last = realm.evaluate_script(&source)?;
         }
         Ok(last)
@@ -39,27 +39,27 @@ fn has(report: &AuditReport, area: Area, feature: &str) -> bool {
 
 #[test]
 fn reports_unsupported_javascript_syntax_with_locations() {
-    let script = "var total = 0;\nfor (var i = 0; i < 3; i++) { total += i; }\nvar kind = /x/.test('x');\nvar add = (a) => a + 1;";
+    let script = "var total = 0;\nexport const count = total;\nfor (var i = 0; i < 3; i++) { total += i; }\nvar kind = /x/.test('x');\nvar add = (a) => a + 1;";
     let report = audit("<script>x</script>", &[], &[script], None);
-    let for_loop = report
+    let generator = report
         .in_area(Area::JavaScriptSyntax)
-        .find(|finding| finding.feature == "for (;;) loops")
-        .expect("for loops are not implemented by the engine");
-    assert_eq!(for_loop.location.as_deref(), Some("inline script #1:2"));
-    assert_eq!(for_loop.evidence, Evidence::Probed);
-    assert!(!has(
-        &report,
-        Area::JavaScriptSyntax,
-        "Regular expression literals"
-    ));
-    // Supported syntax is checked but not reported.
-    assert!(!has(
-        &report,
-        Area::JavaScriptSyntax,
-        "Arrow functions (=>)"
-    ));
-    // Regex literals are accepted by the parser; the remaining for-loop gap
-    // is reported by the syntax probe above.
+        .find(|finding| finding.feature == "ES module syntax (import / export)")
+        .expect("module syntax is not implemented by the engine");
+    assert_eq!(generator.location.as_deref(), Some("inline script #1:2"));
+    assert_eq!(generator.evidence, Evidence::Probed);
+    // Supported syntax is checked but not reported. The `for` probe holds
+    // `i < 3`, which must stay script text inside the probe page's
+    // `<script>` element for the probe to run.
+    for supported in [
+        "for (;;) loops",
+        "Regular expression literals",
+        "Arrow functions (=>)",
+    ] {
+        assert!(
+            !has(&report, Area::JavaScriptSyntax, supported),
+            "{supported} is supported"
+        );
+    }
 }
 
 #[test]
@@ -97,11 +97,21 @@ fn reports_script_loading_problems_seen_in_the_page() {
         Area::ScriptExecution,
         "<script type=\"application/ld+json\">"
     ));
-    assert!(has(
-        &report,
-        Area::ScriptExecution,
-        "Page scripts stopped with an error"
-    ));
+    let stopped = report
+        .in_area(Area::ScriptExecution)
+        .find(|finding| finding.feature == "Page scripts stopped with an error")
+        .expect("the observed script error is reported");
+    assert!(
+        stopped
+            .detail
+            .contains("Statements after the failing expression")
+    );
+    assert!(
+        stopped
+            .detail
+            .contains("still attempts subsequent script elements")
+    );
+    assert!(!stopped.detail.contains("later scripts and event listeners"));
 }
 
 #[test]
@@ -113,7 +123,8 @@ fn css_findings_come_from_render_probes() {
                .sib + .sib { height: 10px; }";
     let report = audit("<div class=\"box\"></div>", &[css], &[], None);
     assert!(!has(&report, Area::CssAtRule, "@media"));
-    assert!(has(&report, Area::CssValue, "display: grid"));
+    // Grid layout is implemented, so its value probe passes.
+    assert!(!has(&report, Area::CssValue, "display: grid"));
     assert!(has(&report, Area::CssProperty, "text-shadow"));
     assert!(has(&report, Area::CssSelector, ":hover"));
     let shadow = report
@@ -240,18 +251,18 @@ fn parse_failures_carry_a_preview_of_the_failing_line() {
 
 #[test]
 fn located_findings_get_previews_and_unlocated_ones_do_not() {
-    let script = "var total = 0;\nfor (var i = 0; i < 3; i++) { total += i; }";
+    let script = "var total = 0;\nexport const count = total;";
     let css = ".a { color: red; }\n.box { text-shadow: 1px 1px #000; }";
     let report = audit("<div class=\"box\"></div>", &[css], &[script], None);
-    let for_loop = report
+    let generator = report
         .findings
         .iter()
-        .find(|finding| finding.feature == "for (;;) loops")
+        .find(|finding| finding.feature == "ES module syntax (import / export)")
         .unwrap();
-    let preview = for_loop.preview.as_ref().expect("script line is known");
+    let preview = generator.preview.as_ref().expect("script line is known");
     assert_eq!(preview.line, 2);
     assert_eq!(preview.column, None);
-    assert!(preview.focus().starts_with("for (var i"));
+    assert!(preview.focus().starts_with("export const count"));
     let shadow = report
         .findings
         .iter()
@@ -298,11 +309,46 @@ fn previews_window_long_minified_lines_around_the_column() {
 }
 
 #[test]
+fn google_header_alignment_origin_and_svg_properties_are_supported() {
+    // The declarations Google's homepage header uses: flex alignment with
+    // its prefixed aliases, a scaled logo with a corner origin, and icons
+    // colored with `fill: currentColor`.
+    let report = audit(
+        "<div>example</div>",
+        &[
+            ".a{display:-webkit-box;display:flex;-webkit-box-align:center;-webkit-align-items:center;align-items:center;align-self:center}\
+             .b{transform:scale(.5);-webkit-transform-origin:left 0;-ms-transform-origin:left 0;transform-origin:left 0}\
+             .c{fill:currentColor;-webkit-animation:spin 1s linear infinite}@keyframes spin{to{opacity:1}}",
+        ],
+        &[],
+        None,
+    );
+    for property in [
+        "align-items",
+        "-webkit-align-items",
+        "-webkit-box-align",
+        "align-self",
+        "transform-origin",
+        "-webkit-transform-origin",
+        "-ms-transform-origin",
+        "fill",
+        "-webkit-animation",
+    ] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
 fn supported_css_properties_are_not_reported_as_missing() {
     let report = audit(
         "<div>example</div>",
         &[
             "div { animation: grow 1s linear; min-height:40px; min-width:100px; text-overflow:ellipsis; visibility:hidden } @keyframes grow { from { height:10px } to { height:40px } }",
+            "p { background-image: url(a.png); background-position: center; background-repeat: no-repeat; background-size: contain }",
         ],
         &[],
         None,
@@ -313,6 +359,10 @@ fn supported_css_properties_are_not_reported_as_missing() {
         "min-width",
         "text-overflow",
         "visibility",
+        "background-image",
+        "background-position",
+        "background-repeat",
+        "background-size",
     ] {
         assert!(
             !has(&report, Area::CssProperty, property),
@@ -320,6 +370,8 @@ fn supported_css_properties_are_not_reported_as_missing() {
             report.findings
         );
     }
+    // Loaded url() images paint (probed through the render crate).
+    assert!(!has(&report, Area::CssValue, "Background url() images"));
     assert!(has(
         &report,
         Area::CssValue,
@@ -411,6 +463,23 @@ fn new_css_layout_and_paint_properties_are_not_flagged_as_missing() {
 }
 
 #[test]
+fn flex_alignment_properties_are_probed_with_cross_axis_space() {
+    let report = audit(
+        "",
+        &[".a { align-items:center; -webkit-align-items:center; -webkit-box-align:center }"],
+        &[],
+        None,
+    );
+    for property in ["align-items", "-webkit-align-items", "-webkit-box-align"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
 fn visual_paint_properties_are_not_flagged_as_missing() {
     let report = audit(
         "",
@@ -448,6 +517,21 @@ fn visual_paint_properties_are_not_flagged_as_missing() {
 }
 
 #[test]
+fn filter_is_probed_through_the_display_list() {
+    let report = audit(
+        "",
+        &[".a { filter: grayscale(1) blur(1px) drop-shadow(1px 1px 2px red) }"],
+        &[],
+        None,
+    );
+    assert!(
+        !has(&report, Area::CssProperty, "filter"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
 fn interaction_and_text_quality_limitations_are_reported_precisely() {
     let report = audit(
         "",
@@ -464,6 +548,26 @@ fn interaction_and_text_quality_limitations_are_reported_precisely() {
         "Advanced word breaking",
     ] {
         assert!(has(&report, Area::CssValue, feature), "{feature}");
+    }
+}
+
+/// A side's border color only shows on a box with a border on that side. The
+/// generic probe's `border: 4px solid transparent` context used to be dropped
+/// as invalid, so these were reported as having no effect.
+#[test]
+fn border_top_and_bottom_color_are_not_flagged_as_missing() {
+    let report = audit(
+        "",
+        &[".a {border-top-color:#1a1a1a;border-bottom-color:#1a1a1a}"],
+        &[],
+        None,
+    );
+    for property in ["border-top-color", "border-bottom-color"] {
+        assert!(
+            !has(&report, Area::CssProperty, property),
+            "{property}: {:?}",
+            report.findings
+        );
     }
 }
 

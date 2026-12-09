@@ -45,7 +45,8 @@ downloaded binary; clear that with
 │   ├── security/        # Security & Storage Team
 │   ├── chrome/          # Browser UX Team
 │   ├── devtools/        # Devtools Team
-│   └── browser/         # Page loading and script hosting (library)
+│   ├── browser/         # Page loading and script hosting (library)
+│   └── mcp/             # MCP server so AI assistants can drive the browser
 ├── platforms/           # Thin native shells (macOS, Windows, Linux)
 ├── tests/               # Integration + conformance tests
 └── docs/
@@ -81,6 +82,37 @@ make release linux         # release build of the native shell (macos, linux, or
 Windows shells currently render the startup HTML page, parse its CSS, and
 execute its JavaScript startup script; see [`platforms/`](platforms/README.md)
 for what each shell needs.
+
+## Using the browser from an AI assistant
+
+AI assistants such as Claude Code can drive the browser over the
+[Model Context Protocol](https://modelcontextprotocol.io): open pages, read
+them, click, and run JavaScript. Let one drive the real window you are looking
+at with `--mcp`, or run the headless `byui-browser-mcp` server from
+`crates/mcp`:
+
+```bash
+cargo build --release -p browser-linux
+claude mcp add byui-browser -- "$PWD/target/release/browser-linux" --mcp
+```
+
+See [`crates/mcp/README.md`](crates/mcp/README.md) for the headless server,
+other clients, and the full tool list.
+
+## Threads
+
+The window, toolbar, and layout run on the UI thread. Each page's JavaScript
+runs on its own thread, and networking runs on an async runtime. Style
+recalculation, rasterizing, image decoding, and style sheet parsing split
+their work across a shared pool of worker threads (`common::parallel`), one
+per CPU by default. To change the count, for example when profiling or
+chasing a bug that might be a race:
+
+```bash
+BYUI_BROWSER_THREADS=1 cargo run -p browser-linux   # no worker threads
+```
+
+Pages render the same pixels whatever the count.
 
 ## Logging
 
@@ -157,3 +189,9 @@ browser warns once and keeps logging to the terminal. The JavaScript shell
 
 Scaffolding only. Crates compile and declare ownership boundaries; engine
 behavior is intentionally unimplemented so teams can fill in their crates.
+
+## Contributors
+
+<a href="https://github.com/byui-browser/byui-browser/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=byui-browser/byui-browser" alt="Top contributors" />
+</a>

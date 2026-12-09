@@ -3,14 +3,16 @@
 //! These [`Document`] methods implement the tree algorithms behind
 //! `Element.querySelectorAll()`, `removeChild()`, `replaceChild()`,
 //! `replaceChildren()`, `before()`, `outerHTML`, and the
-//! `clientWidth`/`clientHeight` getters. They operate on the document's HTML
-//! arena by [`NodeID`], so nodes keep their stable IDs when they move.
+//! `clientWidth`/`clientHeight`/`offsetHeight` getters. They operate on the
+//! document's HTML arena by [`NodeID`], so nodes keep their stable IDs when
+//! they move.
 
+use css::ComputedStyles;
 use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::document::{Document, collect_elements};
 use crate::dom_exception::DomException;
-use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
+use crate::selector::SelectorError;
 
 /// One argument to a DOM method that accepts `(Node or DOMString)...`, such as
 /// `Element.before()` and `Element.replaceChildren()`.
@@ -37,54 +39,58 @@ pub struct ClientSize {
     pub height: f64,
 }
 
+/// The viewport-relative border box returned by
+/// `Element.getBoundingClientRect()`.
+///
+/// Values are CSS pixels.  The current webapis layout bridge represents
+/// connected block boxes and the `left`/`top` offsets that are available from
+/// their computed styles; inline fragmentation and scrolling are not modeled
+/// yet, so those cases remain at the origin or report an empty rectangle.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BoundingClientRect {
+    /// The x-coordinate of the left edge, relative to the viewport.
+    pub x: f64,
+    /// The y-coordinate of the top edge, relative to the viewport.
+    pub y: f64,
+    /// The border-box width in CSS pixels.
+    pub width: f64,
+    /// The border-box height in CSS pixels.
+    pub height: f64,
+}
+
+impl BoundingClientRect {
+    /// Returns the right edge of this rectangle in CSS pixels.
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    /// Returns the bottom edge of this rectangle in CSS pixels.
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+}
+
 impl Document {
     /// Implements `Element.querySelectorAll(selectors)` for the element
     /// `root`.
     ///
     /// Returns a static snapshot of the matching descendants of `root` in tree
     /// order; `root` itself is never a candidate. Supported selector syntax is
-    /// the same as [`Document::query_selector_all`]: type selectors, `*`, IDs,
-    /// classes, compound combinations of those, and comma-separated lists.
-    /// Selectors are matched against each element alone, so (unlike the DOM)
-    /// no combinator can reach outside `root` because combinators are not
-    /// supported. An invalid or unsupported selector returns a
-    /// [`SelectorError`], which bindings surface as a `SyntaxError`.
+    /// the same as [`Document::query_selector_all`]. As in the DOM,
+    /// combinators may match ancestors outside `root` (`div span` matches a
+    /// span inside `root` when a `div` encloses `root`). An invalid or
+    /// unsupported selector returns a [`SelectorError`], which bindings
+    /// surface as a `SyntaxError`.
     pub fn query_selector_all_within(
         &self,
         root: NodeID,
         selector: &str,
     ) -> Result<Vec<NodeID>, SelectorError> {
         log::debug!("Element.querySelectorAll({selector:?})");
-        let selectors = parse_selector_list(selector)?;
-        let mut matches = Vec::new();
         let Some(document) = &self.source_document else {
-            return Ok(matches);
+            return Ok(Vec::new());
         };
-
-        fn collect(
-            document: &HTMLDocument,
-            parent: NodeID,
-            selectors: &[SimpleSelector],
-            matches: &mut Vec<NodeID>,
-        ) {
-            let Some(parent_node) = document.get_node(parent) else {
-                return;
-            };
-            for child in parent_node.get_children() {
-                let Some(node) = document.get_node(*child) else {
-                    continue;
-                };
-                if let NodeKind::Element(element) = node.get_kind() {
-                    if selectors.iter().any(|selector| selector.matches(element)) {
-                        matches.push(*child);
-                    }
-                    collect(document, *child, selectors, matches);
-                }
-            }
-        }
-
-        collect(document, root, &selectors, &mut matches);
-        Ok(matches)
+        crate::selector::query_all(document, root, selector, self.focused_element())
     }
 
     /// Implements `Node.removeChild(child)`.
@@ -274,6 +280,87 @@ impl Document {
         Ok(())
     }
 
+    /// Implements `Element.replaceWith(...nodes)` for `node`.
+    ///
+    /// Node arguments are moved into the former element's position and string
+    /// arguments become text nodes. Document fragments contribute their
+    /// children and are emptied. A detached element is unchanged, and passing
+    /// the element itself contributes no replacement node, matching the DOM
+    /// `ChildNode.replaceWith()` algorithm.
+    pub fn replace_with(&mut self, node: NodeID, nodes: &[NodeInput]) -> Result<(), DomException> {
+        let (parent, original_children, target_position) = {
+            let Some(source) = &self.source_document else {
+                return Ok(());
+            };
+            let Some(parent) = source.get_node(node).and_then(|data| data.get_parent()) else {
+                return Ok(());
+            };
+            let original_children = source
+                .get_node(parent)
+                .ok_or(DomException::NotFoundError)?
+                .get_children()
+                .clone();
+            let target_position = original_children
+                .iter()
+                .position(|child| *child == node)
+                .ok_or(DomException::NotFoundError)?;
+            (parent, original_children, target_position)
+        };
+
+        let materialized = self.materialize(nodes);
+        let source = self.source_document.as_ref().unwrap();
+        let mut replacement = Vec::new();
+        let mut fragments = Vec::new();
+        for id in materialized {
+            if id == node {
+                continue;
+            }
+            let data = source.get_node(id).ok_or(DomException::NotFoundError)?;
+            if matches!(data.get_kind(), NodeKind::DocumentFragment) {
+                fragments.push(id);
+                replacement.extend(data.get_children().iter().copied());
+            } else {
+                replacement.push(id);
+            }
+        }
+        let has_text = replacement.iter().any(|id| {
+            source
+                .get_node(*id)
+                .is_some_and(|data| matches!(data.get_kind(), NodeKind::Text(_)))
+        });
+        self.ensure_pre_insert_validity(parent, &replacement, has_text, &[node])?;
+
+        let insertion_index = original_children[..target_position]
+            .iter()
+            .filter(|child| !replacement.contains(child))
+            .count();
+        let mut children = original_children;
+        children.retain(|child| *child != node && !replacement.contains(child));
+        children.splice(
+            insertion_index..insertion_index,
+            replacement.iter().copied(),
+        );
+
+        let source = self.source_document.as_mut().unwrap();
+        for id in &replacement {
+            source.remove(*id);
+        }
+        source.remove(node);
+        source.get_mut_node(node).unwrap().set_parent(None);
+        for id in &replacement {
+            source.get_mut_node(*id).unwrap().set_parent(Some(parent));
+        }
+        source.get_mut_node(parent).unwrap().set_children(children);
+        for fragment in fragments {
+            source
+                .get_mut_node(fragment)
+                .unwrap()
+                .set_children(Vec::new());
+        }
+        self.elements = collect_elements(source);
+        Ok(())
+    }
+
     /// Implements `ParentNode.append(...nodes)` for `parent`.
     ///
     /// Appends `nodes` after `parent`'s existing children, in argument order.
@@ -341,6 +428,63 @@ impl Document {
         self.source_document.as_ref()?.outer_html(node)
     }
 
+    /// Implements the `Element.innerHTML` getter: the children of `node`
+    /// serialized as an HTML fragment, with the limitations of
+    /// [`HTMLDocument::node_inner_html`]. Returns `None` for an unknown node.
+    pub fn inner_html_of(&self, node: NodeID) -> Option<String> {
+        self.source_document.as_ref()?.node_inner_html(node)
+    }
+
+    /// Parses `markup` as an HTML fragment into a new, detached
+    /// `DocumentFragment` node of this document and returns its ID.
+    ///
+    /// This backs `Range.createContextualFragment()` and the
+    /// `Element.innerHTML` setter.
+    ///
+    /// Limitations: the markup is always parsed as if inside `<body>`, not
+    /// in the context element's parsing mode, so table-section, `<select>`,
+    /// and foreign-content contexts may produce a different tree than a
+    /// browser would. `<script>` elements created from markup never run.
+    pub fn parse_fragment(&mut self, markup: &str) -> NodeID {
+        let parsed = html::parse_raw_html(format!(
+            "<!DOCTYPE html><html><head></head><body>{markup}</body></html>"
+        ));
+        let body = find_body(&parsed);
+        let source = self.source_document.get_or_insert_with(HTMLDocument::new);
+        let fragment = source.push_node(NodeKind::DocumentFragment);
+        if let Some(body) = body {
+            for child in parsed.get_node(body).unwrap().get_children() {
+                import_subtree(&parsed, source, *child, fragment);
+            }
+        }
+        fragment
+    }
+
+    /// Implements the `Element.innerHTML` setter: replaces the children of
+    /// `node` with the nodes parsed from `markup` (see
+    /// [`Self::parse_fragment`] for the parsing limitations).
+    ///
+    /// The removed children stay allocated, detached, so script wrappers
+    /// that still refer to them keep working.
+    pub fn set_inner_html(&mut self, node: NodeID, markup: &str) -> Result<(), DomException> {
+        let fragment = self.parse_fragment(markup);
+        let source = self
+            .source_document
+            .as_mut()
+            .ok_or(DomException::NotFoundError)?;
+        if source.get_node(node).is_none() {
+            return Err(DomException::NotFoundError);
+        }
+        for child in source.get_node(node).unwrap().get_children().clone() {
+            source.remove(child);
+        }
+        for child in source.get_node(fragment).unwrap().get_children().clone() {
+            source.append_child(node, child);
+        }
+        self.elements = collect_elements(source);
+        Ok(())
+    }
+
     /// Implements the `Element.clientWidth` and `Element.clientHeight`
     /// getters for `node`.
     ///
@@ -381,6 +525,260 @@ impl Document {
         }
     }
 
+    /// Implements the CSSOM View `Element.clientTop` getter for `node`.
+    ///
+    /// The result is the top border width in CSS pixels. Detached elements and
+    /// elements without a supported CSS box return `0`, as required by
+    /// CSSOM View. The Command Node layout bridge currently supports only
+    /// absolute `px` border widths.
+    pub fn client_top(&self, node: NodeID) -> f64 {
+        let Some(_source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+        style_px(&styles, node, "border-top-width").round()
+    }
+
+    /// Implements the CSSOM View `Element.clientLeft` getter for `node`.
+    ///
+    /// The value is the physical left border width in CSS pixels, rounded to
+    /// an integer. Scrollbars are not yet modeled by the Command Node bridge,
+    /// so no scrollbar width is added. Detached elements and elements without
+    /// a supported layout box (`display: none` or `display: inline`) return
+    /// `0`.
+    pub fn client_left(&self, node: NodeID) -> f64 {
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+        style_px(&styles, node, "border-left-width").round()
+    }
+
+    /// Implements the CSSOM View `Element.offsetHeight` getter for `node`.
+    ///
+    /// The result is the height of the supported first border box in CSS
+    /// pixels, rounded to the nearest integer as required by CSSOM View.
+    /// Detached elements and elements whose computed display is `none` or
+    /// `inline` have no associated box and return `0`. The Command Node bridge
+    /// does not yet model viewport scrolling or intrinsic/percentage layout,
+    /// so those cases use the same supported absolute-pixel box model as
+    /// `client_size`.
+    pub fn offset_height(&self, node: NodeID) -> f64 {
+        let Some(source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+        border_box_height(source, &styles, node).round()
+    }
+
+    /// Returns the supported client-rect fragments for `node`.
+    ///
+    /// The result is the connected element's border box.  `display:none`,
+    /// detached, and inline elements have no supported layout box and return
+    /// an empty rectangle.  Absolute and relative `left`/`top` offsets are
+    /// accumulated through element ancestors; normal-flow layout and viewport
+    /// scrolling are not yet represented by the Command Node bridge.
+    ///
+    /// The Command Node layout bridge currently exposes one border-box
+    /// fragment for connected block boxes. A zero-sized block still has a
+    /// fragment, while detached, `display:none`, and unsupported inline boxes
+    /// have no fragments.
+    pub fn client_rects(&self, node: NodeID) -> Vec<BoundingClientRect> {
+        if !self.is_connected(node) {
+            return Vec::new();
+        }
+        let styles = self.computed_styles();
+        let value = |id: NodeID, property: &str| styles.value_for(id, property);
+        if matches!(value(node, "display"), Some("none" | "inline")) {
+            return Vec::new();
+        }
+
+        let length =
+            |id: NodeID, property: &str| value(id, property).and_then(parse_px).unwrap_or(0.0);
+        let width = length(node, "width");
+        let height = length(node, "height");
+        let padding_width = length(node, "padding-left") + length(node, "padding-right");
+        let padding_height = length(node, "padding-top") + length(node, "padding-bottom");
+        let border_width = length(node, "border-left-width") + length(node, "border-right-width");
+        let border_height = length(node, "border-top-width") + length(node, "border-bottom-width");
+        let (width, height) = if value(node, "box-sizing") == Some("border-box") {
+            (width.max(0.0), height.max(0.0))
+        } else {
+            (
+                (width + padding_width + border_width).max(0.0),
+                (height + padding_height + border_height).max(0.0),
+            )
+        };
+
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut current = Some(node);
+        while let Some(id) = current {
+            let position = value(id, "position");
+            if matches!(position, Some("absolute" | "relative" | "fixed")) {
+                x += length(id, "left");
+                y += length(id, "top");
+            }
+            current = self
+                .source_document
+                .as_ref()
+                .and_then(|document| document.get_node(id))
+                .and_then(|data| data.get_parent())
+                .filter(|parent| *parent != *self.source_document.as_ref().unwrap().get_root());
+        }
+
+        vec![BoundingClientRect {
+            x,
+            y,
+            width,
+            height,
+        }]
+    }
+
+    /// Implements the CSSOM View bounding-box algorithm for the layout
+    /// information available to script bindings.
+    ///
+    /// The bounding rectangle is the union of non-empty client-rect
+    /// fragments. If every fragment is empty, the first fragment is returned;
+    /// with no fragments, an all-zero rectangle is returned.
+    pub fn bounding_client_rect(&self, node: NodeID) -> BoundingClientRect {
+        let rects = self.client_rects(node);
+        let Some(first) = rects.first().copied() else {
+            return BoundingClientRect::default();
+        };
+        let non_empty = rects
+            .iter()
+            .copied()
+            .filter(|rect| rect.width != 0.0 || rect.height != 0.0)
+            .collect::<Vec<_>>();
+        if non_empty.is_empty() {
+            return first;
+        }
+        let left = non_empty
+            .iter()
+            .map(|rect| rect.x)
+            .fold(f64::INFINITY, f64::min);
+        let top = non_empty
+            .iter()
+            .map(|rect| rect.y)
+            .fold(f64::INFINITY, f64::min);
+        let right = non_empty
+            .iter()
+            .map(|rect| rect.right())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let bottom = non_empty
+            .iter()
+            .map(|rect| rect.bottom())
+            .fold(f64::NEG_INFINITY, f64::max);
+        BoundingClientRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    /// Implements the CSSOM View `Element.offsetTop` getter for `node`.
+    ///
+    /// The result is the first border box's vertical position in CSS pixels,
+    /// relative to the padding edge of the element's offset parent. This
+    /// Command Node implementation supports connected block boxes with
+    /// absolute-pixel sizes and margins. Percentage, intrinsic, inline,
+    /// `display: none`, transformed, and fully laid-out text geometry are not
+    /// represented by the script-side layout model and therefore contribute
+    /// no offset. The returned value is rounded to the integer required by
+    /// CSSOM View; detached or boxless elements return `0`.
+    pub(crate) fn offset_top(&self, node: NodeID) -> f64 {
+        let Some(source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        // CSSOM View explicitly defines body.offsetTop as zero, regardless of
+        // the body's own box or position in the document.
+        if source.get_node(node).is_some_and(|entry| {
+            matches!(entry.get_kind(), NodeKind::Element(element) if element.get_name() == "body")
+        }) {
+            return 0.0;
+        }
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+
+        let position = styles.value_for(node, "position");
+        if matches!(position, Some("absolute" | "fixed")) {
+            // In this layout model top positions the margin box; offsetTop is
+            // the border edge, so include the modeled top margin. For an
+            // absolute box, top is already relative to its offset parent's
+            // padding edge. Fixed boxes are relative to the initial viewport.
+            return (style_px(&styles, node, "top") + style_px(&styles, node, "margin-top"))
+                .round();
+        }
+
+        let offset_parent = offset_parent_node(source, &styles, node);
+        let mut current = node;
+        let mut top = 0.0;
+        while let Some(parent) = source
+            .get_node(current)
+            .and_then(|entry| entry.get_parent())
+        {
+            top += child_flow_top(source, &styles, parent, current);
+            if Some(parent) == offset_parent {
+                break;
+            }
+            current = parent;
+        }
+        if position == Some("relative") {
+            top += style_px(&styles, node, "top");
+        }
+        top.round()
+    }
+
+    /// Implements the CSSOM View `HTMLElement.offsetLeft` getter for `node`.
+    ///
+    /// The result is the first border box's horizontal position in CSS pixels,
+    /// relative to the padding edge of the element's offset parent. This
+    /// Command Node implementation supports connected block boxes with
+    /// absolute-pixel sizes and margins. Percentage, intrinsic, inline,
+    /// `display: none`, transformed, and fully laid-out text geometry are not
+    /// represented by the script-side layout model and therefore contribute
+    /// no offset. The returned value is rounded to the integer required by
+    /// CSSOM View; detached, body, or boxless elements return `0`.
+    pub(crate) fn offset_left(&self, node: NodeID) -> f64 {
+        let Some(source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if is_body_element(source, node) || !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+
+        let position = styles.value_for(node, "position");
+        if matches!(position, Some("fixed" | "absolute")) {
+            return style_px(&styles, node, "left").round();
+        }
+
+        let offset_parent = offset_parent_node(source, &styles, node);
+        let mut current = node;
+        let mut left = 0.0;
+        while let Some(parent) = source
+            .get_node(current)
+            .and_then(|entry| entry.get_parent())
+        {
+            left += child_flow_left(source, &styles, parent, current);
+            if Some(parent) == offset_parent {
+                break;
+            }
+            current = parent;
+        }
+        left.round()
+    }
+
     /// Checks the DOM's pre-insertion validity for inserting `nodes` (plus
     /// new text nodes when `has_text`) into `parent`, ignoring `replaced`
     /// children that the operation removes.
@@ -398,7 +796,7 @@ impl Document {
         let parent_node = source.get_node(parent).ok_or(DomException::NotFoundError)?;
         let parent_is_document = match parent_node.get_kind() {
             NodeKind::Document => true,
-            NodeKind::Element(_) => false,
+            NodeKind::Element(_) | NodeKind::DocumentFragment => false,
             _ => return Err(DomException::HierarchyRequestError),
         };
         for node in nodes {
@@ -495,6 +893,173 @@ fn parse_px(value: &str) -> Option<f64> {
     value.strip_suffix("px")?.trim().parse().ok()
 }
 
+fn has_layout_box(document: &Document, node: NodeID, styles: &ComputedStyles) -> bool {
+    document.is_connected(node)
+        && !matches!(styles.value_for(node, "display"), Some("none" | "inline"))
+}
+
+fn style_px(styles: &ComputedStyles, node: NodeID, property: &str) -> f64 {
+    styles
+        .value_for(node, property)
+        .and_then(parse_px)
+        .unwrap_or(0.0)
+}
+
+fn offset_parent_node(
+    source: &HTMLDocument,
+    styles: &ComputedStyles,
+    node: NodeID,
+) -> Option<NodeID> {
+    if styles.value_for(node, "position") == Some("fixed") {
+        return None;
+    }
+    let mut current = source.get_node(node).and_then(|entry| entry.get_parent());
+    while let Some(id) = current {
+        if let Some(NodeKind::Element(element)) = source.get_node(id).map(|entry| entry.get_kind())
+            && (styles
+                .value_for(id, "position")
+                .is_some_and(|value| !value.eq_ignore_ascii_case("static"))
+                || element.get_name() == "body")
+        {
+            return Some(id);
+        }
+        current = source.get_node(id).and_then(|entry| entry.get_parent());
+    }
+    None
+}
+
+fn is_body_element(source: &HTMLDocument, node: NodeID) -> bool {
+    matches!(
+        source.get_node(node).map(|entry| entry.get_kind()),
+        Some(NodeKind::Element(element)) if element.get_name() == "body"
+    )
+}
+
+fn child_flow_top(
+    source: &HTMLDocument,
+    styles: &ComputedStyles,
+    parent: NodeID,
+    child: NodeID,
+) -> f64 {
+    let Some(parent_node) = source.get_node(parent) else {
+        return 0.0;
+    };
+    let Some(position) = parent_node
+        .get_children()
+        .iter()
+        .position(|candidate| *candidate == child)
+    else {
+        return 0.0;
+    };
+    let mut top = style_px(styles, child, "margin-top");
+    for sibling in &parent_node.get_children()[..position] {
+        if has_layout_box_for_tree(source, *sibling, styles)
+            && styles.value_for(*sibling, "position") != Some("absolute")
+            && styles.value_for(*sibling, "position") != Some("fixed")
+        {
+            top += style_px(styles, *sibling, "margin-top")
+                + border_box_height(source, styles, *sibling)
+                + style_px(styles, *sibling, "margin-bottom");
+        }
+    }
+    top
+}
+
+fn child_flow_left(
+    source: &HTMLDocument,
+    styles: &ComputedStyles,
+    parent: NodeID,
+    child: NodeID,
+) -> f64 {
+    let Some(parent_node) = source.get_node(parent) else {
+        return 0.0;
+    };
+    let Some(position) = parent_node
+        .get_children()
+        .iter()
+        .position(|candidate| *candidate == child)
+    else {
+        return 0.0;
+    };
+    let mut left = style_px(styles, child, "margin-left");
+    for sibling in &parent_node.get_children()[..position] {
+        if has_layout_box_for_tree(source, *sibling, styles)
+            && styles.value_for(*sibling, "position") != Some("absolute")
+            && styles.value_for(*sibling, "position") != Some("fixed")
+        {
+            left += style_px(styles, *sibling, "margin-left")
+                + border_box_width(source, styles, *sibling)
+                + style_px(styles, *sibling, "margin-right");
+        }
+    }
+    left
+}
+
+fn has_layout_box_for_tree(source: &HTMLDocument, node: NodeID, styles: &ComputedStyles) -> bool {
+    source.get_node(node).is_some_and(|entry| {
+        matches!(entry.get_kind(), NodeKind::Element(_))
+            && !matches!(styles.value_for(node, "display"), Some("none" | "inline"))
+    })
+}
+
+fn border_box_height(source: &HTMLDocument, styles: &css::ComputedStyles, node: NodeID) -> f64 {
+    if !has_layout_box_for_tree(source, node, styles) {
+        return 0.0;
+    }
+    let padding = style_px(styles, node, "padding-top") + style_px(styles, node, "padding-bottom");
+    let borders =
+        style_px(styles, node, "border-top-width") + style_px(styles, node, "border-bottom-width");
+    let height = style_px(styles, node, "height");
+    if styles.value_for(node, "box-sizing") == Some("border-box") {
+        height
+    } else {
+        height + padding + borders
+    }
+}
+
+fn border_box_width(source: &HTMLDocument, styles: &css::ComputedStyles, node: NodeID) -> f64 {
+    if !has_layout_box_for_tree(source, node, styles) {
+        return 0.0;
+    }
+    let padding = style_px(styles, node, "padding-left") + style_px(styles, node, "padding-right");
+    let borders =
+        style_px(styles, node, "border-left-width") + style_px(styles, node, "border-right-width");
+    let width = style_px(styles, node, "width");
+    if styles.value_for(node, "box-sizing") == Some("border-box") {
+        width
+    } else {
+        width + padding + borders
+    }
+}
+
+/// The first `<body>` element of a parsed document, in tree order.
+fn find_body(source: &HTMLDocument) -> Option<NodeID> {
+    let mut stack = vec![*source.get_root()];
+    while let Some(id) = stack.pop() {
+        let node = source.get_node(id)?;
+        if let NodeKind::Element(element) = node.get_kind()
+            && element.get_name() == "body"
+        {
+            return Some(id);
+        }
+        stack.extend(node.get_children().iter().rev().copied());
+    }
+    None
+}
+
+/// Copies node `id` of `from` and its descendants into `into`, appending the
+/// copy to `parent`.
+fn import_subtree(from: &HTMLDocument, into: &mut HTMLDocument, id: NodeID, parent: NodeID) {
+    let Some(node) = from.get_node(id) else {
+        return;
+    };
+    let copy = into.push_node(node.get_kind().clone());
+    into.append_child(parent, copy);
+    for child in node.get_children() {
+        import_subtree(from, into, *child, copy);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use html::parse_raw_html;
@@ -502,7 +1067,7 @@ mod tests {
     use super::*;
 
     fn document(markup: &str) -> Document {
-        Document::from_html_document(&parse_raw_html(markup.to_owned()))
+        Document::from_html_document(&parse_raw_html(markup))
     }
 
     fn id(document: &Document, id: &str) -> NodeID {
@@ -650,6 +1215,20 @@ mod tests {
                 "{zero}"
             );
         }
+    }
+
+    #[test]
+    fn offset_height_uses_the_border_box_and_zeroes_boxless_elements() {
+        let document = document(
+            "<div id='box' style='height: 40px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='bb' style='box-sizing: border-box; height: 50px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='hidden' style='display: none; height: 10px'></div>\
+             <span id='inline' style='display: inline; height: 10px'></span>",
+        );
+        assert_eq!(document.offset_height(id(&document, "box")), 55.0);
+        assert_eq!(document.offset_height(id(&document, "bb")), 50.0);
+        assert_eq!(document.offset_height(id(&document, "hidden")), 0.0);
+        assert_eq!(document.offset_height(id(&document, "inline")), 0.0);
     }
 
     #[test]

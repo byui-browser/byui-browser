@@ -14,7 +14,7 @@ see [regular-expressions.md](regular-expressions.md) for behavior and limits.
 
 | Form | Notes |
 |---|---|
-| `function (x) { return x; }`, `function recur(x) { ... }` | Function expressions create fresh closures, capture live enclosing bindings, accept callbacks and immediate invocation, and support `new`. A named expression has a private immutable recursive binding that parameters and locals may shadow. Parameters currently require unique identifiers; defaults, rest, destructuring, async, and generators are unsupported. See `crates/js/tests/function_expressions.rs`. |
+| `function (x) { return x; }`, `function recur(x) { ... }` | Function expressions create fresh closures, capture live enclosing bindings, accept callbacks and immediate invocation, and support `new`. A named expression has a private immutable recursive binding that parameters and locals may shadow. Parameters may have defaults, rest, and destructuring patterns, and functions may be `async` or generators (bytecode only; see below). See `crates/js/tests/function_expressions.rs`. |
 | `test ? a : b` | Right associative. Only the chosen branch runs. |
 | `a, b, c` | Evaluates every operand and yields the last. Commas in call arguments, array literals, object literals, and declarations still separate items. |
 | `++x`, `x++`, `--x`, `x--` | Target is a variable or member. The old value is converted with `ToNumber`; a postfix update yields that number. `++` must be on the same line as its operand. |
@@ -34,12 +34,32 @@ order of member targets. Reference errors for undeclared names, assignment to
 a constant, and use before initialization come from the same instruction in
 both engines.
 
+## Modern syntax (bytecode only)
+
+These ES2015-ES2022 forms parse, compile to bytecode, and run in `Vm`. The
+tree-walk interpreter rejects them with a runtime error, so `Automatic` mode
+never falls back for them. `crates/js/tests/modern_syntax.rs` covers each.
+
+| Form | Notes |
+|---|---|
+| `function f(a, b = a, ...rest)`, `({x}) => x` | The parser lowers defaults, rest, and destructuring parameters to hidden parameter names plus statements at the start of the body, evaluated left to right. Defaults share the body's scope, and `length` counts every parameter before a rest parameter. |
+| `let [a, , b = 1, ...r] = v`, `const {x, y: {z} = {}, ...o} = v` | Holes, nesting, defaults, rest elements and properties, and computed keys. Array patterns use the iterator protocol but do not close an iterator they stop reading early. A rest property after a computed key is unsupported. |
+| `[a, b] = [b, a]`, `({k: o.v} = src)` | Assignment patterns accept names and member expressions. |
+| `for (const [k, v] of o)`, `catch ({message})` | Destructuring `for` heads and `catch` parameters. `let`/`const` loop bindings are fresh for every iteration, also in `for (let i = 0; ...)` loops that create closures. |
+| `` tag`a${b}` `` | The tag gets the cooked strings array, whose `raw` property holds the raw texts, then the substitutions. A member tag is called as a method. The strings array is not frozen or cached per call site. |
+| `function* g() { yield x; yield* it; }` | Generator objects support `next`, `throw`, `return`, and `Symbol.iterator`. `return()` skips pending `finally` blocks, and `yield*` forwards only `next` to the inner iterator. |
+| `async function f() { await p; }`, `async () => {}` | Async functions and methods return promises and resume from promise jobs. Async generators and `for await` are unsupported. |
+| `class A extends B { #x = 1; static { } static s = this; }` | Private names are stored under internal `[[#x]]` keys, which enumeration, `Object.keys`, and `JSON.stringify` skip; they are not truly private or class-unique. Classes may extend host constructors such as `Error`. Instance fields run at the start of a base constructor and after each `super(...)` in a derived one; computed field keys are evaluated at every construction. |
+| `new.target`, `super[k]`, `#x in o` | `new.target` is `undefined` in arrows. Arrows inside methods read `super` through the method. |
+| `1_000`, `0b101`, `0o17`, `10n` | A BigInt literal becomes the equivalent number: the engine has no BigInt type, so `typeof 10n` is `"number"` and large values lose precision. |
+| `'\101'`, `'\ud800'` | Legacy octal escapes work in string literals (not templates). A lone surrogate escape decodes to U+FFFD, also in regular expressions, because Rust strings cannot hold unpaired surrogates. |
+
 ## Rejected syntax
 
 Each of these is rejected deterministically while parsing (a `Syntax` error
 with a line and column) and never reaches the evaluator:
 
-- Tagged templates (`tag\`x\``).
+- Tagged templates in an optional chain (``a?.b`x` ``).
 - `delete name` (bare identifier) and `delete` of an optional chain.
 - `-a ** b` and the other unary operators directly before `**`.
 - Mixing `??` with `||`/`&&` without parentheses.
@@ -47,11 +67,9 @@ with a line and column) and never reaches the evaluator:
   `a?.b++`, `new a?.b()`).
 - Update or compound assignment on anything but a variable or member
   (`1++`, `(a + b) += 1`).
-- Rest parameters and rest in literals (`function f(...a)`), and spread
+- A rest parameter that is not last (`function f(...a, b)`), and spread
   anywhere but an array literal, call/`new` arguments, or an object literal.
-- `async`/`await`, generators, destructuring, getters
-  and setters, `label:` statements, and other syntax not listed here remain
-  unsupported as before.
+- Modules (`import`/`export`), `with`, and other syntax not listed here.
 
 ## Known limitations
 
@@ -68,7 +86,11 @@ to its implementation:
   and constructor functions.
 - **Template literals and `+`**: substitutions use the engine's `+`
   conversion (`valueOf` before `toString` for objects), not `ToString`.
-- **No iterator protocol**: spread needs an array or a string.
+- **Iterator protocol**: spread, `for...of`, and array destructuring read
+  arrays and strings directly and other objects through `Symbol.iterator`.
 - **`delete` on functions** is a runtime error instead of a property removal.
 - **Large array literals**: a literal with 65,536 or more elements without
   spread is not compiled; build it with spread or a loop.
+- **Class members**: the VM supports static/instance methods and fields,
+  computed names, accessors, static blocks, private names (see above), and
+  class expressions. Methods capture enclosing bindings like any closure.

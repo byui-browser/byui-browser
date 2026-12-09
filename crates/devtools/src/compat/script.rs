@@ -1219,8 +1219,8 @@ fn audit_execution(
             Area::ScriptExecution,
             "Page scripts stopped with an error",
             format!(
-                "{error}. The browser stops at the first failing script, so later scripts and \
-                 event listeners they would register never run."
+                "{error}. Statements after the failing expression in that script did not run; \
+                 the browser still attempts subsequent script elements."
             ),
             Evidence::Observed,
         ));
@@ -1251,15 +1251,15 @@ fn audit_execution(
         let (feature, detail) = if kind == "module" {
             (
                 "<script type=\"module\">".to_owned(),
-                "Module scripts run as classic scripts: imports, exports, and deferred module \
-                 timing are not supported."
+                "Module scripts are not supported yet, so the browser skips this script: its \
+                 imports, exports, and code never run."
                     .to_owned(),
             )
         } else {
             (
                 format!("<script type=\"{kind}\">"),
-                "The browser runs every <script> as JavaScript regardless of its type, so this \
-                 data block is executed and usually fails, stopping later scripts."
+                "This data block is not run as JavaScript, as in other browsers; scripts that \
+                 read its text see it unchanged."
                     .to_owned(),
             )
         };

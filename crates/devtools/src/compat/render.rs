@@ -163,10 +163,20 @@ fn collect_rects(layout_box: &LayoutBox, node: html::NodeID, found: &mut Option<
 /// treats as "does not work".
 pub(crate) fn render(html: &str, css: &str) -> Option<Rendered> {
     catch_unwind(AssertUnwindSafe(|| {
-        let document = html::parse_raw_html(html.to_owned());
+        let document = html::parse_raw_html(html);
         let sheet = css::parse_stylesheet(css);
-        let styles = css::style_document(&document, &[sheet]);
-        let tree = layout::layout_document(&document, &styles, VIEWPORT, &ProbeMetrics);
+        let prepared = css::PreparedStyles::new(&[sheet], css::StyleContext::default());
+        let state = css::SelectorState::default();
+        let time = std::time::Duration::ZERO;
+        let mut styles = prepared.style(&document, state, time);
+        let mut tree = layout::layout_document(&document, &styles, VIEWPORT, &ProbeMetrics);
+        if prepared.has_container_queries() {
+            // Same style, layout, restyle loop as the shell, so `@container`
+            // probes see laid-out container sizes.
+            let sizes = layout::container_sizes(&styles, &tree);
+            styles = prepared.style_with_containers(&document, state, time, &sizes);
+            tree = layout::layout_document(&document, &styles, VIEWPORT, &ProbeMetrics);
+        }
         let list = paint::paint_document(&tree);
         Rendered {
             document,

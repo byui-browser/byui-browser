@@ -9,13 +9,14 @@ use std::sync::Arc;
 use css::CssColor;
 use html::NodeID;
 
-use crate::{BorderRadius, BoxShadow, Edges, ImageKey, Rect, ToggleControl};
+use crate::{BackgroundLayer, BorderRadius, BoxShadow, Edges, ImageKey, Rect, ToggleControl};
 
 /// Paint-relevant computed values for a box or inline box fragment.
 ///
 /// Colors, borders, corner radii, outlines, text decorations, outer box
 /// shadows, opacity, transforms, and overflow clipping are painted today.
-/// Inset shadows and full background layers are not supported yet.
+/// Background layers paint gradients and loaded images; see [`BackgroundLayer`].
+/// Inset shadows are not supported yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxStyle {
     /// Used selection mode for expanding user-select:all across descendant runs.
@@ -26,6 +27,17 @@ pub struct BoxStyle {
     pub hidden: bool,
     /// The background color, or `None` when it is transparent or unsupported.
     pub background_color: Option<CssColor>,
+    /// The background image layers, first (topmost) layer first; empty for
+    /// `none`. They paint above the color, placed in each layer's
+    /// `background-origin` box and clipped to its `background-clip` box
+    /// (the rounded border box by default). On the viewport box they
+    /// are the canvas's, positioned against the root element's box.
+    pub background_layers: Arc<[BackgroundLayer]>,
+    /// The box the background color is painted within: the bottom
+    /// background layer's `background-clip` (CSS Backgrounds 3 §3.2),
+    /// `border-box` by default. Boxes other than the border box paint with
+    /// square corners.
+    pub background_color_clip: crate::BackgroundBox,
     /// The computed `color`, used for text.
     pub text_color: CssColor,
     /// The computed `border-*-radius` values. The background is clipped to
@@ -54,21 +66,55 @@ pub struct BoxStyle {
     /// opacity. Always 1 on inline box fragments, whose opacity layout folds
     /// into their colors and their text's colors.
     pub opacity: f32,
+    /// The computed `filter` functions, applied in order to the box's
+    /// painted group (its content and descendants) before opacity and
+    /// transform. A non-empty list makes the box a layer and a stacking
+    /// context. Empty on inline box fragments, which filters do not apply to.
+    pub filter: Arc<[crate::FilterFunction]>,
+    /// Backdrop blur radius in CSS pixels from `backdrop-filter: blur(...)`;
+    /// zero means no backdrop effect. Other filter functions are unsupported.
+    pub backdrop_blur: f32,
+    /// The `clip`, `clip-path`, and `mask-*` effects that cut this box and
+    /// its descendants; `None` when there are none. A box with effects is a
+    /// layer ([`LayoutBox::is_layer`]).
+    pub effects: Option<Arc<crate::LayerEffects>>,
     /// The `transform` and `transform-origin`; `None` for `none` and on
     /// inline box fragments, which transforms do not apply to. Resolve it
     /// with [`LayoutBox::transform_matrix`].
     pub transform: Option<crate::Transform>,
-    /// The `z-index` when it applies (positioned boxes and flex items) and
-    /// is not `auto`. Such a box creates a stacking context.
+    /// The `z-index` when it applies (positioned boxes, flex items, and
+    /// grid items) and is not `auto`. Such a box creates a stacking context.
     pub z_index: Option<i32>,
+    /// Whether the box paints atomically, as if it created a stacking
+    /// context, at its place among its siblings' block backgrounds: grid
+    /// items do (CSS Grid 1 §9.1), so overlapping items cover each other in
+    /// order-modified document order. Positioned descendants and stacking
+    /// contexts still join the enclosing stacking context.
+    pub paints_atomically: bool,
     /// Whether descendants are clipped horizontally at the padding box
     /// (`overflow-x` other than `visible`). Scrolling is not supported.
     pub clip_x: bool,
     /// Whether descendants are clipped vertically at the padding box.
     pub clip_y: bool,
+    /// Whether the box is the containing block of absolutely positioned
+    /// descendants only because of `contain: layout` or `contain: paint`
+    /// (positioned and transformed boxes are recognized by other means).
+    pub contains_absolute: bool,
     /// Whether the legacy `-webkit-overflow-scrolling: touch` value creates
     /// a stacking context. Touch momentum scrolling is not modeled.
     pub webkit_overflow_scrolling_touch: bool,
+    /// Whether the box is a form control drawn with the platform's native
+    /// look instead of its CSS border: the painter replaces the border with
+    /// a 1px `#767676` frame with 2px rounded corners at the outer edge of
+    /// the border area, filling the rest with the background, as Chromium's
+    /// light theme does. Geometry still uses [`Self::border_width`].
+    pub native_control_frame: bool,
+    /// The computed `object-fit`, which positions the picture of a replaced
+    /// box inside its content box.
+    pub object_fit: crate::ObjectFit,
+    /// The horizontal and vertical `object-position` components. Percentages
+    /// resolve against free space after `object-fit` sizes the picture.
+    pub object_position: (crate::LengthPercentage, crate::LengthPercentage),
 }
 
 impl Default for BoxStyle {
@@ -78,6 +124,8 @@ impl Default for BoxStyle {
             cursor: "auto".into(),
             hidden: false,
             background_color: None,
+            background_layers: Arc::from(Vec::new()),
+            background_color_clip: crate::BackgroundBox::BorderBox,
             text_color: css::user_agent_default_color("color")
                 .expect("user-agent stylesheet must define html color"),
             border_radius: BorderRadius::default(),
@@ -90,11 +138,22 @@ impl Default for BoxStyle {
             outline_style: "none".to_owned(),
             box_shadow: Arc::from(Vec::new()),
             opacity: 1.0,
+            filter: Arc::from(Vec::new()),
+            backdrop_blur: 0.0,
+            effects: None,
             transform: None,
             z_index: None,
+            paints_atomically: false,
             clip_x: false,
             clip_y: false,
+            contains_absolute: false,
             webkit_overflow_scrolling_touch: false,
+            native_control_frame: false,
+            object_fit: crate::ObjectFit::Fill,
+            object_position: (
+                crate::LengthPercentage::Percent(50.0),
+                crate::LengthPercentage::Percent(50.0),
+            ),
         }
     }
 }
@@ -192,6 +251,9 @@ pub struct LayoutBox {
     /// For [`BoxKind::Replaced`] boxes of checkbox and radio inputs, the
     /// control to draw in the content box; `None` for every other box.
     pub control: Option<ToggleControl>,
+    /// For [`BoxKind::Replaced`] boxes of `<video>`, `<iframe>`, and `<embed>`
+    /// elements, what the box embeds; `None` for every other box.
+    pub embed: Option<crate::Embed>,
 }
 
 impl LayoutBox {
@@ -206,11 +268,15 @@ impl LayoutBox {
     }
 
     /// Whether the box is painted as a group that is blended or transformed
-    /// as a whole: its opacity is below 1 or it has a transform. Such boxes
+    /// as a whole: its opacity is below 1, it has a transform, or it has a
+    /// `filter`. Such boxes
     /// appear between [`PaintItem::BeginLayer`] and [`PaintItem::EndLayer`].
     pub fn is_layer(&self) -> bool {
         self.kind != BoxKind::Viewport
-            && (self.style.opacity < 1.0 || self.style.transform.is_some())
+            && (self.style.opacity < 1.0
+                || self.style.transform.is_some()
+                || !self.style.filter.is_empty()
+                || self.style.effects.is_some())
     }
 
     /// Whether the box creates a stacking context (CSS 2.2 §9.9.1, CSS
@@ -367,6 +433,8 @@ pub struct TextFragment {
     pub text: String,
     /// The computed font size in CSS pixels.
     pub font_size: f32,
+    /// Computed letter spacing in CSS pixels, applied after each character.
+    pub letter_spacing: f32,
     /// The face the run was measured with; paint it with the same face.
     pub font: crate::FontId,
     /// The text color.
@@ -379,6 +447,9 @@ pub struct TextFragment {
     pub synthetic_italic: bool,
     /// Text decoration lines such as `underline`; empty for undecorated text.
     pub text_decoration: Vec<String>,
+    /// Whether underlines approximately skip descenders, based on character
+    /// advances rather than actual glyph ink bounds.
+    pub text_decoration_skip_ink: bool,
     /// A rectangle the glyphs must not paint outside, in the same absolute
     /// coordinates as `rect`; `None` means unclipped. Set for text inside
     /// form controls, which is clipped to the control's padding box. The
@@ -666,6 +737,7 @@ impl Clips {
         };
         let contains_absolute = layout_box.placement.is_positioned()
             || layout_box.style.transform.is_some()
+            || layout_box.style.contains_absolute
             || layout_box.kind == BoxKind::Viewport;
         Self {
             flow,
@@ -820,6 +892,10 @@ impl Painter {
             floats.push((layout_box, clips));
             return;
         }
+        if layout_box.style.paints_atomically {
+            self.pseudo_stacking_context(layout_box, clips, out, entries);
+            return;
+        }
         out.push((
             PaintItem::BoxDecorations(layout_box),
             clips.for_box(layout_box.placement),
@@ -855,7 +931,8 @@ impl Painter {
         out: &mut Vec<Step<'a>>,
         entries: &mut Vec<Entry<'a>>,
     ) {
-        if layout_box.image.is_some() || layout_box.control.is_some() {
+        if layout_box.image.is_some() || layout_box.control.is_some() || layout_box.embed.is_some()
+        {
             out.push((PaintItem::Image(layout_box), own));
         }
         for line in &layout_box.lines {
@@ -874,7 +951,10 @@ impl Painter {
             }
         }
         for child in &layout_box.children {
-            if child.placement == Placement::InFlow && !child.creates_stacking_context() {
+            if child.placement == Placement::InFlow
+                && !child.creates_stacking_context()
+                && !child.style.paints_atomically
+            {
                 let own = inside.for_box(child.placement);
                 self.inline_content(child, own, inside.inside(child), out, entries);
             }
@@ -932,6 +1012,7 @@ mod tests {
             select_arrow: false,
             image: None,
             control: None,
+            embed: None,
         }
     }
 
@@ -981,11 +1062,13 @@ mod tests {
                 baseline: 8.0,
                 text: "a".into(),
                 font_size: 10.0,
+                letter_spacing: 0.0,
                 font: crate::FontId::DEFAULT,
                 color: BoxStyle::default().text_color,
                 synthetic_bold: false,
                 synthetic_italic: false,
                 text_decoration: Vec::new(),
+                text_decoration_skip_ink: true,
                 clip: None,
             })],
         });

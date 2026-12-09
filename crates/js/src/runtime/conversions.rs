@@ -3,16 +3,18 @@
 use crate::Value;
 use crate::lexer::is_js_whitespace;
 
-/// `ToPrimitive`: objects try their `valueOf` and `toString` methods, then
-/// fall back to `[object Object]`; primitives are kept.
-pub(super) fn to_primitive(value: &Value) -> Value {
+/// `ToPrimitive`: objects try their `valueOf` and `toString` methods
+/// (including those inherited from `Object.prototype`), then fall back to
+/// `[object Object]`; primitives are kept. Arrays and functions use their
+/// built-in string forms.
+pub(crate) fn to_primitive(value: &Value) -> Value {
     match value {
         Value::Object(object) => {
             for name in ["valueOf", "toString"] {
                 let Some(Value::Function(method)) = object.get(name) else {
                     continue;
                 };
-                if let Ok(result) = method.call_with_this(value.clone(), &[])
+                if let Ok(result) = super::intrinsics::call_function(&method, value.clone(), &[])
                     && !matches!(
                         result,
                         Value::Object(_) | Value::Function(_) | Value::Array(_)
@@ -28,6 +30,16 @@ pub(super) fn to_primitive(value: &Value) -> Value {
     }
 }
 
+/// `ToString`, running an object's own or inherited `toString`/`valueOf`
+/// through [`to_primitive`].
+pub(crate) fn to_js_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Object(_) => to_primitive(value).to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// `ToBoolean`.
 pub(crate) fn is_truthy(value: &Value) -> bool {
     match value {
@@ -40,12 +52,16 @@ pub(crate) fn is_truthy(value: &Value) -> bool {
 }
 
 /// `ToNumber`. Never fails: unconvertible values become `NaN`.
-pub(super) fn to_number(value: &Value) -> f64 {
+pub(crate) fn to_number(value: &Value) -> f64 {
     match value {
         Value::Number(number) => *number,
         Value::Boolean(true) => 1.0,
         Value::Boolean(false) | Value::Null => 0.0,
-        Value::Undefined | Value::Function(_) | Value::Object(_) | Value::Array(_) => f64::NAN,
+        Value::Object(_) | Value::Array(_) => match to_primitive(value) {
+            Value::Object(_) | Value::Array(_) => f64::NAN,
+            primitive => to_number(&primitive),
+        },
+        Value::Undefined | Value::Function(_) => f64::NAN,
         Value::String(text) => string_to_number(text),
     }
 }
@@ -175,7 +191,7 @@ pub(super) fn to_int32(value: &Value) -> i32 {
 }
 
 /// `IsStrictlyEqual` (`===`).
-pub(super) fn strict_equals(left: &Value, right: &Value) -> bool {
+pub(crate) fn strict_equals(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
         (Value::Boolean(left), Value::Boolean(right)) => left == right,
@@ -214,9 +230,16 @@ pub(crate) fn to_property_key(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Object(object)
-            if object.get("description") == Some(Value::String("Symbol.iterator".into())) =>
+            if let Some(Value::String(key)) = object.get_own(super::builtins::SYMBOL_KEY) =>
         {
-            "@@iterator".into()
+            key
+        }
+        Value::Object(object)
+            if let Some(Value::String(description)) = object.get("description")
+                && let Some(name) = description.strip_prefix("Symbol.")
+                && super::builtins::KEYED_WELL_KNOWN_SYMBOLS.contains(&name) =>
+        {
+            format!("@@{name}")
         }
         other => to_primitive(other).to_string(),
     }

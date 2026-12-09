@@ -26,6 +26,56 @@ pub enum ImageKey {
     InlineSvg(NodeID),
 }
 
+/// What an embedded-content replaced box (`<video>`, `<iframe>`, `<embed>`)
+/// shows. The browser does not decode video or load nested documents, so the
+/// painter draws a placeholder (or the video's poster image) instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Embed {
+    /// A `<video>` element. Its poster image, when it has one, is the box's
+    /// [`crate::LayoutBox::image`].
+    Video {
+        /// Whether the `controls` attribute is present; the painter then
+        /// draws a control bar along the bottom edge.
+        controls: bool,
+        /// Whether the `autoplay` attribute is present, as for a looping
+        /// background video. Such a video never shows a play button.
+        autoplay: bool,
+    },
+    /// An `<iframe>` or `<embed>` element, such as a YouTube or Vimeo player.
+    Frame {
+        /// Whether the `src` points at a known video host, so the placeholder
+        /// is drawn as a video player rather than a blank frame.
+        video_host: bool,
+    },
+}
+
+/// Whether `src` (as written in the document) is a page of a well-known
+/// video host: YouTube (including `youtube-nocookie.com` and `youtu.be`),
+/// Vimeo, or Dailymotion.
+pub(crate) fn is_video_host(src: &str) -> bool {
+    let rest = src
+        .trim()
+        .trim_start_matches("https:")
+        .trim_start_matches("http:");
+    let Some(rest) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+        "vimeo.com",
+        "dailymotion.com",
+    ]
+    .iter()
+    .any(|known| host == *known || host.ends_with(&format!(".{known}")))
+}
+
 /// Reports the natural (intrinsic) size of images for layout.
 ///
 /// Implemented by the embedder's decoded-image store (for example
@@ -84,6 +134,8 @@ const DEFAULT_HEIGHT: f32 = 150.0;
 pub(crate) struct ReplacedBox {
     /// The picture the box paints; `None` for form controls.
     pub key: Option<ImageKey>,
+    /// What a `<video>`, `<iframe>` or `<embed>` box embeds.
+    pub embed: Option<Embed>,
     /// The form control the box paints instead of a picture.
     pub control: Option<ToggleControl>,
     pub natural: NaturalSize,
@@ -141,6 +193,15 @@ impl ReplacedBox {
             return constrain_with_ratio((w, h), (min_width, max_width), (min_height, max_height));
         }
 
+        // An `auto` width with a definite height follows the height after
+        // its own min/max clamp, keeping the ratio (CSS 2.2 §10.3.2).
+        if let (None, Some(h), Some(ratio)) = (width, height, natural.ratio) {
+            let used_height = clamp(h, min_height, max_height);
+            return (
+                clamp(used_height * ratio, min_width, max_width),
+                used_height,
+            );
+        }
         let tentative_width = width.unwrap_or_else(|| match (height, natural.ratio) {
             (Some(h), Some(ratio)) => h * ratio,
             _ => natural.width.unwrap_or(DEFAULT_WIDTH),
@@ -239,6 +300,7 @@ mod tests {
     fn replaced(natural: NaturalSize) -> ReplacedBox {
         ReplacedBox {
             key: Some(ImageKey::Src("a.png".into())),
+            embed: None,
             control: None,
             natural,
             width_hint: Dimension::Auto,
@@ -284,6 +346,18 @@ mod tests {
         let mut style = ComputedStyle::anonymous(None);
         style.width = Dimension::Px(60.0);
         assert_eq!(image.used_size(&style, Some(500.0), None), (60.0, 30.0));
+    }
+
+    #[test]
+    fn auto_width_follows_the_clamped_height() {
+        let mut style = ComputedStyle::anonymous(None);
+        style.height = Dimension::Px(200.0);
+        style.max_height = Dimension::Percent(100.0);
+        // A 500x200 picture capped at 50px tall is 125px wide.
+        assert_eq!(
+            replaced(bitmap(500.0, 200.0)).used_size(&style, Some(800.0), Some(50.0)),
+            (125.0, 50.0)
+        );
     }
 
     #[test]

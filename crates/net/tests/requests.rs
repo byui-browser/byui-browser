@@ -2,15 +2,18 @@
 
 mod common;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{TestServer, runtime};
 use net::{
-    Body, CacheMode, CachePartitionService, Config, CookieService, FetchEnvironment, Request,
-    RequestController, RequestError, RequestMode, RequestPolicyService, ResponseInfo,
-    ResponsePolicyService, SchemeProviders, ServiceWorkerDecision, ServiceWorkerService,
+    AbortController, Body, CacheMode, CachePartitionService, Config, CookieService,
+    FetchEnvironment, Request, RequestController, RequestError, RequestMode, RequestPolicyService,
+    ResponseInfo, ResponsePolicyService, SchemeProviders, ServiceWorkerDecision,
+    ServiceWorkerRefusal, ServiceWorkerResponse, ServiceWorkerService, ServiceWorkersMode,
 };
+use sha2::{Digest, Sha256};
 use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 struct NoopServices;
@@ -55,6 +58,7 @@ impl CachePartitionService for NoopServices {
 
 struct RecordingServices {
     intercept: bool,
+    cache_partition: String,
     request_checks: AtomicUsize,
     response_checks: AtomicUsize,
     cookie_reads: AtomicUsize,
@@ -63,10 +67,88 @@ struct RecordingServices {
     cache_partitions: AtomicUsize,
 }
 
+#[derive(Default)]
+struct UpgradingServices {
+    fail_upgrade: bool,
+    checked_urls: Mutex<Vec<String>>,
+    worker_urls: Mutex<Vec<String>>,
+    cache_partitions: AtomicUsize,
+}
+
+impl RequestPolicyService for UpgradingServices {
+    fn upgrade_insecure_request(
+        &self,
+        _request: &Request,
+        target: &net::Url,
+    ) -> Result<Option<net::Url>, RequestError> {
+        if self.fail_upgrade {
+            return Err(RequestError::UnsupportedFeature("insecure upgrade"));
+        }
+        if target.scheme() != "http" {
+            return Ok(None);
+        }
+        let mut upgraded = target.clone();
+        upgraded.set_scheme("https").unwrap();
+        Ok(Some(upgraded))
+    }
+
+    fn check_request(&self, request: &Request) -> Result<(), RequestError> {
+        self.checked_urls
+            .lock()
+            .unwrap()
+            .push(request.active_url().to_owned());
+        Ok(())
+    }
+}
+
+impl ResponsePolicyService for UpgradingServices {
+    fn check_response(&self, _request: &Request, _info: &ResponseInfo) -> Result<(), RequestError> {
+        Ok(())
+    }
+}
+
+impl CookieService for UpgradingServices {
+    fn cookie_header(&self, _request: &Request) -> Result<Option<String>, RequestError> {
+        panic!("upgraded request must stop at service-worker selection")
+    }
+
+    fn store_set_cookie(
+        &self,
+        _request: &Request,
+        _values: &[net::HeaderValue],
+    ) -> Result<(), RequestError> {
+        panic!("upgraded request must stop at service-worker selection")
+    }
+}
+
+impl ServiceWorkerService for UpgradingServices {
+    fn service_worker(&self, request: &Request) -> Result<ServiceWorkerDecision, RequestError> {
+        self.worker_urls
+            .lock()
+            .unwrap()
+            .push(request.active_url().to_owned());
+        Ok(ServiceWorkerDecision::Refused(
+            ServiceWorkerRefusal::Rejected,
+        ))
+    }
+}
+
+impl CachePartitionService for UpgradingServices {
+    fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
+        self.cache_partitions.fetch_add(1, Ordering::SeqCst);
+        panic!("upgraded request must stop at service-worker selection")
+    }
+}
+
 impl RecordingServices {
     fn new(intercept: bool) -> Self {
+        Self::with_cache_partition(intercept, "recording")
+    }
+
+    fn with_cache_partition(intercept: bool, cache_partition: impl Into<String>) -> Self {
         Self {
             intercept,
+            cache_partition: cache_partition.into(),
             request_checks: AtomicUsize::new(0),
             response_checks: AtomicUsize::new(0),
             cookie_reads: AtomicUsize::new(0),
@@ -125,7 +207,7 @@ impl ServiceWorkerService for RecordingServices {
     fn service_worker(&self, _request: &Request) -> Result<ServiceWorkerDecision, RequestError> {
         self.worker_checks.fetch_add(1, Ordering::SeqCst);
         Ok(if self.intercept {
-            ServiceWorkerDecision::Intercept
+            ServiceWorkerDecision::Refused(ServiceWorkerRefusal::Rejected)
         } else {
             ServiceWorkerDecision::Network
         })
@@ -135,7 +217,7 @@ impl ServiceWorkerService for RecordingServices {
 impl CachePartitionService for RecordingServices {
     fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
         self.cache_partitions.fetch_add(1, Ordering::SeqCst);
-        Ok("recording".into())
+        Ok(self.cache_partition.clone())
     }
 }
 
@@ -169,6 +251,61 @@ fn controller_builder_supports_all_capability_combinations() {
 }
 
 #[test]
+fn insecure_target_upgrade_precedes_request_checks_and_all_http_side_effects() {
+    let services = Arc::new(UpgradingServices::default());
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get("http://cdn.test/app.js");
+    request.set_environment(
+        FetchEnvironment::from_url(net::Url::parse("https://app.test/page").unwrap()).unwrap(),
+    );
+
+    assert!(matches!(
+        runtime().block_on(controller.fetch(request)),
+        Err(RequestError::ServiceWorkerRefused(
+            ServiceWorkerRefusal::Rejected
+        ))
+    ));
+    assert_eq!(
+        services.checked_urls.lock().unwrap().as_slice(),
+        ["https://cdn.test/app.js"]
+    );
+    assert_eq!(
+        services.worker_urls.lock().unwrap().as_slice(),
+        ["https://cdn.test/app.js"]
+    );
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn failed_insecure_upgrade_stops_before_browser_or_network_side_effects() {
+    let services = Arc::new(UpgradingServices {
+        fail_upgrade: true,
+        ..UpgradingServices::default()
+    });
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get("http://127.0.0.1:0/unreachable");
+    request.set_environment(
+        FetchEnvironment::from_url(net::Url::parse("https://app.test/page").unwrap()).unwrap(),
+    );
+
+    let error = runtime().block_on(controller.fetch(request)).unwrap_err();
+
+    assert!(matches!(
+        error,
+        RequestError::UnsupportedFeature("insecure upgrade")
+    ));
+    assert!(services.checked_urls.lock().unwrap().is_empty());
+    assert!(services.worker_urls.lock().unwrap().is_empty());
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn body_consumption_propagates_a_post_header_transport_error() {
     let server = TestServer::start(1, |_| {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nshort\r\n"
@@ -185,6 +322,81 @@ fn body_consumption_propagates_a_post_header_transport_error() {
 
     server.join();
     assert!(matches!(error, RequestError::Transport(_)));
+}
+
+#[test]
+fn aborting_while_waiting_for_response_headers_is_typed() {
+    let request_received = Arc::new(AtomicBool::new(false));
+    let release_response = Arc::new(AtomicBool::new(false));
+    let server_received = Arc::clone(&request_received);
+    let server_release = Arc::clone(&release_response);
+    let server = TestServer::start(1, move |_| {
+        server_received.store(true, Ordering::SeqCst);
+        while !server_release.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let controller = RequestController::builder(Config::default())
+        .build()
+        .unwrap();
+    let abort = AbortController::new();
+    let mut request = Request::get(server.url());
+    request.set_signal(abort.signal());
+
+    let error = runtime().block_on(async {
+        let fetch = tokio::spawn({
+            let controller = controller.clone();
+            async move { controller.fetch(request).await }
+        });
+        while !request_received.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        abort.abort();
+        fetch.await.unwrap().unwrap_err()
+    });
+
+    release_response.store(true, Ordering::SeqCst);
+    server.join();
+    assert!(matches!(error, RequestError::Aborted));
+}
+
+#[test]
+fn http_head_response_has_a_null_zero_length_body() {
+    let server = TestServer::start(1, |wire_request| {
+        assert!(wire_request.starts_with("HEAD / HTTP/1.1"));
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let controller = RequestController::builder(Config::default())
+        .build()
+        .unwrap();
+
+    let response = runtime()
+        .block_on(controller.fetch(Request::new(server.url(), "HEAD").unwrap()))
+        .unwrap();
+
+    server.join();
+    assert!(response.body.is_null());
+    assert_eq!(response.body.length(), Some(0));
+}
+
+#[test]
+fn malformed_redirect_location_fails_before_following_a_target() {
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 302 Found\r\nLocation: http://[::1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let controller = RequestController::builder(Config::default())
+        .build()
+        .unwrap();
+
+    let error = runtime()
+        .block_on(controller.fetch(Request::get(server.url())))
+        .unwrap_err();
+
+    server.join();
+    assert!(matches!(error, RequestError::RedirectFailure));
 }
 
 #[test]
@@ -377,6 +589,57 @@ fn browser_context_fails_closed_when_a_required_capability_is_missing() {
 }
 
 #[test]
+fn service_worker_bypass_allows_an_http_browser_request_without_worker_service() {
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+    });
+    let services = Arc::new(RecordingServices::new(false));
+    let controller = RequestController::builder(Config::default())
+        .with_request_policy(services.clone())
+        .with_response_policy(services.clone())
+        .with_cookie_service(services.clone())
+        .with_cache_partition_service(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get(server.url());
+    request.set_environment(
+        FetchEnvironment::from_url(reqwest::Url::parse(request.url()).unwrap()).unwrap(),
+    );
+    request.set_service_workers_mode(ServiceWorkersMode::None);
+
+    let response = runtime().block_on(controller.fetch(request)).unwrap();
+
+    server.join();
+    assert_eq!(runtime().block_on(response.body.bytes()).unwrap(), b"ok");
+    assert_eq!(services.worker_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn empty_cache_partition_preserves_only_if_cached_without_network_io() {
+    let server = TestServer::start(1, |_| {
+        panic!("only-if-cached with an empty partition must not reach transport")
+    });
+    let services = Arc::new(RecordingServices::with_cache_partition(false, ""));
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get(server.url());
+    request.set_environment(
+        FetchEnvironment::from_url(reqwest::Url::parse(request.url()).unwrap()).unwrap(),
+    );
+    request.set_mode(RequestMode::SameOrigin).unwrap();
+    request.set_cache_mode(CacheMode::OnlyIfCached);
+
+    let error = runtime().block_on(controller.fetch(request)).unwrap_err();
+
+    server.join();
+    assert!(matches!(error, RequestError::NetworkError));
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn cached_browser_response_is_rechecked_before_exposure() {
     struct RejectCached;
     impl RequestPolicyService for RejectCached {
@@ -558,9 +821,6 @@ fn rejected_http_response_does_not_store_cookies_or_enter_cache() {
 
 #[test]
 fn unsupported_request_features_fail_before_browser_service_or_network_side_effects() {
-    let mut integrity = Request::get("http://127.0.0.1:0/");
-    integrity.set_integrity(Some("sha256-example".into()));
-
     let mut priority = Request::get("http://127.0.0.1:0/");
     priority.set_priority(net::RequestPriority::High);
 
@@ -571,7 +831,6 @@ fn unsupported_request_features_fail_before_browser_service_or_network_side_effe
     navigation.set_mode(net::RequestMode::Navigate).unwrap();
 
     for (request, feature) in [
-        (integrity, "subresource integrity"),
         (priority, "priority scheduling"),
         (keepalive, "keepalive lifetime"),
         (navigation, "navigation fetch"),
@@ -594,7 +853,65 @@ fn unsupported_request_features_fail_before_browser_service_or_network_side_effe
 }
 
 #[test]
-fn service_worker_interception_fails_before_cache_cookie_or_transport_work() {
+fn integrity_verifies_before_exposure_and_rejects_mismatches_without_cache_storage() {
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified".to_vec()
+    });
+    let controller = RequestController::builder(Config::default())
+        .build()
+        .unwrap();
+    let integrity = format!("sha256-{}", STANDARD.encode(Sha256::digest(b"verified")));
+    let mut request = Request::get(server.url());
+    request.set_integrity(Some(integrity));
+    let response = runtime().block_on(controller.fetch(request)).unwrap();
+    assert_eq!(
+        runtime().block_on(response.body.bytes()).unwrap(),
+        b"verified"
+    );
+    server.join();
+
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified".to_vec()
+    });
+    let mut request = Request::get(server.url());
+    request.set_integrity(Some(format!(
+        "sha256-{}",
+        STANDARD.encode(Sha256::digest(b"different"))
+    )));
+    let error = runtime().block_on(controller.fetch(request.try_clone().unwrap()));
+    assert!(matches!(error, Err(RequestError::IntegrityMismatch)));
+
+    request.set_cache_mode(CacheMode::OnlyIfCached);
+    let error = runtime().block_on(controller.fetch(request));
+    assert!(matches!(error, Err(RequestError::NetworkError)));
+    server.join();
+}
+
+#[test]
+fn integrity_body_limit_rejects_before_exposure() {
+    let server = TestServer::start(1, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified".to_vec()
+    });
+    let config = Config {
+        max_integrity_body_size: 7,
+        ..Config::default()
+    };
+    let controller = RequestController::builder(config).build().unwrap();
+    let mut request = Request::get(server.url());
+    request.set_integrity(Some(format!(
+        "sha256-{}",
+        STANDARD.encode(Sha256::digest(b"verified"))
+    )));
+    let error = runtime().block_on(controller.fetch(request));
+    server.join();
+    assert!(matches!(
+        error,
+        Err(RequestError::IntegrityBodyTooLarge { limit: 7 })
+    ));
+}
+
+#[test]
+fn service_worker_refusal_fails_before_cache_cookie_or_transport_work() {
     let services = Arc::new(RecordingServices::new(true));
     let controller = RequestController::builder(Config::default())
         .with_browser_capabilities(services.clone())
@@ -607,11 +924,118 @@ fn service_worker_interception_fails_before_cache_cookie_or_transport_work() {
 
     assert!(matches!(
         error,
-        RequestError::UnsupportedFeature("service-worker interception")
+        RequestError::ServiceWorkerRefused(ServiceWorkerRefusal::Rejected)
     ));
     assert_eq!(services.request_checks.load(Ordering::SeqCst), 1);
     assert_eq!(services.worker_checks.load(Ordering::SeqCst), 1);
     assert_eq!(services.response_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cookie_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cookie_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn service_worker_response_uses_response_policy_without_http_side_effects() {
+    struct WorkerResponseServices {
+        response_checks: AtomicUsize,
+        cookie_reads: AtomicUsize,
+        cookie_writes: AtomicUsize,
+        cache_partitions: AtomicUsize,
+    }
+
+    impl RequestPolicyService for WorkerResponseServices {
+        fn check_request(&self, _request: &Request) -> Result<(), RequestError> {
+            Ok(())
+        }
+    }
+
+    impl ResponsePolicyService for WorkerResponseServices {
+        fn check_response(
+            &self,
+            _request: &Request,
+            _info: &ResponseInfo,
+        ) -> Result<(), RequestError> {
+            self.response_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl CookieService for WorkerResponseServices {
+        fn cookie_header(&self, _request: &Request) -> Result<Option<String>, RequestError> {
+            self.cookie_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn store_set_cookie(
+            &self,
+            _request: &Request,
+            _values: &[net::HeaderValue],
+        ) -> Result<(), RequestError> {
+            self.cookie_writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl ServiceWorkerService for WorkerResponseServices {
+        fn service_worker(
+            &self,
+            _request: &Request,
+        ) -> Result<ServiceWorkerDecision, RequestError> {
+            Ok(ServiceWorkerDecision::Response(Box::new(
+                ServiceWorkerResponse {
+                    url: reqwest::Url::parse("https://worker.test/app/data").unwrap(),
+                    status: 200,
+                    status_text: Some("Worker OK".into()),
+                    headers: vec![
+                        (
+                            "content-type".parse().unwrap(),
+                            "text/plain".parse().unwrap(),
+                        ),
+                        (
+                            "set-cookie".parse().unwrap(),
+                            "sid=must-not-store".parse().unwrap(),
+                        ),
+                    ],
+                    media_type: Some("text/plain".parse().unwrap()),
+                    origin: net::Origin::parse("https://worker.test").unwrap(),
+                    body: net::SchemeBody::Bytes(b"offline".to_vec()),
+                },
+            )))
+        }
+    }
+
+    impl CachePartitionService for WorkerResponseServices {
+        fn cache_partition(&self, _request: &Request) -> Result<String, RequestError> {
+            self.cache_partitions.fetch_add(1, Ordering::SeqCst);
+            Ok("must-not-use".into())
+        }
+    }
+
+    let services = Arc::new(WorkerResponseServices {
+        response_checks: AtomicUsize::new(0),
+        cookie_reads: AtomicUsize::new(0),
+        cookie_writes: AtomicUsize::new(0),
+        cache_partitions: AtomicUsize::new(0),
+    });
+    let controller = RequestController::builder(Config::default())
+        .with_browser_capabilities(services.clone())
+        .build()
+        .unwrap();
+    let mut request = Request::get("https://worker.test/app/data");
+    request.set_environment(
+        FetchEnvironment::from_url(reqwest::Url::parse("https://worker.test/app/").unwrap())
+            .unwrap(),
+    );
+    let response = runtime().block_on(controller.fetch(request)).unwrap();
+
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Worker OK");
+    assert_eq!(
+        runtime().block_on(response.body.bytes()).unwrap(),
+        b"offline"
+    );
+    assert!(!response.headers.has("set-cookie"));
+    assert_eq!(services.response_checks.load(Ordering::SeqCst), 1);
     assert_eq!(services.cookie_reads.load(Ordering::SeqCst), 0);
     assert_eq!(services.cookie_writes.load(Ordering::SeqCst), 0);
     assert_eq!(services.cache_partitions.load(Ordering::SeqCst), 0);
@@ -683,4 +1107,28 @@ fn same_origin_mode_rejects_a_cross_origin_http_response_before_exposure() {
     server.join();
 
     assert!(matches!(error, RequestError::SameOriginViolation));
+}
+
+#[test]
+fn policy_metadata_without_client_origin_still_requires_browser_authorization() {
+    let mut request = Request::get("data:text/plain,restricted");
+    request.set_environment(FetchEnvironment {
+        document_policy: Some(net::DocumentPolicy {
+            document_url: net::Url::parse("https://client.test/").unwrap(),
+            content_security_policies: vec!["default-src 'none'".into()],
+            block_external_network: false,
+            reporting_endpoints: Vec::new(),
+        }),
+        ..FetchEnvironment::default()
+    });
+    let result = runtime().block_on(
+        RequestController::builder(Config::default())
+            .build()
+            .unwrap()
+            .fetch(request),
+    );
+    assert!(matches!(
+        result,
+        Err(RequestError::UnsupportedFeature("request policy service"))
+    ));
 }

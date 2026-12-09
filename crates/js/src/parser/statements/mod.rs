@@ -1,6 +1,6 @@
 //! Statement dispatch and termination for the supported grammar.
 mod block;
-mod class;
+pub(in crate::parser) mod class;
 mod control_flow;
 mod declaration;
 mod exceptions;
@@ -9,6 +9,7 @@ mod return_statement;
 
 pub(in crate::parser) use block::parse_arrow_block;
 pub(in crate::parser) use function::parse_expression as parse_function_expression;
+pub(in crate::parser) use function::{at_async_function, parse_method_function};
 
 use super::{ParseResult, Parser};
 use crate::ast::Statement;
@@ -29,6 +30,20 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> ParseResult<Statement> {
             control_flow::parse(parser)
         }
         Some(Token::Function) => function::parse(parser),
+        Some(Token::Identifier(_)) if function::at_async_function(parser) => {
+            function::parse(parser)
+        }
+        Some(Token::Identifier(name))
+            if name == "debugger"
+                && !matches!(
+                    parser.peek_at(1),
+                    Some(Token::Dot | Token::LeftParen | Token::Assign | Token::LeftBracket)
+                ) =>
+        {
+            parser.advance();
+            parser.terminator("debugger statement")?;
+            Ok(Statement::Empty)
+        }
         Some(Token::Class) => class::parse(parser),
         Some(Token::Return) => return_statement::parse(parser),
         Some(Token::Throw) => exceptions::parse_throw(parser),

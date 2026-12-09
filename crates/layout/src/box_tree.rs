@@ -11,7 +11,8 @@ use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::control::{CHECKBOX_RADIO_SIZE, ControlKind, FormControl, ToggleControl};
 use crate::replaced::{
-    ImageKey, ImageMetrics, NaturalSize, ReplacedBox, parse_dimension_attribute, view_box_ratio,
+    Embed, ImageKey, ImageMetrics, NaturalSize, ReplacedBox, is_video_host,
+    parse_dimension_attribute, view_box_ratio,
 };
 use crate::style::{ComputedStyle, Dimension, Display, DisplayInside, DisplayOutside};
 
@@ -152,6 +153,38 @@ fn parent_text_align(
     crate::style::TextAlign::Start
 }
 
+/// The columns and rows a `td` or `th` element spans, from its `colspan`
+/// (1–1000) and `rowspan` (1–65534) attributes, parsed as non-negative
+/// integers (HTML §4.9.11). Other elements, missing or invalid values, and
+/// `rowspan="0"` span one; a zero row span ("to the end of the row group")
+/// is not supported.
+fn cell_span(document: &HTMLDocument, node: NodeID) -> (u32, u32) {
+    let Some(NodeKind::Element(element)) = document.get_node(node).map(|node| node.get_kind())
+    else {
+        return (1, 1);
+    };
+    if !matches!(element.get_name().as_str(), "td" | "th") {
+        return (1, 1);
+    }
+    let span = |name: &str, max: u32| {
+        element
+            .get_attributes()
+            .iter()
+            .find(|attribute| attribute.get_name() == name)
+            .and_then(|attribute| {
+                let value = attribute.get_value().trim_start();
+                let value = value.strip_prefix('+').unwrap_or(value);
+                let digits = value
+                    .find(|character: char| !character.is_ascii_digit())
+                    .unwrap_or(value.len());
+                value[..digits].parse::<u32>().ok()
+            })
+            .filter(|span| *span > 0)
+            .map_or(1, |span| span.min(max))
+    };
+    (span("colspan", 1000), span("rowspan", 65534))
+}
+
 /// Fades `color` by `alpha` (0 to 1).
 fn fade(color: css::CssColor, alpha: f32) -> css::CssColor {
     css::CssColor {
@@ -176,9 +209,16 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
     }
     let alpha = style.opacity * inherited;
     style.opacity = 1.0;
+    // Filters do not apply to non-replaced inline boxes here.
+    style.filter = std::sync::Arc::from(Vec::new());
     if alpha < 1.0 {
         style.color = fade(style.color, alpha);
         style.background_color = style.background_color.map(|color| fade(color, alpha));
+        style.background_layers = style
+            .background_layers
+            .iter()
+            .map(|layer| layer.map_colors(|color| fade(color, alpha)))
+            .collect();
         style.outline_color = fade(style.outline_color, alpha);
         style.borders.border_color = style.borders.border_color.map(|color| fade(color, alpha));
         style.box_shadow = style
@@ -197,7 +237,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
 /// tree, walking from `root` in tree order:
 ///
 /// - inline opacity folding ([`apply_inline_alpha`]);
-/// - whether each element is a flex or grid item, for `z-index`;
+/// - whether each element is a flex or grid item, for `z-index`, and the
+///   blockification of flex and grid items' `display`;
 /// - `overflow` propagation: the root element's, or if that is `visible`,
 ///   `body`'s, applies to the viewport (CSS Overflow 3 §3.3), so that
 ///   element itself does not clip. Viewport clipping needs no work since
@@ -226,14 +267,22 @@ fn apply_tree_context(
         let style = Rc::make_mut(style);
         (style.clip_x, style.clip_y, style.clip_overflow) = (false, false, false);
     }
-    // (node, alpha inherited from inline ancestors, parent is a flex/grid container)
-    let mut stack = vec![(root, 1.0_f32, false)];
-    while let Some((node, inherited, flex_parent)) = stack.pop() {
-        let mut passed = (inherited, flex_parent);
+    // (node, alpha inherited from inline ancestors, parent is a flex/grid
+    // container, parent is a grid container)
+    let mut stack = vec![(root, 1.0_f32, false, false)];
+    while let Some((node, inherited, flex_parent, grid_parent)) = stack.pop() {
+        let mut passed = (inherited, flex_parent, grid_parent);
         if let Some(Some(style)) = styles.get_mut(node.get()) {
             let style = Rc::make_mut(style);
-            let alpha = apply_inline_alpha(style, inherited);
             style.flex_item = flex_parent;
+            style.grid_item = grid_parent;
+            // Flex and grid items are blockified (CSS Display 3 §2.7): an
+            // inline-block or inline child becomes a block-level item of its
+            // own rather than part of an anonymous inline run.
+            if flex_parent && let Display::Box { .. } = style.display {
+                style.display = style.display.blockified();
+            }
+            let alpha = apply_inline_alpha(style, inherited);
             if !root_clips
                 && is_element(node, "body")
                 && document.get_node(node).and_then(|body| body.get_parent()) == Some(root)
@@ -242,18 +291,19 @@ fn apply_tree_context(
             }
             passed = match style.display {
                 // Children of `display: contents` are boxed as the parent's.
-                Display::Contents => (inherited, flex_parent),
+                Display::Contents => (inherited, flex_parent, grid_parent),
                 Display::Box { inside, .. } => (
                     alpha,
                     matches!(inside, DisplayInside::Flex | DisplayInside::Grid),
+                    inside == DisplayInside::Grid,
                 ),
-                Display::None => (alpha, false),
+                Display::None => (alpha, false, false),
             };
             child_alpha.insert(node.get(), passed.0);
         }
         if let Some(element) = document.get_node(node) {
             for child in element.get_children().iter().rev() {
-                stack.push((*child, passed.0, passed.1));
+                stack.push((*child, passed.0, passed.1, passed.2));
             }
         }
     }
@@ -269,6 +319,7 @@ impl StyleMap {
         root: Option<NodeID>,
         viewport: crate::Size,
         fonts: &dyn crate::FontMetrics,
+        images: &dyn ImageMetrics,
     ) -> Self {
         let root_font_size = root
             .and_then(|root| styles.value_for(root, "font-size"))
@@ -294,10 +345,16 @@ impl StyleMap {
                 if Some(node) == root {
                     style.display = style.display.blockified();
                 }
+                style.table_span = cell_span(document, node);
                 style.font =
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
+                if let Some(layers) =
+                    crate::background::resolve_images(&style.background_layers, images)
+                {
+                    style.background_layers = layers.into();
+                }
                 Some(Rc::new(style))
             })
             .collect();
@@ -320,12 +377,24 @@ impl StyleMap {
                     fonts.select_font(&style.font_families, style.font_weight, style.font_italic);
                 style.font_synthesis =
                     fonts.font_synthesis(style.font, style.font_weight, style.font_italic);
+                if let Some(layers) =
+                    crate::background::resolve_images(&style.background_layers, images)
+                {
+                    style.background_layers = layers.into();
+                }
                 let inherited = group_alpha.get(&index).copied().unwrap_or(1.0);
                 apply_inline_alpha(&mut style, inherited);
                 style.flex_item = matches!(
                     owner.display,
                     Display::Box {
                         inside: DisplayInside::Flex | DisplayInside::Grid,
+                        ..
+                    }
+                );
+                style.grid_item = matches!(
+                    owner.display,
+                    Display::Box {
+                        inside: DisplayInside::Grid,
                         ..
                     }
                 );
@@ -450,12 +519,78 @@ struct Builder<'a> {
     stats: BuildStats,
 }
 
+/// Formats positive values in the range commonly used by CSS ordered lists.
+fn roman(mut value: usize) -> String {
+    let mut output = String::new();
+    for (amount, numeral) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while value >= amount {
+            output.push_str(numeral);
+            value -= amount;
+        }
+    }
+    output
+}
+
 impl Builder<'_> {
     /// The tag name of an element node, or `""` for other nodes.
     fn tag(&self, node: NodeID) -> &str {
         match self.document.get_node(node).map(|node| node.get_kind()) {
             Some(NodeKind::Element(element)) => element.get_name(),
             _ => "",
+        }
+    }
+
+    /// Returns a basic textual marker for a generated list-item box.
+    ///
+    /// This supports the common built-in marker types only; custom counters,
+    /// reversed/start/value controls, and outside marker positioning are not
+    /// implemented. Markers currently participate in the item's inline flow.
+    fn list_marker(&self, owner: NodeID, kind: &str) -> String {
+        let ordinal = self
+            .document
+            .get_node(owner)
+            .and_then(|node| node.get_parent())
+            .and_then(|parent| self.document.get_node(parent))
+            .map(|parent| {
+                parent
+                    .get_children()
+                    .iter()
+                    .take_while(|sibling| **sibling != owner)
+                    .filter(|sibling| self.tag(**sibling) == "li")
+                    .count()
+                    + 1
+            })
+            .unwrap_or(1);
+        match kind {
+            "circle" => "◦ ".into(),
+            "square" => "▪ ".into(),
+            "decimal" => format!("{ordinal}. "),
+            "decimal-leading-zero" => format!("{ordinal:02}. "),
+            "lower-alpha" | "lower-latin" => {
+                format!("{}. ", (b'a' + ((ordinal - 1) % 26) as u8) as char)
+            }
+            "upper-alpha" | "upper-latin" => {
+                format!("{}. ", (b'A' + ((ordinal - 1) % 26) as u8) as char)
+            }
+            "lower-roman" => format!("{}. ", roman(ordinal).to_ascii_lowercase()),
+            "upper-roman" => format!("{}. ", roman(ordinal)),
+            "disclosure-open" => "▾ ".into(),
+            "disclosure-closed" => "▸ ".into(),
+            _ => "• ".into(),
         }
     }
 
@@ -516,7 +651,11 @@ impl Builder<'_> {
             style: Rc::clone(style),
             // Floats and absolutely positioned boxes establish a new block
             // formatting context (CSS 2.2 §9.4.1).
-            establishes_bfc: is_root || flow_root || style.is_out_of_flow(),
+            establishes_bfc: is_root
+                || flow_root
+                || style.is_out_of_flow()
+                || style.contain_layout
+                || style.contain_paint,
             control,
             clips_contents: false,
             centers_lines: false,
@@ -546,6 +685,20 @@ impl Builder<'_> {
     ) -> BlockContents {
         let mut levels = Vec::new();
         let mut open_inlines = Vec::new();
+        if let Some(owner) = owner
+            && let Some(owner_style) = self.styles.get(owner)
+            && owner_style.list_item
+            && owner_style.list_style_type != "none"
+        {
+            let marker = self.list_marker(owner, &owner_style.list_style_type);
+            levels.push(Level::Inline(InlineItem::Text {
+                node: owner,
+                element: Some(owner),
+                text: marker,
+                style: Rc::clone(owner_style),
+                white_space: WhiteSpace::Pre,
+            }));
+        }
         if let Some(owner) = owner {
             self.generated(owner, PseudoElement::Before, &mut levels, &open_inlines);
         }
@@ -556,15 +709,42 @@ impl Builder<'_> {
             self.generated(owner, PseudoElement::After, &mut levels, &open_inlines);
         }
         if !levels.iter().any(|level| matches!(level, Level::Block(_))) {
-            return BlockContents::Inlines(
-                levels
-                    .into_iter()
-                    .filter_map(|level| match level {
-                        Level::Inline(item) => Some(item),
-                        Level::Block(_) => None,
-                    })
-                    .collect(),
-            );
+            let inline_items = levels
+                .into_iter()
+                .filter_map(|level| match level {
+                    Level::Inline(item) => Some(item),
+                    Level::Block(_) => None,
+                })
+                .collect::<Vec<_>>();
+            if matches!(
+                style.display,
+                Display::Box {
+                    inside: DisplayInside::Flex,
+                    ..
+                }
+            ) {
+                // Direct text in a flex container forms one anonymous flex
+                // item. Without this wrapper the container is incorrectly
+                // treated as an inline formatting context and align-items
+                // never gets a chance to position the text.
+                if inline_items
+                    .iter()
+                    .any(|item| !is_collapsible_whitespace(item) && !is_out_of_flow(item))
+                {
+                    BuildStats::bump(&self.stats.anonymous);
+                    return BlockContents::Blocks(vec![BlockBox {
+                        node: None,
+                        style: Rc::new(ComputedStyle::anonymous(Some(style))),
+                        establishes_bfc: false,
+                        clips_contents: false,
+                        centers_lines: false,
+                        contents: BlockContents::Inlines(inline_items),
+                        control: None,
+                    }]);
+                }
+                return BlockContents::Blocks(Vec::new());
+            }
+            return BlockContents::Inlines(inline_items);
         }
         let mut blocks = Vec::new();
         let mut run = Vec::new();
@@ -858,6 +1038,7 @@ impl Builder<'_> {
         };
         let hint = |name: &str| attribute(name).map_or(Dimension::Auto, parse_dimension_attribute);
         let mut control = None;
+        let mut embed = None;
         let (key, natural) = match (element.get_name().as_str(), element.get_namespace()) {
             ("input", html::Namespace::Html) => {
                 let kind = match attribute("type") {
@@ -912,6 +1093,32 @@ impl Builder<'_> {
                 };
                 (Some(key), natural)
             }
+            ("video", html::Namespace::Html) => {
+                // A video without decoded frames is sized by its poster, or
+                // the 300x150 default object size without one.
+                let poster = attribute("poster").map(str::trim).unwrap_or_default();
+                let key = ImageKey::Src(poster.to_owned());
+                let size = (!poster.is_empty())
+                    .then(|| self.images.natural_size(&key))
+                    .flatten();
+                embed = Some(Embed::Video {
+                    controls: attribute("controls").is_some(),
+                    autoplay: attribute("autoplay").is_some(),
+                });
+                match size {
+                    Some(size) => (Some(key), NaturalSize::from_size(size)),
+                    None => (None, NaturalSize::default()),
+                }
+            }
+            ("iframe" | "embed", html::Namespace::Html) => {
+                // Nested browsing contexts are not loaded; the box keeps its
+                // 300x150 default (or specified) size and paints a placeholder.
+                let src = attribute("src").map(str::trim).unwrap_or_default();
+                embed = Some(Embed::Frame {
+                    video_host: is_video_host(src),
+                });
+                (None, NaturalSize::default())
+            }
             ("svg", html::Namespace::Svg) => {
                 let nested = self
                     .document
@@ -946,6 +1153,23 @@ impl Builder<'_> {
             }
             _ => return None,
         };
+        let cascaded_size_hints = *element.get_namespace() == html::Namespace::Html
+            && matches!(
+                element.get_name().as_str(),
+                "img" | "video" | "iframe" | "embed" | "canvas" | "object"
+            );
+        // Without a picture of its own, the box keeps the ratio of its
+        // `width` and `height` attributes (HTML §15.4.3 maps them to
+        // `aspect-ratio: auto w / h`).
+        let mut natural = natural;
+        if cascaded_size_hints
+            && natural.ratio.is_none()
+            && let (Dimension::Px(width), Dimension::Px(height)) = (hint("width"), hint("height"))
+            && width > 0.0
+            && height > 0.0
+        {
+            natural.ratio = Some(width / height);
+        }
         BuildStats::bump(&self.stats.boxes);
         log::trace!(
             "replaced box for node {node:?} <{}>: {key:?}, natural {natural:?}",
@@ -959,16 +1183,19 @@ impl Builder<'_> {
             centers_lines: false,
             contents: BlockContents::Replaced(ReplacedBox {
                 key,
+                embed,
                 control,
                 natural,
                 // The `width` and `height` attributes do not apply to
-                // checkbox and radio inputs.
-                width_hint: if control.is_some() {
+                // checkbox and radio inputs. On HTML pictures, videos, and
+                // frames they are presentational hints the cascade already
+                // applied, so an author `width: auto` can override them.
+                width_hint: if control.is_some() || cascaded_size_hints {
                     Dimension::Auto
                 } else {
                     hint("width")
                 },
-                height_hint: if control.is_some() {
+                height_hint: if control.is_some() || cascaded_size_hints {
                     Dimension::Auto
                 } else {
                     hint("height")
@@ -1252,7 +1479,7 @@ fn split_inlines_around(
 ///
 /// `white-space` is not supported yet, so all text uses `normal`, which
 /// collapses spaces, tabs, and segment breaks.
-fn is_collapsible_whitespace(item: &InlineItem) -> bool {
+pub(crate) fn is_collapsible_whitespace(item: &InlineItem) -> bool {
     match item {
         InlineItem::Text { text, .. } => text.chars().all(is_document_white_space),
         _ => false,

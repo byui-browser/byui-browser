@@ -5,7 +5,8 @@
 //! Node methods are inherited from one Node prototype per JavaScript realm;
 //! getters are installed on wrappers because host getters lack a receiver.
 //! Shadow trees, Attr/ProcessingInstruction/CDATA nodes, cross-document
-//! adoption, mutation observers, and live Range adjustment are not yet supported.
+//! adoption of anything but Text and Comment nodes, mutation observers, and
+//! live Range adjustment are not yet supported.
 use std::sync::{Arc, Mutex, Weak};
 
 use html::{HTMLDocument, Namespace, NodeID, NodeKind};
@@ -81,6 +82,12 @@ fn handle(value: &Value) -> JsResult<Handle> {
     }
 }
 
+/// The document and node ID behind a script Node wrapper, or a `TypeError`
+/// when `value` is not a Node.
+pub(crate) fn node_of(value: &Value) -> JsResult<(SharedDocument, NodeID)> {
+    handle(value).map(|handle| (handle.document, handle.id))
+}
+
 fn receiver() -> JsResult<Handle> {
     handle(&js::runtime::host_this())
 }
@@ -102,6 +109,18 @@ fn children(document: &Document, id: NodeID) -> Vec<NodeID> {
         .and_then(|source| source.get_node(id))
         .map(|node| node.get_children().clone())
         .unwrap_or_default()
+}
+
+/// Returns whether a node currently has at least one child.
+///
+/// The DOM `Node.hasChildNodes()` method is evaluated against the node's
+/// current children, so the result reflects mutations made since the wrapper
+/// was created. Missing arena entries are treated as having no children.
+fn has_child_nodes(document: &Document, id: NodeID) -> bool {
+    document
+        .html_document()
+        .and_then(|source| source.get_node(id))
+        .is_some_and(|node| !node.get_children().is_empty())
 }
 
 fn root(source: &HTMLDocument, mut node: NodeID) -> NodeID {
@@ -136,7 +155,98 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
         }
     });
     if let [Some(node), Some(node_list), Some(element), Some(doc)] = existing {
-        return finish_registration(document, node, node_list, element, doc);
+        let interfaces = crate::dom_interfaces::register(realm, &node, &element, &doc)?;
+        return finish_registration(document, node, node_list, element, doc, interfaces);
+    }
+    let event_target = event_target_prototype(realm)?;
+    let prototype = Object::with_prototype(Some(event_target.clone()));
+    for (name, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
+        prototype.set_read_only(name, Value::Number(f64::from(value)));
+    }
+    for name in [
+        "getRootNode",
+        "hasChildNodes",
+        "contains",
+        "isSameNode",
+        "isEqualNode",
+        "compareDocumentPosition",
+        "appendChild",
+        "insertBefore",
+        "removeChild",
+        "replaceChild",
+        "normalize",
+        "cloneNode",
+        "lookupPrefix",
+        "lookupNamespaceURI",
+        "isDefaultNamespace",
+    ] {
+        prototype.set_method(name, Arc::new(move |arguments| call(name, arguments)));
+    }
+    let element = Object::with_prototype(Some(prototype.clone()));
+    let node_list = Object::new();
+    let doc_prototype = Object::with_prototype(Some(prototype.clone()));
+    for (name, object) in [
+        ("Node", prototype.clone()),
+        ("NodeList", node_list.clone()),
+        ("Element", element.clone()),
+        ("Document", doc_prototype.clone()),
+    ] {
+        let constructor_document = document.clone();
+        let constructor = Function::from_host_constructor(
+            name,
+            Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
+            Arc::new(move |_| match name {
+                "Document" => {
+                    let (bindings, evaluator) = {
+                        let locked = constructor_document.lock().unwrap();
+                        (
+                            locked.script_bindings().unwrap(),
+                            locked.event_evaluator.clone(),
+                        )
+                    };
+                    new_document(
+                        &HTMLDocument::new(),
+                        bindings,
+                        Value::String("about:blank".into()),
+                        evaluator,
+                    )
+                }
+                _ => Err(exception("TypeError", "Illegal constructor")),
+            }),
+        );
+        constructor.set_read_only_property("prototype", Value::Object(object.clone()));
+        object.set_read_only("constructor", Value::Function(constructor.clone()));
+        if name == "Node" {
+            for (key, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
+                constructor.set_read_only_property(key, Value::Number(f64::from(value)));
+            }
+        }
+        let value = Value::Function(constructor);
+        realm.register_global_value(name, value.clone())?;
+        if let Some(Value::Object(window)) = realm.registered_global_value("window") {
+            window.set(name, value);
+        }
+    }
+    let interfaces = crate::dom_interfaces::register(realm, &prototype, &element, &doc_prototype)?;
+    finish_registration(
+        document,
+        prototype,
+        node_list,
+        element,
+        doc_prototype,
+        interfaces,
+    )
+}
+
+/// Returns the realm's `EventTarget.prototype`, registering the
+/// `EventTarget` interface first if needed. Non-node targets (constructed
+/// `EventTarget`s, `XMLHttpRequest`, ...) inherit from it, and its methods
+/// dispatch on the receiver.
+pub(crate) fn event_target_prototype(realm: &mut Realm) -> JsResult<Object> {
+    if let Some(Value::Function(constructor)) = realm.registered_global_value("EventTarget")
+        && let Some(Value::Object(prototype)) = constructor.get_own_property("prototype")
+    {
+        return Ok(prototype);
     }
     let evaluator = realm.script_evaluator();
     let event_target = Object::new();
@@ -145,6 +255,9 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
             name,
             Arc::new(move |arguments| {
                 let this = js::runtime::host_this();
+                if name == "dispatchEvent" {
+                    crate::event::prepare_script_dispatch(arguments)?;
+                }
                 if let Value::Object(object) = &this {
                     let target = EVENT_TARGETS
                         .lock()
@@ -199,84 +312,88 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
             }),
         );
     }
-    let prototype = Object::with_prototype(Some(event_target.clone()));
-    for (name, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
-        prototype.set_read_only(name, Value::Number(f64::from(value)));
+    let constructor_prototype = event_target.clone();
+    let constructor = Function::from_host_constructor(
+        "EventTarget",
+        Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
+        Arc::new(move |_| {
+            let object = Object::with_prototype(Some(constructor_prototype.clone()));
+            let mut target = crate::event::EventTarget::default();
+            target.evaluator = Some(evaluator.clone());
+            let mut targets = EVENT_TARGETS.lock().unwrap();
+            targets.retain(|(weak, _)| weak.upgrade().is_some());
+            targets.push((object.downgrade(), Arc::new(Mutex::new(target))));
+            Ok(Value::Object(object))
+        }),
+    );
+    constructor.set_read_only_property("prototype", Value::Object(event_target.clone()));
+    event_target.set_read_only("constructor", Value::Function(constructor.clone()));
+    let value = Value::Function(constructor);
+    realm.register_global_value("EventTarget", value.clone())?;
+    if let Some(Value::Object(window)) = realm.registered_global_value("window") {
+        window.set("EventTarget", value);
     }
-    for name in [
-        "getRootNode",
-        "hasChildNodes",
-        "contains",
-        "isSameNode",
-        "isEqualNode",
-        "compareDocumentPosition",
-        "appendChild",
-        "insertBefore",
-        "removeChild",
-        "replaceChild",
-        "normalize",
-        "cloneNode",
-        "lookupPrefix",
-        "lookupNamespaceURI",
-        "isDefaultNamespace",
-    ] {
-        prototype.set_method(name, Arc::new(move |arguments| call(name, arguments)));
-    }
-    let element = Object::with_prototype(Some(prototype.clone()));
-    let node_list = Object::new();
-    let doc_prototype = Object::with_prototype(Some(prototype.clone()));
-    for (name, object) in [
-        ("EventTarget", event_target),
-        ("Node", prototype.clone()),
-        ("NodeList", node_list.clone()),
-        ("Element", element.clone()),
-        ("Document", doc_prototype.clone()),
-    ] {
-        let constructor_document = document.clone();
-        let constructor_prototype = object.clone();
-        let constructor_evaluator = evaluator.clone();
-        let constructor = Function::from_host_constructor(
-            name,
-            Arc::new(|_| Err(exception("TypeError", "Illegal constructor"))),
-            Arc::new(move |_| match name {
-                "Document" => {
-                    let bindings = constructor_document
-                        .lock()
-                        .unwrap()
+    Ok(event_target)
+}
+
+/// Installs `document.implementation`, a `DOMImplementation` whose
+/// `createHTMLDocument(title)` makes a new, script-inert HTML document
+/// (`<!DOCTYPE html><html><head><title>…</title></head><body></body></html>`)
+/// sharing this realm's interfaces, as sanitizers and template parsers use.
+///
+/// Limitation: `createDocument()` makes an empty HTML document rather than
+/// an XML document, and `createDocumentType()` returns a plain object.
+fn install_implementation(document_object: &Object, document: &SharedDocument) {
+    let implementation = Object::new();
+    let create = |document: SharedDocument, html: bool| {
+        Arc::new(move |arguments: &[Value]| {
+            let (bindings, evaluator) = {
+                let locked = document.lock().unwrap();
+                (
+                    locked
                         .script_bindings()
-                        .unwrap();
-                    new_document(
-                        &HTMLDocument::new(),
-                        bindings,
-                        Value::String("about:blank".into()),
-                    )
-                }
-                "EventTarget" => {
-                    let object = Object::with_prototype(Some(constructor_prototype.clone()));
-                    let mut target = crate::event::EventTarget::default();
-                    target.evaluator = Some(constructor_evaluator.clone());
-                    let mut targets = EVENT_TARGETS.lock().unwrap();
-                    targets.retain(|(weak, _)| weak.upgrade().is_some());
-                    targets.push((object.downgrade(), Arc::new(Mutex::new(target))));
-                    Ok(Value::Object(object))
-                }
-                _ => Err(exception("TypeError", "Illegal constructor")),
-            }),
-        );
-        constructor.set_read_only_property("prototype", Value::Object(object.clone()));
-        object.set_read_only("constructor", Value::Function(constructor.clone()));
-        if name == "Node" {
-            for (key, value) in TYPE_CONSTANTS.into_iter().chain(POSITION_CONSTANTS) {
-                constructor.set_read_only_property(key, Value::Number(f64::from(value)));
-            }
-        }
-        let value = Value::Function(constructor);
-        realm.register_global_value(name, value.clone())?;
-        if let Some(Value::Object(window)) = realm.registered_global_value("window") {
-            window.set(name, value);
-        }
-    }
-    finish_registration(document, prototype, node_list, element, doc_prototype)
+                        .ok_or_else(|| exception("InvalidStateError", "no document bindings"))?,
+                    locked.event_evaluator.clone(),
+                )
+            };
+            let source = if html {
+                let title = match arguments.first() {
+                    None | Some(Value::Undefined) => String::new(),
+                    Some(title) => format!(
+                        "<title>{}</title>",
+                        title.to_string().replace('&', "&amp;").replace('<', "&lt;")
+                    ),
+                };
+                html::parse_raw_html(format!(
+                    "<!DOCTYPE html><html><head>{title}</head><body></body></html>"
+                ))
+            } else {
+                HTMLDocument::new()
+            };
+            new_document(
+                &source,
+                bindings,
+                Value::String("about:blank".into()),
+                evaluator,
+            )
+        }) as js::HostFunction
+    };
+    implementation.set_method("createHTMLDocument", create(document.clone(), true));
+    implementation.set_method("createDocument", create(document.clone(), false));
+    implementation.set_method(
+        "createDocumentType",
+        Arc::new(|arguments| {
+            let doctype = Object::new();
+            doctype.set(
+                "name",
+                Value::String(arguments.first().map(Value::to_string).unwrap_or_default()),
+            );
+            doctype.set("nodeType", Value::Number(10.0));
+            Ok(Value::Object(doctype))
+        }),
+    );
+    implementation.set_method("hasFeature", Arc::new(|_| Ok(Value::Boolean(true))));
+    document_object.set_read_only("implementation", Value::Object(implementation));
 }
 
 fn finish_registration(
@@ -285,6 +402,7 @@ fn finish_registration(
     node_list: Object,
     element: Object,
     doc_prototype: Object,
+    interfaces: crate::dom_interfaces::DomInterfaces,
 ) -> JsResult<()> {
     let root = *document.lock().unwrap().html_document().unwrap().get_root();
     let object = {
@@ -294,9 +412,11 @@ fn finish_registration(
         bindings.node_list_prototype = node_list;
         bindings.element_prototype = element;
         bindings.document_prototype = doc_prototype;
+        bindings.interfaces = interfaces;
         bindings.document.clone()
     };
     install(&object, root, document);
+    install_implementation(&object, document);
     // CharacterData creation is needed to exercise Node behavior on detached nodes.
     for (name, comment) in [("createTextNode", false), ("createComment", true)] {
         let document = document.clone();
@@ -353,12 +473,32 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
         )
     };
     if let Some(bindings) = &bindings {
-        let prototype = match kind {
-            Some(NodeKind::Element(_)) => &bindings.element_prototype,
-            Some(NodeKind::Document) => &bindings.document_prototype,
-            _ => &bindings.node_prototype,
-        };
-        object.set_prototype(Some(prototype.clone()));
+        let interfaces = &bindings.interfaces;
+        let prototype = match &kind {
+            Some(NodeKind::Element(element)) => Some(
+                interfaces
+                    .element(element.get_name(), *element.get_namespace())
+                    .unwrap_or_else(|| bindings.element_prototype.clone()),
+            ),
+            Some(NodeKind::Document) => Some(
+                interfaces
+                    .get("HTMLDocument")
+                    .unwrap_or_else(|| bindings.document_prototype.clone()),
+            ),
+            Some(NodeKind::Text(_)) => interfaces.get("Text"),
+            Some(NodeKind::Comment(_)) => interfaces.get("Comment"),
+            Some(NodeKind::DocumentFragment) => interfaces.get("DocumentFragment"),
+            Some(NodeKind::Doctype(_)) => interfaces.get("DocumentType"),
+            _ => None,
+        }
+        .unwrap_or_else(|| bindings.node_prototype.clone());
+        if matches!(kind, Some(NodeKind::Document)) {
+            // The document's methods stay own properties: host code reads
+            // some of them back from the document object directly.
+            object.set_prototype(Some(prototype));
+        } else {
+            crate::interfaces::adopt(object, &prototype);
+        }
     }
     object.set_read_only("__nodeId", Value::Number(id.get() as f64));
     {
@@ -416,6 +556,23 @@ pub(crate) fn install(object: &Object, id: NodeID, document: &SharedDocument) {
         object.define_accessor(
             "lastElementChild",
             Arc::new(move || property(&getter_document, id, "lastElementChild")),
+            None,
+        );
+    }
+    if matches!(
+        &kind,
+        Some(NodeKind::Element(_) | NodeKind::Text(_) | NodeKind::Comment(_))
+    ) {
+        let getter_document = document.clone();
+        object.define_accessor(
+            "nextElementSibling",
+            Arc::new(move || property(&getter_document, id, "nextElementSibling")),
+            None,
+        );
+        let getter_document = document.clone();
+        object.define_accessor(
+            "previousElementSibling",
+            Arc::new(move || property(&getter_document, id, "previousElementSibling")),
             None,
         );
     }
@@ -491,6 +648,12 @@ fn property(document: &SharedDocument, id: NodeID, name: &str) -> JsResult<Value
             "firstElementChild" => first_element_child(source, id),
             "lastChild" => last_child(source, id),
             "lastElementChild" => last_element_child(source, id),
+            "nextElementSibling" => {
+                next_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
+            "previousElementSibling" => {
+                previous_element_sibling(source, siblings.map(Vec::as_slice), position)
+            }
             "previousSibling" => previous_sibling(siblings.map(Vec::as_slice), position),
             "nextSibling" => next_sibling(siblings.map(Vec::as_slice), position),
             _ => None,
@@ -612,6 +775,51 @@ fn next_sibling(siblings: Option<&[NodeID]>, position: Option<usize>) -> Option<
     })
 }
 
+/// Returns the first following Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.nextElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no following Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn next_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(position?.checked_add(1)?..)?
+        .iter()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
+}
+
+/// Returns the first preceding Element sibling in the node's current parent.
+///
+/// This is the DOM `NonDocumentTypeChildNode.previousElementSibling` getter:
+/// non-Element siblings are skipped, and `None` is returned when the node has
+/// no preceding Element sibling. The arena is queried for every getter call so
+/// the JavaScript property remains live after DOM mutations.
+fn previous_element_sibling(
+    source: &HTMLDocument,
+    siblings: Option<&[NodeID]>,
+    position: Option<usize>,
+) -> Option<NodeID> {
+    siblings?
+        .get(..position?)?
+        .iter()
+        .rev()
+        .copied()
+        .find(|child| {
+            source
+                .get_node(*child)
+                .is_some_and(|node| matches!(node.get_kind(), NodeKind::Element(_)))
+        })
+}
+
 /// Returns the first Element child in a node's current children collection.
 ///
 /// This is the DOM `ParentNode.firstElementChild` getter: non-Element children
@@ -678,10 +886,12 @@ fn descendant_text(source: &HTMLDocument, id: NodeID) -> String {
     result
 }
 
-fn base_uri(document: &SharedDocument) -> String {
-    let (bindings, base) = {
+/// Returns the current document base URL for resolving relative node URLs.
+/// A first HTML `base[href]` overrides the document URL when it parses.
+pub(crate) fn base_uri(document: &SharedDocument) -> String {
+    let base = {
         let locked = document.lock().unwrap();
-        let base = locked.html_document().and_then(|source| {
+        locked.html_document().and_then(|source| {
             fn find(source: &HTMLDocument, id: NodeID) -> Option<String> {
                 if let NodeKind::Element(element) = source.get_nodes()[id.get()].get_kind()
                     && *element.get_namespace() == Namespace::Html
@@ -699,19 +909,27 @@ fn base_uri(document: &SharedDocument) -> String {
                     .find_map(|child| find(source, *child))
             }
             find(source, *source.get_root())
-        });
-        (locked.script_bindings(), base)
+        })
     };
-    let href = bindings
+    let href = document_url(document);
+    base.and_then(|base| net::Url::parse(&href).ok()?.join(&base).ok())
+        .map_or(href, |url| url.to_string())
+}
+
+/// Returns the document URL from its shared location, or `about:blank` when
+/// this document has no location binding.
+pub(crate) fn document_url(document: &SharedDocument) -> String {
+    document
+        .lock()
+        .unwrap()
+        .script_bindings()
         .and_then(|b| b.document.get("location"))
         .and_then(|location| match location {
             Value::Object(location) => location.get("href"),
             _ => None,
         })
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "about:blank".into());
-    base.and_then(|base| net::Url::parse(&href).ok()?.join(&base).ok())
-        .map_or(href, |url| url.to_string())
+        .unwrap_or_else(|| "about:blank".into())
 }
 
 fn child_list(document: &SharedDocument, id: NodeID) -> Object {
@@ -933,7 +1151,23 @@ fn connected_wrappers(document: &Document, ids: &[NodeID]) -> Vec<Object> {
     objects
 }
 
-fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
+/// Removes `node` through the shared document mutation path and notifies all
+/// cached custom-element wrappers that leave the connected tree, including
+/// descendants of `node`.
+pub(crate) fn remove_node(document: &SharedDocument, node: NodeID) {
+    let removed = {
+        let mut locked = document.lock().unwrap();
+        let removed = connected_wrappers(&locked, &[node]);
+        locked.remove(node);
+        removed
+    };
+    let evaluator = document.lock().unwrap().event_evaluator.clone();
+    for object in removed {
+        invoke_lifecycle_callback(&object, "disconnectedCallback", evaluator.as_ref());
+    }
+}
+
+pub(crate) fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
     let node = receiver()?;
     if arguments.is_empty()
         && matches!(
@@ -949,9 +1183,10 @@ fn call(name: &str, arguments: &[Value]) -> JsResult<Value> {
         return Err(exception("TypeError", "Missing required argument"));
     }
     match name {
-        "hasChildNodes" => Ok(Value::Boolean(
-            !children(&node.document.lock().unwrap(), node.id).is_empty(),
-        )),
+        "hasChildNodes" => Ok(Value::Boolean(has_child_nodes(
+            &node.document.lock().unwrap(),
+            node.id,
+        ))),
         "getRootNode" => {
             let id = {
                 let locked = node.document.lock().unwrap();
@@ -1170,6 +1405,225 @@ fn append_fragment(parent: &Handle, fragment: &Handle) -> JsResult<Value> {
     }
     for object in connected {
         invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+        crate::document::notify_script_connected(&parent.document, &object);
+    }
+    Ok(Value::Object(result))
+}
+
+/// Adopts a Text or Comment node from another document into `target`
+/// before it is inserted there (the DOM's "adopt" step), keeping its script
+/// wrapper: the wrapper is re-pointed at the node's new home, so later reads
+/// through it see the new document.
+///
+/// Limitation: only Text and Comment nodes can move between documents.
+/// Elements, fragments, and other nodes still throw `NotSupportedError`,
+/// because element wrappers capture their document in many bindings.
+fn adopt_leaf(inserted: &Handle, target: &SharedDocument) -> JsResult<Handle> {
+    let kind = {
+        let mut old = inserted.document.lock().unwrap();
+        let source = old
+            .source_document
+            .as_mut()
+            .ok_or_else(|| exception("NotFoundError", "Unknown node"))?;
+        let kind = source
+            .get_node(inserted.id)
+            .map(|node| node.get_kind().clone())
+            .ok_or_else(|| exception("NotFoundError", "Unknown node"))?;
+        if !matches!(kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+            return Err(exception(
+                "NotSupportedError",
+                "Cross-document adoption is only implemented for Text and Comment nodes",
+            ));
+        }
+        source.remove(inserted.id);
+        kind
+    };
+    let id = target
+        .lock()
+        .unwrap()
+        .source_document
+        .get_or_insert_with(HTMLDocument::new)
+        .push_node(kind);
+    {
+        let mut entries = NODES.lock().unwrap();
+        for entry in entries.iter_mut() {
+            if entry.0.upgrade().as_ref() == Some(&inserted.object) {
+                entry.1 = Arc::downgrade(target);
+                entry.2 = id;
+            }
+        }
+    }
+    install(&inserted.object, id, target);
+    target
+        .lock()
+        .unwrap()
+        .remember_script_node(id, inserted.object.clone());
+    Ok(Handle {
+        document: Arc::clone(target),
+        id,
+        object: inserted.object.clone(),
+    })
+}
+
+/// Implements `Node.insertBefore(newChild, referenceChild)`.
+///
+/// A `DocumentFragment` contributes its children, is emptied, and remains the
+/// returned object. Nodes already in a tree are moved, and a null reference
+/// appends the inserted node(s). Cross-document adoption is intentionally not
+/// supported by this binding.
+fn insert_before(
+    parent: &Handle,
+    inserted: &Handle,
+    reference: Option<&Handle>,
+) -> JsResult<Value> {
+    let (moved, connected, result) = {
+        let mut locked = parent.document.lock().unwrap();
+        let source = locked.source_document.as_ref().unwrap();
+        let Some(parent_node) = source.get_node(parent.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown parent node"));
+        };
+        let Some(inserted_node) = source.get_node(inserted.id).cloned() else {
+            return Err(exception("NotFoundError", "Unknown new child node"));
+        };
+        if !matches!(
+            parent_node.get_kind(),
+            NodeKind::Document | NodeKind::Element(_) | NodeKind::DocumentFragment
+        ) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if inserted.id == parent.id {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if contains(source, inserted.id, parent.id) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if let Some(reference) = reference
+            && source
+                .get_node(reference.id)
+                .and_then(|node| node.get_parent())
+                != Some(parent.id)
+        {
+            return Err(exception("NotFoundError", "Not a child of this node"));
+        }
+
+        let fragment = matches!(inserted_node.get_kind(), NodeKind::DocumentFragment);
+        let insertion = if fragment {
+            inserted_node.get_children().clone()
+        } else {
+            vec![inserted.id]
+        };
+        for id in &insertion {
+            let Some(node) = source.get_node(*id) else {
+                return Err(exception("HierarchyRequestError", "Invalid inserted node"));
+            };
+            if contains(source, *id, parent.id) {
+                return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+            }
+            let allowed = match parent_node.get_kind() {
+                NodeKind::Document => matches!(
+                    node.get_kind(),
+                    NodeKind::Element(_) | NodeKind::Doctype(_) | NodeKind::Comment(_)
+                ),
+                NodeKind::Element(_) | NodeKind::DocumentFragment => matches!(
+                    node.get_kind(),
+                    NodeKind::Element(_) | NodeKind::Text(_) | NodeKind::Comment(_)
+                ),
+                _ => false,
+            };
+            if !allowed {
+                return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+            }
+        }
+        if matches!(
+            inserted_node.get_kind(),
+            NodeKind::Document | NodeKind::None
+        ) {
+            return Err(exception("HierarchyRequestError", "Invalid node hierarchy"));
+        }
+        if !fragment && reference.is_some_and(|reference| reference.id == inserted.id) {
+            return Ok(Value::Object(inserted.object.clone()));
+        }
+
+        let mut prospective = parent_node.get_children().clone();
+        prospective.retain(|id| *id != inserted.id);
+        let position = reference
+            .and_then(|reference| prospective.iter().position(|id| *id == reference.id))
+            .unwrap_or(prospective.len());
+        prospective.splice(position..position, insertion.iter().copied());
+        if matches!(parent_node.get_kind(), NodeKind::Document) {
+            let mut element = None;
+            let mut doctype = None;
+            for (index, id) in prospective.iter().enumerate() {
+                match source.get_node(*id).unwrap().get_kind() {
+                    NodeKind::Element(_) if element.is_none() => element = Some(index),
+                    NodeKind::Doctype(_) if doctype.is_none() => doctype = Some(index),
+                    NodeKind::Comment(_) => {}
+                    _ => {
+                        return Err(exception(
+                            "HierarchyRequestError",
+                            "Invalid document children",
+                        ));
+                    }
+                }
+            }
+            if element
+                .zip(doctype)
+                .is_some_and(|(element, doctype)| doctype > element)
+            {
+                return Err(exception(
+                    "HierarchyRequestError",
+                    "Doctype must precede document element",
+                ));
+            }
+            if prospective
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        source.get_node(**id).unwrap().get_kind(),
+                        NodeKind::Element(_)
+                    )
+                })
+                .count()
+                > 1
+            {
+                return Err(exception(
+                    "HierarchyRequestError",
+                    "Document has multiple elements",
+                ));
+            }
+        }
+
+        let moved = connected_wrappers(&locked, &insertion);
+        let source = locked.source_document.as_mut().unwrap();
+        source.remove(inserted.id);
+        for id in &insertion {
+            source.remove(*id);
+            source
+                .get_mut_node(*id)
+                .unwrap()
+                .set_parent(Some(parent.id));
+        }
+        source
+            .get_mut_node(parent.id)
+            .unwrap()
+            .set_children(prospective);
+        if fragment {
+            source
+                .get_mut_node(inserted.id)
+                .unwrap()
+                .set_children(Vec::new());
+        }
+        locked.elements = collect_elements(source);
+        let connected = connected_wrappers(&locked, &insertion);
+        (moved, connected, inserted.object.clone())
+    };
+    let evaluator = parent.document.lock().unwrap().event_evaluator.clone();
+    for object in moved {
+        invoke_lifecycle_callback(&object, "disconnectedCallback", evaluator.as_ref());
+    }
+    for object in connected {
+        invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+        crate::document::notify_script_connected(&parent.document, &object);
     }
     Ok(Value::Object(result))
 }
@@ -1183,12 +1637,11 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
     if !same_document(parent, &inserted) && method == "removeChild" {
         return Err(exception("NotFoundError", "Not a child of this node"));
     }
-    if !same_document(parent, &inserted) {
-        return Err(exception(
-            "NotSupportedError",
-            "Cross-document adoption is not implemented",
-        ));
-    }
+    let inserted = if same_document(parent, &inserted) {
+        inserted
+    } else {
+        adopt_leaf(&inserted, &parent.document)?
+    };
     if method == "appendChild"
         && parent
             .document
@@ -1222,6 +1675,9 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
     };
     if method == "replaceChild" {
         return replace_child(parent, &inserted, &reference.unwrap());
+    }
+    if method == "insertBefore" {
+        return insert_before(parent, &inserted, reference.as_ref());
     }
     let (removed, moved, changed, result) = {
         let mut locked = parent.document.lock().unwrap();
@@ -1350,6 +1806,8 @@ fn mutate(parent: &Handle, method: &str, arguments: &[Value]) -> JsResult<Value>
         let connected = connected_wrappers(&parent.document.lock().unwrap(), &[inserted.id]);
         for object in connected {
             invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+            crate::document::notify_script_connected(&parent.document, &object);
+            crate::document::notify_script_connected(&parent.document, &object);
         }
     }
     Ok(Value::Object(result))
@@ -1484,6 +1942,7 @@ fn replace_child(parent: &Handle, inserted: &Handle, reference: &Handle) -> JsRe
     }
     for object in connected {
         invoke_lifecycle_callback(&object, "connectedCallback", evaluator.as_ref());
+        crate::document::notify_script_connected(&parent.document, &object);
     }
     Ok(Value::Object(result))
 }
@@ -1598,7 +2057,8 @@ fn clone_node(node: &Handle, deep: bool) -> JsResult<Value> {
                 _ => None,
             })
             .unwrap_or(Value::String("about:blank".into()));
-        return new_document(&target, original_bindings, href);
+        let evaluator = node.document.lock().unwrap().event_evaluator.clone();
+        return new_document(&target, original_bindings, href, evaluator);
     }
     let id = {
         let mut document = node.document.lock().unwrap();
@@ -1701,10 +2161,14 @@ fn lookup_prefix(source: &HTMLDocument, id: NodeID, namespace: Option<&str>) -> 
     None
 }
 
-fn new_document(
+/// Creates a new document object for `source` that shares the interface
+/// prototypes of `original`. Its listeners run with `evaluator`, the
+/// creating realm's, so they see that realm's globals.
+pub(crate) fn new_document(
     source: &HTMLDocument,
     original: crate::document::ScriptBindings,
     href: Value,
+    evaluator: Option<js::ScriptEvaluator>,
 ) -> JsResult<Value> {
     let document = Arc::new(Mutex::new(Document::from_html_document(source)));
     let mut realm = Realm::new();
@@ -1712,13 +2176,49 @@ fn new_document(
     location.set("href", href);
     crate::document::register_shared_document(&mut realm, document.clone(), Some(location))?;
     let mut locked = document.lock().unwrap();
+    if let Some(evaluator) = evaluator {
+        locked.event_target.lock().unwrap().evaluator = Some(evaluator.clone());
+        locked.event_evaluator = Some(evaluator);
+    }
     let bindings = locked.script_bindings.as_mut().unwrap();
     bindings.node_prototype = original.node_prototype;
     bindings.node_list_prototype = original.node_list_prototype;
     bindings.element_prototype = original.element_prototype;
     bindings.document_prototype = original.document_prototype;
+    bindings.interfaces = original.interfaces;
     bindings
         .document
         .set_prototype(Some(bindings.document_prototype.clone()));
     Ok(Value::Object(bindings.document.clone()))
+}
+
+#[cfg(test)]
+mod implementation_tests {
+    use std::sync::{Arc, Mutex};
+
+    use js::{Realm, Value};
+
+    #[test]
+    fn create_html_document_builds_an_inert_document_with_shared_interfaces() {
+        let mut realm = Realm::new();
+        crate::register_window_with_url(&mut realm, "https://example.test/").unwrap();
+        let document = crate::Document::from_html_document(&html::parse_raw_html("<p></p>"));
+        crate::register_shared_document_with_location(
+            &mut realm,
+            Arc::new(Mutex::new(document)),
+            js::Object::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            realm.evaluate_script(
+                "var d = document.implementation.createHTMLDocument('t');\
+                 var style = d.createElement('style'); d.head.appendChild(style);\
+                 var seen = 0; style.addEventListener('x', function () { seen = typeof document; });\
+                 style.dispatchEvent(new Event('x'));\
+                 [d.title, d.body instanceof HTMLBodyElement, style instanceof HTMLStyleElement,\
+                  seen, document.implementation.hasFeature()].join()"
+            ),
+            Ok(Value::String("t,true,true,object,true".into()))
+        );
+    }
 }

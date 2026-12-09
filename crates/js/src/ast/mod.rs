@@ -7,6 +7,48 @@ pub struct Program {
     pub body: Vec<Statement>,
 }
 
+/// A UTF-8 byte offset into the script source, recorded on the expressions
+/// that most often fail at run time (calls, `new`, and member reads) so the
+/// bytecode compiler can map failing instructions back to source.
+///
+/// Positions are metadata: two syntax trees that differ only in positions
+/// compare equal. [`Position::UNKNOWN`] (the default) marks trees built
+/// without source text.
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct Position(u32);
+
+impl Position {
+    /// The position of a node that was not parsed from source text.
+    pub const UNKNOWN: Self = Self(u32::MAX);
+
+    /// The position at byte `offset`; offsets beyond `u32::MAX - 1` are
+    /// unknown.
+    pub fn at(offset: usize) -> Self {
+        u32::try_from(offset)
+            .ok()
+            .filter(|offset| *offset != u32::MAX)
+            .map_or(Self::UNKNOWN, Self)
+    }
+
+    /// The byte offset, if known.
+    pub fn offset(self) -> Option<usize> {
+        (self.0 != u32::MAX).then_some(self.0 as usize)
+    }
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self::UNKNOWN
+    }
+}
+
+impl PartialEq for Position {
+    /// Always `true`: positions never distinguish syntax trees.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// An owned expression tree; grouping and precedence are encoded by nesting.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -36,8 +78,14 @@ pub enum Expr {
     ///
     /// An optional name is immutable and visible only inside the function,
     /// allowing recursion without declaring a name in the enclosing scope.
-    /// Parameters currently accept unique identifiers only; defaults, rest,
-    /// destructuring, async functions, and generators are unsupported.
+    ///
+    /// Parameters are plain names. The parser lowers default values, rest
+    /// parameters, and destructuring patterns into hidden parameter names
+    /// (spelled with a `%`, which scripts cannot write) plus statements at
+    /// the start of `body`, evaluated left to right; see
+    /// [`Expr::ArgumentsFrom`]. As a consequence, parameter default
+    /// expressions share the body's scope and a function's `length` counts
+    /// every parameter before a rest parameter.
     FunctionExpression {
         /// Owned optional name for recursion and diagnostics.
         name: Option<String>,
@@ -45,17 +93,25 @@ pub enum Expr {
         params: Vec<String>,
         /// Owned statements executed when the function is called.
         body: Vec<Statement>,
+        /// Whether this is an `async` function and/or a generator.
+        flags: FunctionFlags,
     },
     /// Arrow function with positional parameters and an expression or block body.
     ///
     /// The bytecode VM supports expression and block bodies, lexical captures,
     /// and lexical `this`.
     ArrowFunction {
-        /// Owned parameter names in argument order.
+        /// Owned parameter names in argument order, lowered like
+        /// [`Expr::FunctionExpression`] parameters.
         params: Vec<String>,
         /// Function body; expression bodies return their value implicitly.
         body: ArrowBody,
+        /// Whether this is an `async` arrow. Arrows are never generators.
+        flags: FunctionFlags,
     },
+    /// A class expression. The optional name is local to the class body and
+    /// does not create a surrounding binding.
+    Class(Box<ClassDefinition>),
     /// Unary operation on one operand.
     Unary {
         /// Operation to apply to the operand.
@@ -97,6 +153,8 @@ pub enum Expr {
         callee: Box<Expr>,
         /// Owned arguments in evaluation order.
         arguments: Vec<Expr>,
+        /// Source position of the call's `(`, for runtime error locations.
+        position: Position,
     },
     /// Property read such as `object.name` or `object[key]`.
     ///
@@ -108,6 +166,8 @@ pub enum Expr {
         object: Box<Expr>,
         /// Property name, fixed or computed.
         property: MemberProperty,
+        /// Source position of the `.` or `[`, for runtime error locations.
+        position: Position,
     },
     /// The `this` keyword: the receiver of the running method or constructor.
     This,
@@ -119,6 +179,8 @@ pub enum Expr {
         callee: Box<Expr>,
         /// Owned arguments in evaluation order; empty for `new Callee`.
         arguments: Vec<Expr>,
+        /// Source position of the `new` keyword, for runtime error locations.
+        position: Position,
     },
     /// `super(arguments)` inside a derived class constructor: runs the parent
     /// constructor and binds `this` to the instance it produces.
@@ -132,6 +194,9 @@ pub enum Expr {
         /// Owned property name.
         name: String,
     },
+    /// `super[key]` inside a class method: like [`Expr::SuperMember`] with a
+    /// computed key.
+    SuperComputedMember(Box<Expr>),
     /// Property assignment such as `object.name = value`, yielding the
     /// assigned value.
     ///
@@ -151,8 +216,9 @@ pub enum Expr {
     ///
     /// Properties are evaluated in source order, each key before its value.
     /// A repeated key keeps its first position and its last value. Shorthand
-    /// `{ a }` is parsed as `{ a: a }`. Spread (`...source`) is supported.
-    /// Methods, getters, and setters are unsupported.
+    /// `{ a }` is parsed as `{ a: a }`. Spread (`...source`), methods
+    /// (including `async` and generator methods), getters, and setters are
+    /// supported.
     Object(Vec<ObjectProperty>),
     /// Array literal. `None` entries represent elisions and evaluate to
     /// `undefined` when read by index. An entry may be an [`Expr::Spread`],
@@ -209,7 +275,8 @@ pub enum Expr {
     /// Template literal such as `` `a${b}c` ``.
     ///
     /// `quasis` always has exactly one more entry than `expressions`, and the
-    /// parts are joined in order. Tagged templates are unsupported.
+    /// parts are joined in order. Tagged templates are
+    /// [`Expr::TaggedTemplate`].
     Template {
         /// Decoded literal text between substitutions.
         quasis: Vec<String>,
@@ -240,6 +307,134 @@ pub enum Expr {
         /// Owned arguments in evaluation order.
         arguments: Vec<Expr>,
     },
+    /// Destructuring assignment such as `[a, b] = [b, a]` or `({ x } = o)`,
+    /// yielding the right-hand value.
+    DestructuringAssign {
+        /// Targets to assign; identifiers and member expressions are allowed.
+        pattern: Box<Pattern>,
+        /// Owned expression supplying the destructured value.
+        value: Box<Expr>,
+    },
+    /// `await operand` inside an async function: suspends the function until
+    /// the operand (converted with `Promise.resolve`) settles.
+    Await(Box<Expr>),
+    /// `yield` or `yield* operand` inside a generator.
+    Yield {
+        /// The yielded value; `None` yields `undefined`.
+        argument: Option<Box<Expr>>,
+        /// `yield*`: delegate to the iterator of the operand.
+        delegate: bool,
+    },
+    /// Tagged template such as `` tag`a${b}c` ``: calls `tag` with a strings
+    /// array (whose `raw` property holds the raw texts) followed by the
+    /// substitution values. A member tag is called as a method. The strings
+    /// array is created once per evaluation rather than cached per site.
+    TaggedTemplate {
+        /// Expression producing the tag function.
+        tag: Box<Expr>,
+        /// Decoded text of each quasi.
+        quasis: Vec<String>,
+        /// Raw text of each quasi.
+        raws: Vec<String>,
+        /// Substitution expressions in source order.
+        expressions: Vec<Expr>,
+    },
+    /// `new.target`: the constructor `new` was applied to, or `undefined`
+    /// in an ordinary call.
+    NewTarget,
+    /// The call arguments from this zero-based position on, as a new array.
+    /// The parser produces it for rest parameters (`...rest`); scripts cannot
+    /// write it directly. Inside an arrow it reads the arrow's own arguments.
+    ArgumentsFrom(u16),
+}
+
+/// Whether a function is `async`, a generator (`function*`), or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FunctionFlags {
+    /// `async`: calls return a promise and the body may use `await`.
+    pub is_async: bool,
+    /// `function*`: calls return a generator and the body may use `yield`.
+    pub is_generator: bool,
+}
+
+impl FunctionFlags {
+    /// Whether the function runs as a resumable coroutine (async or generator).
+    pub fn is_coroutine(self) -> bool {
+        self.is_async || self.is_generator
+    }
+}
+
+/// A destructuring target in a declaration, parameter, or assignment.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// A plain binding or assigned name.
+    Identifier(String),
+    /// An assignment target expression such as `object.key` or
+    /// `object[key]`. Only destructuring assignments contain these.
+    Expression(Box<Expr>),
+    /// `[a, , b = 1, ...rest]`: reads the value through its iterator.
+    /// `None` elements are holes that skip one value. The iterator is not
+    /// closed early when the pattern stops before it is exhausted.
+    Array {
+        /// Element targets in order; `None` is a hole.
+        elements: Vec<Option<PatternElement>>,
+        /// Target receiving an array of the remaining values.
+        rest: Option<Box<Pattern>>,
+    },
+    /// `{ a, b: c, [key]: d = 1, ...rest }`.
+    Object {
+        /// Properties in source order.
+        properties: Vec<PatternProperty>,
+        /// Target receiving a new object with the remaining own enumerable
+        /// properties.
+        rest: Option<Box<Pattern>>,
+    },
+}
+
+/// One element of an array pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternElement {
+    /// Where the element's value goes.
+    pub target: Pattern,
+    /// Used when the value is `undefined`.
+    pub default: Option<Expr>,
+}
+
+/// One property of an object pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternProperty {
+    /// The property read: [`PropertyKey::Named`] or [`PropertyKey::Computed`].
+    pub key: PropertyKey,
+    /// Where the property's value goes.
+    pub target: Pattern,
+    /// Used when the value is `undefined`.
+    pub default: Option<Expr>,
+}
+
+impl Pattern {
+    /// Appends every name this pattern binds, in source order.
+    pub fn bound_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            Self::Identifier(name) => names.push(name),
+            Self::Expression(_) => {}
+            Self::Array { elements, rest } => {
+                for element in elements.iter().flatten() {
+                    element.target.bound_names(names);
+                }
+                if let Some(rest) = rest {
+                    rest.bound_names(names);
+                }
+            }
+            Self::Object { properties, rest } => {
+                for property in properties {
+                    property.target.bound_names(names);
+                }
+                if let Some(rest) = rest {
+                    rest.bound_names(names);
+                }
+            }
+        }
+    }
 }
 
 /// `++` or `--` in an [`Expr::Update`].
@@ -270,13 +465,31 @@ pub enum ArrowBody {
     Block(Vec<Statement>),
 }
 
-/// One `key: value` entry of an object literal.
+/// One entry of an object literal: `key: value`, a shorthand `name`, a
+/// method `name() {}`, a spread, or a `get`/`set` accessor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectProperty {
     /// Property name, fixed or computed.
     pub key: PropertyKey,
-    /// Owned expression supplying the property's value.
+    /// Owned expression supplying the property's value. For a method or an
+    /// accessor it is an anonymous [`Expr::FunctionExpression`].
     pub value: Expr,
+    /// Whether the entry defines a data property or an accessor.
+    pub kind: ObjectPropertyKind,
+}
+
+/// How an [`ObjectProperty`] defines its key on the new object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ObjectPropertyKind {
+    /// A data property holding the value (including methods and spreads).
+    #[default]
+    Value,
+    /// `get key() {}`: the value is the getter, called with the object as
+    /// `this` when the property is read.
+    Getter,
+    /// `set key(v) {}`: the value is the setter, called with the object as
+    /// `this` and the assigned value when the property is written.
+    Setter,
 }
 
 /// The key part of an object literal property.
@@ -325,9 +538,19 @@ pub enum Statement {
     },
     /// Comma-separated variable declarations in source order, sharing the
     /// surrounding scope. Parser-produced entries are single
-    /// `VariableDeclaration`s with the same keyword; this introduces no block.
-    /// Destructuring declarations are not yet supported.
+    /// `VariableDeclaration`s or `DestructuringDeclaration`s with the same
+    /// keyword; this introduces no block.
     VariableDeclarationList(Vec<Statement>),
+    /// A destructuring declaration such as `let [a, b] = pair` or
+    /// `var { x, y: z = 1 } = point`.
+    DestructuringDeclaration {
+        /// Declaration keyword and its binding semantics.
+        kind: VarKind,
+        /// Names to bind; never contains [`Pattern::Expression`].
+        pattern: Pattern,
+        /// The destructured value.
+        init: Expr,
+    },
     /// Conditional statement with an optional alternative.
     If {
         /// Owned expression tested for truthiness.
@@ -363,7 +586,10 @@ pub enum Statement {
         /// Owned statement executed on each iteration.
         body: Box<Statement>,
     },
-    /// Iterates over the values produced by an array or string expression.
+    /// Iterates over the values produced by an iterable expression: arrays
+    /// and strings directly, and other objects through `Symbol.iterator`.
+    /// Destructuring heads are lowered by the parser to a hidden binding and
+    /// a [`Statement::DestructuringDeclaration`] at the start of the body.
     ForOf {
         /// Loop binding initialized for each value.
         kind: VarKind,
@@ -403,10 +629,13 @@ pub enum Statement {
     FunctionDeclaration {
         /// Owned identifier spelling.
         name: String,
-        /// Owned parameter names in argument order.
+        /// Owned parameter names in argument order, lowered like
+        /// [`Expr::FunctionExpression`] parameters.
         params: Vec<String>,
         /// Owned function statements in source order.
         body: Vec<Statement>,
+        /// Whether this is an `async` function and/or a generator.
+        flags: FunctionFlags,
     },
     /// Function return with an optional value; absence means undefined.
     Return(Option<Expr>),
@@ -448,7 +677,8 @@ pub struct SwitchCase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatchClause {
     /// Name bound to the caught value, or `None` for `catch { ... }`.
-    /// Destructuring parameters are unsupported.
+    /// A destructuring parameter is lowered by the parser to a hidden name
+    /// and a [`Statement::DestructuringDeclaration`] at the start of `body`.
     pub param: Option<String>,
     /// Statements of the clause body, which has its own block scope.
     pub body: Vec<Statement>,
@@ -456,9 +686,12 @@ pub struct CatchClause {
 
 /// The parsed body of a class declaration.
 ///
-/// Limitations: only plain methods and one constructor are represented.
-/// Static members, accessors, fields, computed member names, and class
-/// expressions are not supported.
+/// Static methods, fields, computed names, accessors, static blocks, and class
+/// expressions are represented. Private names (`#x`) are lowered by the
+/// parser to the internal property key `[[#x]]`, which enumeration,
+/// `Object.keys`, and `JSON.stringify` skip. They are not truly private:
+/// every class shares one key per spelling, and reflection that lists
+/// internal keys can observe them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDefinition {
     /// Owned class name, which also names the binding the class is stored in.
@@ -469,17 +702,64 @@ pub struct ClassDefinition {
     pub constructor: Option<MethodDefinition>,
     /// Prototype methods in source order.
     pub methods: Vec<MethodDefinition>,
+    /// Static fields in source order.
+    pub static_fields: Vec<FieldDefinition>,
+    /// Instance fields in source order.
+    pub instance_fields: Vec<FieldDefinition>,
+    /// All non-constructor members in source order, used for definition-time
+    /// computed-name and static-field evaluation.
+    pub member_order: Vec<ClassMember>,
 }
 
 /// A method or constructor inside a class body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDefinition {
-    /// Owned method name.
-    pub name: String,
-    /// Owned parameter names in argument order.
+    /// Fixed or computed method name.
+    pub key: PropertyKey,
+    /// Owned parameter names in argument order, lowered like
+    /// [`Expr::FunctionExpression`] parameters.
     pub params: Vec<String>,
     /// Owned body statements in source order.
     pub body: Vec<Statement>,
+    /// Whether this method is installed on the constructor instead of its
+    /// prototype.
+    pub is_static: bool,
+    /// Whether this method is a getter or setter.
+    pub kind: MethodKind,
+    /// Whether this is an `async` method and/or a generator method.
+    pub flags: FunctionFlags,
+}
+
+/// The callable role of a class method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    /// Ordinary method.
+    Method,
+    /// Property getter with no parameters.
+    Getter,
+    /// Property setter with one parameter.
+    Setter,
+}
+
+/// A named class field and its initializer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDefinition {
+    /// Fixed or computed field name.
+    pub key: PropertyKey,
+    /// Initializer evaluated for each instance or once for a static field.
+    pub initializer: Option<Expr>,
+}
+
+/// A class member in source order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClassMember {
+    /// A method or accessor.
+    Method(MethodDefinition),
+    /// A field.
+    Field(FieldDefinition),
+    /// `static { ... }`: statements run once, in member order, with the
+    /// class as `this`.
+    StaticBlock(Vec<Statement>),
 }
 
 /// Keyword used to declare a binding.

@@ -1,5 +1,5 @@
 use html::{HTMLDocument, NodeID, NodeKind, Query, parse_raw_html};
-#[path = "../../src/html5_entities.rs"]
+#[path = "../../src/parser/html5_entities.rs"]
 mod entity_table;
 
 /// HELPER Functions for the tests below, this isn't supposed to be actual API production code
@@ -169,21 +169,21 @@ fn named_references_decode_across_symbol_categories() {
 
 #[test]
 fn references_decode_inside_double_quoted_attributes() {
-    let document = parse_raw_html("<a title=\"A &amp; B &copy;\">x</a>".into());
+    let document = parse_raw_html("<a title=\"A &amp; B &copy;\">x</a>");
     document.query("a").pop().unwrap();
     assert_eq!(attribute_value(&document, "a", "title"), Some("A & B ©"));
 }
 
 #[test]
 fn references_decode_inside_single_quoted_attributes() {
-    let document = parse_raw_html("<a title='A &lt; B &gt;'>x</a>".into());
+    let document = parse_raw_html("<a title='A &lt; B &gt;'>x</a>");
     document.query("a").pop().unwrap();
     assert_eq!(attribute_value(&document, "a", "title"), Some("A < B >"));
 }
 
 #[test]
 fn ambiguous_semicolonless_attribute_references_are_preserved() {
-    let document = parse_raw_html("<a title='&notit; &ampx &copy=ok'>x</a>".into());
+    let document = parse_raw_html("<a title='&notit; &ampx &copy=ok'>x</a>");
     document.query("a").pop().unwrap();
     assert_eq!(
         attribute_value(&document, "a", "title"),
@@ -193,7 +193,7 @@ fn ambiguous_semicolonless_attribute_references_are_preserved() {
 
 #[test]
 fn decoded_less_than_stays_a_text_node() {
-    let document = parse_raw_html("<p>&lt;h1&gt;hello&lt;/h1&gt;</p>".into());
+    let document = parse_raw_html("<p>&lt;h1&gt;hello&lt;/h1&gt;</p>");
     assert_eq!(document.query("h1").len(), 0);
     document.query("p").pop().unwrap();
     let id = element_id(&document, "p");

@@ -2,34 +2,60 @@
 //!
 //! **Owning team**: Security & Storage Team
 //!
-//! Renderer processes are heavily sandboxed. Any new capability (file access,
-//! device APIs, etc.) must be reviewed by this team.
+//! The current browser runs renderers in process. These capability and policy
+//! checks do not provide native OS sandboxing or process isolation. Any new
+//! capability (file access, device APIs, etc.) must be reviewed by this team.
+//!
+//! ## URL-origin boundary
+//!
+//! For HTTP(S) documents, [`Origin::parse`] uses the shared `url::Url` origin
+//! algorithm to derive the same tuple that Networking uses for request
+//! origins: normalized scheme, host, and effective port. Paths, queries,
+//! fragments, and credentials are not part of that tuple. This keeps Security
+//! from maintaining a second URL normalization rule.
+//!
+//! Security also handles document URLs outside Networking's HTTP(S) request
+//! boundary. `file:`, `data:`, `about:`, and other unsupported document URLs
+//! receive fresh opaque identities, while hostful internal `byui:` URLs remain
+//! tuple origins. Those cases are intentionally documented here rather than
+//! treated as Networking request origins.
 
 #![forbid(unsafe_code)]
 
+pub mod fetch_policy;
 pub mod file_access;
 pub mod permissions;
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use common::ipc::{StorageError as IpcStorageError, StorageRequest};
+use url::Url;
 
-use permissions::{PermissionKind, PermissionState};
+use permissions::{PermissionKind, PermissionPolicy, PermissionState};
 
 /// Formats an origin as `scheme://host:port` for log messages.
 fn origin_label(origin: &Origin) -> String {
     format!("{}://{}:{}", origin.scheme(), origin.host(), origin.port())
 }
 
-/// A web origin: scheme, host, port. Two documents may touch each other's
-/// state only when their origins are equal.
-// NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team. Reshape the
-// types, names, and module layout however your crate's public API needs.
+/// A normalized web origin or a unique opaque document identity.
+///
+/// Tuple origins compare their scheme, host, and effective port. Opaque origins
+/// compare equal only to clones of themselves; their identity is process-local
+/// and must not be reconstructed from their `null` serialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Origin {
     scheme: String,
     host: String,
-    port: u16,
+    port: Option<u16>,
+    opaque_id: Option<u64>,
 }
 
 impl Origin {
@@ -43,8 +69,19 @@ impl Origin {
         &self.host
     }
 
-    /// Returns the effective port.
+    /// Returns the effective port, or zero for opaque origins and schemes
+    /// without a default when no port was supplied.
+    /// Use [`Self::effective_port`] to distinguish an absent port from port zero.
     pub fn port(&self) -> u16 {
+        self.port.unwrap_or(0)
+    }
+
+    /// Returns the effective port, preserving explicit port zero.
+    ///
+    /// Returns `None` for opaque origins and for tuple origins whose scheme
+    /// has no default port when no port was supplied.
+    #[must_use]
+    pub fn effective_port(&self) -> Option<u16> {
         self.port
     }
 
@@ -54,42 +91,77 @@ impl Origin {
     /// caller supplies an otherwise allowing permission.
     #[must_use]
     pub fn is_opaque(&self) -> bool {
-        self.scheme == "opaque"
+        self.opaque_id.is_some()
     }
 
     /// Returns the origin serialization exposed to web content.
     ///
     /// Opaque origins serialize as `null`. Tuple origins omit the default port
-    /// for HTTP and HTTPS, while non-default ports remain part of the result.
+    /// for HTTP, HTTPS, WS, WSS, and FTP, while non-default ports remain part
+    /// of the result. Internal `byui` origins omit an unspecified port.
     pub fn ascii_serialization(&self) -> String {
-        if self.scheme == "opaque" {
+        if self.is_opaque() {
             return "null".to_owned();
         }
 
-        let default_port = match self.scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
-            _ => 0,
-        };
-        let port = if self.port != 0 && self.port != default_port {
-            format!(":{}", self.port)
+        let port = if let Some(port) = self
+            .port
+            .filter(|port| Some(*port) != default_port(&self.scheme))
+        {
+            format!(":{port}")
         } else {
             String::new()
         };
         format!("{}://{}{}", self.scheme, self.host, port)
     }
 
-    /// Creates an origin, using the scheme's default port when omitted.
+    /// Creates a trusted tuple origin, using the scheme's default port when omitted.
+    ///
+    /// Schemes and domain names are normalized, including international domain
+    /// names and IPv6 literals. This infallible constructor retains invalid host
+    /// text in lowercase for compatibility; use [`Self::parse`] for untrusted
+    /// URLs. Passing the reserved scheme `opaque` creates a fresh opaque identity.
     pub fn new(scheme: impl Into<String>, host: impl Into<String>, port: Option<u16>) -> Self {
         let scheme = scheme.into().to_ascii_lowercase();
-        let host = host.into().to_ascii_lowercase();
-        let port = port.unwrap_or(match scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
-            _ => 0,
-        });
+        if scheme == "opaque" {
+            return Self::opaque();
+        }
+        let host = host.into();
+        let host = normalize_host(&host);
+        let port = port.or_else(|| default_port(&scheme));
 
-        Self { scheme, host, port }
+        Self {
+            scheme,
+            host,
+            port,
+            opaque_id: None,
+        }
+    }
+
+    /// Creates a fresh opaque origin with no origin-scoped storage access.
+    ///
+    /// Separate calls never compare equal. Clone this value to retain the same
+    /// document identity. The nonce is only meaningful within this process;
+    /// every opaque origin serializes as `null` for web content.
+    #[must_use]
+    pub fn opaque() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let mut id = NEXT_ID.load(Ordering::Relaxed);
+        loop {
+            let next = id
+                .checked_add(1)
+                .expect("opaque origin identity space exhausted");
+            match NEXT_ID.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(current) => id = current,
+            }
+        }
+        Self {
+            scheme: "opaque".to_owned(),
+            host: String::new(),
+            port: None,
+            opaque_id: Some(id),
+        }
     }
 
     /// Creates an origin with an explicitly specified port.
@@ -98,25 +170,54 @@ impl Origin {
     }
 
     /// Creates a clearly identifiable origin for tests and early integration work.
-    // TODO(integration): Replace this fixture with the origin supplied by the
-    // Networking/HTML URL implementation once those teams expose it.
     pub fn placeholder() -> Self {
         Self::new("https", "placeholder.invalid", None)
     }
 
-    /// Extracts the origin from an absolute URL.
+    /// Extracts a normalized tuple or unique opaque origin from an absolute URL.
     ///
-    /// Currently only rejects the empty string.
-    // NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team.
-    // TODO(integration): Replace this stub with the shared URL parser once the
-    // Networking team provides scheme, host, and port extraction.
-    pub fn parse(url: &str) -> Result<Self, SecurityError> {
-        if url.is_empty() {
-            log::debug!("rejected empty url while parsing origin");
-            return Err(SecurityError::InvalidOrigin(String::new()));
+    /// Uses `url::Url`'s normalization and origin rules, including default
+    /// ports, IPv6, and tuple origins inherited by `blob:` URLs. Hostful
+    /// `byui:` URLs also receive tuple origins for internal browser documents.
+    /// Other valid URLs, including `file:`, `data:`, and `about:`, receive a
+    /// fresh opaque origin on every call; a caller handling inherited document
+    /// origins must instead clone the creator's existing origin.
+    ///
+    /// Returns [`SecurityError::InvalidOrigin`] for malformed or relative URLs.
+    pub fn parse(input: &str) -> Result<Self, SecurityError> {
+        let url = Url::parse(input).map_err(|_| SecurityError::InvalidOrigin(input.to_owned()))?;
+        if url.scheme() == "byui"
+            && let Some(host) = url.host_str().filter(|host| !host.is_empty())
+        {
+            return Ok(Self::new(url.scheme(), host, url.port()));
         }
-        todo!("TODO(security): extract origin from: {url:?}")
+        Ok(match url.origin() {
+            url::Origin::Tuple(scheme, host, port) => {
+                Self::new(scheme, host.to_string(), Some(port))
+            }
+            url::Origin::Opaque(_) => Self::opaque(),
+        })
     }
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    // Host::parse expects brackets around IPv6 URL hosts. Accept bare literals
+    // in the trusted constructor as well, and always serialize with brackets.
+    if let Ok(address) = host.parse::<std::net::Ipv6Addr>() {
+        return format!("[{address}]");
+    }
+    url::Host::parse(host)
+        .map(|host| host.to_string())
+        .unwrap_or_else(|_| host.to_ascii_lowercase())
 }
 
 /// The key used to associate browser storage with an origin.
@@ -262,8 +363,9 @@ pub enum StoragePermission {
 
 /// Security identity and storage policy for a renderer.
 ///
-/// The origin, associated storage key, and permission are fixed when the
-/// context is created. Callers can inspect them but cannot change them.
+/// The origin and associated storage key are fixed when the context is created.
+/// Browser-owned contexts may consult a shared policy on each permission check;
+/// standalone contexts retain their explicitly supplied decisions.
 ///
 /// Directly changing the origin or permission is not part of the public API:
 ///
@@ -281,9 +383,21 @@ pub enum StoragePermission {
 pub struct RendererSecurityContext {
     origin: Origin,
     storage_key: StorageKey,
-    storage_permission: StoragePermission,
     permissions: HashMap<PermissionKind, PermissionState>,
+    live_policy: Option<LivePermissionPolicy>,
 }
+
+// Equality describes the policy source, not its changing decisions.
+#[derive(Debug, Clone)]
+struct LivePermissionPolicy(Arc<RwLock<PermissionPolicy>>);
+
+impl PartialEq for LivePermissionPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LivePermissionPolicy {}
 
 impl RendererSecurityContext {
     /// Creates a renderer context for `origin` with the specified storage
@@ -332,9 +446,22 @@ impl RendererSecurityContext {
         Self {
             storage_key: StorageKey::new(origin.clone()),
             origin,
-            storage_permission,
             permissions,
+            live_policy: None,
         }
+    }
+
+    /// Binds permission checks to a browser-owned policy shared across documents.
+    ///
+    /// Explicit policy decisions override this context's initial decisions;
+    /// removing a decision restores those initial defaults. Identity and storage
+    /// keys stay fixed. A poisoned policy denies access. Clones share the policy.
+    /// Checks authorize new operations; they do not cancel operations already
+    /// authorized before a policy change.
+    #[must_use]
+    pub fn with_permission_policy(mut self, policy: Arc<RwLock<PermissionPolicy>>) -> Self {
+        self.live_policy = Some(LivePermissionPolicy(policy));
+        self
     }
 
     /// Returns the renderer's origin.
@@ -424,20 +551,32 @@ impl RendererSecurityContext {
 
     /// Whether the renderer is allowed to read storage.
     pub fn can_read_storage(&self) -> bool {
-        !self.origin.is_opaque() && self.storage_permission == StoragePermission::Allowed
+        !self.origin.is_opaque() && self.has_permission(PermissionKind::Storage)
     }
 
     /// Whether the renderer is allowed to write storage.
     pub fn can_write_storage(&self) -> bool {
-        !self.origin.is_opaque() && self.storage_permission == StoragePermission::Allowed
+        !self.origin.is_opaque() && self.has_permission(PermissionKind::Storage)
     }
 
     /// Returns the decision for a browser capability in this renderer.
     ///
-    /// Capabilities that were not granted when the context was created are
-    /// denied.
+    /// A bound browser policy is consulted on every call. Missing decisions
+    /// fall back to the context's initial decisions; omitted capabilities are
+    /// denied. Opaque origins cannot use protected capabilities.
     #[must_use]
     pub fn permission_state(&self, permission: PermissionKind) -> PermissionState {
+        if self.origin.is_opaque() {
+            return PermissionState::Denied;
+        }
+        if let Some(policy) = &self.live_policy {
+            let Ok(policy) = policy.0.read() else {
+                return PermissionState::Denied;
+            };
+            if let Some(decision) = policy.decision(&self.origin, permission) {
+                return decision;
+            }
+        }
         self.permissions
             .get(&permission)
             .copied()
@@ -451,105 +590,23 @@ impl RendererSecurityContext {
     }
 }
 
-/// Same-origin policy check.
-// NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team.
+/// Returns whether two origins have the same tuple or opaque identity.
+///
+/// Two distinct opaque origins are cross-origin even though both serialize as
+/// `null`; clones of one opaque origin retain the same identity.
 pub fn same_origin(a: &Origin, b: &Origin) -> bool {
     a == b
 }
 
-/// A cookie stored in a [`CookieJar`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cookie {
-    /// The cookie name.
-    pub name: String,
-    /// The value sent with the cookie name.
-    pub value: String,
-    /// The host for which the cookie is visible.
-    ///
-    /// The current implementation compares this value literally with the
-    /// requesting origin's host. It does not yet implement subdomain,
-    /// leading-dot, or other full cookie-domain matching rules.
-    pub domain: String,
-    /// Whether the cookie may be returned only for HTTPS origins.
-    pub secure: bool,
-}
+/// HTTP cookie parsing, storage, and request-context policy.
+pub mod cookies;
 
-/// In-memory cookie storage with basic host and secure-transport filtering.
-///
-/// Cookies are replaced when a new cookie has the same name and domain. The
-/// jar does not yet persist cookies or implement expiration, paths, or the
-/// complete browser cookie-domain model.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct CookieJar {
-    cookies: Vec<Cookie>,
-}
-
-impl CookieJar {
-    /// Creates an empty, in-memory cookie jar.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Stores `cookie`, replacing an existing cookie with the same name and domain.
-    ///
-    /// The `origin` argument is reserved for future validation. It is not
-    /// currently used when storing a cookie; callers are responsible for
-    /// providing a cookie with the intended domain and secure attributes.
-    pub fn store(&mut self, _origin: &Origin, cookie: Cookie) {
-        log::debug!(
-            "storing cookie {:?} for domain {} (secure: {})",
-            cookie.name,
-            cookie.domain,
-            cookie.secure
-        );
-        self.cookies
-            .retain(|existing| existing.name != cookie.name || existing.domain != cookie.domain);
-
-        self.cookies.push(cookie);
-    }
-
-    /// Returns cookies that may be sent to `origin`.
-    ///
-    /// A cookie is returned when its domain exactly matches the origin host.
-    /// Secure cookies are returned only for HTTPS origins. The returned
-    /// references point into the jar and are ordered by insertion order.
-    pub fn cookies_for(&self, origin: &Origin) -> Vec<&Cookie> {
-        let mut matching_cookies = Vec::new();
-
-        for cookie in &self.cookies {
-            let domain_matches = cookie.domain == origin.host();
-            let secure_connection = origin.scheme() == "https";
-
-            if domain_matches && (!cookie.secure || secure_connection) {
-                matching_cookies.push(cookie);
-            }
-        }
-
-        log::debug!(
-            "{} of {} cookies match {}",
-            matching_cookies.len(),
-            self.cookies.len(),
-            origin_label(origin)
-        );
-        matching_cookies
-    }
-
-    /// Formats the cookies visible to `origin` as an HTTP `Cookie` header.
-    pub fn header_for(&self, origin: &Origin) -> Option<String> {
-        let header = self
-            .cookies_for(origin)
-            .into_iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect::<Vec<_>>()
-            .join("; ");
-        (!header.is_empty()).then_some(header)
-    }
-}
+pub use cookies::{Cookie, CookieAccess, CookieError, CookieJar, CookieRequest, SameSite};
 
 /// Security policy failure.
-// NOT AUTHORITATIVE: placeholder from the Scrum of Scrums team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecurityError {
+    /// An absolute URL could not be parsed; contains the original input.
     InvalidOrigin(String),
 }
 
@@ -568,7 +625,6 @@ mod tests {
     use super::*;
 
     fn origin(scheme: &str, host: &str, port: u16) -> Origin {
-        // Once we get a URL parser, we can use it here to test the parse() function. For now, just construct the origin directly.
         Origin::with_port(scheme, host, port)
     }
 
@@ -862,107 +918,83 @@ mod tests {
             IpcStorageError::InvalidRequest
         );
     }
+}
+
+#[cfg(test)]
+mod live_permission_tests {
+    use super::*;
 
     #[test]
-    fn empty_jar_sends_nothing() {
-        let jar = CookieJar::new();
-        assert!(
-            jar.cookies_for(&origin("https", "byui.edu", 443))
-                .is_empty()
+    fn shared_policy_changes_permissions_without_changing_identity() {
+        let site = Origin::new("https", "example.test", None);
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let context = RendererSecurityContext::new(site.clone(), StoragePermission::Allowed)
+            .with_permission_policy(Arc::clone(&policy));
+        let clone = context.clone();
+        let other = RendererSecurityContext::new(
+            Origin::new("https", "other.test", None),
+            StoragePermission::Allowed,
+        )
+        .with_permission_policy(Arc::clone(&policy));
+        policy
+            .write()
+            .unwrap()
+            .deny(site.clone(), PermissionKind::Storage);
+        assert!(!context.can_read_storage());
+        assert!(!clone.can_write_storage());
+        assert!(other.can_write_storage());
+        assert_eq!(context.origin(), &site);
+        assert_eq!(context.storage_key().get(), &site);
+        assert_eq!(
+            context.authorize_storage_request(&StorageRequest::Length, context.storage_key()),
+            Err(StorageAuthorizationError::PermissionDenied)
+        );
+        policy
+            .write()
+            .unwrap()
+            .grant(site.clone(), PermissionKind::Storage);
+        assert!(clone.can_write_storage());
+        policy
+            .write()
+            .unwrap()
+            .deny(site.clone(), PermissionKind::Storage);
+        assert!(!clone.can_read_storage());
+        assert_eq!(
+            clone.permission_state(PermissionKind::Storage),
+            PermissionState::Denied
         );
     }
 
     #[test]
-    fn stores_and_returns_cookie_for_matching_origin() {
-        let site = origin("https", "byui.edu", 443);
-        let mut jar = CookieJar::new();
-
-        jar.store(
-            &site,
-            Cookie {
-                name: "session".into(),
-                value: "abc123".into(),
-                domain: "byui.edu".into(),
-                secure: false,
-            },
-        );
-
-        let cookies = jar.cookies_for(&site);
-
-        assert_eq!(cookies.len(), 1);
-        assert_eq!(cookies[0].name, "session");
-        assert_eq!(cookies[0].value, "abc123");
+    fn opaque_context_cannot_gain_permissions_from_shared_policy() {
+        let origin = Origin::new("opaque", "", None);
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        policy
+            .write()
+            .unwrap()
+            .grant(origin.clone(), PermissionKind::Storage);
+        policy
+            .write()
+            .unwrap()
+            .grant(origin.clone(), PermissionKind::Cookies);
+        let context = RendererSecurityContext::new(origin, StoragePermission::Allowed)
+            .with_permission_policy(policy);
+        assert!(!context.can_read_storage());
+        assert!(!context.has_permission(PermissionKind::Cookies));
     }
 
     #[test]
-    fn does_not_return_cookie_for_different_origin() {
-        let site = origin("https", "byui.edu", 443);
-        let other_site = origin("https", "example.com", 443);
-        let mut jar = CookieJar::new();
-
-        jar.store(
-            &site,
-            Cookie {
-                name: "session".into(),
-                value: "abc123".into(),
-                domain: "byui.edu".into(),
-                secure: false,
-            },
-        );
-
-        let cookies = jar.cookies_for(&other_site);
-
-        assert!(cookies.is_empty());
-    }
-
-    #[test]
-    fn secure_cookie_is_only_returned_for_https() {
-        let https_site = origin("https", "byui.edu", 443);
-        let http_site = origin("http", "byui.edu", 80);
-        let mut jar = CookieJar::new();
-
-        jar.store(
-            &https_site,
-            Cookie {
-                name: "session".into(),
-                value: "abc123".into(),
-                domain: "byui.edu".into(),
-                secure: true,
-            },
-        );
-
-        assert_eq!(jar.cookies_for(&https_site).len(), 1);
-        assert!(jar.cookies_for(&http_site).is_empty());
-    }
-
-    #[test]
-    fn newer_cookie_replaces_old_cookie() {
-        let site = origin("https", "byui.edu", 443);
-        let mut jar = CookieJar::new();
-
-        jar.store(
-            &site,
-            Cookie {
-                name: "session".into(),
-                value: "old-value".into(),
-                domain: "byui.edu".into(),
-                secure: false,
-            },
-        );
-
-        jar.store(
-            &site,
-            Cookie {
-                name: "session".into(),
-                value: "new-value".into(),
-                domain: "byui.edu".into(),
-                secure: false,
-            },
-        );
-
-        let cookies = jar.cookies_for(&site);
-
-        assert_eq!(cookies.len(), 1);
-        assert_eq!(cookies[0].value, "new-value");
+    fn poisoned_policy_denies_previously_allowed_storage() {
+        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
+        let context =
+            RendererSecurityContext::new(Origin::placeholder(), StoragePermission::Allowed)
+                .with_permission_policy(Arc::clone(&policy));
+        let _ = std::thread::spawn(move || {
+            let _guard = policy.write().unwrap();
+            panic!("poison policy for test");
+        })
+        .join();
+        assert!(!context.can_read_storage());
+        assert!(!context.can_write_storage());
     }
 }

@@ -56,21 +56,46 @@
 //! - An uncaught `throw` fails with [`JsErrorCategory::Thrown`](crate::JsErrorCategory)
 //!   and the thrown value in [`JsError::thrown`](crate::JsError::thrown).
 //!
-//! Function expressions and arrows capture live enclosing block and function
-//! bindings. Named function expressions keep their immutable recursive name in
-//! a private enclosing scope. Legacy function declarations and class methods
-//! see their own parameters, locals, and top-level bindings; the compiler still
-//! rejects their references to enclosing locals.
+//! Every function, arrow, class constructor, and method captures the live
+//! enclosing block and function bindings it names, and only those: a nested
+//! function's compiler resolves free names through its enclosing compiler on
+//! demand. Named function and class expressions keep their immutable name in
+//! a private enclosing scope.
+//!
+//! # Coroutines
+//!
+//! Generators and async functions compile to ordinary chunks that use
+//! [`Instruction::Yield`] and [`Instruction::Await`]. Calling one does not
+//! enter its frame; the VM wraps the prepared frame in a generator object or
+//! drives it from promise reactions, resuming it in a fresh VM each time.
 
 mod chunk;
 mod compiler;
 mod instruction;
 
-pub use chunk::{CallableKind, CaptureSource, Chunk, FunctionTemplate, SourceLocation};
+use std::sync::Arc;
+
+pub use chunk::{
+    CallableKind, CaptureSource, Chunk, FunctionTemplate, ScriptSource, SourceLocation,
+};
 pub use compiler::{CompileError, Compiler};
 pub use instruction::{Instruction, IterationKind};
 
 /// Compiles a parsed program into an executable bytecode chunk.
+///
+/// Runs on the engine thread from the engine's dedicated stack so recursive AST lowering
+/// does not depend on the caller's stack size. Deep trees that exhaust the
+/// measured stack budget fail with a limit [`CompileError`] rather than
+/// aborting the process.
 pub fn compile(program: &crate::Program) -> Result<Chunk, CompileError> {
-    Compiler::new().compile(program)
+    crate::stack::with_engine_stack(|| Compiler::new().compile(program))
+}
+
+/// Compiles a program parsed from `source`, recording a sparse table of
+/// source positions so runtime errors can report where they happened.
+pub fn compile_script(
+    program: &crate::Program,
+    source: Arc<ScriptSource>,
+) -> Result<Chunk, CompileError> {
+    crate::stack::with_engine_stack(|| Compiler::new().with_source(source).compile(program))
 }

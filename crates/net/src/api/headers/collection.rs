@@ -74,12 +74,18 @@ impl Headers {
         headers.clone()
     }
 
-    /// Creates an empty collection with an internal Fetch guard.
-    pub(crate) fn with_guard(guard: HeaderGuard) -> Self {
+    /// Creates an empty collection whose mutations follow the given Fetch guard.
+    pub fn with_guard(guard: HeaderGuard) -> Self {
         Self {
             store: HeaderStore::default(),
             guard,
         }
+    }
+
+    /// Keeps the current entries and prevents further mutations.
+    pub fn into_immutable(mut self) -> Self {
+        self.guard = HeaderGuard::Immutable;
+        self
     }
 
     /// Creates a header collection for browser-owned generated request fields.
@@ -184,6 +190,19 @@ impl Headers {
     /// Returns the combined value for a header name, if present.
     pub fn get(&self, name: &str) -> Option<String> {
         self.store.get(name)
+    }
+
+    /// Returns every raw value for `name` in insertion order.
+    ///
+    /// Unlike [`Self::get`], this does not combine duplicate HTTP fields. Use
+    /// it for security policies whose duplicate-field semantics are distinct
+    /// from ordinary comma-joined header processing.
+    pub fn values(&self, name: &str) -> Vec<String> {
+        self.store
+            .iter()
+            .filter(|(entry, _)| entry.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, value)| header_value_string(value))
+            .collect()
     }
 
     /// Returns each `Set-Cookie` value without combining cookie attributes.

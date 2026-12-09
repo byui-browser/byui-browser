@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::conversions::{number_to_string, to_int32, to_number};
+use super::conversions::{to_int32, to_number};
 use super::{Function, Object};
 use crate::{JsError, Value};
 
@@ -17,6 +17,7 @@ pub(super) fn install(state: &super::GlobalState) {
     state.install_host("Infinity", Value::Number(f64::INFINITY));
     state.install_host("Math", Value::Object(math_namespace()));
     state.install_host("JSON", Value::Object(json_namespace()));
+    state.install_host("Intl", Value::Object(super::intl::intl_namespace()));
 }
 
 /// Returns a fresh standard global for the standalone VM environment.
@@ -26,6 +27,7 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         "Boolean" => Some(Value::Function(boolean_constructor())),
         "Math" => Some(Value::Object(math_namespace())),
         "JSON" => Some(Value::Object(json_namespace())),
+        "Intl" => Some(Value::Object(super::intl::intl_namespace())),
         "NaN" => Some(Value::Number(f64::NAN)),
         "Infinity" => Some(Value::Number(f64::INFINITY)),
         _ => None,
@@ -33,32 +35,52 @@ pub(crate) fn value(name: &str) -> Option<Value> {
 }
 
 fn object_constructor() -> Function {
-    Function::from_host_constructor(
-        "Object",
-        Arc::new(|args| Ok(object_arg(args.first()))),
-        Arc::new(|args| Ok(object_arg(args.first()))),
-    )
+    super::object_builtins::object_constructor()
 }
 
-fn object_arg(value: Option<&Value>) -> Value {
-    match value {
-        Some(Value::Object(_) | Value::Array(_) | Value::Function(_)) => value.unwrap().clone(),
-        _ => Value::Object(Object::new()),
+/// Installs `Boolean.prototype.toString` and `valueOf` on `prototype`.
+pub(super) fn install_boolean_prototype(prototype: &Object) {
+    fn this_boolean() -> crate::JsResult<bool> {
+        match super::host_this() {
+            Value::Boolean(value) => Ok(value),
+            Value::Object(object) => match object.get_own("[[BooleanData]]") {
+                Some(Value::Boolean(value)) => Ok(value),
+                _ => Err(super::intrinsics::type_error(
+                    "Boolean.prototype method called on incompatible receiver",
+                )),
+            },
+            _ => Err(super::intrinsics::type_error(
+                "Boolean.prototype method called on incompatible receiver",
+            )),
+        }
     }
+    prototype.set_method(
+        "toString",
+        Arc::new(|_| Ok(Value::String(this_boolean()?.to_string()))),
+    );
+    prototype.set_method("valueOf", Arc::new(|_| Ok(Value::Boolean(this_boolean()?))));
+    prototype.set_enumerable("toString", false);
+    prototype.set_enumerable("valueOf", false);
 }
 
 fn boolean_constructor() -> Function {
     let convert = |args: &[Value]| Value::Boolean(args.first().is_some_and(truthy));
-    Function::from_host_constructor(
+    let function = Function::from_host_constructor(
         "Boolean",
         Arc::new(move |args| Ok(convert(args))),
         Arc::new(move |args| Ok(Value::Object(boolean_box(args.first())))),
-    )
+    );
+    let prototype = super::intrinsics::boolean_prototype();
+    function.set_own("prototype", Value::Object(prototype.clone()));
+    prototype.set("constructor", Value::Function(function.clone()));
+    prototype.set_enumerable("constructor", false);
+    function
 }
 
 fn boolean_box(value: Option<&Value>) -> Object {
-    let object = Object::new();
+    let object = Object::with_prototype(Some(super::intrinsics::boolean_prototype()));
     object.set_read_only("[[BooleanData]]", Value::Boolean(value.is_some_and(truthy)));
+    object.set_enumerable("[[BooleanData]]", false);
     object
 }
 
@@ -70,6 +92,33 @@ fn truthy(value: &Value) -> bool {
         Value::String(v) => !v.is_empty(),
         _ => true,
     }
+}
+
+/// `Math.round`: rounds half-way cases toward +Infinity and keeps `-0`.
+fn js_round(value: f64) -> f64 {
+    if !value.is_finite() || value.fract() == 0.0 {
+        return value;
+    }
+    let floor = value.floor();
+    let rounded = if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    if rounded == 0.0 && value < 0.0 {
+        -0.0
+    } else {
+        rounded
+    }
+}
+
+/// `Math.clz32`: leading zero bits of the argument's `ToUint32` value.
+fn clz32(value: f64) -> f64 {
+    f64::from(
+        to_int32(&Value::Number(value))
+            .cast_unsigned()
+            .leading_zeros(),
+    )
 }
 
 fn math_namespace() -> Object {
@@ -89,7 +138,11 @@ fn math_namespace() -> Object {
         ("abs", f64::abs as fn(f64) -> f64),
         ("floor", f64::floor),
         ("ceil", f64::ceil),
-        ("round", f64::round),
+        ("round", js_round),
+        ("clz32", clz32),
+        ("asin", f64::asin),
+        ("atan", f64::atan),
+        ("log2", f64::log2),
         ("trunc", f64::trunc),
         ("sqrt", f64::sqrt),
         ("sin", f64::sin),
@@ -104,6 +157,7 @@ fn math_namespace() -> Object {
         ("cbrt", f64::cbrt),
         ("cosh", f64::cosh),
         ("sinh", f64::sinh),
+        ("tanh", f64::tanh),
         ("expm1", f64::exp_m1),
         ("log1p", f64::ln_1p),
         ("log10", f64::log10),
@@ -232,58 +286,5 @@ fn math_namespace() -> Object {
 }
 
 fn json_namespace() -> Object {
-    let json = Object::new();
-    json.set_method(
-        "stringify",
-        Arc::new(|args| {
-            let Some(value) = args.first() else {
-                return Ok(Value::Undefined);
-            };
-            match value {
-                Value::Undefined | Value::Function(_) => Ok(Value::Undefined),
-                Value::Null => Ok(Value::String("null".into())),
-                Value::String(text) => Ok(Value::String(format!(
-                    "\"{}\"",
-                    text.replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                        .replace('\n', "\\n")
-                        .replace('\r', "\\r")
-                ))),
-                Value::Number(number) if !number.is_finite() => Ok(Value::String("null".into())),
-                Value::Number(number) => Ok(Value::String(number_to_string(*number))),
-                Value::Boolean(value) => Ok(Value::String(value.to_string())),
-                Value::Array(array) => {
-                    let len = super::array::array_len(array);
-                    let mut parts = Vec::with_capacity(len);
-                    for i in 0..len {
-                        let item = array.get_own(&i.to_string()).unwrap_or(Value::Null);
-                        let Value::String(text) = json_quote_or_value(&item)? else {
-                            return Ok(Value::Undefined);
-                        };
-                        parts.push(text);
-                    }
-                    Ok(Value::String(format!("[{}]", parts.join(","))))
-                }
-                Value::Object(_) => Err(JsError::runtime(
-                    "JSON.stringify for ordinary objects is not supported yet",
-                )),
-            }
-        }),
-    );
-    json.set_method(
-        "parse",
-        Arc::new(|_| Err(JsError::runtime("JSON.parse is not supported yet"))),
-    );
-    json
-}
-
-fn json_quote_or_value(value: &Value) -> crate::JsResult<Value> {
-    if matches!(value, Value::Array(_) | Value::Object(_)) {
-        return Err(JsError::runtime("nested JSON values are not supported yet"));
-    }
-    let namespace = json_namespace();
-    match namespace.get("stringify") {
-        Some(Value::Function(f)) => f.call(std::slice::from_ref(value)),
-        _ => Ok(Value::Undefined),
-    }
+    super::json::json_namespace()
 }

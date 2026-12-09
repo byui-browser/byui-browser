@@ -41,9 +41,32 @@ pub(crate) fn reqwest_transport(config: Config) -> Result<Arc<dyn Transport>, re
     Ok(Arc::new(ReqwestTransport::new(config)?))
 }
 
+/// The process-wide runtime that runs every transport send, and with it the
+/// background tasks of the connections reqwest pools.
+///
+/// Callers drive requests from short-lived runtimes (one per script download,
+/// `fetch()`, or XHR). Hyper spawns a pooled connection's task on whichever
+/// runtime opened it, so when that runtime was dropped, the next request
+/// that reused the connection failed with "error sending request". Opening
+/// every connection here keeps pooled connections alive however briefly
+/// callers' runtimes live. The runtime is never shut down.
+fn connection_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("net-transport")
+            .enable_all()
+            .build()
+            .expect("the network transport runtime starts")
+    })
+}
+
 /// HTTP transport implementation that owns one reusable reqwest client.
 struct ReqwestTransport {
     client: Client,
+    /// `Accept-Language` added to requests that lack one.
+    accept_language: Option<HeaderValue>,
 }
 
 impl ReqwestTransport {
@@ -63,6 +86,7 @@ impl ReqwestTransport {
         }
         Ok(Self {
             client: builder.build()?,
+            accept_language: config.accept_language,
         })
     }
 }
@@ -76,6 +100,7 @@ impl Transport for ReqwestTransport {
         Box<dyn std::future::Future<Output = Result<InternalResponse, RequestError>> + Send>,
     > {
         let client = self.client.clone();
+        let accept_language = self.accept_language.clone();
         Box::pin(async move {
             let ValidatedHop {
                 mut request,
@@ -89,6 +114,11 @@ impl Transport for ReqwestTransport {
             let context = request.context().clone();
             let mut headers = request_headers.to_reqwest();
             headers.remove(REFERER);
+            if let Some(accept_language) = accept_language
+                && !headers.contains_key(reqwest::header::ACCEPT_LANGUAGE)
+            {
+                headers.insert(reqwest::header::ACCEPT_LANGUAGE, accept_language);
+            }
             if let Some(referrer) = request.referrer_value(&url) {
                 match HeaderValue::try_from(referrer) {
                     Ok(value) => {
@@ -107,14 +137,27 @@ impl Transport for ReqwestTransport {
             if let Some(body) = request.take_body() {
                 builder = builder.body(body.into_reqwest_body()?);
             }
+            // Send on the transport runtime so pooled connections outlive the
+            // caller's runtime; see `connection_runtime`.
+            let mut sending = connection_runtime().spawn(builder.send());
             let response = tokio::select! {
-                _ = signal.cancelled() => return Err(RequestError::Aborted),
-                response = builder.send() => response.map_err(|error| {
-                    let message = error.to_string();
-                    // reqwest's Display embeds the request URL; keep it out of logs.
-                    log::debug!("transport send failed: {}", error.without_url());
-                    RequestError::Transport(message)
-                })?,
+                _ = signal.cancelled() => {
+                    sending.abort();
+                    return Err(RequestError::Aborted);
+                }
+                joined = &mut sending => match joined {
+                    Ok(response) => response.map_err(|error| {
+                        let message = error.to_string();
+                        // reqwest's Display embeds the request URL; keep it out of logs.
+                        log::debug!("transport send failed: {}", error.without_url());
+                        RequestError::Transport(message)
+                    })?,
+                    Err(error) => {
+                        return Err(RequestError::Transport(format!(
+                            "transport task ended: {error}"
+                        )));
+                    }
+                },
             };
             let status = response.status();
             log::trace!(

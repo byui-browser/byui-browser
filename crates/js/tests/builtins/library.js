@@ -1,0 +1,17 @@
+t('Date.now', function () { return Date.now() > 1.6e12; }, true);
+t('Date iso', function () { return new Date(0).toISOString(); }, '1970-01-01T00:00:00.000Z');
+t('Date parse', function () { return Date.parse('2026-12-08T10:30:00Z'); }, 1796725800000);
+t('Date fields', function () { var d = new Date(2024, 1, 29, 13, 5); return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() + ' ' + d.getHours() + ':' + d.getMinutes() + ' ' + d.getDay(); }, '2024-1-29 13:5 4');
+t('Date minus', function () { return new Date(10) - new Date(4); }, 6);
+t('Date getTime', function () { return new Date('2020-01-01').getTime(); }, 1577836800000);
+t('Date setters', function () { var d = new Date(0); d.setFullYear(2000); d.setMonth(13); return d.toISOString(); }, '2001-02-01T00:00:00.000Z');
+t('Date invalid', function () { return isNaN(new Date('nope').getTime()); }, true);
+t('Date informal', function () { return Date.parse('Tue, 08 Dec 2026 10:00:00 GMT'); }, 1796724000000);
+t('Date tag', function () { return Object.prototype.toString.call(new Date()); }, '[object Date]');
+t('Date json', function () { return JSON.stringify({ d: new Date(0) }); }, '{"d":"1970-01-01T00:00:00.000Z"}');
+t('BigInt', function () { return typeof BigInt(5) + BigInt.asUintN(8, 257); }, 'number1');
+t('Proxy get', function () { var p = new Proxy({ a: 1 }, { get: function (t, k) { return k === 'b' ? 2 : t[k]; } }); return p.a + p.b; }, 3);
+t('Proxy set', function () { var log = ''; var p = new Proxy({}, { set: function (t, k, v) { log += k + v; t[k] = v; return true; } }); p.x = 1; return log; }, 'x1');
+t('TextDecoder', function () { return new TextDecoder().decode(new TextEncoder().encode('héllo')); }, 'héllo');
+t('Map iter', function () { var m = new Map([[1, 'a'], [2, 'b']]); var out = []; for (var e of m) out.push(e[0] + e[1]); m.forEach(function (v, k) { out.push(k); }); return out.join() + Array.from(m.keys()).length; }, '1a,2b,1,22');
+t('Set iter', function () { var s = new Set('aab'); return Array.from(s).join(); }, 'a,b');

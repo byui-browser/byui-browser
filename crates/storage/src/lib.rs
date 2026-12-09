@@ -1,4 +1,27 @@
 //! Origin-scoped browser storage.
+//!
+//! # Persistent storage lifecycle
+//!
+//! [`PersistentOriginStorage`] is owned by the browser process. The browser
+//! chooses and retains the storage root, opens one backend for the browser
+//! lifecycle, and drops it during shutdown. Opening a new backend at the same
+//! root models a browser restart and reloads the last valid snapshot for each
+//! origin.
+//!
+//! Each write is published as a complete, synchronized snapshot. A temporary
+//! snapshot is never treated as committed data, and a corrupt newest snapshot
+//! falls back to the newest valid snapshot for that same origin. If no valid
+//! snapshot remains, the backend returns [`StorageError::CorruptRecord`] rather
+//! than panicking or returning another origin's data. The IPC conversion at the
+//! storage boundary intentionally hides record and filesystem details while
+//! preserving quota failures as a distinct error.
+//!
+//! The renderer receives a storage handle, not a filesystem root. The browser
+//! integration layer must choose the root and own the [`PersistentOriginStorage`]
+//! lifecycle; this crate does not change another team's renderer or UI code to
+//! enforce that architectural boundary. [`OriginStorage`] is the session-scoped
+//! in-memory implementation, while [`SharedStorage`] serializes backend access
+//! for multiple bindings. Failed publishes restore the prior in-memory area.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +33,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use security::{StorageKey, TrustedStorageKey};
+
+pub mod network_partition;
+
+pub use network_partition::{NetworkPartitionRecord, NetworkPartitionStore};
 
 const FILE_MAGIC: &[u8] = b"BYUI-LS\0";
 const FILE_VERSION: u8 = 1;
@@ -96,6 +123,33 @@ impl std::error::Error for StorageError {
 impl From<io::Error> for StorageError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+/// Converts a storage failure into the safe error vocabulary shared across
+/// the renderer/storage IPC boundary.
+///
+/// Internal I/O and corruption details are intentionally collapsed into
+/// `BackendUnavailable` so filesystem details and record contents do not cross
+/// the process boundary. Quota remains distinct because callers can act on it.
+impl From<&StorageError> for common::ipc::StorageError {
+    fn from(error: &StorageError) -> Self {
+        match error {
+            StorageError::QuotaExceeded { .. } => Self::QuotaExceeded,
+            StorageError::Io(_) | StorageError::CorruptRecord(_) => Self::BackendUnavailable,
+        }
+    }
+}
+
+impl From<StorageError> for common::ipc::StorageError {
+    fn from(error: StorageError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<StorageError> for common::ipc::StorageResponse {
+    fn from(error: StorageError) -> Self {
+        Self::Error(error.into())
     }
 }
 
@@ -355,6 +409,11 @@ pub struct PersistentOriginStorage {
 
 impl PersistentOriginStorage {
     /// Opens storage under the browser-owned directory `root`.
+    ///
+    /// The caller owns the lifecycle of this backend. Dropping it flushes no
+    /// additional in-memory state; committed writes are already synchronized
+    /// before this method returns. Reopen the same browser-owned root after a
+    /// shutdown to recover persistent origin data.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::open_with_limits(root, StorageLimits::default())
     }
@@ -441,12 +500,13 @@ impl PersistentOriginStorage {
 
         let previous = self.memory.areas.get(storage_key).cloned();
         self.memory.set_item_for_key(storage_key, key, value);
-        let requested_bytes = self
-            .memory
-            .areas
-            .get(storage_key)
-            .expect("set_item creates the origin area")
-            .size_bytes();
+        let Some(area) = self.memory.areas.get(storage_key) else {
+            self.restore_area(storage_key, previous);
+            return Err(StorageError::CorruptRecord(
+                "storage area disappeared during write".into(),
+            ));
+        };
+        let requested_bytes = area.size_bytes();
 
         if requested_bytes > self.limits.max_origin_bytes {
             log::warn!(
@@ -807,12 +867,18 @@ fn storage_label(storage_key: &StorageKey) -> String {
 }
 
 fn origin_file_prefix(storage_key: &StorageKey) -> String {
-    let identity = format!(
-        "{}\0{}\0{}",
-        storage_key.get().scheme(),
-        storage_key.get().host(),
-        storage_key.get().port()
-    );
+    let origin = storage_key.get();
+    let mut identity = format!("{}\0{}\0{}", origin.scheme(), origin.host(), origin.port());
+    // Preserve existing filenames, including unspecified internal-page ports.
+    // Only explicit zero on a scheme without a default previously collided
+    // with the absent port. Give that distinct tuple its own storage identity.
+    if origin.effective_port() == Some(0)
+        && security::Origin::new(origin.scheme(), origin.host(), None)
+            .effective_port()
+            .is_none()
+    {
+        identity.push_str("\0explicit-port");
+    }
     format!("{}-", hex_encode(identity.as_bytes()))
 }
 
@@ -982,6 +1048,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::ipc::{StorageError as IpcStorageError, StorageResponse};
     use security::{Origin, RendererSecurityContext, StorageKey, StoragePermission};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1201,6 +1268,54 @@ mod tests {
     }
 
     #[test]
+    fn persistent_internal_origins_distinguish_absent_port_and_explicit_zero() {
+        let path = test_directory("absent-zero-port");
+        let no_port = StorageKey::new(Origin::new("byui", "welcome", None));
+        let zero_port = StorageKey::new(Origin::new("byui", "welcome", Some(0)));
+        let no_port_context = context_for(&no_port);
+        let zero_port_context = context_for(&zero_port);
+        let no_port = no_port_context.trusted_storage_key();
+        let zero_port = zero_port_context.trusted_storage_key();
+        // The established internal-page filename remains unchanged.
+        assert_eq!(
+            origin_file_prefix(no_port.storage_key()),
+            format!("{}-", hex_encode(b"byui\0welcome\x000"))
+        );
+        assert_ne!(
+            origin_file_prefix(no_port.storage_key()),
+            origin_file_prefix(zero_port.storage_key())
+        );
+        let mut storage = PersistentOriginStorage::open(&path).unwrap();
+        storage.write_item(&no_port, "value", "no port").unwrap();
+        storage
+            .write_item(&zero_port, "value", "port zero")
+            .unwrap();
+        drop(storage);
+        let mut reopened = PersistentOriginStorage::open(&path).unwrap();
+        assert_eq!(
+            reopened.read_item(&no_port, "value").unwrap(),
+            Some("no port".into())
+        );
+        assert_eq!(
+            reopened.read_item(&zero_port, "value").unwrap(),
+            Some("port zero".into())
+        );
+        remove_test_directory(&path);
+    }
+
+    #[test]
+    fn persistent_http_origin_filenames_keep_their_existing_identity() {
+        for (scheme, port) in [("https", 443), ("http", 80), ("https", 8443), ("http", 0)] {
+            let key = storage_key(scheme, "example.com", port);
+            let legacy_identity = format!("{scheme}\0example.com\0{port}");
+            assert_eq!(
+                origin_file_prefix(&key),
+                format!("{}-", hex_encode(legacy_identity.as_bytes()))
+            );
+        }
+    }
+
+    #[test]
     fn persistent_remove_and_clear_survive_reopen_without_affecting_other_origins() {
         let path = test_directory("remove-clear");
         let first = storage_key("https", "example.com", 443);
@@ -1411,6 +1526,86 @@ mod tests {
             Err(StorageError::QuotaExceeded { .. })
         ));
         assert_eq!(storage.read_item(&key, "a").unwrap(), Some("123".into()));
+        remove_test_directory(&path);
+    }
+
+    #[test]
+    fn storage_errors_map_to_safe_ipc_errors() {
+        let io_error = StorageError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "secret path",
+        ));
+        let corrupt_error = StorageError::CorruptRecord("secret record details".into());
+        let quota_error = StorageError::QuotaExceeded {
+            limit_bytes: 8,
+            requested_bytes: 9,
+        };
+
+        assert_eq!(
+            IpcStorageError::from(&io_error),
+            IpcStorageError::BackendUnavailable
+        );
+        assert_eq!(
+            IpcStorageError::from(&corrupt_error),
+            IpcStorageError::BackendUnavailable
+        );
+        assert_eq!(
+            IpcStorageError::from(&quota_error),
+            IpcStorageError::QuotaExceeded
+        );
+    }
+
+    #[test]
+    fn storage_error_mapping_does_not_copy_internal_details() {
+        let error = StorageError::CorruptRecord("origin-secret-value".into());
+        let ipc_error = IpcStorageError::from(&error);
+
+        assert_eq!(ipc_error, IpcStorageError::BackendUnavailable);
+        assert!(!format!("{ipc_error:?}").contains("origin-secret-value"));
+    }
+
+    #[test]
+    fn storage_failures_become_ipc_error_responses() {
+        let errors = [
+            StorageError::Io(io::Error::other("private I/O detail")),
+            StorageError::CorruptRecord("private record detail".into()),
+            StorageError::QuotaExceeded {
+                limit_bytes: 8,
+                requested_bytes: 9,
+            },
+        ];
+
+        let responses = errors
+            .into_iter()
+            .map(StorageResponse::from)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            responses,
+            vec![
+                StorageResponse::Error(IpcStorageError::BackendUnavailable),
+                StorageResponse::Error(IpcStorageError::BackendUnavailable),
+                StorageResponse::Error(IpcStorageError::QuotaExceeded),
+            ]
+        );
+    }
+
+    #[test]
+    fn quota_operation_returns_an_ipc_quota_error() {
+        let path = test_directory("quota-ipc");
+        let key = storage_key("https", "example.com", 443);
+        let context = context_for(&key);
+        let key = context.trusted_storage_key();
+        let limits = StorageLimits::new(4, 8);
+        let mut storage = PersistentOriginStorage::open_with_limits(&path, limits).unwrap();
+
+        let result = storage.write_item(&key, "long", "value");
+        let response = result.map_or_else(StorageResponse::from, |_| StorageResponse::Success);
+
+        assert_eq!(
+            response,
+            StorageResponse::Error(IpcStorageError::QuotaExceeded)
+        );
         remove_test_directory(&path);
     }
 }

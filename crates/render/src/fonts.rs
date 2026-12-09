@@ -1,5 +1,9 @@
 //! Small built-in bitmap font for the software-rendered first slice.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::glyph_cache::GlyphCache;
+
 /// The built-in 5×7 bitmap font, described in font units.
 ///
 /// The em square is [`BitmapFont::UNITS_PER_EM`] units tall. Every character
@@ -62,6 +66,9 @@ pub struct OutlineFont {
     font: ab_glyph::FontArc,
     /// Font units per em; converts em sizes to the font's design units.
     units_per_em: f32,
+    /// Glyph coverage already rasterized with this font, shared by clones
+    /// (which share the font data) and kept across frames.
+    glyphs: Arc<Mutex<GlyphCache>>,
 }
 
 impl OutlineFont {
@@ -82,7 +89,11 @@ impl OutlineFont {
             return None;
         };
         log::debug!("font loaded: {size} bytes, {units_per_em} units per em");
-        Some(Self { font, units_per_em })
+        Some(Self {
+            font,
+            units_per_em,
+            glyphs: Arc::default(),
+        })
     }
 
     /// Parses a downloaded web font: WOFF2, WOFF, TrueType, OpenType, or a
@@ -155,6 +166,16 @@ impl OutlineFont {
     pub(crate) fn font(&self) -> &ab_glyph::FontArc {
         &self.font
     }
+
+    /// The cache of this font's rasterized glyphs, locked for one text run.
+    ///
+    /// A panic while the lock was held cannot leave a half-written mask
+    /// behind (masks are inserted whole), so a poisoned lock is reused.
+    pub(crate) fn glyph_cache(&self) -> MutexGuard<'_, GlyphCache> {
+        self.glyphs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl layout::FontMetrics for OutlineFont {
@@ -176,7 +197,8 @@ impl layout::FontMetrics for OutlineFont {
     }
 }
 
-/// One downloadable face from an `@font-face` rule.
+/// One face of the collection: a downloadable face from an `@font-face`
+/// rule, or an installed system face.
 #[derive(Debug, Clone)]
 struct WebFace {
     /// The rule's `font-family`, matched ignoring ASCII case.
@@ -184,7 +206,61 @@ struct WebFace {
     /// The inclusive `font-weight` range the face covers.
     weight: (u16, u16),
     italic: bool,
+    /// Whether the face is an installed system font rather than a web font.
+    /// A page's own `@font-face` faces win over system faces of the same
+    /// family name.
+    system: bool,
     font: OutlineFont,
+}
+
+/// The generic family (`serif`, `sans-serif`, or `monospace`) whose system
+/// faces stand in for `family` when no face with that exact name exists.
+///
+/// Covers the generic names themselves, the CSS Fonts 4 `system-ui` and
+/// `ui-*` keywords, and the metric-compatible aliases desktop font
+/// configurations define for the classic core fonts (fontconfig's
+/// `30-metric-aliases.conf`): Arial and Helvetica, Times and Times New
+/// Roman, Courier and Courier New, and their Liberation and Croscore
+/// replacements. Any other name has no stand-in, so text that asks for an
+/// uninstalled font falls through to the next family in its list, as in
+/// other browsers. Names are compared ignoring ASCII case.
+pub fn generic_family_for(family: &str) -> Option<&'static str> {
+    const SANS: &[&str] = &[
+        "sans-serif",
+        "system-ui",
+        "ui-sans-serif",
+        "ui-rounded",
+        "arial",
+        "arimo",
+        "helvetica",
+        "liberation sans",
+    ];
+    const SERIF: &[&str] = &[
+        "serif",
+        "ui-serif",
+        "times",
+        "times new roman",
+        "tinos",
+        "liberation serif",
+    ];
+    const MONOSPACE: &[&str] = &[
+        "monospace",
+        "ui-monospace",
+        "courier",
+        "courier new",
+        "cousine",
+        "liberation mono",
+    ];
+    let matches = |names: &[&str]| names.iter().any(|name| family.eq_ignore_ascii_case(name));
+    if matches(SANS) {
+        Some("sans-serif")
+    } else if matches(SERIF) {
+        Some("serif")
+    } else if matches(MONOSPACE) {
+        Some("monospace")
+    } else {
+        None
+    }
 }
 
 /// The fonts one page's text is laid out and drawn with: a default font
@@ -203,10 +279,18 @@ struct WebFace {
 /// style are preferred, then the face whose weight range is nearest using
 /// the §5.2 weight rules. When the chosen face is lighter or more upright
 /// than wanted, text is drawn with synthetic bold or italic (see
-/// [`layout::FontMetrics::font_synthesis`]). Limitations: there are no system
-/// fonts besides the default and no per-character fallback, so
-/// characters missing from a web font draw its missing-glyph shape;
-/// `unicode-range` is ignored.
+/// [`layout::FontMetrics::font_synthesis`]).
+///
+/// System faces added with [`Self::add_system_font`] serve the generic
+/// families and the platform font names [`generic_family_for`] maps onto
+/// them: a family with no face of its own name uses its generic family's
+/// system faces, so `font-family: Arial, sans-serif` and `font-family:
+/// Helvetica` both draw with the installed sans-serif face. Web faces win
+/// over system faces with the same family name.
+///
+/// Limitations: there is no per-character fallback, so characters missing
+/// from the chosen face draw its missing-glyph shape; `unicode-range` is
+/// ignored.
 #[derive(Debug, Clone, Default)]
 pub struct FontCollection {
     default: Option<OutlineFont>,
@@ -242,13 +326,62 @@ impl FontCollection {
 
     /// Adds an already parsed font as a face; see [`Self::add_face`].
     pub fn add_font(&mut self, family: &str, weight: (u16, u16), italic: bool, font: OutlineFont) {
-        log::debug!("font face added: {family:?} weight {weight:?} italic {italic}");
+        self.push_face(family, weight, italic, false, font);
+    }
+
+    /// Adds an installed system font as a face of `family`, covering the
+    /// `weight` range (inclusive, 1–1000) in an upright or `italic` style.
+    ///
+    /// `family` is usually a generic family (`serif`, `sans-serif`, or
+    /// `monospace`); text asking for a name that [`generic_family_for`] maps
+    /// to it then uses this face too. A web face of the same family name is
+    /// preferred over a system face.
+    pub fn add_system_font(
+        &mut self,
+        family: &str,
+        weight: (u16, u16),
+        italic: bool,
+        font: OutlineFont,
+    ) {
+        self.push_face(family, weight, italic, true, font);
+    }
+
+    fn push_face(
+        &mut self,
+        family: &str,
+        weight: (u16, u16),
+        italic: bool,
+        system: bool,
+        font: OutlineFont,
+    ) {
+        log::debug!(
+            "font face added: {family:?} weight {weight:?} italic {italic} system {system}"
+        );
         self.faces.push(WebFace {
             family: family.to_owned(),
             weight: (weight.0.min(weight.1), weight.0.max(weight.1)),
             italic,
+            system,
             font,
         });
+    }
+
+    /// The best face named `family` for `weight` and `italic`, preferring
+    /// web faces over system faces, as a [`layout::FontId`].
+    fn best_face(&self, family: &str, weight: u16, italic: bool) -> Option<layout::FontId> {
+        let named = |face: &WebFace| face.family.eq_ignore_ascii_case(family);
+        let web = self.faces.iter().any(|face| named(face) && !face.system);
+        let candidates = || {
+            self.faces
+                .iter()
+                .enumerate()
+                .filter(move |(_, face)| named(face) && face.system != web)
+        };
+        let styled = candidates().any(|(_, face)| face.italic == italic);
+        candidates()
+            .filter(|(_, face)| !styled || face.italic == italic)
+            .min_by_key(|(index, face)| (weight_rank(weight, face.weight), *index))
+            .map(|(index, _)| layout::FontId(index as u32 + 1))
     }
 
     /// Copies every face of `other` into this collection, after its own.
@@ -262,7 +395,7 @@ impl FontCollection {
         self.default.as_ref()
     }
 
-    /// How many web font faces were added.
+    /// How many faces (web and system) were added.
     pub fn face_count(&self) -> usize {
         self.faces.len()
     }
@@ -321,22 +454,16 @@ impl layout::FontMetrics for FontCollection {
     }
 
     fn select_font(&self, families: &[String], weight: u16, italic: bool) -> layout::FontId {
-        for family in families {
-            let candidates = || {
-                self.faces
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, face)| face.family.eq_ignore_ascii_case(family))
-            };
-            let styled = candidates().any(|(_, face)| face.italic == italic);
-            let best = candidates()
-                .filter(|(_, face)| !styled || face.italic == italic)
-                .min_by_key(|(index, face)| (weight_rank(weight, face.weight), *index));
-            if let Some((index, _)) = best {
-                return layout::FontId(index as u32 + 1);
-            }
-        }
-        layout::FontId::DEFAULT
+        families
+            .iter()
+            .find_map(|family| {
+                self.best_face(family, weight, italic).or_else(|| {
+                    generic_family_for(family)
+                        .filter(|generic| !generic.eq_ignore_ascii_case(family))
+                        .and_then(|generic| self.best_face(generic, weight, italic))
+                })
+            })
+            .unwrap_or(layout::FontId::DEFAULT)
     }
 
     /// The default font is taken to be upright and regular. A web face is
@@ -587,6 +714,44 @@ pub(crate) mod tests {
         assert_eq!(weight_rank(400, (300, 500)), (0, 0));
         assert!(weight_rank(300, (200, 200)) < weight_rank(300, (400, 400)));
         assert!(weight_rank(800, (900, 900)) < weight_rank(800, (700, 700)));
+    }
+
+    #[test]
+    fn system_faces_serve_generic_families_and_their_aliases() {
+        use super::{FontCollection, generic_family_for};
+        use layout::FontId;
+        let Some(font) = system_font() else {
+            return;
+        };
+        let mut fonts = FontCollection::new(None);
+        fonts.add_font("Arial", (400, 400), false, font.clone()); // FontId(1), web
+        fonts.add_system_font("sans-serif", (400, 400), false, font.clone()); // FontId(2)
+        fonts.add_system_font("sans-serif", (700, 700), false, font.clone()); // FontId(3)
+        fonts.add_system_font("Arial", (400, 400), false, font.clone()); // FontId(4)
+        fonts.add_system_font("monospace", (400, 400), false, font); // FontId(5)
+        let select = |names: &[&str], weight| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            fonts.select_font(&names, weight, false)
+        };
+        // A page's own web face wins over a system face of the same name.
+        assert_eq!(select(&["arial"], 400), FontId(1));
+        // Unknown families fall through to the next name in the list.
+        assert_eq!(select(&["Roboto Flex", "sans-serif"], 400), FontId(2));
+        assert_eq!(select(&["Roboto Flex", "sans-serif"], 700), FontId(3));
+        // Platform names without their own face use their generic family.
+        assert_eq!(select(&["Helvetica"], 700), FontId(3));
+        assert_eq!(select(&["Courier New"], 400), FontId(5));
+        // No serif system face was added, so serif uses the default font.
+        assert_eq!(select(&["Times New Roman"], 400), FontId::DEFAULT);
+        assert_eq!(select(&["Unknown"], 400), FontId::DEFAULT);
+
+        assert_eq!(generic_family_for("ARIAL"), Some("sans-serif"));
+        assert_eq!(generic_family_for("system-ui"), Some("sans-serif"));
+        assert_eq!(generic_family_for("Times New Roman"), Some("serif"));
+        // Fonts without a metric-compatible alias have no stand-in.
+        assert_eq!(generic_family_for("Roboto"), None);
+        assert_eq!(generic_family_for("ui-monospace"), Some("monospace"));
+        assert_eq!(generic_family_for("Comic Sans MS"), None);
     }
 
     #[test]

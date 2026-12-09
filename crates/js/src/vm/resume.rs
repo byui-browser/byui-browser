@@ -63,6 +63,7 @@ impl Vm {
                 frame_depth: handler.frame_depth,
                 stack_height: handler.stack_height,
                 scope_depth: handler.scope_depth,
+                iterator_depth: 0,
             })
             .collect();
         self.steps_remaining = budget.steps;
@@ -74,7 +75,7 @@ impl Vm {
     }
 }
 
-fn rebuild_frame(state: FrameState) -> Frame {
+pub(super) fn rebuild_frame(state: FrameState) -> Frame {
     let captures = state
         .callee
         .as_ref()
@@ -105,6 +106,7 @@ fn rebuild_frame(state: FrameState) -> Frame {
         callee: state.callee,
         new_target: state.new_target,
         method_without_receiver: state.method_without_receiver,
+        profile: None,
         mode: match state.mode {
             ReturnKind::Call => ReturnMode::Call,
             ReturnKind::Construct => ReturnMode::Construct,

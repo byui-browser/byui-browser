@@ -207,7 +207,7 @@ fn supported_unicode_and_legacy_character_classes_have_explicit_semantics() {
         r"'a.b[c]'.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')",
         r"a\.b\[c\]",
     );
-    for source in [r"/(?i:a)/", r"/(?>a)/", r"/a++/", r"/a/v"] {
+    for source in [r"/(?i:a)/", r"/(?>a)/", r"/a++/", r"/a/uv"] {
         assert!(parse(source).is_err(), "{source}");
     }
 }
@@ -248,4 +248,165 @@ fn expensive_backtracking_is_bounded() {
             Some("regular expression matching")
         );
     }
+}
+
+#[test]
+fn match_all_iterates_global_matches_without_moving_the_original() {
+    string(
+        r"var it = 'a1b22c333'.matchAll(/(\d+)/g); var a = it.next(), b = it.next(), c = it.next(), d = it.next(); a.value[1] + ',' + a.value.index + ',' + b.value[1] + ',' + c.value[0] + ',' + d.done + ',' + (d.value === undefined)",
+        "1,1,22,333,true,true",
+    );
+    string(
+        r"var m = [...'x1y2'.matchAll(/\d/g)]; m.length + ':' + m[0][0] + '@' + m[0].index + ',' + m[1][0] + '@' + m[1].index",
+        "2:1@1,2@3",
+    );
+    string(
+        r"var r = /a/g; r.lastIndex = 1; var x = [...'aaa'.matchAll(r)]; x.length + ',' + r.lastIndex",
+        "2,1",
+    );
+    // A string argument becomes a global regex; empty matches advance.
+    string(
+        r"'ab'.matchAll('.').next().value[0] + ',' + [...'aXa'.matchAll('a')].length + ',' + [...'ab'.matchAll(/(?:)/g)].length",
+        "a,2,3",
+    );
+    boolean(
+        r"var ok = false; try { 'a'.matchAll(/a/); } catch (e) { ok = e.name === 'TypeError'; } ok",
+    );
+    // The bytecode engine's for...of consumes the iterator directly.
+    assert_eq!(
+        eval_with_mode(
+            r"var n = 0; for (const m of 'aaa'.matchAll(/a/g)) { n += m.index; } n",
+            ExecutionMode::Bytecode
+        )
+        .unwrap(),
+        Value::Number(3.0)
+    );
+}
+
+#[test]
+fn replace_all_and_plain_string_replace_support_substitutions_and_callbacks() {
+    string(r"'a.b.c'.replaceAll('.', '-')", "a-b-c");
+    string(r"'aaa'.replaceAll(/a/g, '$&!')", "a!a!a!");
+    string(r"'ab'.replaceAll('', '_')", "_a_b_");
+    string(r"'ab'.replace('', '_')", "_ab");
+    string(r"'abc'.replace('b', '$&$&$`$\'$$')", "abbac$c");
+    string(
+        r"'x-y-z'.replaceAll('-', function(m, i, s) { return '[' + m + i + s.length + ']'; })",
+        "x[-15]y[-35]z",
+    );
+    string(
+        r"'😀-😀-'.replaceAll('-', function(m, i) { return i; })",
+        "😀2😀5",
+    );
+    boolean(
+        r"var ok = false; try { 'a'.replaceAll(/a/, 'b'); } catch (e) { ok = e.name === 'TypeError'; } ok",
+    );
+}
+
+#[test]
+fn compile_recompiles_in_place() {
+    string(
+        r"var r = /a/g; r.lastIndex = 3; var same = r.compile('b+', 'i') === r; same + ',' + r.source + ',' + r.flags + ',' + r.global + ',' + r.lastIndex + ',' + r.test('BB')",
+        "true,b+,i,false,0,true",
+    );
+    string(r"var r = /a/; r.compile(/x/gm); r.flags + r.source", "gmx");
+    boolean(
+        r"var ok = false; try { /a/.compile(/b/, 'g'); } catch (e) { ok = e.name === 'TypeError'; } ok",
+    );
+    boolean(
+        r"var r = /a/, ok = false; try { r.compile('('); } catch (e) { ok = e.name === 'SyntaxError'; } ok && r.source === 'a'",
+    );
+}
+
+#[test]
+fn unicode_sets_flag_supports_nested_classes_difference_and_intersection() {
+    boolean(r"/[\p{L}--[a-z]]/v.test('A') && !/[\p{L}--[a-z]]/v.test('a')");
+    boolean(r"/[[a-z]&&[aeiou]]/v.test('e') && !/[[a-z]&&[aeiou]]/v.test('b')");
+    boolean(r"/^[[a-c][x-z]]+$/v.test('azby') && /x/v.unicodeSets && !/x/u.unicodeSets");
+    string(r"/x/vgi.flags", "giv");
+    for source in [r"/a/uv", r"/[\q{abc}]/v", r"/[a~~b]/v", r"/a{/v", r"/\8/u"] {
+        assert!(parse(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn annex_b_legacy_escapes_match_browsers() {
+    // Octal escapes, and \8 / \9 as plain digits.
+    boolean(r"/\101/.test('A') && /\0101/.test('\x081') && /\8/.test('8') && /[\1]/.test('\x01')");
+    // \N with too few groups is octal; \10 with one group is octal \10.
+    boolean(r"/(a)\2/.test('a\x02') && /(a)\10/.test('a\x08') && /(a)\1/.test('aa')");
+    // Braces and brackets that form no syntax are literals.
+    boolean(r"/a{/.test('a{') && /a}/.test('a}') && /]/.test(']') && /a{1,2/.test('a{1,2')");
+    boolean(r"/a{2}/.test('aa') && !/^a{2}$/.test('a')");
+    // Identity escapes and incomplete escapes are the character itself.
+    boolean(
+        r"/\c/.test('\\c') && /\p/.test('p') && /\k/.test('k') && /\x4/.test('x4') && /\u12/.test('u12')",
+    );
+    // Escapes the backend reads as operators stay literal.
+    boolean(r"/\</.test('<') && /\>/.test('>') && !/\</.test('a')");
+    // Surrogate-pair escapes form one character.
+    boolean(r"/^😀$/.test('😀') && /^\u{1F600}$/u.test('😀')");
+}
+
+#[test]
+fn unmatched_and_forward_backreferences_match_empty() {
+    boolean(r"/(a)|b\1/.test('b') && /^\1(a)$/.test('a') && /^(a\1)$/.test('a')");
+    boolean(r"/(?<x>a)|b\k<x>/.test('b') && /^(?<x>a)\k<x>$/.test('aa')");
+    string(r"String(/(a)?b\1/.exec('b'))", "b,");
+}
+
+#[test]
+fn legacy_static_properties_track_the_last_match() {
+    string(
+        r"/(\w+)\s(\w+)/.test('hi hello world'); [RegExp.$1, RegExp.$2, RegExp.lastMatch, RegExp['$&'], RegExp.leftContext, RegExp.rightContext, RegExp.input, RegExp.lastParen, RegExp['$+'], RegExp.$3] + ''",
+        "hi,hello,hi hello,hi hello,, world,hi hello world,hello,hello,",
+    );
+    string(
+        r"'2024-01-05'.replace(/(\d+)-(\d+)-(\d+)/, function() { return RegExp.$3 + '/' + RegExp.$2; })",
+        "05/01",
+    );
+}
+
+#[test]
+fn string_methods_dispatch_through_symbol_methods() {
+    string(
+        r"var o = {}; o[Symbol.replace] = function(s, r) { return 'R' + s + r; }; 'abc'.replace(o, 'Z')",
+        "RabcZ",
+    );
+    string(
+        r"var o = {}; o[Symbol.split] = function(s, l) { return 'S' + s + l; }; 'abc'.split(o, 2)",
+        "Sabc2",
+    );
+    string(
+        r"var o = {}; o[Symbol.match] = function(s) { return 'M' + s; }; 'q'.match(o)",
+        "Mq",
+    );
+    string(
+        r"var o = {}; o[Symbol.search] = function(s) { return 'F' + s; }; 'q'.search(o)",
+        "Fq",
+    );
+    boolean(
+        r"typeof RegExp.prototype[Symbol.matchAll] === 'function' && typeof RegExp.prototype[Symbol.split] === 'function'",
+    );
+    string(r"/b/[Symbol.replace]('abc', '-')", "a-c");
+}
+
+#[test]
+fn script_defined_exec_is_used_by_regex_methods() {
+    string(
+        r"var r = /a/; r.exec = function(s) { return { 0: 'zz', index: 1, length: 1 }; }; r.test('x') + ',' + 'xyz'.replace(r, '#') + ',' + 'xyz'.search(r) + ',' + 'xyz'.match(r).index",
+        "true,x#,1,1",
+    );
+    boolean(r"var r = /b/g; r.exec = function() { return null; }; 'abc'.match(r) === null");
+    boolean(
+        r"var r = /a/, ok = false; r.exec = function() { return 1; }; try { r.test('a'); } catch (e) { ok = e.name === 'TypeError'; } ok",
+    );
+}
+
+#[test]
+fn spread_accepts_iterator_objects() {
+    string(
+        r"var o = {}; o[Symbol.iterator] = function() { var i = 0; return { next: function() { i++; return { done: i > 3, value: i }; } }; }; String([...o])",
+        "1,2,3",
+    );
 }

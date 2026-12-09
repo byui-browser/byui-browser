@@ -1,5 +1,6 @@
 //! DOM event construction, listener registration, and dispatch.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use html::NodeID;
@@ -22,6 +23,10 @@ struct EventListener {
 pub(crate) struct EventTarget {
     listeners: Vec<EventListener>,
     pub(crate) evaluator: Option<ScriptEvaluator>,
+    /// Event handler values keyed by event type (see `event_handler`): a
+    /// callable value, `Null` when cleared, or the uncompiled source of a
+    /// content attribute.
+    pub(crate) handlers: HashMap<String, Value>,
 }
 
 pub(crate) type EventTargetRef = Arc<Mutex<EventTarget>>;
@@ -34,9 +39,21 @@ impl EventTarget {
     fn listeners_mut(&mut self) -> &mut Vec<EventListener> {
         &mut self.listeners
     }
+
+    /// Appends the bubble-phase listener that runs an event handler.
+    pub(crate) fn push_handler_listener(&mut self, event_type: &str, listener: js::Function) {
+        self.listeners.push(EventListener {
+            event_type: event_type.to_owned(),
+            callback: Value::Function(listener),
+            capture: false,
+            passive: None,
+            once: false,
+            signal: None,
+        });
+    }
 }
 
-fn lock_event_target(target: &Mutex<EventTarget>) -> MutexGuard<'_, EventTarget> {
+pub(crate) fn lock_event_target(target: &Mutex<EventTarget>) -> MutexGuard<'_, EventTarget> {
     target.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -78,52 +95,22 @@ fn event_listener_options(options: Option<&Value>) -> (bool, Option<bool>, bool,
 }
 
 pub(crate) fn event_object(event_type: String, bubbles: bool, cancelable: bool) -> Object {
-    let event = Object::new();
+    let event = Object::with_prototype(crate::event_interfaces::prototype("Event"));
     event.set("type", Value::String(event_type));
     event.set("bubbles", Value::Boolean(bubbles));
     event.set("cancelable", Value::Boolean(cancelable));
+    event.set("composed", Value::Boolean(false));
+    event.set("isTrusted", Value::Boolean(false));
+    event.set("timeStamp", Value::Number(0.0));
     event.set("defaultPrevented", Value::Boolean(false));
     event.set("target", Value::Null);
     event.set("currentTarget", Value::Null);
     event.set("eventPhase", Value::Number(0.0));
+    event.set("__dispatchFlag", Value::Boolean(false));
     event.set("__stopPropagation", Value::Boolean(false));
     event.set("__stopImmediatePropagation", Value::Boolean(false));
     event.set("__passiveListener", Value::Boolean(false));
 
-    let prevent_event = event.clone();
-    event.set_method(
-        "preventDefault",
-        Arc::new(move |_| {
-            let cancelable = matches!(prevent_event.get("cancelable"), Some(Value::Boolean(true)));
-            let passive = matches!(
-                prevent_event.get("__passiveListener"),
-                Some(Value::Boolean(true))
-            );
-            if cancelable && !passive {
-                prevent_event.set("defaultPrevented", Value::Boolean(true));
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-
-    let stop_event = event.clone();
-    event.set_method(
-        "stopPropagation",
-        Arc::new(move |_| {
-            stop_event.set("__stopPropagation", Value::Boolean(true));
-            Ok(Value::Undefined)
-        }),
-    );
-
-    let immediate_event = event.clone();
-    event.set_method(
-        "stopImmediatePropagation",
-        Arc::new(move |_| {
-            immediate_event.set("__stopPropagation", Value::Boolean(true));
-            immediate_event.set("__stopImmediatePropagation", Value::Boolean(true));
-            Ok(Value::Undefined)
-        }),
-    );
     event
 }
 
@@ -188,6 +175,111 @@ pub fn event_constructor(arguments: &[Value]) -> JsResult<Value> {
     )))
 }
 
+/// Implements the DOM Standard's `CustomEvent(type, eventInitDict)` constructor.
+///
+/// The `detail` member preserves its original JavaScript value and defaults to
+/// `null`, while `bubbles` and `cancelable` use the same defaults as `Event`.
+/// The legacy `initCustomEvent()` method is also provided for compatibility.
+pub fn custom_event_constructor(arguments: &[Value]) -> JsResult<Value> {
+    let Some(event_type) = arguments.first() else {
+        return Err(JsError::new("CustomEvent() expects an event type"));
+    };
+    let (bubbles, cancelable, detail) = match arguments.get(1) {
+        Some(Value::Object(options) | Value::Array(options)) => (
+            options
+                .get("bubbles")
+                .is_some_and(|value| javascript_truthy(&value)),
+            options
+                .get("cancelable")
+                .is_some_and(|value| javascript_truthy(&value)),
+            options.get("detail").unwrap_or(Value::Null),
+        ),
+        _ => (false, false, Value::Null),
+    };
+    let event = event_object(event_type.to_string(), bubbles, cancelable);
+    event.set("detail", detail);
+
+    let init_event = event.clone();
+    event.set_method(
+        "initCustomEvent",
+        Arc::new(move |arguments| {
+            if matches!(init_event.get("__dispatchFlag"), Some(Value::Boolean(true))) {
+                return Ok(Value::Undefined);
+            }
+            let Some(event_type) = arguments.first() else {
+                return Err(JsError::new("initCustomEvent() expects an event type"));
+            };
+            let bubbles = arguments.get(1).is_some_and(javascript_truthy);
+            let cancelable = arguments.get(2).is_some_and(javascript_truthy);
+            let detail = arguments.get(3).cloned().unwrap_or(Value::Null);
+            init_event.set("type", Value::String(event_type.to_string()));
+            init_event.set("bubbles", Value::Boolean(bubbles));
+            init_event.set("cancelable", Value::Boolean(cancelable));
+            init_event.set("detail", detail);
+            Ok(Value::Undefined)
+        }),
+    );
+    Ok(Value::Object(event))
+}
+
+/// Implements the UI Events/Input Events `InputEvent(type, eventInitDict)`
+/// constructor supported by this runtime.
+///
+/// `bubbles` and `cancelable` default to `false`; `data` and `dataTransfer`
+/// default to `null`; `inputType` defaults to the empty string; and
+/// `isComposing` defaults to `false`. The returned object can be dispatched
+/// through the shared `Node`/`EventTarget` path.
+pub fn input_event_constructor(arguments: &[Value]) -> JsResult<Value> {
+    let Some(event_type) = arguments.first() else {
+        return Err(JsError::new("InputEvent() expects an event type"));
+    };
+    let options = match arguments.get(1) {
+        Some(Value::Object(options) | Value::Array(options)) => Some(options),
+        _ => None,
+    };
+    let boolean = |name: &str| {
+        options
+            .and_then(|options| options.get(name))
+            .is_some_and(|value| javascript_truthy(&value))
+    };
+    let number = |name: &str| {
+        options
+            .and_then(|options| options.get(name))
+            .and_then(|value| match value {
+                Value::Number(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or(0.0)
+    };
+    let property = |name: &str, default: Value| {
+        options
+            .and_then(|options| options.get(name))
+            .filter(|value| !matches!(value, Value::Undefined))
+            .unwrap_or(default)
+    };
+    let event = event_object(
+        event_type.to_string(),
+        boolean("bubbles"),
+        boolean("cancelable"),
+    );
+    event.set("composed", Value::Boolean(boolean("composed")));
+    event.set("view", property("view", Value::Null));
+    event.set("detail", Value::Number(number("detail")));
+    event.set("data", property("data", Value::Null));
+    event.set(
+        "inputType",
+        Value::String(
+            options
+                .and_then(|options| options.get("inputType"))
+                .filter(|value| !matches!(value, Value::Undefined))
+                .map_or_else(String::new, |value| value.to_string()),
+        ),
+    );
+    event.set("isComposing", Value::Boolean(boolean("isComposing")));
+    event.set("dataTransfer", property("dataTransfer", Value::Null));
+    Ok(Value::Object(event))
+}
+
 /// Implements the HTML Standard's `HashChangeEvent` constructor.
 pub fn hashchange_event_constructor(arguments: &[Value]) -> JsResult<Value> {
     let Some(event_type) = arguments.first() else {
@@ -224,8 +316,8 @@ pub fn add_event_listener(document: &Document, arguments: &[Value]) -> JsResult<
     add_event_listener_at(document, None, arguments)
 }
 
-fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef {
-    match node {
+pub(crate) fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef {
+    let target = match node {
         None => document.event_target.clone(),
         Some(node) => {
             let mut targets = document
@@ -237,7 +329,16 @@ fn event_target_for(document: &Document, node: Option<NodeID>) -> EventTargetRef
                 .or_insert_with(|| Arc::new(Mutex::new(EventTarget::default())))
                 .clone()
         }
+    };
+    // Listeners must run with the realm's globals visible, whichever path
+    // created the target.
+    if let Some(evaluator) = &document.event_evaluator {
+        let mut locked = lock_event_target(&target);
+        if locked.evaluator.is_none() {
+            locked.evaluator = Some(evaluator.clone());
+        }
     }
+    target
 }
 
 /// Registers a listener on an arbitrary EventTarget.
@@ -435,6 +536,23 @@ pub(crate) fn dispatch_event_with_target(
     dispatch_event_at(document, None, target_object, arguments)
 }
 
+/// Validates script redispatch and clears the trust of a browser-created event.
+pub(crate) fn prepare_script_dispatch(arguments: &[Value]) -> JsResult<()> {
+    if let [Value::Object(event)] = arguments {
+        if matches!(event.get("__dispatchFlag"), Some(Value::Boolean(true))) {
+            let error = Object::new();
+            error.set("name", Value::String("InvalidStateError".into()));
+            error.set(
+                "message",
+                Value::String("The event is already being dispatched".into()),
+            );
+            return Err(JsError::thrown(Value::Object(error)));
+        }
+        event.update_read_only("isTrusted", Value::Boolean(false));
+    }
+    Ok(())
+}
+
 fn invoke_listeners(
     evaluator: Option<&ScriptEvaluator>,
     target: &EventTargetRef,
@@ -484,7 +602,7 @@ fn invoke_listeners(
             Value::Boolean(listener.passive.unwrap_or(false)),
         );
         if let Err(error) = invoke_event_listener(evaluator, &listener.callback, event) {
-            log::warn!("{event_type} listener threw: {error}");
+            log::warn!("{event_type} listener threw: {}", error.describe());
         }
         event.set("__passiveListener", Value::Boolean(false));
     }
@@ -523,6 +641,7 @@ pub(crate) fn dispatch_event_target_with_target(
     event.set("target", event_target_value);
     event.set("currentTarget", Value::Object(target_object.clone()));
     event.set("eventPhase", Value::Number(2.0));
+    event.set("__dispatchFlag", Value::Boolean(true));
     event.set("__stopPropagation", Value::Boolean(false));
     event.set("__stopImmediatePropagation", Value::Boolean(false));
     let evaluator = event_evaluator(target);
@@ -556,6 +675,7 @@ pub(crate) fn dispatch_event_target_with_target(
     }
     event.set("eventPhase", Value::Number(0.0));
     event.set("currentTarget", Value::Null);
+    event.set("__dispatchFlag", Value::Boolean(false));
     Ok(Value::Boolean(
         !handler_cancelled && !matches!(event.get("defaultPrevented"), Some(Value::Boolean(true))),
     ))
@@ -610,16 +730,41 @@ fn invoke_window_error_handler(
 /// The handler receives the HTML Standard's legacy `(message, source, line,
 /// column, error)` arguments. The original script error remains the returned
 /// host error; returning `true` only suppresses the event's default action.
+///
+/// When the error names its script ([`js::JsError::script`]) that name is
+/// the event's `filename`; otherwise `source` is. Unless a handler cancels
+/// the event, the error is also written to the Window's `console.error` as
+/// `Uncaught <message>` followed by `    at <script>:<line>:<column>` when
+/// the location is known, so it reaches the DevTools console.
 pub fn report_window_error(window: &Object, error: &js::JsError, source: &str) -> JsResult<Value> {
     let value = error.clone().into_caught_value();
-    let (line, column) = error
-        .location
-        .map_or((0, 0), |location| (location.line, location.column));
-    let event = error_event(&error.message, source, line, column, value);
+    let (line, column) = error.location.map_or((0, 0), |location| {
+        (location.line as usize, location.column as usize)
+    });
+    let filename = error.script.as_deref().unwrap_or(source);
+    let event = error_event(&error.message, filename, line, column, value);
     let Some(Value::Function(report)) = window.get("__reportError") else {
         return Err(JsError::new("window error reporter is not installed"));
     };
-    report.call(&[Value::Object(event)])
+    let result = report.call(&[Value::Object(event)]);
+    if matches!(result, Ok(Value::Boolean(true)))
+        && let Some(Value::Object(console)) = window.get("console")
+        && let Some(Value::Function(log_error)) = console.get("error")
+    {
+        let mut text = if error.message.starts_with("Uncaught") {
+            error.message.clone()
+        } else {
+            format!("Uncaught {}", error.message)
+        };
+        if let Some(location) = error.location {
+            text.push_str(&format!(
+                "\n    at {filename}:{}:{}",
+                location.line, location.column
+            ));
+        }
+        let _ = log_error.call_with_this(Value::Object(console), &[Value::String(text)]);
+    }
+    result
 }
 
 fn element_for_node(document: &Document, node: NodeID) -> Option<Element> {
@@ -667,6 +812,7 @@ pub(crate) fn dispatch_event_at(
     event.set("target", Value::Object(target_object.clone()));
     event.set("currentTarget", Value::Object(target_object.clone()));
     event.set("eventPhase", Value::Number(2.0));
+    event.set("__dispatchFlag", Value::Boolean(true));
     event.set("__stopPropagation", Value::Boolean(false));
     event.set("__stopImmediatePropagation", Value::Boolean(false));
 
@@ -712,6 +858,16 @@ pub(crate) fn dispatch_event_at(
             }
         })
         .collect();
+    // The propagation path for `Event.composedPath()`: the target, then its
+    // ancestors up to the document.
+    let mut composed = vec![Value::Object(target_object.clone())];
+    composed.extend(
+        ancestors
+            .iter()
+            .map(|(_, object)| Value::Object(object.clone())),
+    );
+    event.set("__composedPath", crate::interfaces::array(composed));
+    event.set_enumerable("__composedPath", false);
     for (target, object) in ancestors.iter().rev() {
         if matches!(event.get("__stopPropagation"), Some(Value::Boolean(true))) {
             break;
@@ -771,6 +927,7 @@ pub(crate) fn dispatch_event_at(
 
     event.set("eventPhase", Value::Number(0.0));
     event.set("currentTarget", Value::Null);
+    event.set("__dispatchFlag", Value::Boolean(false));
     Ok(Value::Boolean(!matches!(
         event.get("defaultPrevented"),
         Some(Value::Boolean(true))
@@ -812,7 +969,31 @@ pub fn dispatch_click(document: &Document) -> JsResult<Value> {
 /// Clones share listener lists. Returns `false` when a listener called
 /// `preventDefault()`.
 pub fn dispatch_click_at(document: &Document, node: NodeID) -> JsResult<Value> {
-    dispatch_click_at_in(document, node, Arc::new(Mutex::new(document.clone())))
+    dispatch_click_at_in(
+        document,
+        node,
+        Arc::new(Mutex::new(document.clone())),
+        ClickModifiers::default(),
+    )
+}
+
+/// Keyboard modifiers held during a user click.
+///
+/// They are exposed on the `click` event as `ctrlKey`, `shiftKey`,
+/// `altKey`, and `metaKey`, and choose where a followed hyperlink opens:
+/// Ctrl or Meta (Cmd on macOS) opens a background tab and Shift a
+/// foreground tab, through
+/// [`Document::set_new_context_navigation`](crate::Document::set_new_context_navigation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClickModifiers {
+    /// Whether Control was held.
+    pub ctrl_key: bool,
+    /// Whether Shift was held.
+    pub shift_key: bool,
+    /// Whether Alt (Option on macOS) was held.
+    pub alt_key: bool,
+    /// Whether Meta (Command on macOS, Windows key elsewhere) was held.
+    pub meta_key: bool,
 }
 
 /// Dispatches a user `click` like [`dispatch_click_at`] in the live document
@@ -823,14 +1004,71 @@ pub fn dispatch_click_at(document: &Document, node: NodeID) -> JsResult<Value> {
 /// listener's `event.target.setAttribute(...)` changes the live tree. The
 /// lock is released while listeners run, because they lock it themselves.
 pub fn dispatch_click_at_live(document: &Arc<Mutex<Document>>, node: NodeID) -> JsResult<Value> {
+    dispatch_click_at_live_with_modifiers(document, node, ClickModifiers::default())
+}
+
+/// Dispatches a user `click` at the element containing `node` with the
+/// keyboard `modifiers` held, then runs the activation behavior of the
+/// nearest activatable element unless a listener canceled the click.
+///
+/// Activation follows hyperlinks (see [`ClickModifiers`] for new tabs),
+/// submits forms from submit buttons, resets forms from reset buttons, and
+/// toggles checkboxes and radio buttons. Disabled form controls have no
+/// activation behavior. Returns `false` when a listener called
+/// `preventDefault()`.
+pub fn dispatch_click_at_live_with_modifiers(
+    document: &Arc<Mutex<Document>>,
+    node: NodeID,
+    modifiers: ClickModifiers,
+) -> JsResult<Value> {
     let snapshot = document.lock().unwrap().clone();
-    dispatch_click_at_in(&snapshot, node, Arc::clone(document))
+    dispatch_click_at_in(&snapshot, node, Arc::clone(document), modifiers)
+}
+
+/// Dispatches a CSS `AnimationEvent` at the element containing `node` in the
+/// live document, as the browser's frame loop does for CSS animations.
+///
+/// `event_type` is `animationstart`, `animationiteration`, `animationend`, or
+/// `animationcancel`. The event bubbles, is not cancelable, and carries
+/// `animationName`, `elapsedTime` (seconds), and `pseudoElement` (an empty
+/// string for the element itself). A non-element `node` targets its nearest
+/// element ancestor; when none exists nothing is dispatched and `false` is
+/// returned. Otherwise the result is the `dispatchEvent` return value.
+///
+/// Limitation: the event is a plain `Event` with the `AnimationEvent`
+/// fields set on it; `event instanceof AnimationEvent` is not guaranteed.
+pub fn dispatch_animation_event_live(
+    document: &Arc<Mutex<Document>>,
+    node: NodeID,
+    event_type: &str,
+    animation_name: &str,
+    elapsed_time: f64,
+    pseudo_element: &str,
+) -> JsResult<Value> {
+    let snapshot = document.lock().unwrap().clone();
+    let Some(element) = nearest_element(&snapshot, node) else {
+        log::debug!("animation event target {node:?} has no element");
+        return Ok(Value::Boolean(false));
+    };
+    let options = Object::new();
+    options.set("bubbles", Value::Boolean(true));
+    options.set("cancelable", Value::Boolean(false));
+    let event = event_constructor(&[Value::String(event_type.into()), Value::Object(options)])?;
+    if let Value::Object(event) = &event {
+        event.set("animationName", Value::String(animation_name.into()));
+        event.set("elapsedTime", Value::Number(elapsed_time));
+        event.set("pseudoElement", Value::String(pseudo_element.into()));
+    }
+    let target_node = element.node;
+    let target = element_object(element, Arc::clone(document));
+    dispatch_event_at(&snapshot, Some(target_node), &target, &[event])
 }
 
 fn dispatch_click_at_in(
     document: &Document,
     node: NodeID,
     target_document: Arc<Mutex<Document>>,
+    modifiers: ClickModifiers,
 ) -> JsResult<Value> {
     let Some(element) = nearest_element(document, node) else {
         log::debug!("click target has no element; dispatching at the document");
@@ -840,9 +1078,114 @@ fn dispatch_click_at_in(
     options.set("bubbles", Value::Boolean(true));
     options.set("cancelable", Value::Boolean(true));
     let event = event_constructor(&[Value::String("click".into()), Value::Object(options)])?;
+    if let Value::Object(event) = &event {
+        event.set("ctrlKey", Value::Boolean(modifiers.ctrl_key));
+        event.set("shiftKey", Value::Boolean(modifiers.shift_key));
+        event.set("altKey", Value::Boolean(modifiers.alt_key));
+        event.set("metaKey", Value::Boolean(modifiers.meta_key));
+        event.set("button", Value::Number(0.0));
+        event.set("detail", Value::Number(1.0));
+    }
     let target_node = element.node;
-    let target = element_object(element, target_document);
-    dispatch_event_at(document, Some(target_node), &target, &[event])
+    let target = element_object(element.clone(), Arc::clone(&target_document));
+    let activation = {
+        let live = target_document.lock().unwrap();
+        crate::element::activation_target(&live, target_node)
+    };
+    let pre_activation = activation
+        .map(|node| crate::element::pre_activate(&target_document, node))
+        .unwrap_or(crate::element::PreActivation::None);
+    // Listeners observe the checkedness pre-activation set.
+    let document = target_document.lock().unwrap().clone();
+    let result = dispatch_event_at(&document, Some(target_node), &target, &[event])?;
+    if let Some(activation) = activation {
+        if matches!(result, Value::Boolean(true)) {
+            crate::element::activate(&target_document, activation, pre_activation, modifiers)?;
+        } else {
+            crate::element::cancel_activation(&target_document, activation, pre_activation);
+        }
+    }
+    Ok(result)
+}
+
+/// Runs the HTML activation default action for a hyperlink.
+///
+/// Navigation is sent through the document's registered `Location` object so
+/// the browser-owned `LocationNavigate` callback remains the single command
+/// path for both script and user navigation. `_top` and `_parent` resolve to
+/// this crate's only browsing context. `_blank` and other names, or a
+/// `new_tab` request (`Some(background)`), open a new tab through
+/// [`Document::set_new_context_navigation`](crate::Document::set_new_context_navigation);
+/// without that hook they are ignored.
+pub(crate) fn follow_link(
+    target_document: &Arc<Mutex<Document>>,
+    element: &Element,
+    target: &Object,
+    new_tab: Option<bool>,
+) -> JsResult<()> {
+    let document = target_document.lock().unwrap().clone();
+    if element.namespace != html::Namespace::Html
+        || !matches!(element.local_name.as_str(), "a" | "area")
+    {
+        return Ok(());
+    }
+    // Activation behavior observes the hyperlink after click listeners have
+    // run. The original element is only used for its stable node identity.
+    let element = document
+        .element_snapshot(element.node)
+        .unwrap_or_else(|| element.clone());
+    let Some(raw_href) = element.get_attribute("href") else {
+        return Ok(());
+    };
+    let target_name = element
+        .get_attribute("target")
+        .unwrap_or("_self")
+        .trim()
+        .to_ascii_lowercase();
+    let new_tab = new_tab.or_else(|| {
+        (!matches!(target_name.as_str(), "" | "_self" | "_top" | "_parent")).then_some(false)
+    });
+    let Some(Value::String(href)) = target.get("href") else {
+        return Ok(());
+    };
+    if href.is_empty() {
+        return Ok(());
+    }
+    if raw_href
+        .get(..11)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+    {
+        if new_tab.is_some() {
+            return Ok(());
+        }
+        // The runtime can execute javascript URLs in the page realm. A
+        // string completion would replace the document in a full browser;
+        // document replacement is intentionally unsupported here.
+        let source = &raw_href[11..];
+        if let Some(evaluator) = document.event_evaluator.as_ref()
+            && let Err(error) = evaluator.evaluate_script(source)
+        {
+            log::warn!("javascript URL execution failed: {error}");
+        }
+        return Ok(());
+    }
+    if let Some(background) = new_tab {
+        match (document.new_context_navigation(), net::Url::parse(&href)) {
+            (Some(navigate), Ok(url)) => {
+                navigate(url, crate::NavigationBehavior::NewTab { background });
+            }
+            (None, _) => log::debug!("link needs a new browsing context; none is available"),
+            (_, Err(error)) => log::debug!("link URL {href:?} is invalid: {error}"),
+        }
+        return Ok(());
+    }
+    let Some(bindings) = document.script_bindings() else {
+        return Ok(());
+    };
+    let Some(Value::Object(location)) = bindings.document.get("location") else {
+        return Ok(());
+    };
+    location.set_property("href", Value::String(href))
 }
 
 fn nearest_element(document: &Document, node: NodeID) -> Option<Element> {
@@ -884,7 +1227,7 @@ mod tests {
 
     #[test]
     fn registration_exposes_document_add_event_listener_to_javascript() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let document = Document::from_html_document(&html_document);
         let target = document.event_target.clone();
         let mut realm = Realm::new();
@@ -902,7 +1245,7 @@ mod tests {
     #[test]
     fn dispatch_click_invokes_a_document_listener() {
         let sink = Arc::new(TestAlert::default());
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let document = Document::from_html_document(&html_document);
         let retained = document.clone();
         let mut realm = Realm::new();
@@ -922,7 +1265,7 @@ mod tests {
 
     #[test]
     fn javascript_event_dispatch_invokes_callbacks_and_remove_works() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -942,7 +1285,7 @@ mod tests {
     #[test]
     fn element_events_capture_target_and_bubble_to_document_ancestors() {
         let html_document =
-            parse_raw_html("<main id='container'><button id='button'></button></main>".to_owned());
+            parse_raw_html("<main id='container'><button id='button'></button></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
@@ -966,7 +1309,7 @@ mod tests {
 
     #[test]
     fn user_click_on_element_text_targets_the_element_and_bubbles() {
-        let html_document = parse_raw_html("<main><button id='btn'>Go</button></main>".to_owned());
+        let html_document = parse_raw_html("<main><button id='btn'>Go</button></main>");
         let button = html_document.get_element_by_id("btn").unwrap();
         let text = html_document.get_node(button).unwrap().get_children()[0];
         let document = Document::from_html_document(&html_document);
@@ -991,14 +1334,14 @@ mod tests {
 
     #[test]
     fn abort_controller_removes_a_signal_bound_listener() {
-        let html_document = parse_raw_html("<main></main>".to_owned());
+        let html_document = parse_raw_html("<main></main>");
         let mut realm = Realm::new();
         register_document(&mut realm, Document::from_html_document(&html_document)).unwrap();
 
         assert_eq!(
             realm.evaluate_script(
                 "var count = 0\n\
-                 var controller = AbortController()\n\
+                 var controller = new AbortController()\n\
                  var options = Event('options')\n\
                  options.signal = controller.signal\n\
                  function callback(event) { count = count + 1 }\n\
@@ -1023,7 +1366,7 @@ mod tests {
                 let Some(Value::Function(prevent_default)) = event.get("preventDefault") else {
                     return Err(JsError::new("event.preventDefault() missing"));
                 };
-                prevent_default.call(&[])?;
+                prevent_default.call_with_this(Value::Object(event.clone()), &[])?;
                 Ok(Value::Undefined)
             }),
         ));

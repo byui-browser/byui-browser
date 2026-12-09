@@ -14,17 +14,30 @@ pub(crate) fn is_nullish(value: &Value) -> bool {
 
 /// `key in target`: whether `target` has the property, own or inherited.
 ///
-/// Objects and arrays follow their prototype chain; a function reports only
-/// its own properties. Any other right operand is a runtime error. Array
-/// holes created by elisions such as `[1, , 3]` count as present, because the
-/// engine stores them as `undefined` elements.
+/// Objects, arrays, and functions follow their prototype chains, ending at
+/// the intrinsic prototype for their kind. Any other right operand is a
+/// runtime error.
 pub(crate) fn has_property(target: &Value, key: &str) -> JsResult<bool> {
     match target {
-        Value::Object(object) => Ok(object.get_property(key)?.is_some()),
-        Value::Array(array) => {
-            Ok(array.get_property(key)?.is_some() || matches!(key, "push" | "pop"))
+        Value::Object(_) | Value::Array(_) | Value::Function(_) => {
+            if super::object_builtins::has_own_property(target, key) {
+                return Ok(true);
+            }
+            // A derived class constructor inherits its parent's statics.
+            if let Value::Function(function) = target
+                && let Some(parent) = function.parent()
+            {
+                return has_property(&Value::Function(parent.clone()), key);
+            }
+            let mut current = super::intrinsics::effective_prototype(target);
+            while let Some(object) = current {
+                if object.contains_key(key) || object.get_own(key).is_some() {
+                    return Ok(true);
+                }
+                current = super::intrinsics::effective_prototype(&Value::Object(object));
+            }
+            Ok(false)
         }
-        Value::Function(function) => Ok(function.get_own(key).is_some()),
         // Primitives throw in JavaScript; property *reads* still consult
         // String.prototype / Number.prototype, but `in` does not.
         other => Err(JsError::with_context(
@@ -38,10 +51,11 @@ pub(crate) fn has_property(target: &Value, key: &str) -> JsResult<bool> {
 /// `value instanceof constructor`: whether the constructor's `prototype`
 /// object is on the prototype chain of `value`.
 ///
-/// The right operand must be a function with an object-valued `prototype`,
-/// which only class constructors and bytecode functions have; anything else
-/// is a runtime error. A left operand that is not an object or array is
-/// never an instance.
+/// The chain includes the intrinsic prototype of the value's kind, so
+/// `[] instanceof Array`, `f instanceof Function`, and `{} instanceof Object`
+/// hold. Bound functions test against their target. The right operand must
+/// be a function with an object-valued `prototype`; anything else is a
+/// runtime error. Primitives are never instances.
 pub(crate) fn instance_of(value: &Value, constructor: &Value) -> JsResult<bool> {
     let Value::Function(constructor) = constructor else {
         return Err(JsError::with_context(
@@ -50,6 +64,10 @@ pub(crate) fn instance_of(value: &Value, constructor: &Value) -> JsResult<bool> 
             "instanceof operator",
         ));
     };
+    let mut constructor = constructor.clone();
+    while let Some(bound) = constructor.bound_parts() {
+        constructor = bound.target.clone();
+    }
     let Some(Value::Object(prototype) | Value::Array(prototype)) = constructor.get_own("prototype")
     else {
         return Err(JsError::with_context(
@@ -58,15 +76,18 @@ pub(crate) fn instance_of(value: &Value, constructor: &Value) -> JsResult<bool> 
             "instanceof operator",
         ));
     };
-    let (Value::Object(object) | Value::Array(object)) = value else {
+    if !matches!(
+        value,
+        Value::Object(_) | Value::Array(_) | Value::Function(_)
+    ) {
         return Ok(false);
-    };
-    let mut current = object.prototype();
+    }
+    let mut current = super::intrinsics::effective_prototype(value);
     while let Some(candidate) = current {
         if candidate == prototype {
             return Ok(true);
         }
-        current = candidate.prototype();
+        current = super::intrinsics::effective_prototype(&Value::Object(candidate));
     }
     Ok(false)
 }
@@ -105,8 +126,9 @@ pub(crate) fn delete_property(target: &Value, key: &str) -> JsResult<bool> {
 /// The values `...value` contributes in an array literal or argument list.
 ///
 /// Arrays contribute their elements in order, with holes as `undefined`, and
-/// strings their characters. There is no iterator protocol, so every other
-/// value is a runtime error.
+/// strings their characters. An object with a `Symbol.iterator` method (such
+/// as the result of `matchAll`) contributes each value its iterator yields,
+/// up to [`super::MAX_ARRAY_LENGTH`]. Every other value is a runtime error.
 pub(crate) fn spread_values(value: &Value) -> JsResult<Vec<Value>> {
     match value {
         Value::Array(array) => Ok((0..array_len(array))
@@ -120,6 +142,9 @@ pub(crate) fn spread_values(value: &Value) -> JsResult<Vec<Value>> {
             .chars()
             .map(|character| Value::String(character.to_string()))
             .collect()),
+        Value::Object(object) if object.get_property("@@iterator")?.is_some() => {
+            iterate(value, object)
+        }
         other => Err(JsError::with_context(
             JsErrorCategory::Runtime,
             format!("`{other}` is not iterable"),
@@ -138,14 +163,14 @@ pub(crate) fn spread_values(value: &Value) -> JsResult<Vec<Value>> {
 pub(crate) fn copy_data_properties(target: &Object, source: &Value) -> JsResult<()> {
     match source {
         Value::Object(object) => {
-            for key in object.keys() {
+            for key in object.enumerable_keys() {
                 if let Some(value) = object.get_property(&key)? {
                     target.set(key, value);
                 }
             }
         }
         Value::Array(array) => {
-            for key in array.keys() {
+            for key in array.enumerable_keys() {
                 if key != "length"
                     && let Some(value) = array.get_own(&key)
                 {
@@ -165,4 +190,39 @@ pub(crate) fn copy_data_properties(target: &Object, source: &Value) -> JsResult<
         | Value::Function(_) => {}
     }
     Ok(())
+}
+
+/// Collects every value from `value[Symbol.iterator]()`.
+fn iterate(value: &Value, object: &Object) -> JsResult<Vec<Value>> {
+    let not_iterable = |message: &str| {
+        JsError::with_context(JsErrorCategory::Runtime, message.to_owned(), "spread")
+    };
+    let Some(Value::Function(method)) = object.get_property("@@iterator")? else {
+        return Err(not_iterable("Symbol.iterator is not a function"));
+    };
+    let Value::Object(iterator) = method.call_with_this(value.clone(), &[])? else {
+        return Err(not_iterable("iterator method did not return an object"));
+    };
+    let Some(Value::Function(next)) = iterator.get_property("next")? else {
+        return Err(not_iterable("iterator has no next method"));
+    };
+    let mut values = Vec::new();
+    loop {
+        let Value::Object(result) = next.call_with_this(Value::Object(iterator.clone()), &[])?
+        else {
+            return Err(not_iterable("iterator result is not an object"));
+        };
+        let done = result.get_property("done")?.unwrap_or(Value::Undefined);
+        if super::conversions::is_truthy(&done) {
+            return Ok(values);
+        }
+        if values.len() >= super::MAX_ARRAY_LENGTH {
+            return Err(JsError::with_context(
+                JsErrorCategory::Limit,
+                "Spread produced too many values",
+                "spread",
+            ));
+        }
+        values.push(result.get_property("value")?.unwrap_or(Value::Undefined));
+    }
 }

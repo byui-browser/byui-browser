@@ -15,6 +15,8 @@ use tiny_skia::Pixmap;
 use unicode_segmentation::UnicodeSegmentation;
 use webapis::{AlertSink, ConsoleSink, LocationNavigate, ViewportSize};
 
+type ElementBoxModel = ([f32; 2], [f32; 4], [f32; 4], [f32; 4]);
+
 pub(crate) struct DevtoolsConsole(pub(crate) Arc<Mutex<devtools::Console>>);
 
 impl ConsoleSink for DevtoolsConsole {
@@ -97,8 +99,12 @@ fn decoded_images(page: &Page) -> Arc<ImageStore> {
         return Arc::clone(store);
     }
     let mut store = ImageStore::new();
-    for image in resources.iter() {
-        if !store.insert_encoded(ImageKey::Src(image.src.clone()), &image.bytes) {
+    let encoded: Vec<(ImageKey, &[u8])> = resources
+        .iter()
+        .map(|image| (ImageKey::Src(image.src.clone()), image.bytes.as_ref()))
+        .collect();
+    for (image, decoded) in resources.iter().zip(store.insert_encoded_batch(&encoded)) {
+        if !decoded {
             log::warn!(
                 "image {} could not be decoded; it shows as broken",
                 image.url
@@ -116,39 +122,6 @@ fn decoded_images(page: &Page) -> Arc<ImageStore> {
     store
 }
 
-/// Adds every outermost inline `<svg>` element of `document` to `images`,
-/// keyed by its node, serialized from the parsed tree.
-fn add_inline_svgs(document: &html::HTMLDocument, images: &mut ImageStore) {
-    let is_svg_element = |id: NodeID| {
-        matches!(
-            document.get_node(id).map(|node| node.get_kind()),
-            Some(html::NodeKind::Element(element))
-                if *element.get_namespace() == html::Namespace::Svg
-        )
-    };
-    for index in 0..document.get_nodes().len() {
-        let id = NodeID::new(index);
-        let Some(node) = document.get_node(id) else {
-            continue;
-        };
-        let html::NodeKind::Element(element) = node.get_kind() else {
-            continue;
-        };
-        if element.get_name() != "svg"
-            || *element.get_namespace() != html::Namespace::Svg
-            || node.get_parent().is_some_and(is_svg_element)
-        {
-            continue;
-        }
-        let Some(markup) = document.outer_html(id) else {
-            continue;
-        };
-        if !images.insert_svg(ImageKey::InlineSvg(id), &markup) {
-            log::warn!("inline <svg> (node {id:?}) could not be parsed; it paints nothing");
-        }
-    }
-}
-
 /// The `@font-face` fonts of the page decoded last, kept like
 /// [`DECODED_IMAGES`] so relayouts reuse them.
 type DecodedFonts = (Arc<[browser::FontResource]>, Arc<FontCollection>);
@@ -161,6 +134,7 @@ fn page_fonts(page: &Page) -> FontCollection {
     let mut fonts = FontCollection::new(page_font().cloned());
     let resources = &page.resources.fonts;
     if resources.is_empty() {
+        crate::page_fonts::add_system_faces(&mut fonts);
         return fonts;
     }
     let mut cached = DECODED_FONTS
@@ -191,6 +165,7 @@ fn page_fonts(page: &Page) -> FontCollection {
         }
     };
     fonts.extend_faces(&faces);
+    crate::page_fonts::add_system_faces(&mut fonts);
     fonts
 }
 
@@ -314,6 +289,38 @@ pub(crate) fn css_viewport(width: u32, height: u32, scale_factor: f64) -> (u32, 
     )
 }
 
+/// What a page's media queries can observe besides its viewport size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PageMedia {
+    /// Whether the browser's appearance is dark, which pages see as
+    /// `prefers-color-scheme: dark`.
+    pub(crate) prefers_dark: bool,
+    /// Device pixels per CSS pixel.
+    pub(crate) device_pixel_ratio: f32,
+}
+
+impl Default for PageMedia {
+    fn default() -> Self {
+        Self {
+            prefers_dark: false,
+            device_pixel_ratio: 1.0,
+        }
+    }
+}
+
+impl PageMedia {
+    /// The style context for a `width` × `height` CSS-pixel viewport.
+    fn style_context(self, (width, height): (u32, u32)) -> css::StyleContext {
+        css::StyleContext {
+            viewport_width: width as f32,
+            viewport_height: height as f32,
+            screen: true,
+            prefers_dark: self.prefers_dark,
+            device_pixel_ratio: self.device_pixel_ratio,
+        }
+    }
+}
+
 /// Anchor and focus points in document CSS pixels.
 pub(crate) type Selection = ((f32, f32), (f32, f32));
 
@@ -328,7 +335,10 @@ pub(crate) type Selection = ((f32, f32), (f32, f32));
 pub(crate) struct PageLayout {
     /// The viewport width and height in CSS pixels.
     css_size: (u32, u32),
+    /// The color scheme and pixel ratio the page was styled for.
+    media: PageMedia,
     tree: LayoutTree,
+    computed_styles: css::ComputedStyles,
     selection: std::cell::Cell<Option<Selection>>,
     /// Elements that can take focus from a click, in document order.
     focusable: Vec<NodeID>,
@@ -341,15 +351,41 @@ pub(crate) struct PageLayout {
     /// redo style and layout.
     document: html::HTMLDocument,
     stylesheets: Vec<css::Stylesheet>,
+    /// Compiled CSS shared by animation frames. A new PageLayout prepares
+    /// fresh CSS for navigation, viewport, and media changes.
+    prepared_styles: Option<css::PreparedStyles>,
     /// The pointer and focus state the tree was styled with; animation frames
     /// reuse it.
     state: css::SelectorState,
     /// CSS animations that were delayed or playing when this layout was
     /// last styled; see [`css::ComputedStyles::running_animations`].
     running_animations: usize,
+    /// Per-element animation start times and paused holds, so animations
+    /// begin when they first apply and paused ones resume where they stopped.
+    animations: css::AnimationRegistry,
+    /// Animation events the last styles produced, until
+    /// [`Self::take_animation_events`] hands them to the page.
+    animation_events: Vec<css::AnimationEvent>,
     /// How long each stage of building this layout took, until the app moves
     /// them to the Performance panel with [`Self::take_timeline`].
     timeline: Vec<TimelineEvent>,
+    /// Pixels rasterized for a band taller than the viewport, so scrolling
+    /// within it only copies rows; see [`render_cached`].
+    band: std::cell::RefCell<Option<RasterBand>>,
+}
+
+/// A rasterized stretch of the document, opaque over white, in device pixels.
+struct RasterBand {
+    /// Device-pixel width the band was drawn at.
+    width: u32,
+    /// `f32` bits of the device scale it was drawn at.
+    scale: u32,
+    /// Document y, in device pixels, of the band's first row.
+    top: u32,
+    /// Band height in device pixels.
+    height: u32,
+    /// `width * height * 4` bytes of opaque RGBA.
+    pixels: Vec<u8>,
 }
 
 impl PageLayout {
@@ -397,11 +433,39 @@ impl PageLayout {
     /// page's stylesheets, downloaded images and fonts still come from `page`:
     /// a script that adds a stylesheet or changes an `<img src>` is not
     /// reflected, while inline `<svg>` changes are.
+    #[cfg(test)]
     pub(crate) fn new_with_document_state_at(
         page: &Page,
         live: Option<&html::HTMLDocument>,
         width: u32,
         height: u32,
+        state: css::SelectorState,
+        elapsed: Duration,
+    ) -> Self {
+        Self::new_with_media(
+            page,
+            live,
+            None,
+            (width, height),
+            PageMedia::default(),
+            state,
+            elapsed,
+        )
+    }
+
+    /// Lays out `page` like [`Self::new_with_document_state_at`] for a
+    /// `width` × `height` CSS-pixel viewport, with media queries seeing
+    /// `media`'s color scheme and pixel ratio.
+    ///
+    /// `live_stylesheets`, when given, replaces [`Page::stylesheets`]: the
+    /// page session's current author style sheets (see [`DomChanged`]),
+    /// which follow sheets scripts add, remove, or re-`media`.
+    pub(crate) fn new_with_media(
+        page: &Page,
+        live: Option<&html::HTMLDocument>,
+        live_stylesheets: Option<&[String]>,
+        (width, height): (u32, u32),
+        media: PageMedia,
         state: css::SelectorState,
         elapsed: Duration,
     ) -> Self {
@@ -411,7 +475,7 @@ impl PageLayout {
             None => {
                 let (document, event) =
                     TimelineEvent::measure(EventCategory::Parse, "Parse HTML", || {
-                        html::parse_raw_html(page.html.to_owned())
+                        html::parse_raw_html(&page.html)
                     });
                 timeline.push(event);
                 document
@@ -443,51 +507,64 @@ impl PageLayout {
                 (has_tabindex || naturally_focusable).then(|| NodeID::new(index))
             })
             .collect();
-        let stylesheets: Vec<_> = page
-            .stylesheets
+        // Style sheets are independent of each other, so they are parsed on
+        // the worker threads; the events keep the sheets' order.
+        let sources: Vec<(usize, &String)> = live_stylesheets
+            .unwrap_or(&page.stylesheets)
             .iter()
             .enumerate()
-            .map(|(index, source)| {
-                let label = format!("Parse stylesheet {}", index + 1);
-                let (sheet, event) = TimelineEvent::measure(EventCategory::Parse, label, || {
-                    css::parse_stylesheet(source)
-                });
-                timeline.push(event);
-                sheet
-            })
             .collect();
-        let (images, event) = TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
-            let mut images = (*decoded_images(page)).clone();
-            add_inline_svgs(&document, &mut images);
-            images
+        let parsed = common::parallel::map(&sources, |(index, source)| {
+            let label = format!("Parse stylesheet {}", index + 1);
+            TimelineEvent::measure(EventCategory::Parse, label, || {
+                css::parse_stylesheet(source)
+            })
         });
+        let mut stylesheets = Vec::with_capacity(parsed.len());
+        for (sheet, event) in parsed {
+            timeline.push(event);
+            stylesheets.push(sheet);
+        }
+        let (mut images, event) =
+            TimelineEvent::measure(EventCategory::Parse, "Decode images", || {
+                (*decoded_images(page)).clone()
+            });
         // Pages without pictures leave the stage out of the panel.
         if !images.is_empty() {
             timeline.push(event);
         }
         let fonts = page_fonts(page);
-        let (tree, running_animations, events) = style_and_layout(
+        let mut prepared_styles = None;
+        let mut animations = css::AnimationRegistry::new();
+        let (tree, running_animations, computed_styles, events) = style_and_layout(
             &document,
-            &stylesheets,
-            (&fonts, &images),
-            (width, height),
+            (&stylesheets, &mut prepared_styles),
+            (&fonts, &mut images),
+            media.style_context((width, height)),
             state,
-            elapsed,
+            (&animations, elapsed),
             "Recalculate style",
         );
+        let animation_events = animations.update(&computed_styles, elapsed);
         timeline.extend(events);
         Self {
             css_size: (width, height),
+            media,
             tree,
+            computed_styles,
             focusable,
             images,
             fonts,
             document,
             stylesheets,
+            prepared_styles,
             state,
             selection: std::cell::Cell::new(None),
             running_animations,
+            animations,
+            animation_events,
             timeline,
+            band: std::cell::RefCell::new(None),
         }
     }
 
@@ -500,18 +577,28 @@ impl PageLayout {
     /// Restyles and lays out the page with CSS animations sampled `elapsed`
     /// after the page was first shown. The viewport size is unchanged.
     pub(crate) fn animate(&mut self, elapsed: Duration) {
-        let (tree, running_animations, events) = style_and_layout(
+        let (tree, running_animations, computed_styles, events) = style_and_layout(
             &self.document,
-            &self.stylesheets,
-            (&self.fonts, &self.images),
-            self.css_size,
+            (&self.stylesheets, &mut self.prepared_styles),
+            (&self.fonts, &mut self.images),
+            self.media.style_context(self.css_size),
             self.state,
-            elapsed,
+            (&self.animations, elapsed),
             "Animation frame: recalculate style",
         );
+        self.animation_events
+            .extend(self.animations.update(&computed_styles, elapsed));
         self.tree = tree;
+        self.computed_styles = computed_styles;
+        *self.band.get_mut() = None;
         self.running_animations = running_animations;
         self.timeline.extend(events);
+    }
+
+    /// Removes and returns the CSS animation events styling produced since
+    /// the last call, in the order they occurred.
+    pub(crate) fn take_animation_events(&mut self) -> Vec<css::AnimationEvent> {
+        std::mem::take(&mut self.animation_events)
     }
 
     /// Removes and returns the timings recorded while building this layout.
@@ -526,6 +613,11 @@ impl PageLayout {
     pub(crate) fn for_device(page: &Page, width: u32, height: u32, scale_factor: f64) -> Self {
         let (css_width, css_height) = css_viewport(width, height, scale_factor);
         Self::new(page, css_width, css_height)
+    }
+
+    /// The color scheme and pixel ratio this layout was styled for.
+    pub(crate) fn media(&self) -> PageMedia {
+        self.media
     }
 
     /// The viewport width and height, in CSS pixels, this layout is for.
@@ -638,6 +730,92 @@ impl PageLayout {
     /// same page, because both parse `page.html` the same way.
     pub(crate) fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeID> {
         self.tree.hit_test(x, y + scroll_y)
+    }
+
+    pub(crate) fn element_details(
+        &self,
+        node: NodeID,
+    ) -> Option<devtools::elements::details::ElementDetails> {
+        devtools::elements::details::ElementDetails::from_document(
+            &self.document,
+            node,
+            Some(&self.computed_styles),
+        )
+    }
+
+    pub(crate) fn element_box_model(&self, node: NodeID) -> Option<ElementBoxModel> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<ElementBoxModel> {
+            if box_.node == Some(node) {
+                return Some((
+                    [box_.rect.width, box_.rect.height],
+                    [
+                        box_.margin.top,
+                        box_.margin.right,
+                        box_.margin.bottom,
+                        box_.margin.left,
+                    ],
+                    [
+                        box_.padding.top,
+                        box_.padding.right,
+                        box_.padding.bottom,
+                        box_.padding.left,
+                    ],
+                    [
+                        box_.style.border_width.top,
+                        box_.style.border_width.right,
+                        box_.style.border_width.bottom,
+                        box_.style.border_width.left,
+                    ],
+                ));
+            }
+            for line in &box_.lines {
+                for fragment in &line.fragments {
+                    match fragment {
+                        layout::LineFragment::InlineBox(inline) if inline.node == node => {
+                            return Some((
+                                [inline.rect.width, inline.rect.height],
+                                [0.0; 4],
+                                [0.0; 4],
+                                [0.0; 4],
+                            ));
+                        }
+                        layout::LineFragment::Atomic(child) => {
+                            if let Some(result) = find(child, node) {
+                                return Some(result);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            box_.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.tree.root, node)
+    }
+
+    pub(crate) fn node_rect(&self, node: NodeID) -> Option<layout::Rect> {
+        fn find(box_: &layout::LayoutBox, node: NodeID) -> Option<layout::Rect> {
+            if box_.node == Some(node) {
+                return Some(box_.rect);
+            }
+            for line in &box_.lines {
+                for fragment in &line.fragments {
+                    match fragment {
+                        layout::LineFragment::InlineBox(inline) if inline.node == node => {
+                            return Some(inline.rect);
+                        }
+                        layout::LineFragment::Atomic(child) => {
+                            if let Some(rect) = find(child, node) {
+                                return Some(rect);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            box_.children.iter().find_map(|child| find(child, node))
+        }
+        find(&self.tree.root, node)
     }
 
     /// Returns the CSS cursor at a document point.
@@ -799,43 +977,354 @@ impl PageLayout {
     pub(crate) fn is_focusable(&self, node: NodeID) -> bool {
         self.focusable.contains(&node)
     }
+
+    /// The caret rectangle and selection rectangles of a focused text
+    /// control, in document CSS pixels, plus the control's border box for
+    /// clipping. `None` when the control is not laid out.
+    ///
+    /// Offsets in `state` index its value; the laid-out text is the value
+    /// (or one bullet per character for passwords) minus line breaks, which
+    /// end lines in a `<textarea>`.
+    pub(crate) fn text_control_overlay(
+        &self,
+        state: &browser::TextControlState,
+    ) -> Option<TextControlOverlay> {
+        let bounds = self.node_rect(state.node)?;
+        let style = self.element_box_model(state.node)?;
+        let (_, _, padding, border) = style;
+        let content_x = bounds.x + border[3] + padding[3];
+        let content_y = bounds.y + border[0] + padding[0];
+        let content_height =
+            (bounds.height - border[0] - border[2] - padding[0] - padding[2]).max(1.0);
+        // The laid-out runs of this control's own text, in order.
+        let fragments: Vec<&layout::TextFragment> = if state.value.is_empty() {
+            Vec::new()
+        } else {
+            self.find_fragments()
+                .into_iter()
+                .map(|(fragment, _, _)| fragment)
+                .filter(|fragment| {
+                    fragment.node == state.node && fragment.element == Some(state.node)
+                })
+                .collect()
+        };
+        // Display text and where each fragment starts in it.
+        let display = |offset: usize| -> usize {
+            if state.password {
+                state.value[..offset.min(state.value.len())].chars().count() * '\u{2022}'.len_utf8()
+            } else {
+                offset
+            }
+        };
+        let shown: String = if state.password {
+            "\u{2022}".repeat(state.value.chars().count())
+        } else {
+            state.value.clone()
+        };
+        let mut runs = Vec::new();
+        let mut cursor = 0;
+        for fragment in fragments {
+            let Some(found) = shown
+                .get(cursor..)
+                .and_then(|rest| rest.find(&fragment.text))
+            else {
+                continue;
+            };
+            let start = cursor + found;
+            cursor = start + fragment.text.len();
+            runs.push((start, fragment));
+        }
+        let point = |offset: usize| -> (f32, f32, f32) {
+            let offset = display(offset);
+            let mut best = None;
+            for (start, fragment) in &runs {
+                let end = start + fragment.text.len();
+                if offset >= *start && offset <= end {
+                    let prefix = &fragment.text[..(offset - start).min(fragment.text.len())];
+                    let x = fragment.rect.x
+                        + self
+                            .fonts
+                            .font_text_width(fragment.font, prefix, fragment.font_size);
+                    best = Some((x, fragment.rect.y, fragment.rect.height));
+                    if offset < end {
+                        break;
+                    }
+                }
+            }
+            if let Some(best) = best {
+                // A caret just after a line break starts the next line.
+                let newline_before = offset > 0 && shown.as_bytes().get(offset - 1) == Some(&b'\n');
+                if !newline_before {
+                    return best;
+                }
+            }
+            // Before any text, or on an empty line of a textarea.
+            let line_height = runs
+                .first()
+                .map_or(content_height.min(20.0), |(_, fragment)| {
+                    fragment.rect.height
+                });
+            if let Some((start, fragment)) = runs.iter().rev().find(|(start, _)| *start < offset) {
+                let lines = shown[*start..offset].matches('\n').count() as f32;
+                return (
+                    content_x,
+                    fragment.rect.y + lines * line_height,
+                    line_height,
+                );
+            }
+            if !state.multiline {
+                let y = content_y + (content_height - line_height).max(0.0) / 2.0;
+                let x = runs
+                    .first()
+                    .map_or(content_x, |(_, fragment)| fragment.rect.x);
+                return (x, y, line_height);
+            }
+            let lines = shown[..offset].matches('\n').count() as f32;
+            (content_x, content_y + lines * line_height, line_height)
+        };
+        let (x, y, height) = point(state.caret());
+        let caret = layout::Rect {
+            x,
+            y,
+            width: 1.0,
+            height,
+        };
+        let mut selection = Vec::new();
+        if !state.selection.is_empty() {
+            let (start_x, start_y, start_height) = point(state.selection.start);
+            let (end_x, end_y, _) = point(state.selection.end);
+            if (start_y - end_y).abs() < 1.0 {
+                selection.push(layout::Rect {
+                    x: start_x,
+                    y: start_y,
+                    width: (end_x - start_x).max(1.0),
+                    height: start_height,
+                });
+            } else {
+                // Multi-line: highlight to the right edge, then from the left.
+                let right = bounds.x + bounds.width - border[1] - padding[1];
+                selection.push(layout::Rect {
+                    x: start_x,
+                    y: start_y,
+                    width: (right - start_x).max(1.0),
+                    height: start_height,
+                });
+                if end_y - start_y > start_height + 0.5 {
+                    selection.push(layout::Rect {
+                        x: content_x,
+                        y: start_y + start_height,
+                        width: right - content_x,
+                        height: end_y - start_y - start_height,
+                    });
+                }
+                selection.push(layout::Rect {
+                    x: content_x,
+                    y: end_y,
+                    width: (end_x - content_x).max(1.0),
+                    height: start_height,
+                });
+            }
+        }
+        Some(TextControlOverlay {
+            caret,
+            selection,
+            clip: bounds,
+        })
+    }
 }
 
-/// Styles `document` with the pointer and focus `state` and CSS animations
-/// sampled at `elapsed`, and lays it out for a `width` × `height` CSS-pixel viewport, measuring text with
+impl PageLayout {
+    /// Measures `text` in the font of single-line control `node`'s laid-out
+    /// text and returns `(text width, content box width)` in CSS pixels.
+    /// `None` when the control shows no text run to take the font from.
+    pub(crate) fn control_text_extent(&self, node: NodeID, text: &str) -> Option<(f32, f32)> {
+        let fragment = self
+            .find_fragments()
+            .into_iter()
+            .map(|(fragment, _, _)| fragment)
+            .find(|fragment| fragment.node == node && fragment.element == Some(node))?;
+        let (_, _, padding, border) = self.element_box_model(node)?;
+        let rect = self.node_rect(node)?;
+        let content = rect.width - border[1] - border[3] - padding[1] - padding[3];
+        Some((
+            self.fonts
+                .font_text_width(fragment.font, text, fragment.font_size),
+            content,
+        ))
+    }
+}
+
+/// Returns the byte offset of the first character a single-line text
+/// control should show so its caret stays visible, given the offset it
+/// showed before (`scroll`). `measure` returns `(text width, content
+/// width)` for a piece of the displayed text, as
+/// [`PageLayout::control_text_extent`] does.
+pub(crate) fn control_scroll_offset(
+    state: &browser::TextControlState,
+    scroll: usize,
+    measure: impl Fn(&str) -> Option<(f32, f32)>,
+) -> usize {
+    if state.multiline || state.value.is_empty() {
+        return 0;
+    }
+    let caret = state.caret();
+    let mut scroll = scroll.min(caret);
+    while !state.value.is_char_boundary(scroll) {
+        scroll -= 1;
+    }
+    let shown = |range: std::ops::Range<usize>| {
+        if state.password {
+            "\u{2022}".repeat(state.value[range].chars().count())
+        } else {
+            state.value[range].to_owned()
+        }
+    };
+    // Scroll left when the whole value fits from an earlier offset.
+    while scroll > 0 {
+        let previous = state.value[..scroll]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        match measure(&shown(previous..state.value.len())) {
+            Some((width, content)) if width <= content - 2.0 => scroll = previous,
+            _ => break,
+        }
+    }
+    // Scroll right until the caret fits.
+    while let Some((width, content)) = measure(&shown(scroll..caret)) {
+        if width <= content - 2.0 || scroll >= caret {
+            break;
+        }
+        scroll += state.value[scroll..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+    }
+    scroll
+}
+
+/// `state` as seen when its control shows its value from byte `scroll`.
+pub(crate) fn scrolled_control_state(
+    state: &browser::TextControlState,
+    scroll: usize,
+) -> browser::TextControlState {
+    let scroll = scroll.min(state.selection.start);
+    browser::TextControlState {
+        value: state.value[scroll..].to_owned(),
+        selection: state.selection.start - scroll..state.selection.end - scroll,
+        ..state.clone()
+    }
+}
+
+/// Where to paint a focused text control's caret and selection, in
+/// document CSS pixels; see [`PageLayout::text_control_overlay`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextControlOverlay {
+    /// The caret: one CSS pixel wide and as tall as the text line.
+    pub(crate) caret: layout::Rect,
+    /// Highlight rectangles for the selected text.
+    pub(crate) selection: Vec<layout::Rect>,
+    /// The control's border box; nothing is painted outside it.
+    pub(crate) clip: layout::Rect,
+}
+
+/// Paints the focused text control's selection highlight and caret over a
+/// rendered page `pixmap`, which shows the document scrolled by `scroll_y`
+/// CSS pixels at `scale` device pixels per CSS pixel.
+pub(crate) fn draw_text_control_overlay(
+    pixmap: &mut Pixmap,
+    layout: &PageLayout,
+    state: &browser::TextControlState,
+    scale: f64,
+    scroll_y: f32,
+) {
+    let Some(overlay) = layout.text_control_overlay(state) else {
+        return;
+    };
+    let scale = scale as f32;
+    let clip = overlay.clip;
+    let mut fill = |rect: layout::Rect, color: tiny_skia::Color| {
+        let left = rect.x.max(clip.x);
+        let right = (rect.x + rect.width).min(clip.x + clip.width);
+        let top = rect.y.max(clip.y);
+        let bottom = (rect.y + rect.height).min(clip.y + clip.height);
+        if right <= left || bottom <= top {
+            return;
+        }
+        let Some(device) = tiny_skia::Rect::from_ltrb(
+            (left * scale).floor(),
+            ((top - scroll_y) * scale).floor(),
+            (right * scale).ceil().max((left * scale).floor() + 1.0),
+            ((bottom - scroll_y) * scale).ceil(),
+        ) else {
+            return;
+        };
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(color);
+        pixmap.fill_rect(device, &paint, tiny_skia::Transform::identity(), None);
+    };
+    for rect in overlay.selection {
+        fill(rect, tiny_skia::Color::from_rgba8(120, 175, 255, 110));
+    }
+    if state.selection.is_empty() {
+        fill(overlay.caret, tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+    }
+}
+
+/// Styles `document` with the pointer and focus `state`, CSS animations
+/// sampled at `elapsed`, and media queries evaluated against `context`, and
+/// lays it out for `context`'s CSS-pixel viewport, measuring text with
 /// `fonts` and sizing replaced elements with `images`.
 ///
 /// Returns the layout, the number of running animations, and Performance
 /// events for the style (named `style_label`) and layout stages.
 fn style_and_layout(
     document: &html::HTMLDocument,
-    stylesheets: &[css::Stylesheet],
-    (fonts, images): (&FontCollection, &ImageStore),
-    (width, height): (u32, u32),
+    (stylesheets, prepared): (&[css::Stylesheet], &mut Option<css::PreparedStyles>),
+    (fonts, images): (&FontCollection, &mut ImageStore),
+    context: css::StyleContext,
     state: css::SelectorState,
-    elapsed: Duration,
+    (animations, elapsed): (&css::AnimationRegistry, Duration),
     style_label: &str,
-) -> (LayoutTree, usize, [TimelineEvent; 2]) {
+) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
+    let (width, height) = (context.viewport_width, context.viewport_height);
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
-        css::style_document_with_state_at(document, stylesheets, state, elapsed)
+        let prepared =
+            prepared.get_or_insert_with(|| css::PreparedStyles::new(stylesheets, context));
+        let styles = prepared.style_with_animations(document, state, elapsed, animations);
+        // Inline SVG is drawn with the colors this styling gave it.
+        images.insert_inline_svgs(document, &styles);
+        styles
     });
-    let (tree, layout_event) = TimelineEvent::measure(
+    let (mut tree, layout_event) = TimelineEvent::measure(
         EventCategory::Layout,
         format!("Layout {width}×{height}"),
-        || {
-            layout_document_with_images(
+        || layout_document_with_images(document, &styles, Size { width, height }, fonts, &*images),
+    );
+    // `@container` rules need laid-out container sizes: restyle with them and
+    // lay out once more (one pass; see `css::container`).
+    let mut styles = styles;
+    if let Some(prepared) = prepared.as_ref().filter(|p| p.has_container_queries()) {
+        let sizes = layout::container_sizes(&styles, &tree);
+        if !sizes.is_empty() {
+            styles = prepared
+                .style_with_animations_and_containers(document, state, elapsed, animations, &sizes);
+            images.insert_inline_svgs(document, &styles);
+            tree = layout_document_with_images(
                 document,
                 &styles,
-                Size {
-                    width: width as f32,
-                    height: height as f32,
-                },
+                Size { width, height },
                 fonts,
-                images,
-            )
-        },
-    );
-    (tree, styles.running_animations, [style_event, layout_event])
+                &*images,
+            );
+        }
+    }
+    (
+        tree,
+        styles.running_animations,
+        styles,
+        [style_event, layout_event],
+    )
 }
 
 /// Advance-cell bounds measured with the exact font used by layout and rendering.
@@ -864,7 +1353,7 @@ fn text_range_rect(
 #[cfg(test)]
 fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: BrowserRuntime) {
     log::debug!("evaluating page script for {}", page.url);
-    let controller = browser::request_controller(None);
+    let controller = runtime.request_controller(None);
     runtime
         .open_page(
             page,
@@ -876,17 +1365,36 @@ fn evaluate_page_script(page: &Page, alert_sink: Arc<dyn AlertSink>, runtime: Br
         .expect("the page script should execute");
 }
 
-/// Receives the page session's DOM each time a script task changes it.
+/// Receives the page session's DOM and style sheets each time a script task
+/// changes either.
 ///
-/// Called on the session thread with a copy of the live tree, after the
-/// page's scripts first run and after each click's listeners finish. See
+/// Called on the session thread with a copy of the live tree and, for pages
+/// whose style sheets follow the live document, the author style sheet
+/// sources to lay it out with (see [`browser::PageSession::rendering_stylesheets`];
+/// `None` keeps [`Page::stylesheets`]). Called after the page's scripts
+/// first run and after each task that changed something. See
 /// [`PageEvents::watch_dom`].
-pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument) + Send + Sync>;
+pub(crate) type DomChanged = Arc<dyn Fn(html::HTMLDocument, Option<Arc<[String]>>) + Send + Sync>;
+
+/// The page's focused element and, when it is a text control, its value and
+/// selection, as the page session last reported them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PageFocus {
+    /// The focused element (`document.activeElement`), if any.
+    pub(crate) node: Option<NodeID>,
+    /// Editing state of the focused text control, for its caret.
+    pub(crate) text: Option<browser::TextControlState>,
+}
+
+/// Receives the page's [`PageFocus`] on the session thread each time focus,
+/// a text control value, or its selection changes. See
+/// [`PageEvents::watch_focus`].
+pub(crate) type FocusChanged = Arc<dyn Fn(PageFocus) + Send + Sync>;
 
 enum PageCommand {
     Unload,
     Load {
-        page: Page,
+        page: Box<Page>,
         console: Arc<dyn ConsoleSink>,
         alert_sink: Arc<dyn AlertSink>,
         runtime: BrowserRuntime,
@@ -894,21 +1402,38 @@ enum PageCommand {
         viewport: Option<ViewportSize>,
         navigate: LocationNavigate,
         performance: Option<Arc<Mutex<PerformanceLog>>>,
+        fetch_observer: Option<webapis::FetchObserver>,
     },
     Resize(ViewportSize),
     ScrollY(f64),
     DevicePixelRatio(f64),
-    Click(Option<NodeID>),
-    Keydown {
-        key: String,
-        code: String,
-        location: u32,
-        ctrl_key: bool,
-        shift_key: bool,
-        alt_key: bool,
-        meta_key: bool,
-        repeat: bool,
-        response: mpsc::Sender<bool>,
+    Click(Option<NodeID>, browser::KeyModifiers),
+    /// A pointer press on the page moves focus to the hit element.
+    PointerDown(Option<NodeID>),
+    /// A key press with its default action; answers with the outcome.
+    Key {
+        input: browser::KeyInput,
+        response: mpsc::Sender<browser::KeyOutcome>,
+    },
+    /// Pastes text into the focused text control.
+    InsertText(String),
+    /// Cuts the focused text control's selection; answers with the text.
+    Cut(mpsc::Sender<Option<String>>),
+    WatchFocus(FocusChanged),
+    /// Focuses `node` (when given) and types `text` for an automation client.
+    TypeText {
+        node: Option<NodeID>,
+        text: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Presses one key for an automation client.
+    PressKey {
+        input: browser::KeyInput,
+        reply: mpsc::Sender<Result<browser::KeyOutcome, String>>,
+    },
+    EvaluateConsole {
+        source: String,
+        response: mpsc::Sender<Result<String, String>>,
     },
     Keyup {
         key: String,
@@ -923,9 +1448,38 @@ enum PageCommand {
     },
     WatchDom(DomChanged),
     Snapshot(mpsc::Sender<String>),
+    /// Applies `actions` in order to the loaded page's storage, then answers
+    /// with a snapshot of every storage area (`None` when no page is loaded).
+    /// When `origin` is set and differs from the loaded page's origin (the
+    /// tab navigated after the panel was drawn), no action is applied.
+    Storage {
+        origin: Option<String>,
+        actions: Vec<(browser::StorageKind, browser::StorageAction)>,
+        response: mpsc::Sender<Option<Vec<browser::StorageSnapshot>>>,
+    },
     /// Answers once every earlier command has been handled.
     Flush(mpsc::Sender<()>),
+    /// Runs a script for an automation client and answers with its
+    /// completion value or error message. DOM changes are relayed for layout.
+    Evaluate {
+        source: String,
+        reply: mpsc::Sender<Result<String, String>>,
+    },
+    /// Answers with a copy of the live DOM, or `None` without a session.
+    Document(mpsc::Sender<Option<html::HTMLDocument>>),
+    /// Clicks `node` for an automation client and answers whether listeners
+    /// left the default action allowed. DOM changes are relayed for layout.
+    ClickNode {
+        node: NodeID,
+        reply: mpsc::Sender<bool>,
+    },
+    /// CSS animation events from a frame to fire at their elements.
+    AnimationEvents(Vec<css::AnimationEvent>),
 }
+
+/// How long the UI thread waits for the page session to answer a Storage
+/// panel request before giving up.
+const STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Owns the page's JavaScript session on a thread that is not the UI thread.
 ///
@@ -938,10 +1492,13 @@ pub(crate) struct PageEvents {
     /// The first startup script error in the most recently loaded page, if
     /// any. Written by the session thread, read by the Compatibility audit.
     script_error: Arc<Mutex<Option<String>>>,
+    /// The page's focus as of the last command the session finished.
+    focus: Arc<Mutex<PageFocus>>,
 }
 
 impl PageEvents {
-    /// Drops the old document session after navigation; switching tabs never unloads it.
+    /// Dispatches `window.unload`, then drops the old document session after
+    /// navigation or tab teardown; switching tabs never unloads it.
     pub(crate) fn unload(&self) {
         if self.commands.send(PageCommand::Unload).is_err() {
             log::debug!("page session already stopped");
@@ -953,10 +1510,13 @@ impl PageEvents {
         let (commands, incoming) = mpsc::channel();
         let script_error = Arc::new(Mutex::new(None));
         let errors = Arc::clone(&script_error);
-        thread::spawn(move || run_page_events(incoming, &errors));
+        let focus = Arc::new(Mutex::new(PageFocus::default()));
+        let focus_slot = Arc::clone(&focus);
+        thread::spawn(move || run_page_events(incoming, &errors, &focus_slot));
         Self {
             commands,
             script_error,
+            focus,
         }
     }
 
@@ -1020,10 +1580,37 @@ impl PageEvents {
         navigate: LocationNavigate,
         performance: Option<Arc<Mutex<PerformanceLog>>>,
     ) {
+        self.load_with_viewport_and_fetch_observer(
+            page,
+            console,
+            alert_sink,
+            runtime,
+            device_pixel_ratio,
+            viewport,
+            navigate,
+            performance,
+            None,
+        );
+    }
+
+    /// Loads a page and forwards completed Fetch API requests to DevTools.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_viewport_and_fetch_observer(
+        &self,
+        page: &Page,
+        console: Arc<dyn ConsoleSink>,
+        alert_sink: Arc<dyn AlertSink>,
+        runtime: BrowserRuntime,
+        device_pixel_ratio: f64,
+        viewport: Option<ViewportSize>,
+        navigate: LocationNavigate,
+        performance: Option<Arc<Mutex<PerformanceLog>>>,
+        fetch_observer: Option<webapis::FetchObserver>,
+    ) {
         if self
             .commands
             .send(PageCommand::Load {
-                page: page.clone(),
+                page: Box::new(page.clone()),
                 console,
                 alert_sink,
                 runtime,
@@ -1031,6 +1618,7 @@ impl PageEvents {
                 viewport,
                 navigate,
                 performance,
+                fetch_observer,
             })
             .is_err()
         {
@@ -1054,47 +1642,173 @@ impl PageEvents {
     ///
     /// A click sent before the first load finishes is applied after that
     /// load, because the session thread handles one command at a time.
+    #[cfg(test)]
     pub(crate) fn click(&self, target: Option<NodeID>) {
-        if self.commands.send(PageCommand::Click(target)).is_err() {
+        self.click_with_modifiers(target, browser::KeyModifiers::default());
+    }
+
+    /// Dispatches a `click` at `target` (or the document) with keyboard `modifiers`
+    /// held, which choose whether a followed link opens in a new tab.
+    pub(crate) fn click_with_modifiers(
+        &self,
+        target: Option<NodeID>,
+        modifiers: browser::KeyModifiers,
+    ) {
+        if self
+            .commands
+            .send(PageCommand::Click(target, modifiers))
+            .is_err()
+        {
             log::warn!("page session is not running; dropped click");
         }
     }
 
-    /// Dispatches a trusted native `keydown` event to the current page.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn keydown(
-        &self,
-        key: String,
-        code: String,
-        location: u32,
-        ctrl_key: bool,
-        shift_key: bool,
-        alt_key: bool,
-        meta_key: bool,
-        repeat: bool,
-    ) -> bool {
+    /// Fires CSS animation `events` (`animationstart`, `animationiteration`,
+    /// `animationend`, `animationcancel`) at their elements on the page
+    /// session. Does not wait for listeners to run.
+    pub(crate) fn animation_events(&self, events: Vec<css::AnimationEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        if self
+            .commands
+            .send(PageCommand::AnimationEvents(events))
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped animation events");
+        }
+    }
+
+    /// Moves page focus for a pointer press on `target` (a hit test, or
+    /// `None` for the page background).
+    pub(crate) fn pointer_down(&self, target: Option<NodeID>) {
+        if self
+            .commands
+            .send(PageCommand::PointerDown(target))
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped pointer press");
+        }
+    }
+
+    /// Delivers a key press (`keydown`, then its default action, such as
+    /// typing into the focused text control) and waits up to a second for
+    /// the outcome. A page that does not answer is treated as allowing the
+    /// key without handling it.
+    pub(crate) fn key(&self, input: browser::KeyInput) -> browser::KeyOutcome {
+        let unhandled = browser::KeyOutcome {
+            allowed: true,
+            handled: false,
+        };
         let (response, receiver) = mpsc::channel();
         if self
             .commands
-            .send(PageCommand::Keydown {
-                key,
-                code,
-                location,
-                ctrl_key,
-                shift_key,
-                alt_key,
-                meta_key,
-                repeat,
-                response,
-            })
+            .send(PageCommand::Key { input, response })
             .is_err()
         {
-            log::warn!("page session is not running; dropped keydown");
-            return true;
+            log::warn!("page session is not running; dropped key press");
+            return unhandled;
         }
         receiver
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap_or(true)
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or(unhandled)
+    }
+
+    /// Pastes `text` into the focused text control.
+    pub(crate) fn insert_text(&self, text: String) {
+        if self.commands.send(PageCommand::InsertText(text)).is_err() {
+            log::warn!("page session is not running; dropped paste");
+        }
+    }
+
+    /// Cuts the focused text control's selection and returns it.
+    pub(crate) fn cut(&self) -> Option<String> {
+        let (response, receiver) = mpsc::channel();
+        self.commands.send(PageCommand::Cut(response)).ok()?;
+        receiver
+            .recv_timeout(Duration::from_millis(250))
+            .ok()
+            .flatten()
+    }
+
+    /// Reports focus and text-control changes of the next loaded page to
+    /// `changed`, like [`Self::watch_dom`] does for the DOM.
+    pub(crate) fn watch_focus(&self, changed: FocusChanged) {
+        if self
+            .commands
+            .send(PageCommand::WatchFocus(changed))
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped focus watcher");
+        }
+    }
+
+    /// The page's focus as of the last command the session finished.
+    pub(crate) fn focus(&self) -> PageFocus {
+        self.focus
+            .lock()
+            .map_or_else(|_| PageFocus::default(), |focus| focus.clone())
+    }
+
+    /// Evaluates a DevTools command in the live page realm and returns its value.
+    pub(crate) fn evaluate_console(
+        &self,
+        source: String,
+    ) -> Result<mpsc::Receiver<Result<String, String>>, String> {
+        let (response, receiver) = mpsc::channel();
+        self.commands
+            .send(PageCommand::EvaluateConsole { source, response })
+            .map_err(|_| "page session is not running".to_owned())?;
+        Ok(receiver)
+    }
+
+    /// Reads every Storage-tab area of the live page and returns the panel
+    /// snapshot. `None` when no page session is loaded, or when the session
+    /// does not answer within [`STORAGE_TIMEOUT`] (a busy page never
+    /// freezes the UI thread).
+    pub(crate) fn storage_snapshot(&self) -> Option<crate::storage_panel::StorageSnapshot> {
+        self.storage_request(None, Vec::new())
+    }
+
+    /// Performs a Storage-tab intent against the live page (with the key and
+    /// value collected by the shell for Add/Edit) and returns the refreshed
+    /// panel snapshot of every category. `None` when no page session is
+    /// loaded or it does not answer within [`STORAGE_TIMEOUT`].
+    ///
+    /// An intent for an origin other than the loaded page's is not applied;
+    /// the current page's snapshot is returned instead. When an action
+    /// fails, the affected category shows the error and later actions of the
+    /// same intent are skipped.
+    pub(crate) fn apply_storage_intent(
+        &self,
+        intent: crate::storage_panel::StorageActionIntent,
+        edit: Option<crate::storage_source::StorageEdit>,
+    ) -> Option<crate::storage_panel::StorageSnapshot> {
+        let origin = crate::storage_source::intent_origin(&intent).map(str::to_owned);
+        let actions = crate::storage_source::bridge_actions(&intent, edit);
+        self.storage_request(origin, actions)
+    }
+
+    fn storage_request(
+        &self,
+        origin: Option<String>,
+        actions: Vec<(browser::StorageKind, browser::StorageAction)>,
+    ) -> Option<crate::storage_panel::StorageSnapshot> {
+        let (response, receiver) = mpsc::channel();
+        self.commands
+            .send(PageCommand::Storage {
+                origin,
+                actions,
+                response,
+            })
+            .ok()?;
+        match receiver.recv_timeout(STORAGE_TIMEOUT) {
+            Ok(snapshots) => snapshots.map(crate::storage_source::panel_snapshot),
+            Err(error) => {
+                log::debug!("page session did not answer the storage request: {error}");
+                None
+            }
+        }
     }
 
     /// Dispatches a trusted native `keyup` event to the current page.
@@ -1139,8 +1853,9 @@ impl PageEvents {
     /// Call this before [`Self::load_with_viewport`]; it applies to that load
     /// and lasts until [`Self::unload`]. Script changes are checked after the
     /// page's scripts run and after every click, so the shell can lay out
-    /// the live tree. Timers never run on the session thread, so changes from
-    /// `setTimeout` or `setInterval` callbacks are not reported.
+    /// the live tree. The session thread also runs the page's event loop
+    /// (timers, animation frames, inserted scripts) and reports the changes
+    /// those tasks make the same way.
     pub(crate) fn watch_dom(&self, changed: DomChanged) {
         if self.commands.send(PageCommand::WatchDom(changed)).is_err() {
             log::warn!("page session is not running; dropped DOM watcher");
@@ -1173,32 +1888,158 @@ impl PageEvents {
             .recv_timeout(std::time::Duration::from_millis(250))
             .ok()
     }
+
+    /// A handle that another thread, such as the MCP server, uses to reach
+    /// this tab's page session. It stays valid across navigations: it always
+    /// talks to whichever document the session holds when a command arrives.
+    pub(crate) fn handle(&self) -> PageHandle {
+        PageHandle {
+            commands: self.commands.clone(),
+            script_error: Arc::clone(&self.script_error),
+        }
+    }
 }
 
-/// Sends the session's DOM to `watcher` when it differs from `shown`, the
-/// tree the shell last laid out, and remembers it as shown.
+/// Blocking access to a tab's page session from a thread other than the UI
+/// thread, for automation clients such as the MCP server.
+///
+/// Every method waits up to `timeout` for the session thread. Never call
+/// these from the UI thread: a script waiting on an `alert` dialog holds the
+/// session until the UI thread shows that dialog, so waiting there would
+/// deadlock.
+#[derive(Clone)]
+pub(crate) struct PageHandle {
+    commands: mpsc::Sender<PageCommand>,
+    script_error: Arc<Mutex<Option<String>>>,
+}
+
+impl PageHandle {
+    fn request<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<T>) -> PageCommand,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (sender, receiver) = mpsc::channel();
+        self.commands
+            .send(command(sender))
+            .map_err(|_| "the page session has stopped".to_owned())?;
+        receiver.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => format!(
+                "the page did not answer within {} seconds; it may be waiting for a dialog \
+                 in the browser window",
+                timeout.as_secs_f64()
+            ),
+            mpsc::RecvTimeoutError::Disconnected => "the page session has stopped".to_owned(),
+        })
+    }
+
+    /// Waits until the session has handled every earlier command, such as a
+    /// queued page load, then returns that page's first startup script error.
+    pub(crate) fn settle(&self, timeout: Duration) -> Result<Option<String>, String> {
+        self.request(PageCommand::Flush, timeout)?;
+        Ok(self.script_error.lock().map_or(None, |error| error.clone()))
+    }
+
+    /// Evaluates `source` in the current document and returns its completion
+    /// value as a string, or the script's error message.
+    pub(crate) fn evaluate(&self, source: &str, timeout: Duration) -> Result<String, String> {
+        let source = source.to_owned();
+        self.request(|reply| PageCommand::Evaluate { source, reply }, timeout)?
+    }
+
+    /// A copy of the live DOM, or `None` when no document has loaded.
+    pub(crate) fn document(&self, timeout: Duration) -> Result<Option<html::HTMLDocument>, String> {
+        self.request(PageCommand::Document, timeout)
+    }
+
+    /// Clicks `node`; returns `false` when a listener called
+    /// `preventDefault()`.
+    pub(crate) fn click(&self, node: NodeID, timeout: Duration) -> Result<bool, String> {
+        self.request(|reply| PageCommand::ClickNode { node, reply }, timeout)
+    }
+
+    /// Focuses `node` when given, then types `text` key by key.
+    pub(crate) fn type_text(
+        &self,
+        node: Option<NodeID>,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let text = text.to_owned();
+        self.request(|reply| PageCommand::TypeText { node, text, reply }, timeout)?
+    }
+
+    /// Presses one key and returns what the page did with it.
+    pub(crate) fn press_key(
+        &self,
+        input: browser::KeyInput,
+        timeout: Duration,
+    ) -> Result<browser::KeyOutcome, String> {
+        self.request(|reply| PageCommand::PressKey { input, reply }, timeout)?
+    }
+}
+
+/// The tree and style sheets the shell last laid out a page with.
+type ShownDom = (html::HTMLDocument, Option<Vec<String>>);
+
+/// Sends the session's DOM and style sheets to `watcher` when they differ
+/// from `shown`, what the shell last laid out, and remembers them as shown.
 fn report_dom_change(
     session: &browser::PageSession,
-    shown: &mut Option<html::HTMLDocument>,
+    shown: &mut Option<ShownDom>,
     watcher: Option<&DomChanged>,
 ) {
     let Some(watcher) = watcher else {
         return;
     };
-    let live = session.live_document();
+    // Typed and script-set control values are laid out as their markup.
+    let live = (
+        session.rendering_document(),
+        session.rendering_stylesheets(),
+    );
     if shown.as_ref() == Some(&live) {
         return;
     }
-    log::debug!("page script changed the DOM; relaying it for layout");
+    log::debug!("page script changed the DOM or its styles; relaying them for layout");
     *shown = Some(live.clone());
-    watcher(live);
+    watcher(live.0, live.1.map(Arc::from));
 }
 
-fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<Option<String>>) {
-    let mut session = None;
+/// Publishes the session's focus to `slot` and, when it differs from
+/// `shown`, to `watcher`.
+fn report_focus_change(
+    session: &browser::PageSession,
+    shown: &mut Option<PageFocus>,
+    watcher: Option<&FocusChanged>,
+    slot: &Mutex<PageFocus>,
+) {
+    let focus = PageFocus {
+        node: session.focused_element(),
+        text: session.focused_text_control(),
+    };
+    if let Ok(mut slot) = slot.lock() {
+        slot.clone_from(&focus);
+    }
+    if shown.as_ref() == Some(&focus) {
+        return;
+    }
+    *shown = Some(focus.clone());
+    if let Some(watcher) = watcher {
+        watcher(focus);
+    }
+}
+
+fn run_page_events(
+    commands: mpsc::Receiver<PageCommand>,
+    script_error: &Mutex<Option<String>>,
+    focus_slot: &Mutex<PageFocus>,
+) {
+    let mut session: Option<browser::PageSession> = None;
     // The tree the shell lays out and who to tell when scripts change it.
-    let mut shown: Option<html::HTMLDocument> = None;
+    let mut shown: Option<ShownDom> = None;
     let mut watcher: Option<DomChanged> = None;
+    let mut shown_focus: Option<PageFocus> = None;
+    let mut focus_watcher: Option<FocusChanged> = None;
     let mut performance: Option<Arc<Mutex<PerformanceLog>>> = None;
     let record = |log: &Option<Arc<Mutex<PerformanceLog>>>, event: TimelineEvent| {
         if let Some(log) = log
@@ -1207,12 +2048,57 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
             log.record(event);
         }
     };
-    while let Ok(command) = commands.recv() {
+    loop {
+        // Sleep until the next command or the page's next task (timer,
+        // animation frame, or script download), whichever comes first.
+        let deadline = session
+            .as_ref()
+            .and_then(browser::PageSession::next_task_deadline);
+        let command = match deadline {
+            Some(deadline) => match commands
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+        let Some(command) = command else {
+            if let Some(session) = &session {
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Event loop tasks", || {
+                        session.run_pending_tasks()
+                    });
+                match result {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        record(&performance, event);
+                        report_dom_change(session, &mut shown, watcher.as_ref());
+                    }
+                    Err(error) => log::warn!("page event loop failed: {error}"),
+                }
+            }
+            continue;
+        };
         match command {
             PageCommand::Unload => {
+                if let Some(session) = &session
+                    && let Err(error) = session.dispatch_unload()
+                {
+                    log::warn!("page unload failed; discarding the document anyway: {error}");
+                }
                 session = None;
                 shown = None;
                 watcher = None;
+                shown_focus = None;
+                focus_watcher = None;
+                if let Ok(mut slot) = focus_slot.lock() {
+                    *slot = PageFocus::default();
+                }
                 performance = None;
                 set_script_error(script_error, None);
             }
@@ -1225,15 +2111,16 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 viewport,
                 navigate,
                 performance: log,
+                fetch_observer,
             } => {
                 log::debug!("page session loading {}", page.url);
                 performance = log;
                 // A previous page's failure must not be blamed on this one.
                 set_script_error(script_error, None);
-                let controller = browser::request_controller(None);
+                let controller = runtime.request_controller(None);
                 let (result, event) =
                     TimelineEvent::measure(EventCategory::Script, "Evaluate scripts", || {
-                        runtime.open_page_with_viewport_and_navigation(
+                        runtime.open_page_with_fetch_observer(
                             &page,
                             console,
                             alert_sink,
@@ -1242,6 +2129,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                             device_pixel_ratio,
                             viewport,
                             navigate,
+                            fetch_observer,
                         )
                     });
                 record(&performance, event);
@@ -1250,9 +2138,21 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                         let error = loaded
                             .initial_script_errors()
                             .first()
-                            .map(ToString::to_string);
-                        shown = Some(html::parse_raw_html(page.html.clone()));
+                            .map(js::JsError::describe);
+                        // The first layout used the loaded markup and sheets.
+                        shown = Some((
+                            html::parse_raw_html(&page.html),
+                            loaded
+                                .rendering_stylesheets()
+                                .map(|_| page.stylesheets.clone()),
+                        ));
                         report_dom_change(&loaded, &mut shown, watcher.as_ref());
+                        report_focus_change(
+                            &loaded,
+                            &mut shown_focus,
+                            focus_watcher.as_ref(),
+                            focus_slot,
+                        );
                         session = Some(loaded);
                         set_script_error(script_error, error);
                     }
@@ -1279,7 +2179,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     log::warn!("could not update window.devicePixelRatio: {error}");
                 }
             }
-            PageCommand::Click(target) => {
+            PageCommand::Click(target, modifiers) => {
                 log::trace!("page click dispatched: {target:?}");
                 let Some(session) = &session else {
                     continue;
@@ -1288,7 +2188,7 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     EventCategory::Script,
                     "Click listeners",
                     || match target {
-                        Some(node) => session.dispatch_click_at(node),
+                        Some(node) => session.dispatch_click_at_with_modifiers(node, modifiers),
                         None => session.dispatch_click(),
                     },
                 );
@@ -1297,38 +2197,31 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     log::warn!("page click failed: {error}");
                 }
                 report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
             }
-            PageCommand::Keydown {
-                key,
-                code,
-                location,
-                ctrl_key,
-                shift_key,
-                alt_key,
-                meta_key,
-                repeat,
-                response,
-            } => {
-                let Some(session) = &session else {
-                    let _ = response.send(true);
-                    continue;
+            PageCommand::EvaluateConsole { source, response } => {
+                let result = if let Some(session) = &mut session {
+                    let result = session
+                        .evaluate_script(&source)
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string());
+                    report_dom_change(session, &mut shown, watcher.as_ref());
+                    report_focus_change(
+                        session,
+                        &mut shown_focus,
+                        focus_watcher.as_ref(),
+                        focus_slot,
+                    );
+                    result
+                } else {
+                    Err("no page is loaded".to_owned())
                 };
-                let (result, event) =
-                    TimelineEvent::measure(EventCategory::Script, "Keydown listeners", || {
-                        session.dispatch_keydown(
-                            &key, &code, location, ctrl_key, shift_key, alt_key, meta_key, repeat,
-                        )
-                    });
-                record(&performance, event);
-                let allowed = match result {
-                    Ok(allowed) => allowed,
-                    Err(error) => {
-                        log::warn!("page keydown failed: {error}");
-                        true
-                    }
-                };
-                let _ = response.send(allowed);
-                report_dom_change(session, &mut shown, watcher.as_ref());
+                let _ = response.send(result);
             }
             PageCommand::Keyup {
                 key,
@@ -1361,8 +2254,134 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                 };
                 let _ = response.send(allowed);
                 report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
             }
             PageCommand::WatchDom(changed) => watcher = Some(changed),
+            PageCommand::WatchFocus(changed) => focus_watcher = Some(changed),
+            PageCommand::PointerDown(target) => {
+                let Some(session) = &session else {
+                    continue;
+                };
+                if let Err(error) = session.focus_at(target) {
+                    log::warn!("page focus change failed: {error}");
+                }
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::Key { input, response } => {
+                let Some(session) = &session else {
+                    let _ = response.send(browser::KeyOutcome {
+                        allowed: true,
+                        handled: false,
+                    });
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Keydown listeners", || {
+                        session.press_key(&input)
+                    });
+                record(&performance, event);
+                let outcome = result.unwrap_or_else(|error| {
+                    log::warn!("page key press failed: {error}");
+                    browser::KeyOutcome {
+                        allowed: true,
+                        handled: false,
+                    }
+                });
+                // Publish the caret before answering, so the shell paints it.
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+                let _ = response.send(outcome);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::InsertText(text) => {
+                let Some(session) = &session else {
+                    continue;
+                };
+                if let Err(error) = session.insert_text(&text) {
+                    log::warn!("page paste failed: {error}");
+                }
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::Cut(response) => {
+                let Some(session) = &session else {
+                    let _ = response.send(None);
+                    continue;
+                };
+                let text = session.cut_selection().unwrap_or_else(|error| {
+                    log::warn!("page cut failed: {error}");
+                    None
+                });
+                let _ = response.send(text);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::TypeText { node, text, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let result = (|| {
+                    if let Some(node) = node
+                        && !session.focus_element(node)?
+                    {
+                        return Ok(Err("the element cannot take focus".to_owned()));
+                    }
+                    session.type_text(&text).map(Ok)
+                })()
+                .unwrap_or_else(|error| Err(error.to_string()));
+                let _ = reply.send(result);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::PressKey { input, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let result = session
+                    .press_key(&input)
+                    .and_then(|outcome| session.release_key(&input).map(|_| outcome))
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(result);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
             PageCommand::Flush(sender) => {
                 let _ = sender.send(());
             }
@@ -1372,8 +2391,125 @@ fn run_page_events(commands: mpsc::Receiver<PageCommand>, script_error: &Mutex<O
                     .map_or_else(String::new, browser::PageSession::document_html);
                 let _ = sender.send(html);
             }
+            PageCommand::Storage {
+                origin,
+                actions,
+                response,
+            } => {
+                let snapshots = session
+                    .as_ref()
+                    .map(|session| apply_storage_actions(session, origin.as_deref(), actions));
+                let _ = response.send(snapshots);
+            }
+            PageCommand::Evaluate { source, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(Err("no document is loaded in this tab".to_owned()));
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Automation script", || {
+                        session.evaluate_script(&source)
+                    });
+                record(&performance, event);
+                let _ = reply.send(
+                    result
+                        .map(|value| value.to_string())
+                        .map_err(|error| error.to_string()),
+                );
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
+            PageCommand::Document(reply) => {
+                let _ = reply.send(session.as_ref().map(browser::PageSession::live_document));
+            }
+            PageCommand::AnimationEvents(events) => {
+                let Some(session) = &session else {
+                    continue;
+                };
+                let (result, event) = TimelineEvent::measure(
+                    EventCategory::Script,
+                    "Animation event listeners",
+                    || session.dispatch_animation_events(&events),
+                );
+                record(&performance, event);
+                if let Err(error) = result {
+                    log::warn!("animation events failed: {error}");
+                }
+                report_dom_change(session, &mut shown, watcher.as_ref());
+            }
+            PageCommand::ClickNode { node, reply } => {
+                let Some(session) = &session else {
+                    let _ = reply.send(true);
+                    continue;
+                };
+                let (result, event) =
+                    TimelineEvent::measure(EventCategory::Script, "Click listeners", || {
+                        session.dispatch_click_at(node)
+                    });
+                record(&performance, event);
+                let allowed = match result {
+                    Ok(js::Value::Boolean(allowed)) => allowed,
+                    Ok(_) => true,
+                    Err(error) => {
+                        log::warn!("page click failed: {error}");
+                        true
+                    }
+                };
+                let _ = reply.send(allowed);
+                report_dom_change(session, &mut shown, watcher.as_ref());
+                report_focus_change(
+                    session,
+                    &mut shown_focus,
+                    focus_watcher.as_ref(),
+                    focus_slot,
+                );
+            }
         }
     }
+}
+
+/// Applies storage `actions` to `session`, stopping at the first failure,
+/// then reads every storage area. A failed area reports the action's error
+/// instead of its re-read contents so the panel shows why the change failed.
+/// When `origin` names a different origin than the session's, nothing is
+/// applied.
+fn apply_storage_actions(
+    session: &browser::PageSession,
+    origin: Option<&str>,
+    actions: Vec<(browser::StorageKind, browser::StorageAction)>,
+) -> Vec<browser::StorageSnapshot> {
+    // Every snapshot carries the session's origin; IndexedDB reads are free
+    // because the runtime does not implement it.
+    let session_origin = session
+        .storage_snapshot(browser::StorageKind::IndexedDb)
+        .origin;
+    let mut failure = None;
+    if origin.is_none_or(|origin| origin == session_origin) {
+        for (kind, action) in actions {
+            if matches!(action, browser::StorageAction::Refresh) {
+                continue;
+            }
+            let result = session.apply_storage_action(kind, action);
+            if matches!(result.availability, browser::StorageAvailability::Error(_)) {
+                failure = Some(result);
+                break;
+            }
+        }
+    } else if !actions.is_empty() {
+        log::debug!("storage intent for {origin:?} ignored; page origin is {session_origin}");
+    }
+    crate::storage_source::ALL_KINDS
+        .into_iter()
+        .map(|kind| match failure.take_if(|failed| failed.kind == kind) {
+            Some(failed) => failed,
+            None => session.storage_snapshot(kind),
+        })
+        .collect()
 }
 
 fn set_script_error(slot: &Mutex<Option<String>>, error: Option<String>) {
@@ -1412,6 +2548,11 @@ pub(crate) fn render_page_with_find(
     dark: bool,
 ) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(width, height)?;
+    if find.is_none() && layout.selection.get().is_none() && layout.fonts.default_font().is_some() {
+        render_cached(&mut pixmap, layout, scale_factor, scroll_y);
+        draw_scrollbar(&mut pixmap, layout, scale_factor, scroll_y);
+        return Some(pixmap);
+    }
     log::trace!("rendering page {width}x{height} at scale {scale_factor}, scroll {scroll_y}");
     let frame = compose_frame_with_find(layout, width, height, scale_factor, scroll_y, find, dark);
     // Device pixels per frame pixel: 1 when the frame is already at device
@@ -1440,6 +2581,64 @@ pub(crate) fn render_page_with_find(
     }
     draw_scrollbar(&mut pixmap, layout, scale_factor, scroll_y);
     Some(pixmap)
+}
+
+/// Fills `pixmap` with the viewport at `scroll_y` from the layout's cached
+/// raster band, rasterizing a new band (the viewport plus half a viewport
+/// of margin above and below) only when the viewport leaves the old one.
+///
+/// The result matches a direct render: the band is painted at a whole
+/// device-pixel offset, as [`compose_frame_with_find`] snaps the scroll.
+/// Only used without find highlights or a selection, which paint extra
+/// content on top of the page.
+fn render_cached(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, scroll_y: f32) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let scale = scale_factor as f32;
+    let offset = (scroll_y.max(0.0) * scale).round() as u32;
+    let mut slot = layout.band.borrow_mut();
+    let fits = |band: &RasterBand| {
+        band.width == width
+            && band.scale == scale.to_bits()
+            && band.top <= offset
+            && offset + height <= band.top + band.height
+    };
+    if !slot.as_ref().is_some_and(fits) {
+        let top = offset.saturating_sub(height / 2);
+        let band_height = height * 2;
+        log::trace!("rasterizing band at {top}, {band_height} tall");
+        let list = paint::paint_document_band(
+            &layout.tree,
+            top as f32 / scale,
+            band_height as f32 / scale,
+            |_| Vec::new(),
+        );
+        let mut frame = Compositor::new(width, band_height).compose_page(
+            &list,
+            &layout.fonts,
+            &layout.images,
+            scale,
+        );
+        // Composite onto the white page once so every scroll step is a copy.
+        for rgba in frame.pixels.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(rgba[3]);
+            for value in &mut rgba[..3] {
+                *value = ((u32::from(*value) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+            rgba[3] = 255;
+        }
+        *slot = Some(RasterBand {
+            width,
+            scale: scale.to_bits(),
+            top,
+            height: band_height,
+            pixels: frame.pixels,
+        });
+    }
+    let band = slot.as_ref().expect("the band was just rasterized");
+    let row_bytes = width as usize * 4;
+    let first = (offset - band.top) as usize * row_bytes;
+    let rows = &band.pixels[first..first + height as usize * row_bytes];
+    pixmap.data_mut().copy_from_slice(rows);
 }
 
 /// Draws an overlay scrollbar thumb along the right edge of the page when
@@ -1481,6 +2680,10 @@ fn draw_scrollbar(pixmap: &mut Pixmap, layout: &PageLayout, scale_factor: f64, s
 }
 
 #[cfg(test)]
+#[path = "content_coverage_tests.rs"]
+mod coverage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1496,6 +2699,233 @@ mod tests {
 
     fn test_runtime() -> BrowserRuntime {
         BrowserRuntime::in_memory()
+    }
+
+    #[test]
+    fn console_commands_share_the_live_page_realm() {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<script>var pageValue = 40;</script>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec!["var pageValue = 40;".into()],
+            resources: Default::default(),
+        };
+        events.load_with_viewport(
+            &page,
+            Arc::new(NoopConsole),
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+            None,
+            Arc::new(|_, _| {}),
+            None,
+        );
+        let first = events.evaluate_console("pageValue + 2".into()).unwrap();
+        assert_eq!(
+            first
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("42".into())
+        );
+        let mutation = events.evaluate_console("pageValue = 100".into()).unwrap();
+        assert_eq!(
+            mutation
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("100".into())
+        );
+        let read_back = events.evaluate_console("pageValue".into()).unwrap();
+        assert_eq!(
+            read_back
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("100".into())
+        );
+    }
+
+    #[test]
+    fn unloading_a_page_dispatches_window_unload_before_discarding_session() {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<main></main>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec![
+                "window.onunload = function () { alert('unloaded'); throw 'unload failure'; };"
+                    .into(),
+            ],
+            resources: Default::default(),
+        };
+        let (alerts, received) = std::sync::mpsc::channel();
+        struct RecordingAlert(std::sync::mpsc::Sender<String>);
+        impl AlertSink for RecordingAlert {
+            fn alert(&self, message: &str) {
+                let _ = self.0.send(message.to_owned());
+            }
+        }
+        events.load(&page, Arc::new(RecordingAlert(alerts)), test_runtime(), 1.0);
+        let settled = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            settled
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("1".into())
+        );
+
+        events.unload();
+        assert_eq!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "unloaded"
+        );
+        let after = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            after
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Err("no page is loaded".into())
+        );
+    }
+
+    /// Loads `script` into a fresh session for `https://storage.example/`
+    /// and waits until the session has run it.
+    fn storage_page(script: &str) -> PageEvents {
+        let events = PageEvents::new();
+        let page = Page {
+            url: "https://storage.example/".into(),
+            html: "<html><body></body></html>".into(),
+            stylesheets: Vec::new(),
+            scripts: vec![script.into()],
+            resources: Default::default(),
+        };
+        events.load(&page, test_alert_sink(), test_runtime(), 1.0);
+        let settled = events.evaluate_console("1".into()).unwrap();
+        assert_eq!(
+            settled
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("1".into())
+        );
+        events
+    }
+
+    fn local_rows(
+        snapshot: &crate::storage_panel::StorageSnapshot,
+    ) -> Vec<crate::storage_panel::StorageRow> {
+        let local = snapshot
+            .categories
+            .iter()
+            .find(|c| c.category == crate::storage_panel::StorageCategory::LocalStorage)
+            .expect("local storage category");
+        assert_eq!(local.origins.len(), 1);
+        assert_eq!(local.origins[0].origin, "https://storage.example");
+        local.origins[0].rows.clone()
+    }
+
+    #[test]
+    fn storage_snapshot_is_none_without_a_loaded_page() {
+        assert_eq!(PageEvents::new().storage_snapshot(), None);
+    }
+
+    #[test]
+    fn storage_snapshot_reads_and_intents_change_the_live_page() {
+        use crate::storage_panel::{StorageActionIntent, StorageCategory, StorageRow};
+        use crate::storage_source::StorageEdit;
+
+        let events = storage_page("localStorage.setItem('theme', 'dark');");
+        let snapshot = events.storage_snapshot().expect("page is loaded");
+        assert_eq!(snapshot.categories.len(), StorageCategory::ALL.len());
+        assert_eq!(
+            local_rows(&snapshot),
+            vec![StorageRow::new("theme", "dark")]
+        );
+
+        let renamed = events
+            .apply_storage_intent(
+                StorageActionIntent::Edit {
+                    category: StorageCategory::LocalStorage,
+                    origin: "https://storage.example".into(),
+                    row: StorageRow::new("theme", "dark"),
+                },
+                Some(StorageEdit {
+                    key: "mode".into(),
+                    value: "light".into(),
+                }),
+            )
+            .expect("page is loaded");
+        assert_eq!(local_rows(&renamed), vec![StorageRow::new("mode", "light")]);
+        let script_view = events
+            .evaluate_console("localStorage.getItem('mode')".into())
+            .unwrap();
+        assert_eq!(
+            script_view
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok("light".into())
+        );
+
+        let deleted = events
+            .apply_storage_intent(
+                StorageActionIntent::Delete {
+                    category: StorageCategory::LocalStorage,
+                    origin: "https://storage.example".into(),
+                    key: "mode".into(),
+                },
+                None,
+            )
+            .expect("page is loaded");
+        assert!(local_rows(&deleted).is_empty());
+    }
+
+    #[test]
+    fn a_failed_storage_action_shows_its_error_on_the_category() {
+        use crate::storage_panel::{StorageActionIntent, StorageCategory, StorageState};
+        use crate::storage_source::StorageEdit;
+
+        // Cookie access is denied until the user grants the permission.
+        let events = storage_page("");
+        let snapshot = events
+            .apply_storage_intent(
+                StorageActionIntent::Add {
+                    category: StorageCategory::Cookies,
+                    origin: "https://storage.example".into(),
+                },
+                Some(StorageEdit {
+                    key: "sid".into(),
+                    value: "abc".into(),
+                }),
+            )
+            .expect("page is loaded");
+        let cookies = snapshot
+            .categories
+            .iter()
+            .find(|c| c.category == StorageCategory::Cookies)
+            .expect("cookie category");
+        assert_eq!(
+            cookies.origins[0].state,
+            StorageState::Error("Storage access is blocked for this site".into())
+        );
+        assert!(cookies.origins[0].rows.is_empty());
+    }
+
+    #[test]
+    fn storage_intents_for_another_origin_are_not_applied() {
+        use crate::storage_panel::{StorageActionIntent, StorageCategory, StorageRow};
+
+        let events = storage_page("localStorage.setItem('keep', 'me');");
+        let snapshot = events
+            .apply_storage_intent(
+                StorageActionIntent::Delete {
+                    category: StorageCategory::LocalStorage,
+                    origin: "https://other.example".into(),
+                    key: "keep".into(),
+                },
+                None,
+            )
+            .expect("page is loaded");
+        assert_eq!(local_rows(&snapshot), vec![StorageRow::new("keep", "me")]);
     }
 
     /// The color the welcome stylesheet gives `property` in its rule for
@@ -1604,7 +3034,7 @@ mod tests {
             "/System/Library/Fonts/Helvetica.ttc",
         ])
         .expect("macOS page font");
-        let doc = html::parse_raw_html("<body><p>WiWi</p></body>".into());
+        let doc = html::parse_raw_html("<body><p>WiWi</p></body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -1690,7 +3120,7 @@ mod tests {
                 }
             }
         }
-        let doc = html::parse_raw_html("<body>WiWi</body>".into());
+        let doc = html::parse_raw_html("<body>WiWi</body>");
         let styles = css::style_document(&doc, &[]);
         let tree = layout::layout_document(
             &doc,
@@ -2052,6 +3482,37 @@ mod tests {
     }
 
     #[test]
+    fn css_animation_frames_collect_start_iteration_and_end_events() {
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<div id='box'></div>".into(),
+            stylesheets: vec![
+                "@keyframes grow { from { height: 0 } to { height: 10px } } \
+                 #box { animation: grow 1s linear 2 }"
+                    .into(),
+            ],
+            scripts: Vec::new(),
+            resources: Default::default(),
+        };
+        let mut layout = PageLayout::new(&page, 100, 100);
+        let kinds = |layout: &mut PageLayout| {
+            layout
+                .take_animation_events()
+                .into_iter()
+                .map(|event| (event.kind.event_type(), event.elapsed_time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&mut layout), [("animationstart", 0.0)]);
+        layout.animate(Duration::from_millis(500));
+        assert!(kinds(&mut layout).is_empty());
+        layout.animate(Duration::from_millis(1500));
+        assert_eq!(kinds(&mut layout), [("animationiteration", 1.0)]);
+        layout.animate(Duration::from_millis(2500));
+        assert_eq!(kinds(&mut layout), [("animationend", 2.0)]);
+        assert!(!layout.is_animating());
+    }
+
+    #[test]
     fn a_click_after_load_runs_the_document_listener() {
         struct Recording {
             messages: std::sync::Mutex<Vec<String>>,
@@ -2096,11 +3557,87 @@ mod tests {
     }
 
     #[test]
+    fn page_handle_reads_runs_scripts_and_clicks_from_another_thread() {
+        let events = PageEvents::new();
+        let (dom_sender, relayed) = mpsc::channel();
+        events.watch_dom(Arc::new(move |dom, _| {
+            let _ = dom_sender.send(dom);
+        }));
+        events.load(
+            &Page {
+                url: String::new(),
+                html: "<main><p id='out'>Ready</p><button id='go'>Go</button>\
+                       <a id='stop' href='/x'>x</a></main>"
+                    .into(),
+                stylesheets: Vec::new(),
+                scripts: vec![
+                    "document.getElementById('go').addEventListener('click', function () {\n\
+                       document.getElementById('out').textContent = 'Clicked';\n\
+                     });\n\
+                     document.getElementById('stop').addEventListener('click', function (e) {\n\
+                       e.preventDefault();\n\
+                     });\n\
+                     throw new Error('late');"
+                        .into(),
+                ],
+                resources: Default::default(),
+            },
+            test_alert_sink(),
+            test_runtime(),
+            1.0,
+        );
+        let handle = events.handle();
+        let timeout = Duration::from_secs(5);
+        // The MCP server calls these from its own thread.
+        let (startup_error, allowed, blocked, text, failure) = thread::spawn(move || {
+            let startup_error = handle.settle(timeout).unwrap();
+            let document = handle
+                .document(timeout)
+                .unwrap()
+                .expect("a document loaded");
+            let go = document.get_element_by_id("go").unwrap();
+            let stop = document.get_element_by_id("stop").unwrap();
+            let allowed = handle.click(go, timeout).unwrap();
+            let blocked = handle.click(stop, timeout).unwrap();
+            let text = handle.evaluate("document.getElementById('out').textContent", timeout);
+            let failure = handle.evaluate("throw new Error('nope')", timeout);
+            (startup_error, allowed, blocked, text, failure)
+        })
+        .join()
+        .unwrap();
+
+        assert!(startup_error.is_some_and(|error| error.contains("late")));
+        assert!(allowed, "no listener prevented the button's default action");
+        assert!(!blocked, "the link's listener called preventDefault()");
+        assert_eq!(text, Ok("Clicked".to_owned()));
+        assert!(failure.is_err_and(|error| error.contains("nope")));
+        // The click's DOM change reached the shell for layout.
+        assert!(
+            relayed
+                .try_iter()
+                .any(|dom: html::HTMLDocument| dom.inner_html().contains("Clicked"))
+        );
+    }
+
+    #[test]
+    fn page_handle_without_a_document_reports_it() {
+        let handle = PageEvents::new().handle();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(handle.document(timeout), Ok(None));
+        assert_eq!(handle.settle(timeout), Ok(None));
+        assert!(
+            handle
+                .evaluate("1", timeout)
+                .is_err_and(|error| error.contains("no document"))
+        );
+    }
+
+    #[test]
     fn clicking_the_welcome_oak_toggle_relays_the_changed_dom() {
         let page = browser::welcome_page();
         let (width, height) = (1280, 800);
         let layout = PageLayout::new(&page, width, height);
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let blue = parsed
             .get_element_by_id("pick-blue")
             .expect("welcome page has #pick-blue");
@@ -2133,7 +3670,7 @@ mod tests {
 
         let (changed_tx, changed_rx) = mpsc::channel();
         let events = PageEvents::new();
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = changed_tx.send(dom);
         }));
         events.load(&page, test_alert_sink(), test_runtime(), 1.0);
@@ -2174,6 +3711,95 @@ mod tests {
         assert!(find(&layout.tree.root, oak(&dom, "oak-blue")).is_none());
         assert!(find(&blue_oak.tree.root, oak(&dom, "oak-blue")).is_some());
         assert!(find(&blue_oak.tree.root, oak(&dom, "oak-green")).is_none());
+    }
+
+    #[test]
+    fn typing_into_a_page_field_relays_its_value_and_moves_the_caret() {
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<body style='margin:0'><input id='q' style='width:200px'></body>".into(),
+            stylesheets: Vec::new(),
+            scripts: Vec::new(),
+            resources: Default::default(),
+        };
+        let field = html::parse_raw_html(&page.html)
+            .get_element_by_id("q")
+            .expect("#q");
+        let (dom_tx, dom_rx) = mpsc::channel();
+        let (focus_tx, focus_rx) = mpsc::channel();
+        let events = PageEvents::new();
+        events.watch_dom(Arc::new(move |dom, _| {
+            let _ = dom_tx.send(dom);
+        }));
+        events.watch_focus(Arc::new(move |focus| {
+            let _ = focus_tx.send(focus);
+        }));
+        events.load(&page, test_alert_sink(), test_runtime(), 1.0);
+        events.pointer_down(Some(field));
+        for key in ["h", "i"] {
+            let outcome = events.key(browser::KeyInput::new(key));
+            assert!(outcome.allowed && outcome.handled, "{key}");
+        }
+        let focus = events.focus();
+        assert_eq!(focus.node, Some(field));
+        let state = focus.text.expect("the field is a text control");
+        assert_eq!(
+            (state.value.as_str(), state.selection.clone()),
+            ("hi", 2..2)
+        );
+        assert!(
+            std::iter::from_fn(|| focus_rx.recv_timeout(Duration::from_secs(5)).ok())
+                .any(|focus| focus.node == Some(field)),
+            "focus changes are relayed"
+        );
+
+        let dom = std::iter::from_fn(|| dom_rx.recv_timeout(Duration::from_secs(5)).ok())
+            .find(|dom| {
+                matches!(dom.get_node(field).map(|node| node.get_kind()),
+                    Some(NodeKind::Element(element))
+                        if element.get_attribute("value".into())
+                            .is_some_and(|value| value.get_value() == "hi"))
+            })
+            .expect("the typed value is relayed for layout");
+        let layout = layout_with_live(&page, &dom, 400, 100);
+        let typed = layout.text_control_overlay(&state).expect("laid out");
+        let empty = layout
+            .text_control_overlay(&browser::TextControlState {
+                value: String::new(),
+                selection: 0..0,
+                ..state.clone()
+            })
+            .expect("laid out");
+        assert!(
+            typed.caret.x > empty.caret.x + 2.0,
+            "the caret follows the typed text: {typed:?} vs {empty:?}"
+        );
+        assert!(typed.clip.contains(typed.caret.x, typed.caret.y + 1.0));
+    }
+
+    #[test]
+    fn long_field_values_scroll_to_keep_the_caret_visible() {
+        // Ten pixels per character in a 52-pixel-wide field.
+        let measure = |text: &str| Some((text.chars().count() as f32 * 10.0, 52.0));
+        let state = |value: &str, caret: usize| browser::TextControlState {
+            node: NodeID::new(1),
+            value: value.into(),
+            selection: caret..caret,
+            backward: false,
+            multiline: false,
+            password: false,
+        };
+        assert_eq!(control_scroll_offset(&state("abc", 3), 0, measure), 0);
+        assert_eq!(control_scroll_offset(&state("abcdefgh", 8), 0, measure), 3);
+        // Moving the caret left of the visible text scrolls back to it.
+        assert_eq!(control_scroll_offset(&state("abcdefgh", 1), 3, measure), 1);
+        // Deleting text scrolls back once everything fits again.
+        assert_eq!(control_scroll_offset(&state("abcd", 4), 3, measure), 0);
+        let scrolled = scrolled_control_state(&state("abcdefgh", 8), 3);
+        assert_eq!(
+            (scrolled.value.as_str(), scrolled.selection),
+            ("defgh", 5..5)
+        );
     }
 
     fn layout_with_live(
@@ -2219,6 +3845,7 @@ mod tests {
             stylesheets: vec!["body { margin: 0 } img, svg { display: block }".into()],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 images: vec![
                     browser::ImageResource {
                         src: "square.svg".into(),
@@ -2284,6 +3911,7 @@ mod tests {
             ],
             scripts: Vec::new(),
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![font("Web", &data), font("Bad", b"not a font")].into(),
                 ..Default::default()
             },
@@ -2343,11 +3971,50 @@ mod tests {
         let scrolled = render_page(&layout, 160, 120, 1.0, 400.0).unwrap();
         assert_eq!(pixel(&scrolled, 10, 60), [0, 0, 255, 255]);
 
-        let document = html::parse_raw_html(page.html.clone());
+        let document = html::parse_raw_html(&page.html);
         let bottom = document.get_element_by_id("bottom").unwrap();
         let top_node = document.get_element_by_id("top").unwrap();
         assert_eq!(layout.hit_test(10.0, 60.0, 0.0), Some(top_node));
         assert_eq!(layout.hit_test(10.0, 60.0, 400.0), Some(bottom));
+    }
+
+    #[test]
+    fn cached_band_scrolling_matches_direct_rendering() {
+        let Some(font) = OutlineFont::load_first([
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ]) else {
+            return;
+        };
+        let mut layout = PageLayout::new(&long_page(), 160, 120);
+        layout.fonts = FontCollection::new(Some(font));
+        // Steps stay inside the first band, then leave it and re-rasterize.
+        for scroll in [0.0, 1.0, 30.0, 59.0, 400.0, 401.0, 380.0, 480.0, 0.0] {
+            let cached = render_page(&layout, 160, 120, 1.0, scroll).unwrap();
+            assert!(
+                layout.band.borrow().is_some(),
+                "the cached path was not used"
+            );
+            let mut direct = Pixmap::new(160, 120).unwrap();
+            let frame = compose_frame(&layout, 160, 120, 1.0, scroll);
+            for (target, source) in direct
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(frame.pixels.as_chunks::<4>().0)
+            {
+                let alpha = u32::from(source[3]);
+                for c in 0..3 {
+                    target[c] = ((u32::from(source[c]) * alpha + 255 * (255 - alpha)) / 255) as u8;
+                }
+                target[3] = 255;
+            }
+            draw_scrollbar(&mut direct, &layout, 1.0, scroll);
+            assert_eq!(cached.data(), direct.data(), "scroll {scroll}");
+        }
     }
 
     #[test]
@@ -2597,6 +4264,7 @@ mod tests {
             stylesheets: vec!["body, p { margin: 0 } .web { font-family: Web } @keyframes grow { from { height: 0px } to { height: 40px } } #spacer { animation: grow 1s linear forwards }".into()],
             scripts: vec![],
             resources: browser::PageResources {
+                document_policy: None,
                 fonts: vec![browser::FontResource { family: "Web".into(), weight: (400,400), italic: false,
                     url: "https://font.test/web.ttf".into(), bytes: bytes.into() }].into(),
                 ..Default::default()
@@ -2700,7 +4368,7 @@ mod tests {
             ],
             resources: Default::default(),
         };
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = changed_tx.send(dom);
         }));
         events.load(&page, test_alert_sink(), test_runtime(), 1.0);
@@ -2728,7 +4396,7 @@ mod tests {
         let (changed_tx, changed_rx) = mpsc::channel();
         let events = PageEvents::new();
         let page = toggling_page();
-        events.watch_dom(Arc::new(move |dom| {
+        events.watch_dom(Arc::new(move |dom, _| {
             let _ = changed_tx.send(dom);
         }));
         events.load_with_viewport(
@@ -2748,7 +4416,7 @@ mod tests {
             "loading without script changes reports nothing"
         );
 
-        let target = html::parse_raw_html(page.html.clone())
+        let target = html::parse_raw_html(&page.html)
             .get_element_by_id("box")
             .expect("#box");
         events.click(Some(target));
@@ -2764,9 +4432,62 @@ mod tests {
     }
 
     #[test]
+    fn style_sheet_media_changed_by_a_script_reaches_the_layout() {
+        let (changed_tx, changed_rx) = mpsc::channel();
+        let events = PageEvents::new();
+        let hidden = ".x { display: none }";
+        let shown = ".x { display: block; width: 80px; height: 30px }";
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: format!(
+                "<html><head><style>{hidden}</style><style id=s media=print>{shown}</style>\
+                 </head><body><div class=x>Gmail</div>\
+                 <script>document.getElementById('s').media = 'all';</script></body></html>"
+            ),
+            stylesheets: vec![hidden.into(), format!("@media print {{\n{shown}\n}}")],
+            scripts: vec!["document.getElementById('s').media = 'all';".into()],
+            resources: browser::PageResources {
+                stylesheet_elements: Some(Arc::from([])),
+                ..Default::default()
+            },
+        };
+        events.watch_dom(Arc::new(move |dom, sheets| {
+            let _ = changed_tx.send((dom, sheets));
+        }));
+        events.load(&page, test_alert_sink(), test_runtime(), 1.0);
+        let (dom, sheets) = changed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the media change should be reported");
+        let sheets = sheets.expect("loaded pages report their live style sheets");
+        assert_eq!(&sheets[..], [hidden, shown]);
+
+        let state = css::SelectorState::default();
+        let before = PageLayout::new_with_document_state_at(
+            &page,
+            Some(&dom),
+            200,
+            100,
+            state,
+            Duration::ZERO,
+        );
+        assert!(rect_for_class(&before, "x").is_none_or(|rect| rect.width == 0.0));
+        let after = PageLayout::new_with_media(
+            &page,
+            Some(&dom),
+            Some(&sheets),
+            (200, 100),
+            PageMedia::default(),
+            state,
+            Duration::ZERO,
+        );
+        let rect = rect_for_class(&after, "x").expect("the print sheet now applies");
+        assert_eq!((rect.width, rect.height), (80.0, 30.0));
+    }
+
+    #[test]
     fn layout_uses_the_live_document_when_given() {
         let page = toggling_page();
-        let parsed = html::parse_raw_html(page.html.clone());
+        let parsed = html::parse_raw_html(&page.html);
         let target = parsed.get_element_by_id("box").expect("#box");
         let state = css::SelectorState::default();
         let original =

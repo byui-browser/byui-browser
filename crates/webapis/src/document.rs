@@ -1,10 +1,10 @@
 //! Script-visible documents and the JavaScript `document` binding.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use css::{ComputedStyles, parse_stylesheet, style_document};
-use html::{ClassList, HTMLDocument, NodeID, NodeKind};
+use css::ComputedStyles;
+use html::{ClassList, HTMLDocument, Namespace, NodeID, NodeKind};
 use js::{JsError, JsResult, Object, Realm, ScriptEvaluator, Value};
 
 use crate::custom_elements::CustomElementRegistry;
@@ -13,12 +13,20 @@ use crate::element::{
     Element, element_object, invoke_attribute_changed_callback, invoke_lifecycle_callback,
     wrap_element,
 };
-use crate::event::{
-    EventTarget, EventTargetRef, abort_controller_constructor, dispatch_event_at,
-    event_constructor, hashchange_event_constructor,
-};
+use crate::event::{EventTarget, EventTargetRef, dispatch_event_at};
 use crate::selection::{document_get_selection, new_selection};
-use crate::selector::{SelectorError, SimpleSelector, parse_selector_list};
+use crate::selector::SelectorError;
+
+mod control_state;
+
+pub(crate) use control_state::{TextControlKind, set_script_textarea_value};
+
+fn is_value_mode_input(input_type: &str) -> bool {
+    !matches!(
+        input_type,
+        "checkbox" | "radio" | "button" | "submit" | "reset" | "image"
+    )
+}
 
 /// Implements JavaScript `document.getElementById(id)`.
 pub fn get_element_by_id(document: &Document, arguments: &[Value]) -> JsResult<Value> {
@@ -67,6 +75,47 @@ fn install_get_elements_by_tag_name(object: &Object, document: &Arc<Mutex<Docume
             let mut entries = Vec::with_capacity(matches.len());
             for (id, names) in matches {
                 entries.push((crate::element::wrap_element(&document, id)?, names));
+            }
+            Ok(Value::Array(collection(entries)))
+        }),
+    );
+}
+
+/// Installs `document.getElementsByName(name)`.
+///
+/// Returns the HTML-namespace elements whose `name` attribute equals the
+/// argument exactly (case-sensitive), in tree order, as shared wrappers. The
+/// argument is converted with `ToString`; calling it without one throws a
+/// `TypeError`.
+///
+/// Limitation: the DOM returns a live `NodeList`; this returns a snapshot
+/// array-like (with `item()`) taken when the method is called.
+fn install_get_elements_by_name(object: &Object, document: &Arc<Mutex<Document>>) {
+    use crate::element::get_elements_by_tag_name::{collection, matching_descendants};
+    let document = Arc::clone(document);
+    object.set_method(
+        "getElementsByName",
+        Arc::new(move |arguments| {
+            let argument = arguments.first().ok_or_else(|| {
+                crate::element::thrown_exception(
+                    "TypeError",
+                    "Document.getElementsByName() requires 1 argument, but 0 were present",
+                )
+            })?;
+            let name = argument.to_string();
+            let matches = {
+                let locked = document.lock().unwrap();
+                locked
+                    .html_document()
+                    .map(|source| matching_descendants(source, *source.get_root(), "*"))
+                    .unwrap_or_default()
+            };
+            let mut entries = Vec::new();
+            for (id, names) in matches {
+                // `matching_descendants` reports `name` only for HTML elements.
+                if names.1.as_deref() == Some(name.as_str()) {
+                    entries.push((crate::element::wrap_element(&document, id)?, names));
+                }
             }
             Ok(Value::Array(collection(entries)))
         }),
@@ -278,6 +327,23 @@ pub(crate) fn register_shared_document(
         }),
         None,
     );
+    let active_element_document = shared_document.clone();
+    document_object.define_accessor(
+        "activeElement",
+        Arc::new(move || {
+            let active = {
+                let document = active_element_document.lock().unwrap();
+                document
+                    .focused_element()
+                    .filter(|node| document.is_connected(*node))
+            };
+            match active {
+                Some(node) => wrap_element(&active_element_document, node),
+                None => Ok(Value::Null),
+            }
+        }),
+        None,
+    );
     shared_document.lock().unwrap().script_bindings = Some(ScriptBindings {
         document: document_object.clone(),
         registry: custom_elements_registry.clone(),
@@ -285,6 +351,7 @@ pub(crate) fn register_shared_document(
         node_list_prototype: Object::new(),
         element_prototype: Object::new(),
         document_prototype: Object::new(),
+        interfaces: Default::default(),
     });
     let get_element_document = shared_document.clone();
     let get_element_registry = custom_elements_registry.clone();
@@ -316,6 +383,24 @@ pub(crate) fn register_shared_document(
         }),
     );
     install_get_elements_by_tag_name(&document_object, &shared_document);
+    install_get_elements_by_name(&document_object, &shared_document);
+    // `document.createEvent(interface)`; see `event_interfaces::create_event`.
+    document_object.set_method(
+        "createEvent",
+        Arc::new(|arguments| {
+            let Some(interface) = arguments.first() else {
+                return Err(crate::element::thrown_exception(
+                    "TypeError",
+                    "Document.createEvent() requires 1 argument, but 0 were present",
+                ));
+            };
+            crate::event_interfaces::create_event(&interface.to_string())
+        }),
+    );
+    crate::range::install(realm, &document_object, &shared_document)?;
+    crate::tree_walker::install_document(&document_object);
+    crate::tree_walker::register(realm)?;
+    crate::style_sheets::install_document(realm, &document_object, &shared_document)?;
     let by_class_document = shared_document.clone();
     let by_class_registry = custom_elements_registry.clone();
     document_object.set_method(
@@ -348,6 +433,24 @@ pub(crate) fn register_shared_document(
             Ok(Value::Array(collection))
         }),
     );
+    let create_ns_document = shared_document.clone();
+    let create_ns_registry = custom_elements_registry.clone();
+    document_object.set_method(
+        "createElementNS",
+        Arc::new(move |arguments| {
+            let namespace = match arguments.first() {
+                None | Some(Value::Null | Value::Undefined) => None,
+                Some(value) => Some(value.to_string()),
+            };
+            let qualified_name = arguments.get(1).map(Value::to_string).unwrap_or_default();
+            let element = create_ns_document
+                .lock()
+                .unwrap()
+                .create_element_ns(namespace.as_deref(), &qualified_name)?;
+            let object = script_element_object(&create_ns_document, &create_ns_registry, element)?;
+            Ok(Value::Object(object))
+        }),
+    );
     let create_element_document = shared_document.clone();
     let create_element_registry = custom_elements_registry.clone();
     document_object.set_method(
@@ -368,19 +471,33 @@ pub(crate) fn register_shared_document(
         }),
     );
     crate::node::register(realm, &shared_document)?;
-    realm.register_global_function("Event", Arc::new(event_constructor))?;
-    realm.register_global_function("HashChangeEvent", Arc::new(hashchange_event_constructor))?;
-    realm.register_global_function("AbortController", Arc::new(abort_controller_constructor))?;
-    let document_value = Value::Object(document_object);
+    crate::document_properties::install(&document_object, &shared_document);
+    crate::document_properties::register_image_constructor(realm, &shared_document)?;
+    crate::event_constructors::register(realm)?;
+    crate::abort::register(realm)?;
+    crate::message_channel::register(realm)?;
+    crate::observers::register(realm, &shared_document)?;
+    crate::web_animations::register(realm, &document_object)?;
+    crate::dom_parser::register(realm, &shared_document)?;
+    let document_value = Value::Object(document_object.clone());
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
         _ => Object::new(),
     };
-    for name in ["Node", "Document", "Element", "EventTarget"] {
+    for name in [
+        "Node",
+        "Document",
+        "Element",
+        "EventTarget",
+        "CustomEvent",
+        "InputEvent",
+    ] {
         if let Some(constructor) = realm.registered_global_value(name) {
             window_object.set(name, constructor);
         }
     }
+    document_object.set("defaultView", Value::Object(window_object.clone()));
+    crate::event_handler::install_content_attribute_handlers(&shared_document, &window_object);
     // A trusted keydown targets the focused element first, then bubbles to
     // the document and Window. Window registration happens before Document
     // registration, so install the document-aware dispatcher here.
@@ -509,6 +626,9 @@ pub(crate) fn register_shared_document(
     if let Some(get_selection) = window_object.get("getSelection") {
         realm.register_global_value("getSelection", get_selection)?;
     }
+    if let Some(fonts) = crate::window_misc::new_font_face_set(realm) {
+        document_object.set_read_only("fonts", fonts);
+    }
     window_object.set_read_only("document", document_value.clone());
     realm.register_global_value("document", document_value)?;
     if realm.registered_global_value("window").is_none() {
@@ -555,7 +675,13 @@ fn get_computed_style(document: &Arc<Mutex<Document>>, arguments: &[Value]) -> J
 
 fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Object {
     let styles = document.lock().unwrap().computed_styles();
-    let declarations = styles.declarations_for(node).unwrap_or_default();
+    // Internal properties the engine keeps for itself are not exposed.
+    let declarations: Vec<_> = styles
+        .declarations_for(node)
+        .unwrap_or_default()
+        .iter()
+        .filter(|declaration| !declaration.property.starts_with("-internal-"))
+        .collect();
     let object = Object::new();
     let node_id = node.get() as f64;
     object.set_read_only("cssText", Value::String(String::new()));
@@ -569,9 +695,15 @@ fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Objec
                     return Err(JsError::new("getPropertyValue() expects a property name"));
                 };
                 let styles = document.lock().unwrap().computed_styles();
-                let value = styles
-                    .value_for(node, &normalize_css_property(property))
-                    .unwrap_or("");
+                let property = normalize_css_property(property);
+                let value = if property.starts_with("-internal-") {
+                    ""
+                } else {
+                    styles
+                        .value_for(node, &property)
+                        .or_else(|| initial_computed_value(&property))
+                        .unwrap_or("")
+                };
                 Ok(Value::String(value.to_owned()))
             }
         }),
@@ -617,7 +749,92 @@ fn computed_style_object(document: &Arc<Mutex<Document>>, node: NodeID) -> Objec
         }
     }
     object.set_read_only("__nodeId", Value::Number(node_id));
+    // Properties without a cascaded value still read as their initial value
+    // when the engine knows it, so `getComputedStyle(el).visibility` is
+    // "visible" rather than `undefined`.
+    let hook_document = document.clone();
+    object.set_property_hooks(
+        Arc::new(move |name| {
+            let is_property_name = name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name.chars().all(|c| c.is_ascii_alphanumeric());
+            if !is_property_name {
+                return Ok(None);
+            }
+            let property = js_property_to_css(name);
+            let styles = hook_document.lock().unwrap().computed_styles();
+            Ok(styles
+                .value_for(node, &property)
+                .or_else(|| initial_computed_value(&property))
+                .map(|value| Value::String(value.to_owned())))
+        }),
+        Arc::new(|_, _| Ok(false)),
+        Arc::new(|| Ok(Vec::new())),
+    );
     object
+}
+
+/// The computed value of `property` (CSS name) on an element the cascade
+/// gave no value, for commonly read properties whose initial value is a
+/// keyword.
+fn initial_computed_value(property: &str) -> Option<&'static str> {
+    Some(match property {
+        "visibility" => "visible",
+        "position" => "static",
+        "float"
+        | "clear"
+        | "transform"
+        | "box-shadow"
+        | "text-transform"
+        | "max-width"
+        | "max-height"
+        | "background-image"
+        | "text-decoration-line"
+        | "animation-name" => "none",
+        "opacity" => "1",
+        "z-index" | "width" | "height" | "top" | "right" | "bottom" | "left" | "pointer-events"
+        | "cursor" | "overflow-anchor" => "auto",
+        "overflow" | "overflow-x" | "overflow-y" => "visible",
+        "box-sizing" => "content-box",
+        "direction" => "ltr",
+        "white-space" | "font-style" | "letter-spacing" | "word-spacing" => "normal",
+        "font-weight" => "400",
+        "background-color" => "rgba(0, 0, 0, 0)",
+        "text-align" => "start",
+        "vertical-align" => "baseline",
+        "content" => "normal",
+        "transition-duration" | "animation-duration" => "0s",
+        _ if property.starts_with("margin-")
+            || property.starts_with("padding-")
+            || (property.starts_with("border-") && property.ends_with("-width")) =>
+        {
+            "0px"
+        }
+        _ => return None,
+    })
+}
+
+/// Converts a camelCase IDL attribute name (`backgroundColor`,
+/// `webkitTransform`) to its CSS property name.
+fn js_property_to_css(name: &str) -> String {
+    let mut property = String::with_capacity(name.len() + 4);
+    for character in name.chars() {
+        if character.is_ascii_uppercase() {
+            property.push('-');
+            property.push(character.to_ascii_lowercase());
+        } else {
+            property.push(character);
+        }
+    }
+    for prefix in ["webkit-", "moz-", "ms-"] {
+        if property.starts_with(prefix) {
+            property.insert(0, '-');
+            break;
+        }
+    }
+    if property == "css-float" {
+        property = "float".into();
+    }
+    property
 }
 
 fn normalize_css_property(property: &str) -> String {
@@ -659,6 +876,25 @@ pub fn register_document_on_window(
     register_document(realm, document)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputValueState {
+    value: String,
+    dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputSelectionState {
+    start: usize,
+    end: usize,
+}
+
+/// The live selectedness and dirtiness state of an option element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OptionSelectionState {
+    pub(crate) selected: bool,
+    pub(crate) dirty: bool,
+}
+
 /// Script-visible `document` object.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -666,8 +902,21 @@ pub struct Document {
     pub(crate) source_document: Option<HTMLDocument>,
     pub(crate) event_target: Arc<Mutex<EventTarget>>,
     pub(crate) event_targets: Arc<Mutex<HashMap<usize, EventTargetRef>>>,
+    /// Forms currently validating or dispatching a submit event.
+    pub(crate) firing_submit_events: HashSet<NodeID>,
     custom_element_nodes: HashSet<NodeID>,
     script_elements: HashMap<NodeID, Object>,
+    /// Current values and dirty flags for input elements whose value differs
+    /// from their `value` content attribute.
+    input_values: HashMap<NodeID, InputValueState>,
+    /// UTF-16 selection offsets for text-entry inputs.
+    input_selections: HashMap<NodeID, InputSelectionState>,
+    /// Non-empty custom validity messages set on input elements.
+    input_custom_validity: HashMap<NodeID, String>,
+    /// Per-element scroll offsets set via `scrollTop`/`scrollLeft`.
+    pub(crate) scroll_offsets: HashMap<(NodeID, crate::scroll::ScrollAxis), f64>,
+    /// Live selectedness and dirtiness for option elements.
+    option_selection: HashMap<NodeID, OptionSelectionState>,
     /// The element last passed to `Element.focus()`, retained until another
     /// focusable element is focused.
     ///
@@ -675,12 +924,43 @@ pub struct Document {
     /// `blur`. The next successful `focus()` skips `blur` when the recorded
     /// element is no longer connected.
     focused: Option<NodeID>,
+    allow_inline_style_elements: bool,
+    allow_inline_style_attributes: bool,
     /// The JavaScript `document` object and `customElements` registry this
     /// document is registered with, once a realm exposes it to scripts.
     pub(crate) script_bindings: Option<ScriptBindings>,
     /// Realm evaluator that host callbacks use so they see the same global
     /// environment as the page script that registered the document.
     pub(crate) event_evaluator: Option<ScriptEvaluator>,
+    /// Browser callback told when a script inserts a `<script>` element into
+    /// the connected document; see [`Document::set_script_insertion_hook`].
+    script_insertion_hook: Option<ScriptInsertionHook>,
+    /// Encoding, new-tab navigation, and text-control editing state; see
+    /// [`control_state`].
+    browsing: control_state::BrowsingState,
+    /// Attached link sheets, CSSOM edits, and the style cache; see
+    /// [`crate::style_sheets`].
+    pub(crate) style_sheets: crate::style_sheets::StyleSheetState,
+}
+
+/// Browser callback run when a page script connects a `<script>` element to
+/// the document, for example with `appendChild()` or `insertBefore()`.
+///
+/// It receives the element's script wrapper and node ID. The document lock is
+/// not held during the call, and the realm is usually still evaluating the
+/// script that inserted the element, so the hook must only use re-entrant
+/// evaluation (see [`js::ScriptEvaluator::evaluate_script_reentrant`]).
+#[derive(Clone)]
+pub struct ScriptInsertionHook(pub ScriptInsertionCallback);
+
+/// The function a [`ScriptInsertionHook`] calls with the inserted element's
+/// script wrapper and node ID.
+pub type ScriptInsertionCallback = Arc<dyn Fn(&Object, NodeID) + Send + Sync>;
+
+impl std::fmt::Debug for ScriptInsertionHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptInsertionHook")
+    }
 }
 
 /// JavaScript objects that element bindings need to reach from a document:
@@ -694,6 +974,9 @@ pub(crate) struct ScriptBindings {
     pub(crate) node_list_prototype: Object,
     pub(crate) element_prototype: Object,
     pub(crate) document_prototype: Object,
+    /// Prototypes of `HTMLElement`, its subclasses, and the other DOM
+    /// interfaces below `Node`.
+    pub(crate) interfaces: crate::dom_interfaces::DomInterfaces,
 }
 
 impl PartialEq for Document {
@@ -703,6 +986,12 @@ impl PartialEq for Document {
             && self.custom_element_nodes == other.custom_element_nodes
             && self.script_elements == other.script_elements
             && self.focused == other.focused
+            && self.input_values == other.input_values
+            && self.input_selections == other.input_selections
+            && self.input_custom_validity == other.input_custom_validity
+            && self.option_selection == other.option_selection
+            && self.allow_inline_style_elements == other.allow_inline_style_elements
+            && self.allow_inline_style_attributes == other.allow_inline_style_attributes
     }
 }
 
@@ -715,6 +1004,14 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Borrows the current script-assigned value of a dirty input, if present.
+    pub(crate) fn dirty_input_value(&self, node: NodeID) -> Option<&str> {
+        self.input_values
+            .get(&node)
+            .filter(|state| state.dirty)
+            .map(|state| state.value.as_str())
+    }
+
     /// An empty document.
     pub fn new() -> Self {
         Self {
@@ -722,32 +1019,76 @@ impl Document {
             source_document: Some(HTMLDocument::new()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
+            firing_submit_events: HashSet::new(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
+            input_values: HashMap::new(),
+            input_selections: HashMap::new(),
+            input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
+            option_selection: HashMap::new(),
             focused: None,
+            allow_inline_style_elements: true,
+            allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
+            script_insertion_hook: None,
+            browsing: control_state::BrowsingState::default(),
+            style_sheets: crate::style_sheets::StyleSheetState::default(),
         }
     }
 
-    pub(crate) fn computed_styles(&self) -> ComputedStyles {
+    /// Installs the browser's handler for `<script>` elements that page
+    /// scripts insert into the connected document.
+    ///
+    /// The hook runs after the element is connected (and after any custom
+    /// element `connectedCallback`), whichever insertion API was used. It is
+    /// not run for elements parsed from markup, including `innerHTML`, since
+    /// those never had a script wrapper at insertion time. The browser is
+    /// responsible for the "already started" flag: a moved element is
+    /// reported again. Clones of this document share the hook.
+    pub fn set_script_insertion_hook(&mut self, hook: ScriptInsertionHook) {
+        self.script_insertion_hook = Some(hook);
+    }
+
+    /// Sets browser-owned permission for inline style elements and attributes.
+    ///
+    /// Both permissions default to allowed. Call this before exposing the
+    /// document to JavaScript; the decisions are not exposed as page properties
+    /// and are retained by document clones. Denied style elements are excluded
+    /// from computed style even after DOM insertion. Denied style attributes
+    /// are ignored during style calculation, and `setAttribute("style", ...)`
+    /// becomes a no-op. This does not authorize external stylesheets or apply
+    /// a Content Security Policy parser; the browser supplies these decisions.
+    pub fn set_inline_style_policy(&mut self, allow_elements: bool, allow_attributes: bool) {
+        self.allow_inline_style_elements = allow_elements;
+        self.allow_inline_style_attributes = allow_attributes;
+    }
+
+    /// Whether inline `<style>` elements may apply, as set by
+    /// [`Self::set_inline_style_policy`].
+    pub(crate) fn allow_inline_style_elements(&self) -> bool {
+        self.allow_inline_style_elements
+    }
+
+    /// Every element's computed style under the current DOM and style
+    /// sheets; see [`crate::style_sheets`].
+    pub(crate) fn computed_styles(&self) -> Arc<ComputedStyles> {
         let Some(source) = &self.source_document else {
-            return ComputedStyles::default();
+            return Arc::default();
         };
-        let sheets = source
-            .get_nodes()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                let NodeKind::Element(element) = node.get_kind() else {
-                    return None;
-                };
-                (element.get_name() == "style").then(|| {
-                    parse_stylesheet(&source.text_content(NodeID::new(index)).unwrap_or_default())
-                })
-            })
-            .collect::<Vec<_>>();
-        style_document(source, &sheets)
+        if self.allow_inline_style_attributes {
+            return self.cascade(source);
+        }
+        let mut source = source.clone();
+        for index in 0..source.get_nodes_count() {
+            if let Some(node) = source.get_mut_node(NodeID::new(index))
+                && let NodeKind::Element(element) = node.get_mut_kind()
+            {
+                element.remove_attribute("style".to_owned());
+            }
+        }
+        self.cascade(&source)
     }
 
     /// Creates a script-visible document from the HTML document tree.
@@ -757,11 +1098,22 @@ impl Document {
             source_document: Some(document.clone()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
+            firing_submit_events: HashSet::new(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
+            input_values: HashMap::new(),
+            input_selections: HashMap::new(),
+            input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
+            option_selection: HashMap::new(),
             focused: None,
+            allow_inline_style_elements: true,
+            allow_inline_style_attributes: true,
             script_bindings: None,
             event_evaluator: None,
+            script_insertion_hook: None,
+            browsing: control_state::BrowsingState::default(),
+            style_sheets: crate::style_sheets::StyleSheetState::default(),
         }
     }
 
@@ -817,6 +1169,38 @@ impl Document {
             namespace: *element.get_namespace(),
             id_attr: None,
             attributes: element.get_attributes().clone(),
+        })
+    }
+
+    /// `document.createElementNS(namespace, qualifiedName)`: creates a
+    /// detached element in the HTML, SVG, or MathML namespace.
+    ///
+    /// Limitations: namespace prefixes are not modeled, so a prefix in
+    /// `qualified_name` (`svg:rect`) is dropped; namespaces other than SVG
+    /// and MathML (including `null`) create HTML-namespace elements.
+    pub fn create_element_ns(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> JsResult<Element> {
+        let namespace = match namespace {
+            Some("http://www.w3.org/2000/svg") => Namespace::Svg,
+            Some("http://www.w3.org/1998/Math/MathML") => Namespace::MathMl,
+            _ => Namespace::Html,
+        };
+        let local_name = qualified_name
+            .split_once(':')
+            .map_or(qualified_name, |(_, local)| local);
+        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+        let node = document
+            .create_element_ns(local_name, namespace)
+            .map_err(|error| JsError::new(error.to_string()))?;
+        Ok(Element {
+            node,
+            local_name: local_name.to_owned(),
+            namespace,
+            id_attr: None,
+            attributes: Vec::new(),
         })
     }
 
@@ -974,18 +1358,25 @@ impl Document {
         qualified_name: &str,
         value: &str,
     ) -> JsResult<Value> {
+        if !self.allow_inline_style_attributes && qualified_name.eq_ignore_ascii_case("style") {
+            return Ok(Value::Undefined);
+        }
         log::debug!(
             "setAttribute {qualified_name:?} ({} bytes) bridged to the DOM",
             value.len()
         );
-        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
-        document
-            .set_attribute(node, qualified_name, value)
-            .map_err(|error| {
-                log::debug!("setAttribute {qualified_name:?} failed: {error}");
-                JsError::new(error.to_string())
-            })?;
-        self.elements = collect_elements(document);
+        {
+            let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+            document
+                .set_attribute(node, qualified_name, value)
+                .map_err(|error| {
+                    log::debug!("setAttribute {qualified_name:?} failed: {error}");
+                    JsError::new(error.to_string())
+                })?;
+        }
+        self.option_attribute_changed(node, qualified_name, true);
+        self.input_attribute_changed(node, qualified_name, Some(value));
+        self.elements = collect_elements(self.source_document.as_ref().unwrap());
         Ok(Value::Undefined)
     }
 
@@ -999,15 +1390,218 @@ impl Document {
         qualified_name: &str,
     ) -> JsResult<bool> {
         log::debug!("removeAttribute {qualified_name:?} bridged to the DOM");
-        let document = self.source_document.get_or_insert_with(HTMLDocument::new);
-        let removed = document
-            .remove_attribute(node, qualified_name)
-            .map_err(|error| {
-                log::debug!("removeAttribute {qualified_name:?} failed: {error}");
-                JsError::new(error.to_string())
-            })?;
-        self.elements = collect_elements(document);
+        let removed = {
+            let document = self.source_document.get_or_insert_with(HTMLDocument::new);
+            document
+                .remove_attribute(node, qualified_name)
+                .map_err(|error| {
+                    log::debug!("removeAttribute {qualified_name:?} failed: {error}");
+                    JsError::new(error.to_string())
+                })?
+        };
+        self.option_attribute_changed(node, qualified_name, false);
+        if removed {
+            self.input_attribute_changed(node, qualified_name, None);
+        }
+        self.elements = collect_elements(self.source_document.as_ref().unwrap());
         Ok(removed)
+    }
+
+    /// Returns an option's live selectedness, falling back to its initial
+    /// `selected` attribute when no script mutation has created state.
+    pub(crate) fn option_selected(&self, node: NodeID) -> bool {
+        if let Some(state) = self.option_selection.get(&node) {
+            return state.selected;
+        }
+        self.source_document
+            .as_ref()
+            .and_then(|document| document.get_node(node))
+            .and_then(|node| match node.get_kind() {
+                NodeKind::Element(element) if element.get_name() == "option" => Some(
+                    element
+                        .get_attributes()
+                        .iter()
+                        .any(|attribute| attribute.get_name() == "selected"),
+                ),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Sets an option's live selectedness through the document mutation path.
+    ///
+    /// `dirty` is set when the caller is an IDL selectedness setter. Content
+    /// attribute changes update clean options but never overwrite dirty state.
+    pub(crate) fn set_option_selectedness(
+        &mut self,
+        node: NodeID,
+        selected: bool,
+        dirty: bool,
+    ) -> JsResult<()> {
+        let Some(document) = self.source_document.as_ref() else {
+            return Ok(());
+        };
+        let is_option = document.get_node(node).is_some_and(|node| {
+            matches!(node.get_kind(), NodeKind::Element(element) if element.get_name() == "option")
+        });
+        if !is_option {
+            return Ok(());
+        }
+        let current = self.option_selected(node);
+        let state = self
+            .option_selection
+            .entry(node)
+            .or_insert(OptionSelectionState {
+                selected: current,
+                dirty: false,
+            });
+        state.selected = selected;
+        state.dirty |= dirty;
+        Ok(())
+    }
+
+    fn option_attribute_changed(&mut self, node: NodeID, name: &str, present: bool) {
+        if !name.eq_ignore_ascii_case("selected") {
+            return;
+        }
+        if let Some(state) = self.option_selection.get_mut(&node)
+            && !state.dirty
+        {
+            state.selected = present;
+        }
+    }
+
+    /// Returns an input's current value, applying the HTML input value mode
+    /// and preserving the dirty value flag across attribute mutations.
+    pub(crate) fn input_value(&mut self, node: NodeID) -> Option<String> {
+        let (name, input_type, default) = self.input_details(node)?;
+        if !is_value_mode_input(&input_type) {
+            return Some(if matches!(input_type.as_str(), "checkbox" | "radio") {
+                default.unwrap_or_else(|| "on".into())
+            } else {
+                default.unwrap_or_default()
+            });
+        }
+        let state = self
+            .input_values
+            .entry(node)
+            .or_insert_with(|| InputValueState {
+                value: default.clone().unwrap_or_default(),
+                dirty: false,
+            });
+        let _ = name;
+        Some(state.value.clone())
+    }
+
+    /// Sets an input's value using the HTML input value mode. Value-mode
+    /// inputs update only their current value and become dirty; default-mode
+    /// inputs update their `value` content attribute.
+    pub(crate) fn set_input_value(&mut self, node: NodeID, value: String) -> JsResult<()> {
+        let Some((_name, input_type, _default)) = self.input_details(node) else {
+            return Ok(());
+        };
+        if !is_value_mode_input(&input_type) {
+            self.set_attribute(node, "value", &value)?;
+            return Ok(());
+        }
+        self.input_values
+            .insert(node, InputValueState { value, dirty: true });
+        self.input_selections.remove(&node);
+        Ok(())
+    }
+
+    /// Selects all UTF-16 code units in a text-entry input.
+    pub(crate) fn select_input(&mut self, node: NodeID) -> Option<usize> {
+        let value = self.input_value(node)?;
+        let length = value.encode_utf16().count();
+        self.input_selections.insert(
+            node,
+            InputSelectionState {
+                start: 0,
+                end: length,
+            },
+        );
+        Some(length)
+    }
+
+    /// Returns an input's UTF-16 selection offsets.
+    pub(crate) fn input_selection(&mut self, node: NodeID) -> Option<(usize, usize)> {
+        let (_, input_type, _) = self.input_details(node)?;
+        if !matches!(
+            input_type.as_str(),
+            "text" | "search" | "url" | "tel" | "email" | "password"
+        ) {
+            return None;
+        }
+        self.input_value(node)?;
+        let selection = self
+            .input_selections
+            .entry(node)
+            .or_insert(InputSelectionState { start: 0, end: 0 });
+        Some((selection.start, selection.end))
+    }
+
+    /// Sets or clears an input's custom validity error message.
+    pub(crate) fn set_input_custom_validity(&mut self, node: NodeID, message: String) {
+        if message.is_empty() {
+            self.input_custom_validity.remove(&node);
+        } else {
+            self.input_custom_validity.insert(node, message);
+        }
+    }
+
+    /// Returns an input's custom validity error message, if set.
+    pub(crate) fn input_custom_validity(&self, node: NodeID) -> Option<&str> {
+        self.input_custom_validity.get(&node).map(String::as_str)
+    }
+
+    /// Restores an input's current value from its `value` content attribute
+    /// and clears its dirty-value flag for the form reset algorithm.
+    pub(crate) fn reset_input_value(&mut self, node: NodeID) {
+        let Some((_name, input_type, default)) = self.input_details(node) else {
+            return;
+        };
+        if is_value_mode_input(&input_type) {
+            self.input_values.insert(
+                node,
+                InputValueState {
+                    value: default.unwrap_or_default(),
+                    dirty: false,
+                },
+            );
+        } else {
+            self.input_values.remove(&node);
+        }
+    }
+
+    fn input_attribute_changed(&mut self, node: NodeID, name: &str, value: Option<&str>) {
+        if !name.eq_ignore_ascii_case("value") {
+            return;
+        }
+        let Some(state) = self.input_values.get_mut(&node) else {
+            return;
+        };
+        if !state.dirty {
+            state.value = value.unwrap_or_default().to_owned();
+        }
+    }
+
+    fn input_details(&self, node: NodeID) -> Option<(String, String, Option<String>)> {
+        let element = self.html_document()?.get_node(node)?;
+        let NodeKind::Element(element) = element.get_kind() else {
+            return None;
+        };
+        if element.get_name() != "input" {
+            return None;
+        }
+        let input_type = element.get_attribute("type".into()).map_or_else(
+            || "text".into(),
+            |attribute| attribute.get_value().to_ascii_lowercase(),
+        );
+        let default = element
+            .get_attribute("value".into())
+            .map(|attribute| attribute.get_value().clone());
+        Some((element.get_name().clone(), input_type, default))
     }
 
     /// Returns this document's child nodes serialized as an HTML fragment.
@@ -1055,41 +1649,18 @@ impl Document {
     /// and each matching node is returned once even if multiple selectors in
     /// a selector list match it. An invalid or unsupported selector returns a
     /// [`SelectorError`], corresponding to the DOM `SyntaxError` exception.
-    /// Supported selectors are element names, `*`, IDs, classes, compound
-    /// combinations of those forms, and comma-separated selector lists.
+    /// Selector support is the CSS engine's (see the `selector` module):
+    /// compound, attribute, and combinator selectors and selector lists.
     pub fn query_selector_all(&self, selector: &str) -> Result<Vec<NodeID>, SelectorError> {
         log::debug!("querySelectorAll({selector:?})");
-        let selectors = parse_selector_list(selector).inspect_err(|error| {
-            log::debug!("querySelectorAll({selector:?}) rejected: {error:?}");
-        })?;
-        let mut matches = Vec::new();
         let Some(document) = &self.source_document else {
-            return Ok(matches);
+            return Ok(Vec::new());
         };
-
-        fn collect(
-            document: &HTMLDocument,
-            parent: html::NodeID,
-            selectors: &[SimpleSelector],
-            matches: &mut Vec<NodeID>,
-        ) {
-            let Some(parent_node) = document.get_node(parent) else {
-                return;
-            };
-            for child in parent_node.get_children() {
-                let Some(node) = document.get_node(*child) else {
-                    continue;
-                };
-                if let NodeKind::Element(element) = node.get_kind() {
-                    if selectors.iter().any(|selector| selector.matches(element)) {
-                        matches.push(*child);
-                    }
-                    collect(document, *child, selectors, matches);
-                }
-            }
-        }
-
-        collect(document, *document.get_root(), &selectors, &mut matches);
+        let matches =
+            crate::selector::query_all(document, *document.get_root(), selector, self.focused)
+                .inspect_err(|error| {
+                    log::debug!("querySelectorAll({selector:?}) rejected: {error:?}");
+                })?;
         log::debug!(
             "querySelectorAll({selector:?}) matched {} nodes",
             matches.len()
@@ -1281,6 +1852,35 @@ pub(crate) fn script_element_object(
     Ok(object)
 }
 
+/// Runs the browser's script insertion hook when `element` is a connected
+/// HTML `<script>` element. Callers must not hold the document lock.
+pub(crate) fn notify_script_connected(document: &Arc<Mutex<Document>>, element: &Object) {
+    let Some(Value::Number(id)) = element.get("__nodeId") else {
+        return;
+    };
+    let node = NodeID::new(id as usize);
+    let hook = {
+        let document = document.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_script = document
+            .html_document()
+            .and_then(|source| source.get_node(node))
+            .is_some_and(|data| match data.get_kind() {
+                NodeKind::Element(element) => {
+                    element.get_name() == "script"
+                        && *element.get_namespace() == html::Namespace::Html
+                }
+                _ => false,
+            });
+        if !is_script || !document.is_connected(node) {
+            return;
+        }
+        document.script_insertion_hook.clone()
+    };
+    if let Some(hook) = hook {
+        (hook.0)(element, node);
+    }
+}
+
 pub(crate) fn collect_elements(document: &HTMLDocument) -> Vec<Element> {
     fn collect(document: &HTMLDocument, parent: NodeID, elements: &mut Vec<Element>) {
         let Some(node) = document.get_node(parent) else {
@@ -1322,8 +1922,7 @@ mod tests {
 
     #[test]
     fn window_document_is_the_same_object_as_the_document_global() {
-        let document =
-            Document::from_html_document(&parse_raw_html("<main id='app'></main>".to_owned()));
+        let document = Document::from_html_document(&parse_raw_html("<main id='app'></main>"));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
 
@@ -1344,8 +1943,7 @@ mod tests {
     #[test]
     fn get_computed_style_exposes_cascaded_and_inline_values() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<style>#target { color: red; margin: 1px 2px; }</style><div id='target' style='color: blue; font-size: 2em'></div>"
-                .to_owned(),
+            "<style>#target { color: red; margin: 1px 2px; }</style><div id='target' style='color: blue; font-size: 2em'></div>",
         ));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
@@ -1360,8 +1958,7 @@ mod tests {
 
     #[test]
     fn get_computed_style_rejects_invalid_elements_and_pseudo_elements() {
-        let document =
-            Document::from_html_document(&parse_raw_html("<div id='target'></div>".into()));
+        let document = Document::from_html_document(&parse_raw_html("<div id='target'></div>"));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
 
@@ -1389,16 +1986,14 @@ mod tests {
         let empty = Document::new();
         assert_eq!(empty.text_content(), None);
 
-        let parsed =
-            Document::from_html_document(&parse_raw_html("<main>document text</main>".to_owned()));
+        let parsed = Document::from_html_document(&parse_raw_html("<main>document text</main>"));
         assert_eq!(parsed.text_content(), None);
     }
 
     #[test]
     fn document_get_element_by_id_uses_tree_order_and_exact_matching() {
         let html_document = parse_raw_html(
-            "<section id='target'><span id='nested'></span></section><p id='nested'></p>"
-                .to_owned(),
+            "<section id='target'><span id='nested'></span></section><p id='nested'></p>",
         );
         let document = Document::from_html_document(&html_document);
 
@@ -1413,8 +2008,7 @@ mod tests {
     fn document_get_elements_by_class_name_requires_every_token_in_tree_order() {
         let html_document = parse_raw_html(
             "<div class='card wide' id='a'><p class='wide  card x' id='b'></p></div>\
-             <span class='card' id='c'></span><i class='Card wide' id='d'></i>"
-                .to_owned(),
+             <span class='card' id='c'></span><i class='Card wide' id='d'></i>",
         );
         let document = Document::from_html_document(&html_document);
         let ids = |names: &str| {
@@ -1436,8 +2030,7 @@ mod tests {
     #[test]
     fn get_elements_by_class_name_is_exposed_to_scripts() {
         let document = Document::from_html_document(&parse_raw_html(
-            "<ul><li class='item' id='one'></li><li class='item done' id='two'></li></ul>"
-                .to_owned(),
+            "<ul><li class='item' id='one'></li><li class='item done' id='two'></li></ul>",
         ));
         let mut realm = Realm::new();
         register_document(&mut realm, document).unwrap();
@@ -1495,7 +2088,7 @@ mod tests {
     #[test]
     fn created_elements_preserve_parsed_nodes_and_stay_out_of_queries() {
         let mut document =
-            Document::from_html_document(&parse_raw_html("<div id='existing'></div>".into()));
+            Document::from_html_document(&parse_raw_html("<div id='existing'></div>"));
         let first = document.create_element("DIV").unwrap();
         let second = document.create_element("span").unwrap();
         assert_eq!(first.node, NodeID::new(2));
@@ -1515,9 +2108,8 @@ mod tests {
 
     #[test]
     fn document_remove_detaches_the_node_from_queries() {
-        let html_document = parse_raw_html(
-            "<section><span id='target'></span></section><p id='other'></p>".to_owned(),
-        );
+        let html_document =
+            parse_raw_html("<section><span id='target'></span></section><p id='other'></p>");
         let mut document = Document::from_html_document(&html_document);
         let section = NodeID::new(1);
 
@@ -1533,7 +2125,7 @@ mod tests {
 
     #[test]
     fn document_remove_of_detached_or_root_nodes_is_a_no_op() {
-        let html_document = parse_raw_html("<div id='target'></div>".to_owned());
+        let html_document = parse_raw_html("<div id='target'></div>");
         let mut document = Document::from_html_document(&html_document);
 
         document.remove(NodeID::new(99));
@@ -1545,8 +2137,7 @@ mod tests {
     #[test]
     fn document_query_selector_all_returns_matching_descendants_in_tree_order() {
         let html_document = parse_raw_html(
-            "<main><article class='post target'><span class='target'></span></article><p class='target'></p></main>"
-                .to_owned(),
+            "<main><article class='post target'><span class='target'></span></article><p class='target'></p></main>",
         );
         let document = Document::from_html_document(&html_document);
 
@@ -1567,7 +2158,7 @@ mod tests {
 
     #[test]
     fn document_query_selector_all_rejects_invalid_selectors() {
-        let document = Document::from_html_document(&parse_raw_html("<div></div>".into()));
+        let document = Document::from_html_document(&parse_raw_html("<div></div>"));
 
         assert!(document.query_selector_all("").is_err());
         assert!(document.query_selector_all("div,").is_err());
@@ -1661,8 +2252,7 @@ mod tests {
     #[test]
     fn document_inner_html_serializes_its_children() {
         let html_document = parse_raw_html(
-            "<!doctype html><main id=\"content\"><p>A &amp; B</p><!-- note --><br></main>"
-                .to_owned(),
+            "<!doctype html><main id=\"content\"><p>A &amp; B</p><!-- note --><br></main>",
         );
         let document = Document::from_html_document(&html_document);
 
@@ -1670,5 +2260,32 @@ mod tests {
             document.inner_html(),
             "<!DOCTYPE html><main id=\"content\"><p>A &amp; B</p><!-- note --><br></main>"
         );
+    }
+
+    #[test]
+    fn inline_style_policy_blocks_existing_and_dynamic_dom_styles() {
+        let mut document = Document::from_html_document(&parse_raw_html(
+            "<main id='root'><style>#target { color: red; }</style><p id='target' style='color: green'>text</p></main>",
+        ));
+        document.set_inline_style_policy(false, false);
+        assert_eq!(document, document.clone());
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+        assert_eq!(realm.evaluate_script(
+            "var target = document.getElementById('target'); var before = window.getComputedStyle(target).color; var sheet = document.createElement('style'); sheet.textContent = '#target { color: blue; }'; document.getElementById('root').appendChild(sheet); target.setAttribute('style', 'color: purple'); before !== 'red' && before !== 'green' && window.getComputedStyle(target).color === before && target.getAttribute('style') === 'color: green'"
+        ), Ok(Value::Boolean(true)));
+    }
+
+    #[test]
+    fn style_element_and_attribute_permissions_are_independent() {
+        let mut document = Document::from_html_document(&parse_raw_html(
+            "<main id='root'><style>#target { color: red; }</style><p id='target'>text</p></main>",
+        ));
+        document.set_inline_style_policy(false, true);
+        let mut realm = Realm::new();
+        register_document(&mut realm, document).unwrap();
+        assert_eq!(realm.evaluate_script(
+            "var target = document.getElementById('target'); var before = window.getComputedStyle(target).color; target.setAttribute('style', 'color: green'); before !== 'red' && window.getComputedStyle(target).color === 'green'"
+        ), Ok(Value::Boolean(true)));
     }
 }

@@ -1,5 +1,7 @@
 //! The layout entry point.
 
+use std::sync::Arc;
+
 use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::box_tree::{StyleMap, build_initial_containing_block, root_element};
@@ -8,6 +10,11 @@ use crate::{FontMetrics, ImageMetrics, LayoutBox, LayoutTree, NoImages, Size};
 /// State shared by the layout algorithms.
 pub(crate) struct Context<'a> {
     pub fonts: &'a dyn FontMetrics,
+    /// The definite height of the containing block of the inline content
+    /// being laid out, which percentage heights of atomic inlines (such as
+    /// `<img style="max-height:100%">`) resolve against. `None` when
+    /// indefinite or outside inline layout.
+    pub inline_cb_height: std::cell::Cell<Option<f32>>,
 }
 
 /// Lays out `document` for a viewport of `viewport` CSS pixels.
@@ -30,22 +37,44 @@ pub(crate) struct Context<'a> {
 /// - Canvas background propagation from the root element or `body`
 ///   (CSS Backgrounds 3 §2.11.2).
 ///
-/// `display:flex` and `display:inline-flex` use a single-line flex subset with
-/// `flex-direction:row|column`, `flex-basis`, `flex-grow`, `flex-shrink`, and
-/// `gap`. Main-axis free-space distribution and `align-items` start, center,
-/// and end placement are supported for definite cross sizes. Wrapping, full
-/// baseline/stretch alignment, and anonymous flex items for mixed text are
-/// not implemented.
-/// Grid modes are preserved distinctly in computed display values, but still
-/// use ordinary flow layout. Tables lay out direct children in one row; full
-/// row groups, column sizing, and collapsed borders are not implemented.
+/// `display:flex` and `display:inline-flex` (and the `-webkit-box` /
+/// `-webkit-flex` aliases) support
+/// `flex-direction:row|row-reverse|column|column-reverse`, `flex-wrap`,
+/// `order`, `flex-basis`, `flex-grow`, `flex-shrink`, `gap`,
+/// `justify-content`, `align-content`, and `align-items` / `align-self`
+/// (`stretch`, `flex-start`/`start`, `flex-end`/`end`, `center`, their
+/// `safe`/`unsafe` forms, and first/last `baseline`; baseline alignment
+/// applies in rows and falls back to `flex-start` in columns). Anonymous
+/// flex items for mixed text and full baseline-sharing groups are not
+/// implemented.
+/// `display: grid` and `inline-grid` follow CSS Grid Layout 1: track lists
+/// with `fr`, `minmax()`, `fit-content()`, intrinsic sizes, `repeat()`
+/// (including `auto-fill` / `auto-fit`) and named lines, named areas,
+/// implicit tracks, sparse and `dense` auto-placement in either flow, line
+/// and span placement, gaps, box alignment, absolutely positioned items
+/// against their grid area, and the container's intrinsic sizes. See the
+/// `grid` module for the algorithm and its limitations (no baseline
+/// alignment, `subgrid`, or `masonry`).
+/// - Tables (`display: table` and `inline-table`) follow the CSS 2.2 table
+///   model with the automatic table layout algorithm: anonymous table boxes
+///   for misplaced content, captions, header and footer groups, `colspan`
+///   and `rowspan`, percentage, fixed, and content-sized columns, a
+///   shrink-to-fit `auto` width, `border-spacing`, and cell
+///   `vertical-align`. See the `table` module for its limitations
+///   (collapsed borders are not merged, and `table-layout: fixed` uses the
+///   automatic algorithm).
+/// - The legacy `-webkit-left`, `-webkit-center`, and `-webkit-right` values
+///   of `text-align`, which the user-agent style sheet uses for `<center>`
+///   and `align` attributes, also align block-level children whose
+///   horizontal margins are not `auto`.
+///
 /// Non-replaced boxes support `min-width`, `max-width`, `min-height`,
 /// `max-height`, and `width: min-content`, `max-content`, and `fit-content`;
 /// intrinsic sizing keywords on `height` and replaced boxes
 /// are not implemented. Other supported properties are margins, padding,
 /// `min-width`, `width`, `height`, `font-size`, `font-family`, `font-weight`,
-/// `font-style`, `color`, `background-color`, and the color component of the
-/// `background` shorthand, and the `font` shorthand. `text-decoration`
+/// `font-style`, `color`, `background-color`, the color and
+/// gradient layers of `background`, and the `font` shorthand. `text-decoration`
 /// paints simple text lines, `outline` paints a square outline without
 /// changing layout, and `vertical-align` applies an approximate baseline
 /// shift to inline boxes; unsupported properties use their initial values.
@@ -76,7 +105,14 @@ pub(crate) struct Context<'a> {
 /// replaced elements, ordinary blocks, and flex items on their main axis;
 /// cross-axis flex item minimums and other `min-*`/`max-*` constraints are
 /// incomplete.
-/// Background images and full background layers and standards-complete
+/// `background-image` paints linear, radial, and conic gradients (and their
+/// `repeating-` forms), `image-set()`, and `url()` layers, placed
+/// by `background-size`, `background-position`, `background-repeat`,
+/// `background-origin`, and `background-clip`; see
+/// [`BackgroundLayer`](crate::BackgroundLayer). A `url()` layer draws the
+/// picture `images` has under [`ImageKey::Src`](crate::ImageKey::Src) of its
+/// URL text, so [`layout_document`] (which has no images) leaves it empty.
+/// `cross-fade()`, `background-attachment`, and standards-complete
 /// `vertical-align` are not implemented.
 /// Content may overflow the viewport; the root box's rect stays viewport-sized.
 ///
@@ -94,8 +130,9 @@ pub fn layout_document(
 /// Lays out `document` like [`layout_document`], sizing replaced elements
 /// with `images`.
 ///
-/// Replaced elements are `<img>` and every `<svg>` element that is not inside
-/// another SVG element. Each generates an atomic box of kind
+/// Replaced elements are `<img>`, `<video>`, `<iframe>`, `<embed>`, and every
+/// `<svg>` element that is not inside another SVG element. Video and frames
+/// are placeholders: nothing is decoded or loaded, see [`crate::Embed`]. Each generates an atomic box of kind
 /// [`crate::BoxKind::Replaced`] whose [`LayoutBox::image`] names the picture
 /// to paint in its content box. Sizes follow CSS 2.2 §10.3.2, §10.4 and
 /// §10.6.2: `width`/`height` (or the element's `width`/`height` attributes
@@ -104,9 +141,9 @@ pub fn layout_document(
 /// `min-*`/`max-*` sizes. A broken `<img>` with `alt` text and no specified
 /// size is laid out as that text.
 ///
-/// Limitations: `object-fit` and `object-position` are not supported (the
-/// picture always stretches to the content box), `srcset`/`<picture>` are
-/// ignored, and `min-*`/`max-*` sizes apply only to replaced elements.
+/// Limitations: `srcset`/`<picture>` are ignored, edge-offset three- and
+/// four-component `object-position` values are unsupported, and `min-*`/`max-*`
+/// sizes apply only to replaced elements.
 pub fn layout_document_with_images(
     document: &HTMLDocument,
     styles: &css::ComputedStyles,
@@ -123,9 +160,12 @@ pub fn layout_document_with_images(
     if root.is_none() {
         log::debug!("document has no root element; laying out an empty canvas");
     }
-    let style_map = StyleMap::new(document, styles, root, viewport, fonts);
+    let style_map = StyleMap::new(document, styles, root, viewport, fonts, images);
     let icb = build_initial_containing_block(document, &style_map, images);
-    let context = Context { fonts };
+    let context = Context {
+        fonts,
+        inline_cb_height: std::cell::Cell::new(None),
+    };
     let mut tree = LayoutTree {
         root: context.layout_initial_containing_block(&icb, viewport),
     };
@@ -159,7 +199,7 @@ fn content_height(layout_box: &LayoutBox) -> f32 {
     lines.chain(children).fold(layout_box.rect.height, f32::max)
 }
 
-/// Moves the root element's background to the canvas, or for HTML documents
+/// Moves the root element's background color and layers to the canvas, or for HTML documents
 /// `body`'s background when the root's is transparent. The element whose
 /// background propagates no longer paints it itself.
 fn propagate_canvas_background(
@@ -171,14 +211,19 @@ fn propagate_canvas_background(
     let Some(root) = root else {
         return;
     };
-    let background = |node: NodeID| styles.get(node).and_then(|style| style.background_color);
+    let has_background = |node: NodeID| {
+        styles.get(node).is_some_and(|style| {
+            style.background_color.is_some()
+                || crate::background::has_image(&style.background_layers)
+        })
+    };
     let is_element = |node: NodeID, name: &str| {
         matches!(
             document.get_node(node).map(|node| node.get_kind()),
             Some(NodeKind::Element(element)) if element.get_name() == name
         )
     };
-    let source = if background(root).is_some() {
+    let source = if has_background(root) {
         Some(root)
     } else if is_element(root, "html") {
         document
@@ -186,7 +231,7 @@ fn propagate_canvas_background(
             .into_iter()
             .flat_map(|node| node.get_children().iter().copied())
             .find(|child| is_element(*child, "body"))
-            .filter(|body| background(*body).is_some())
+            .filter(|body| has_background(*body))
     } else {
         None
     };
@@ -194,9 +239,13 @@ fn propagate_canvas_background(
         return;
     };
     log::trace!("canvas background propagated from node {source:?}");
-    tree.root.style.background_color = background(source);
+    if let Some(style) = styles.get(source) {
+        tree.root.style.background_color = style.background_color;
+        tree.root.style.background_layers = Arc::clone(&style.background_layers);
+    }
     if let Some(layout_box) = find_box_mut(&mut tree.root, source) {
         layout_box.style.background_color = None;
+        layout_box.style.background_layers = Arc::from(Vec::new());
     }
 }
 

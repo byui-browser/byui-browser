@@ -170,7 +170,9 @@ fn data_url_service_failures_do_not_expose_a_response() {
             .unwrap_err();
         assert!(matches!(
             error,
-            RequestError::InvalidResponse(_) | RequestError::UnsupportedFeature(_)
+            RequestError::InvalidResponse(_)
+                | RequestError::UnsupportedFeature(_)
+                | RequestError::ServiceWorkerRefused(_)
         ));
     }
 }

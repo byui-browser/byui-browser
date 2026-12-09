@@ -3,7 +3,7 @@
 //! `softbuffer`.
 
 use crate::tab_alerts::PageAlerts;
-use crate::tab_strip::{Action as TabAction, Strip};
+use crate::tab_strip::{Action as TabAction, Drag as TabDrag, Motion as TabMotion, Strip};
 use crate::tabs::TabState;
 use chrome::{TabId, TabManager};
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ab_glyph::FontVec;
@@ -32,11 +33,27 @@ use crate::elements_panel::{DockTab, ElementsPanel};
 use crate::find_in_page::{Action as FindAction, FindInPage};
 use crate::page_source::PageSource;
 use crate::site_info;
+use crate::storage_panel::{StorageActionIntent, StorageClick, StorageKeyResult, StorageSnapshot};
+use crate::storage_source::StorageEdit;
 use crate::theme_preference;
 use crate::toolbar::{self, Control};
 use devtools::performance::{EventCategory, PerformanceLog, TimelineEvent};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// Farthest, in logical pixels, a second click may land from the first and
+/// still count as a double-click in the Storage table or the address field.
+const DOUBLE_CLICK_SLOP: f64 = 4.0;
+
+/// Which DevTools view an input event belongs to: the dock inside the
+/// browser window or the separate DevTools window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DevtoolsView {
+    /// `TabState::elements`, docked in the browser window.
+    Dock,
+    /// `TabState::devtools_panel`, shown in the DevTools window.
+    Window,
+}
 
 /// CSS pixels the page scrolls per arrow-key press.
 const ARROW_SCROLL: f32 = 40.0;
@@ -116,6 +133,9 @@ struct AddressPress {
     was_focused: bool,
     /// Whether the pointer has moved the caret away from where it went down.
     dragged: bool,
+    /// Whether this press was the second click of a double-click, which
+    /// selects the whole address and ignores any drag until release.
+    double: bool,
 }
 
 /// How a native shell wants its window set up.
@@ -147,6 +167,13 @@ pub struct Platform {
     /// one that loads is used; if none loads, pages use the built-in bitmap
     /// font.
     pub page_font_files: fn() -> Vec<PathBuf>,
+    /// Returns the installed faces for the generic families page text can
+    /// name (`sans-serif`, `serif`, `monospace`), each with its candidate
+    /// files. Pages that ask for one of these families, or for a platform
+    /// font name mapped onto one such as Arial or Courier New, draw with
+    /// these faces; other text uses the page font. An empty list leaves every
+    /// family on the page font.
+    pub page_font_faces: fn() -> Vec<crate::PageFontFace>,
     /// Logical width at the tab strip's left reserved for the system's window
     /// buttons when they overlap the window contents, as macOS's traffic
     /// lights do on a transparent titlebar, including the gap before the
@@ -169,6 +196,10 @@ struct App {
     tabs: TabManager,
     inactive: HashMap<TabId, TabState>,
     tab_pressed: Option<TabAction>,
+    tab_drag: Option<TabDrag>,
+    tab_motion: Option<TabMotion>,
+    reduced_tab_motion: bool,
+    next_tab_frame: Option<Instant>,
     /// Tab under the middle button when it was pressed; released over the
     /// same tab, that tab closes.
     middle_tab_pressed: Option<TabId>,
@@ -183,6 +214,13 @@ struct App {
     frame: Vec<u32>,
     frame_key: Option<(u32, u32, u64, bool)>,
     last_toolbar_click: Option<Instant>,
+    /// Time and pointer position of the last press in the address field, to
+    /// recognize a double-click that selects the whole address.
+    last_address_click: Option<(Instant, (f64, f64))>,
+    /// Time and position of the last Storage-tab click, to recognize a
+    /// double-click that edits a row.
+    last_storage_click: Option<(Instant, (f64, f64))>,
+    last_elements_click: Option<(Instant, html::NodeID)>,
     runtime: browser::BrowserRuntime,
     alerts: Arc<PageAlerts>,
     page_press: bool,
@@ -199,10 +237,16 @@ struct App {
     elements_close_pressed: bool,
     auditor: Option<Arc<ShellAuditor>>,
     loader: Option<browser::PageLoader>,
+    /// The color-scheme preference sent to sites as a client hint, and the
+    /// sites' `Accept-CH` opt-ins, shared with the page loader.
+    client_hints: Arc<net::ClientHints>,
     proxy: Option<EventLoopProxy<UserEvent>>,
     /// Set when the last tab is closed; `about_to_wait` then exits the event
     /// loop, which quits the application like closing its window.
     exit_requested: bool,
+    /// MCP clients waiting for the active tab to become idle; answered by
+    /// [`App::answer_mcp_waiters`] after each turn of the event loop.
+    mcp_waiters: Vec<std::sync::mpsc::Sender<crate::mcp_bridge::ActivePage>>,
 }
 
 /// Messages that background threads post to the UI thread's event loop.
@@ -239,13 +283,38 @@ pub(crate) enum UserEvent {
         url: Url,
         behavior: NavigationBehavior,
     },
-    /// A page script changed its document's DOM; the tab lays out `dom`.
+    /// A page script completed a Fetch API request.
+    FetchRequestCompleted {
+        tab: TabId,
+        document: u64,
+        record: webapis::FetchRecord,
+    },
+    /// A JavaScript command finished in the tab's live page realm.
+    ConsoleCommandCompleted {
+        tab: TabId,
+        document: u64,
+        result: Result<String, String>,
+    },
+    /// The page's focused element or text-control caret changed.
+    FocusChanged {
+        tab: TabId,
+        /// The script run this state belongs to; stale ones are dropped.
+        document: u64,
+        focus: Box<crate::content::PageFocus>,
+    },
+    /// A page script changed its document's DOM or style sheets; the tab
+    /// lays out `dom` with `stylesheets`.
     DomChanged {
         tab: TabId,
         /// The script run this tree belongs to; stale ones are dropped.
         document: u64,
         dom: Box<html::HTMLDocument>,
+        /// The page's current author style sheets, or `None` to keep the
+        /// loaded page's.
+        stylesheets: Option<Arc<[String]>>,
     },
+    /// An MCP client (`--mcp`) asked the window to do something.
+    Mcp(crate::mcp_bridge::McpRequest),
     /// A background compatibility audit finished.
     AuditFinished {
         tab: TabId,
@@ -302,6 +371,7 @@ impl App {
         let runtime =
             browser::BrowserRuntime::open(&root).expect("browser storage should initialize");
         let mut app = Self::with_runtime(platform, runtime, Some(root.join("appearance")));
+        app.reduced_tab_motion = crate::tab_strip::reduced_motion();
         app.address_history =
             crate::address_history::AddressHistory::open(root.join("address-history"));
         app
@@ -332,6 +402,19 @@ impl App {
         alerts.set_document(id, 0);
         let mut tab = TabState::new(id);
         tab.chrome.dark = appearance.is_dark(None);
+        // Sites' client-hint opt-ins persist beside the appearance
+        // preference, in the application data directory.
+        let client_hints = Arc::new(
+            match appearance_path.as_deref().and_then(std::path::Path::parent) {
+                Some(root) => net::ClientHints::with_store(root.join("client-hints")),
+                None => net::ClientHints::new(),
+            },
+        );
+        client_hints.set_prefers_dark(tab.chrome.dark);
+        let loader =
+            browser::PageLoader::with_runtime_and_client_hints(&runtime, Arc::clone(&client_hints))
+                .map_err(|error| log::error!("page loader initialization failed: {error}"))
+                .ok();
         Self {
             refresh,
             platform,
@@ -346,6 +429,10 @@ impl App {
             tabs,
             inactive: HashMap::new(),
             tab_pressed: None,
+            tab_drag: None,
+            tab_motion: None,
+            reduced_tab_motion: false,
+            next_tab_frame: None,
             middle_tab_pressed: None,
             strip_offset: 0,
             modifiers: ModifiersState::default(),
@@ -354,6 +441,9 @@ impl App {
             frame: Vec::new(),
             frame_key: None,
             last_toolbar_click: None,
+            last_address_click: None,
+            last_storage_click: None,
+            last_elements_click: None,
             runtime,
             alerts,
             page_press: false,
@@ -369,11 +459,11 @@ impl App {
             source_close_pressed: false,
             elements_close_pressed: false,
             auditor: None,
-            loader: browser::PageLoader::new()
-                .map_err(|error| log::error!("page loader initialization failed: {error}"))
-                .ok(),
+            loader,
+            client_hints,
             proxy: None,
             exit_requested: false,
+            mcp_waiters: Vec::new(),
         }
     }
 
@@ -416,7 +506,7 @@ impl App {
             .collect()
     }
 
-    fn strip(&self) -> Strip {
+    fn base_strip(&self) -> Strip {
         let width = self
             .window
             .as_ref()
@@ -429,6 +519,19 @@ impl App {
             self.platform.window_controls_inset,
         );
         strip.hovered = strip.action_at(self.cursor);
+        strip
+    }
+
+    fn strip(&self) -> Strip {
+        let mut strip =
+            self.base_strip()
+                .visual(self.tab_motion.as_ref(), self.tab_drag, Instant::now());
+        strip.hovered = if self.tab_drag.is_some_and(|drag| drag.moving) {
+            None
+        } else {
+            strip.action_at(self.cursor)
+        };
+        strip.pressed = self.tab_pressed;
         strip
     }
 
@@ -450,6 +553,8 @@ impl App {
     }
 
     fn reset_tab_interaction(&mut self) {
+        self.cancel_tab_drag();
+        self.tab.console_input.focused = false;
         self.dismiss_context_menu();
         self.dismiss_site_info();
         self.find_pressed = None;
@@ -459,9 +564,12 @@ impl App {
         self.tab_pressed = None;
         self.middle_tab_pressed = None;
         self.tab.chrome.dark = self.appearance_dark();
+        self.update_error_appearance();
         self.tab.chrome.hovered = None;
         self.tab.chrome.pressed = None;
         self.last_toolbar_click = None;
+        self.last_address_click = None;
+        self.last_elements_click = None;
         self.address_press = None;
         self.devtools_cursor = None;
         self.sync_navigation_controls();
@@ -500,6 +608,80 @@ impl App {
         self.begin_address_edit();
     }
 
+    /// Opens `url` in a new tab, as a link with `target="_blank"` or a
+    /// modifier click does. With `background`, the current tab stays
+    /// selected while the new one loads.
+    fn open_in_new_tab(&mut self, url: &str, background: bool) {
+        let previous = self.tab.id;
+        let id = self.tabs.open(url);
+        let old = std::mem::replace(&mut self.tab, TabState::new(id));
+        self.inactive.insert(old.id, old);
+        self.alerts.set_document(id, 0);
+        if let Some(proxy) = self.proxy.clone() {
+            self.alerts.set_proxy(proxy);
+        }
+        self.reset_tab_interaction();
+        self.tab.address = url.to_owned();
+        self.tab.address_before_edit = self.tab.address.clone();
+        self.tab.title = url.to_owned();
+        self.start_navigation(url);
+        if background {
+            self.switch_tab(previous);
+        }
+        self.frame_key = None;
+        self.redraw();
+    }
+
+    /// Applies the page focus its session reported: `:focus` styling and
+    /// the text caret.
+    fn apply_page_focus(&mut self, focus: crate::content::PageFocus) {
+        if self.tab.selector_state.focused != focus.node {
+            self.tab.selector_state.focused = focus.node;
+            self.invalidate_page_style();
+        }
+        let scroll = match (&focus.text, &self.tab.page_layout) {
+            (Some(state), Some(layout)) if !state.multiline => {
+                let previous = self
+                    .tab
+                    .control_scroll
+                    .filter(|(node, _)| *node == state.node)
+                    .map_or(0, |(_, scroll)| scroll);
+                let scroll = crate::content::control_scroll_offset(state, previous, |text| {
+                    layout.control_text_extent(state.node, text)
+                });
+                (scroll > 0).then_some((state.node, scroll))
+            }
+            _ => None,
+        };
+        if scroll != self.tab.control_scroll {
+            self.tab.control_scroll = scroll;
+            self.tab.page_layout_stale = true;
+        }
+        if self.tab.page_focus != focus || self.tab.page_layout_stale {
+            self.tab.page_focus = focus;
+            self.tab.page = None;
+            self.frame_key = None;
+            self.redraw();
+        }
+    }
+
+    /// Whether keyboard input goes to the page rather than browser fields.
+    fn page_has_keyboard_focus(&self) -> bool {
+        !self.tab.chrome.address_focused
+            && !self.tab.find.as_ref().is_some_and(|find| find.focused)
+            && self.tab.page_source.is_none()
+    }
+
+    /// The modifier keys held now, for page key and click events.
+    fn page_modifiers(&self) -> browser::KeyModifiers {
+        browser::KeyModifiers {
+            ctrl: self.modifiers.control_key(),
+            shift: self.modifiers.shift_key(),
+            alt: self.modifiers.alt_key(),
+            meta: self.modifiers.super_key(),
+        }
+    }
+
     fn switch_tab(&mut self, id: TabId) {
         if self.tab.id == id || !self.inactive.contains_key(&id) {
             return;
@@ -517,13 +699,20 @@ impl App {
     /// Closes tab `id`. Closing the only remaining tab quits the application
     /// instead: the tab is left in place and [`App::exit_requested`] is set.
     fn close_tab(&mut self, id: TabId) {
+        self.cancel_tab_drag();
         if self.tab_state(id).is_none() {
             return;
         }
         if self.tabs.tab_count() == 1 {
             log::info!("last tab closed, exiting");
+            self.tab.page_events.unload();
             self.exit_requested = true;
             return;
+        }
+        if self.tab.id == id {
+            self.tab.page_events.unload();
+        } else if let Some(tab) = self.inactive.get(&id) {
+            tab.page_events.unload();
         }
         self.tabs.close(id);
         self.alerts.close_tab(id);
@@ -596,12 +785,116 @@ impl App {
                     .tab_state(tab)
                     .is_some_and(|state| state.document_id == document)
                 {
-                    self.with_tab(tab, |app| {
-                        app.start_navigation_with_behavior(url.as_str(), behavior)
-                    });
+                    if let NavigationBehavior::NewTab { background } = behavior {
+                        self.open_in_new_tab(url.as_str(), background);
+                    } else {
+                        self.with_tab(tab, |app| {
+                            app.start_navigation_with_behavior(url.as_str(), behavior)
+                        });
+                    }
                 }
             }
-            UserEvent::DomChanged { tab, document, dom } => {
+            UserEvent::FetchRequestCompleted {
+                tab,
+                document,
+                record,
+            } => {
+                if self
+                    .tab_state(tab)
+                    .is_some_and(|state| state.document_id == document)
+                {
+                    self.with_tab(tab, |app| {
+                        app.tab.network_log.record(
+                            devtools::network::RequestEntry::new(
+                                record.url,
+                                record.status,
+                                devtools::network::ResourceType::Other,
+                                record.duration_ms,
+                            )
+                            .with_details(
+                                devtools::network::RequestDetails {
+                                    method: record.method,
+                                    request_headers: record.request_headers,
+                                    request_payload: record.request_payload,
+                                    status_text: record.status_text,
+                                    response_headers: record.response_headers,
+                                    response_payload: record.response_payload,
+                                    response_size: record.response_size,
+                                    failure: record.failure,
+                                },
+                            ),
+                        );
+                        if let Some(panel) = &mut app.tab.elements {
+                            sync_devtools_panel(
+                                panel,
+                                &app.tab.network_log,
+                                &app.tab.console,
+                                &app.tab.performance,
+                            );
+                        }
+                    });
+                    if self.tab.id == tab {
+                        self.redraw();
+                    }
+                }
+            }
+            UserEvent::ConsoleCommandCompleted {
+                tab,
+                document,
+                result,
+            } => {
+                let active = self.tab.id == tab;
+                self.with_tab(tab, |app| {
+                    if app.tab.document_id != document {
+                        return;
+                    }
+                    if let Ok(mut console) = app.tab.console.lock() {
+                        match result {
+                            Ok(value) if !value.is_empty() => {
+                                console.log(devtools::Level::Log, &value)
+                            }
+                            Ok(_) => {}
+                            Err(error) => console.log(devtools::Level::Error, &error),
+                        }
+                    }
+                    if let Some(panel) = &mut app.tab.elements {
+                        sync_devtools_panel(
+                            panel,
+                            &app.tab.network_log,
+                            &app.tab.console,
+                            &app.tab.performance,
+                        );
+                    }
+                    // The command may have changed cookies or web storage.
+                    app.refresh_storage();
+                });
+                if active {
+                    self.redraw();
+                }
+            }
+            UserEvent::FocusChanged {
+                tab,
+                document,
+                focus,
+            } => {
+                let active = self.tab.id == tab;
+                self.with_tab(tab, |app| {
+                    if app.tab.document_id != document {
+                        return;
+                    }
+                    app.apply_page_focus(*focus);
+                });
+                if active {
+                    self.frame_key = None;
+                    self.redraw();
+                }
+            }
+            UserEvent::DomChanged {
+                tab,
+                document,
+                dom,
+                stylesheets,
+            } => {
                 let active = self.tab.id == tab;
                 self.with_tab(tab, |app| {
                     // A newer script run, such as a reload, owns the tab now.
@@ -609,6 +902,7 @@ impl App {
                         return;
                     }
                     app.tab.live_document = Some((document, *dom));
+                    app.tab.live_stylesheets = stylesheets;
                     app.tab.page = None;
                     // Relaid out by the next `paint`; until then clicks
                     // hit-test the layout that is still on screen.
@@ -622,6 +916,73 @@ impl App {
             UserEvent::AuditFinished { tab, id, report } => {
                 self.with_tab(tab, |app| app.audit_finished(id, *report))
             }
+            UserEvent::Mcp(request) => self.handle_mcp(request),
+        }
+    }
+
+    /// Carries out a request from the MCP thread on the active tab, the same
+    /// way the matching toolbar action would.
+    fn handle_mcp(&mut self, request: crate::mcp_bridge::McpRequest) {
+        use crate::mcp_bridge::McpRequest;
+        match request {
+            McpRequest::WhenIdle(reply) => {
+                self.mcp_waiters.push(reply);
+                // A frame must be presented before page scripts start.
+                self.redraw();
+            }
+            McpRequest::Navigate(address) => {
+                log::info!("MCP navigation to {address}");
+                self.tab.suggestion_selected = None;
+                self.tab.address = address;
+                self.submit_address();
+            }
+            McpRequest::Back(reply) => {
+                let possible = self.tab.error_document || self.tab.browser_state.can_go_back();
+                if possible {
+                    self.activate(Control::Back);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Forward(reply) => {
+                let possible = self.tab.browser_state.can_go_forward();
+                if possible {
+                    self.activate(Control::Forward);
+                }
+                let _ = reply.send(possible);
+            }
+            McpRequest::Reload => self.activate(Control::Reload),
+            McpRequest::Closed => self.exit_requested = true,
+        }
+    }
+
+    /// Whether the active tab has nothing left to do for an MCP client: no
+    /// load or reload is in flight and the shown document's scripts have
+    /// been handed to its page session.
+    fn mcp_tab_idle(&self) -> bool {
+        !self.tab.chrome.loading
+            && self.tab.reload_completion.is_none()
+            && (self.tab.scripts_evaluated || self.tab.loaded_page.is_none())
+    }
+
+    /// Answers every waiting MCP client once the active tab is idle.
+    fn answer_mcp_waiters(&mut self) {
+        if self.mcp_waiters.is_empty() || !self.mcp_tab_idle() {
+            return;
+        }
+        let url = match (&self.tab.failed_address, &self.tab.loaded_page) {
+            (Some(failed), _) if self.tab.error_document => failed.clone(),
+            (_, Some(page)) if !page.url.is_empty() => page.url.clone(),
+            _ => self.tab.address.clone(),
+        };
+        for waiter in self.mcp_waiters.drain(..) {
+            let _ = waiter.send(crate::mcp_bridge::ActivePage {
+                tab: self.tab.id,
+                document_id: self.tab.document_id,
+                url: url.clone(),
+                failed: self.tab.error_document,
+                page: self.tab.page_events.handle(),
+                console: Arc::clone(&self.tab.console),
+            });
         }
     }
 
@@ -690,6 +1051,9 @@ impl App {
         self.dismiss_site_info();
         self.close_page_source();
         self.tab.chrome.address_focused = false;
+        if let Some(panel) = &mut self.tab.elements {
+            panel.storage.blur();
+        }
         let find = self.tab.find.get_or_insert_with(FindInPage::default);
         find.focus();
         self.tab.chrome.find_open = true;
@@ -813,15 +1177,61 @@ impl App {
         self.apply_appearance();
     }
 
+    /// Supplies an existing platform UI font only to browser-owned errors.
+    /// Generic CSS font names alone do not register a system font face.
+    fn attach_error_font(&self, page: &mut browser::Page) {
+        for path in (self.platform.ui_font_files)() {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if render::OutlineFont::from_web_font_bytes(&bytes).is_none() {
+                continue;
+            }
+            page.resources.fonts = vec![browser::FontResource {
+                family: "Browser Error UI".into(),
+                weight: (100, 900),
+                italic: false,
+                url: String::new(),
+                bytes: bytes.into(),
+            }]
+            .into();
+            break;
+        }
+    }
+
+    fn update_error_appearance(&mut self) {
+        if !self.tab.error_document {
+            return;
+        }
+        let stylesheet = browser::error_page_stylesheet(self.appearance_dark());
+        if let Some(page) = &mut self.tab.loaded_page
+            && page.stylesheets.first() != Some(&stylesheet)
+        {
+            page.stylesheets = vec![stylesheet];
+            self.tab.page = None;
+            self.tab.page_layout = None;
+            self.frame_key = None;
+        }
+    }
+
     fn apply_appearance(&mut self) {
+        self.update_error_appearance();
         let dark = self.appearance_dark();
+        // Pages follow the browser's appearance: sites that opted in to the
+        // color-scheme client hint get it on their next load, and every
+        // page restyles for `prefers-color-scheme`.
+        self.client_hints.set_prefers_dark(dark);
         if self.tab.chrome.dark != dark {
             self.tab.chrome.dark = dark;
-            self.frame_key = None;
-            if self.tab.find.is_some() {
-                // Find highlights are painted into the page bitmap.
-                self.tab.page = None;
+            // The page restyles, so its layout and bitmap are rebuilt.
+            self.tab.page_layout_stale = true;
+            self.tab.page = None;
+            for tab in self.inactive.values_mut() {
+                tab.chrome.dark = dark;
+                tab.page_layout_stale = true;
+                tab.page = None;
             }
+            self.frame_key = None;
         }
         self.redraw();
     }
@@ -841,65 +1251,26 @@ impl App {
             let html = self.tab.loaded_page.as_ref().map(|page| page.html.as_str());
             self.tab.devtools_panel = Some(ElementsPanel::new(html));
         }
+        if let Some(panel) = &mut self.tab.devtools_panel {
+            panel.set_console_prompt(self.tab.console_input.text().to_owned());
+        }
     }
 
     fn sync_navigation_controls(&mut self) {
-        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back();
+        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back()
+            || (self.tab.error_document && self.tab.browser_state.current_url().is_some());
         self.tab.chrome.can_go_forward = self.tab.browser_state.can_go_forward();
     }
 
-    fn request_devtools(&self) {
+    fn request_devtools(&mut self) {
         if let Some(proxy) = &self.proxy {
             let _ = proxy.send_event(UserEvent::OpenDevtools {
                 tab: self.tab.id,
                 document: self.tab.document_id,
             });
+        } else {
+            self.toggle_elements();
         }
-    }
-
-    fn open_devtools_window(&mut self, event_loop: &ActiveEventLoop) {
-        self.ensure_devtools_panel();
-        if let Some(window) = &self.devtools_window {
-            window.request_redraw();
-            return;
-        }
-        let attributes = Window::default_attributes()
-            .with_title("BYUI Browser DevTools")
-            .with_inner_size(LogicalSize::new(900.0, 620.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 360.0));
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
-            Err(error) => {
-                log::error!("failed to create DevTools window: {error}");
-                return;
-            }
-        };
-        let context = softbuffer::Context::new(window.clone()).unwrap_or_else(|error| {
-            log::error!("failed to create DevTools drawing context: {error}");
-            panic!("failed to create DevTools drawing context: {error}");
-        });
-        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap_or_else(|error| {
-            log::error!("failed to create DevTools window surface: {error}");
-            panic!("failed to create DevTools window surface: {error}");
-        });
-        let live_html = self.tab.page_events.snapshot_html();
-        let html = live_html
-            .as_deref()
-            .filter(|html| !html.is_empty())
-            .or_else(|| self.tab.loaded_page.as_ref().map(|page| page.html.as_str()));
-        let mut panel = ElementsPanel::new(html);
-        sync_devtools_panel(
-            &mut panel,
-            &self.tab.network_log,
-            &self.tab.console,
-            &self.tab.performance,
-        );
-        self.tab.devtools_panel = Some(panel);
-        self.devtools_cursor = None;
-        self.devtools_surface = Some(surface);
-        self.devtools_window = Some(window.clone());
-        log::info!("DevTools window opened");
-        window.request_redraw();
     }
 
     fn close_devtools_window(&mut self) {
@@ -985,7 +1356,7 @@ impl App {
         let Ok(base) = Url::parse(url) else {
             return;
         };
-        let document = html::parse_raw_html(page.html.clone());
+        let document = html::parse_raw_html(&page.html);
         let mut stylesheet_index = 0;
         let mut script_index = 0;
         let nodes = (0..)
@@ -1093,15 +1464,20 @@ impl App {
         self.alerts.set_document(self.tab.id, self.tab.document_id);
         self.tab.page_events.unload();
         self.tab.title = crate::tabs::page_title(&page, url);
+        self.tab.error_document = false;
+        self.tab.failed_address = None;
         self.tab.loaded_page = Some(page);
         self.tab.animation_clock = None;
         self.tab.next_animation_frame = None;
         self.tab.selection = None;
         self.tab.selector_state = css::SelectorState::default();
+        self.tab.page_focus = crate::content::PageFocus::default();
+        self.tab.control_scroll = None;
         self.refresh_devtools_document();
         if let Ok(mut console) = self.tab.console.lock() {
             console.clear();
         }
+        self.tab.console_input.reset();
         self.clear_performance();
         self.tab
             .network_log
@@ -1132,7 +1508,9 @@ impl App {
             self.tab.browser_state = previous;
         }
         match behavior {
-            NavigationBehavior::Auto => self.tab.browser_state.record_visit(url),
+            NavigationBehavior::Auto | NavigationBehavior::NewTab { .. } => {
+                self.tab.browser_state.record_visit(url)
+            }
             NavigationBehavior::Replace => self.tab.browser_state.replace_current(url),
             NavigationBehavior::Reload | NavigationBehavior::History => {}
         }
@@ -1163,6 +1541,9 @@ impl App {
             transport_started: Option<Instant>,
             headers_ms: Option<u64>,
             status: Option<u16>,
+            method: String,
+            request_headers: Vec<(String, String)>,
+            response_headers: Vec<(String, String)>,
         }
 
         let mut requests: HashMap<u64, RequestTiming> = HashMap::new();
@@ -1171,6 +1552,15 @@ impl App {
             let request = requests.entry(event.request_id).or_default();
             request.url = event.url.clone();
             request.status = event.status.or(request.status);
+            if let Some(method) = &event.method {
+                request.method = method.clone();
+            }
+            if !event.request_headers.is_empty() {
+                request.request_headers = event.request_headers.clone();
+            }
+            if !event.response_headers.is_empty() {
+                request.response_headers = event.response_headers.clone();
+            }
             match event.phase {
                 NetworkPhase::Started => request.started = Some(event.at),
                 NetworkPhase::QueueStarted => request.queue_started = Some(event.at),
@@ -1216,7 +1606,17 @@ impl App {
                     resource_type,
                     duration_ms,
                 )
-                .with_network_timing(request.queue_ms, request.headers_ms),
+                .with_network_timing(request.queue_ms, request.headers_ms)
+                .with_details(devtools::network::RequestDetails {
+                    method: if request.method.is_empty() {
+                        "GET".to_owned()
+                    } else {
+                        request.method
+                    },
+                    request_headers: request.request_headers,
+                    response_headers: request.response_headers,
+                    ..Default::default()
+                }),
             );
         }
     }
@@ -1224,6 +1624,9 @@ impl App {
     fn begin_address_edit(&mut self) {
         if let Some(find) = &mut self.tab.find {
             find.focused = false;
+        }
+        if let Some(panel) = &mut self.tab.elements {
+            panel.storage.blur();
         }
         self.tab.address_before_edit = self.tab.address.clone();
         self.select_all_address();
@@ -1281,10 +1684,24 @@ impl App {
     /// [`UserEvent::Navigated`]; the UI keeps showing the current page until
     /// then.
     fn start_navigation(&mut self, address: &str) {
-        self.start_navigation_with_behavior(address, NavigationBehavior::Auto);
+        self.start_navigation_from(address, NavigationBehavior::Auto, None);
     }
 
     fn start_navigation_with_behavior(&mut self, address: &str, behavior: NavigationBehavior) {
+        let initiating_document = self
+            .tab
+            .loaded_page
+            .as_ref()
+            .and_then(|page| net::Url::parse(&page.url).ok());
+        self.start_navigation_from(address, behavior, initiating_document);
+    }
+
+    fn start_navigation_from(
+        &mut self,
+        address: &str,
+        behavior: NavigationBehavior,
+        initiating_document: Option<net::Url>,
+    ) {
         if behavior != NavigationBehavior::History
             && let Some(previous) = self.tab.history_rollback.take()
         {
@@ -1308,8 +1725,9 @@ impl App {
         log::debug!("navigating to {address}");
         let tab = self.tab.id;
         let redirect_proxy = proxy.clone();
-        loader.load_with_redirects(
+        loader.load_with_redirects_from(
             address,
+            initiating_document,
             move |url| {
                 let _ = redirect_proxy.send_event(UserEvent::Redirected { tab, id, url });
             },
@@ -1387,7 +1805,11 @@ impl App {
                 self.tab.document_id += 1;
                 self.alerts.set_document(self.tab.id, self.tab.document_id);
                 self.tab.page_events.unload();
-                let page = browser::error_page(&navigation.address, &error);
+                let mut page = browser::error_page(&navigation.address, &error);
+                self.attach_error_font(&mut page);
+                page.stylesheets = vec![browser::error_page_stylesheet(self.appearance_dark())];
+                self.tab.error_document = true;
+                self.tab.failed_address = Some(navigation.address.clone());
                 self.tab.title = crate::tabs::page_title(&page, &navigation.address);
                 self.tab.loaded_page = Some(page);
                 self.tab.animation_clock = None;
@@ -1421,6 +1843,7 @@ impl App {
                 {
                     self.tab.browser_state = previous;
                 }
+                self.sync_navigation_controls();
                 self.redraw();
             }
         }
@@ -1455,6 +1878,48 @@ impl App {
 
     fn key_input(&mut self, event: KeyEvent) {
         if event.state == ElementState::Pressed {
+            if self.tab.console_input.focused {
+                if let Some(source) = self.tab.console_input.key(&event.logical_key.as_ref()) {
+                    if let Ok(mut console) = self.tab.console.lock() {
+                        console.log(devtools::Level::Log, &format!("> {source}"));
+                    }
+                    match self.tab.page_events.evaluate_console(source) {
+                        Ok(receiver) => {
+                            let proxy = self.proxy.clone();
+                            let tab = self.tab.id;
+                            let document = self.tab.document_id;
+                            thread::spawn(move || {
+                                let result = receiver
+                                    .recv_timeout(Duration::from_secs(10))
+                                    .unwrap_or_else(|_| {
+                                        Err("page session did not respond".to_owned())
+                                    });
+                                if let Some(proxy) = proxy {
+                                    let _ = proxy.send_event(UserEvent::ConsoleCommandCompleted {
+                                        tab,
+                                        document,
+                                        result,
+                                    });
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            if let Ok(mut console) = self.tab.console.lock() {
+                                console.log(devtools::Level::Error, &error);
+                            }
+                        }
+                    }
+                }
+                let prompt = self.tab.console_input.text().to_owned();
+                if let Some(panel) = &mut self.tab.elements {
+                    panel.set_console_prompt(prompt.clone());
+                }
+                if let Some(panel) = &mut self.tab.devtools_panel {
+                    panel.set_console_prompt(prompt);
+                }
+                self.redraw();
+                return;
+            }
             self.key_down(event.logical_key.as_ref());
         }
     }
@@ -1464,6 +1929,7 @@ impl App {
     fn page_key_name(key: &Key<&str>) -> String {
         match key {
             Key::Character(value) => (*value).to_owned(),
+            Key::Named(NamedKey::Space) => " ".into(),
             Key::Named(value) => format!("{value:?}"),
             Key::Dead(value) => value.map_or_else(|| "Dead".into(), |value| value.to_string()),
             Key::Unidentified(_) => "Unidentified".into(),
@@ -1479,6 +1945,38 @@ impl App {
             .and_then(|value| value.strip_suffix(')'))
             .unwrap_or(&value)
             .to_owned()
+    }
+
+    /// Copies, cuts, or pastes (`"c"`, `"x"`, `"v"`) with the page's
+    /// focused text control and the system clipboard.
+    fn page_clipboard(&mut self, command: &str) {
+        let focus = self.tab.page_events.focus();
+        let Some(state) = focus.text else {
+            return;
+        };
+        match command.to_ascii_lowercase().as_str() {
+            "c" => {
+                if let Some(text) = state.selected_text()
+                    && let Err(error) = arboard::Clipboard::new()
+                        .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
+                {
+                    log::warn!("failed to copy from the page field: {error}");
+                }
+            }
+            "x" => {
+                if let Some(text) = self.tab.page_events.cut()
+                    && let Err(error) =
+                        arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
+                {
+                    log::warn!("failed to cut from the page field: {error}");
+                }
+            }
+            "v" => match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                Ok(text) => self.tab.page_events.insert_text(text),
+                Err(error) => log::warn!("failed to paste into the page field: {error}"),
+            },
+            _ => {}
+        }
     }
 
     /// Applies browser shortcuts and address-field editing for a pressed key.
@@ -1530,6 +2028,12 @@ impl App {
                     {
                         log::warn!("failed to copy the address: {error}");
                     }
+                    return;
+                }
+                "c" | "x" | "v"
+                    if self.page_has_keyboard_focus() && self.tab.page_focus.text.is_some() =>
+                {
+                    self.page_clipboard(character);
                     return;
                 }
                 "a" if !self.tab.chrome.address_focused => {
@@ -1857,7 +2361,15 @@ impl App {
     /// Starts a press in the address field at byte `offset`: focuses the
     /// field and puts the caret there, ready for a drag to extend the
     /// selection.
+    #[cfg(test)]
     fn press_address_at(&mut self, offset: usize) {
+        self.press_address(offset, false);
+    }
+
+    /// Starts a press in the address field. A `double` press (the second
+    /// click of a double-click) selects the whole address; otherwise it
+    /// focuses the field and puts the caret at `offset`, ready for a drag.
+    fn press_address(&mut self, offset: usize, double: bool) {
         let was_focused = self.tab.chrome.address_focused;
         if !was_focused {
             if let Some(find) = &mut self.tab.find {
@@ -1872,7 +2384,11 @@ impl App {
         self.address_press = Some(AddressPress {
             was_focused,
             dragged: false,
+            double,
         });
+        if double {
+            self.select_all_address();
+        }
         self.redraw();
     }
 
@@ -1882,6 +2398,9 @@ impl App {
         let Some(press) = &mut self.address_press else {
             return;
         };
+        if press.double {
+            return;
+        }
         let offset = toolbar::floor_char_boundary(&self.tab.address, offset);
         if offset == self.tab.chrome.address_caret {
             return;
@@ -2098,6 +2617,7 @@ impl App {
             .or_else(|| self.tab.loaded_page.as_ref().map(|page| page.html.as_str()));
         self.tab.elements = Some(ElementsPanel::new(html));
         if let Some(panel) = &mut self.tab.elements {
+            panel.set_console_prompt(self.tab.console_input.text().to_owned());
             sync_devtools_panel(
                 panel,
                 &self.tab.network_log,
@@ -2110,6 +2630,14 @@ impl App {
         self.page_press = false;
         self.frame_key = None;
         self.redraw();
+    }
+
+    fn toggle_elements(&mut self) {
+        if self.tab.elements.is_some() {
+            self.close_elements();
+        } else {
+            self.show_elements();
+        }
     }
 
     /// Opens the dock (if needed) on the Compatibility tab and audits the
@@ -2129,7 +2657,140 @@ impl App {
         if tab == DockTab::Compatibility && *panel.compat.state() == CompatState::Idle {
             self.start_audit();
         }
+        // Choosing Storage (again) reloads it from the live page.
+        if tab == DockTab::Storage {
+            self.refresh_storage();
+        }
         self.redraw();
+    }
+
+    /// The DevTools panel of the active tab shown by `view`.
+    fn devtools_view(&mut self, view: DevtoolsView) -> Option<&mut ElementsPanel> {
+        match view {
+            DevtoolsView::Dock => self.tab.elements.as_mut(),
+            DevtoolsView::Window => self.tab.devtools_panel.as_mut(),
+        }
+    }
+
+    /// Reloads the Storage tab of every open DevTools view of the active
+    /// tab that is showing it. Without a live page session the panel shows
+    /// its default snapshot: every category, no origins.
+    fn refresh_storage(&mut self) {
+        let showing = [&self.tab.elements, &self.tab.devtools_panel]
+            .into_iter()
+            .flatten()
+            .any(|panel| panel.tab() == DockTab::Storage);
+        if !showing {
+            return;
+        }
+        let snapshot = self.tab.page_events.storage_snapshot().unwrap_or_default();
+        for panel in [&mut self.tab.elements, &mut self.tab.devtools_panel]
+            .into_iter()
+            .flatten()
+            .filter(|panel| panel.tab() == DockTab::Storage)
+        {
+            panel.storage.set_snapshot(snapshot.clone());
+        }
+        self.redraw();
+    }
+
+    /// Performs a Storage-tab intent against the live page, with the key and
+    /// value collected by the panel's editor for Add and Edit, and shows the
+    /// resulting snapshot in both DevTools views.
+    fn perform_storage_intent(&mut self, intent: StorageActionIntent, edit: Option<StorageEdit>) {
+        log::debug!("storage intent: {intent:?}");
+        let snapshot = self
+            .tab
+            .page_events
+            .apply_storage_intent(intent, edit)
+            .unwrap_or_default();
+        for panel in [&mut self.tab.elements, &mut self.tab.devtools_panel]
+            .into_iter()
+            .flatten()
+        {
+            panel.storage.set_snapshot(snapshot.clone());
+        }
+        self.redraw();
+    }
+
+    /// Routes a primary click at `cursor` to the Storage tab of `view`,
+    /// recognizing double-clicks, and performs any intent it returns.
+    /// Returns whether the click changed the panel.
+    fn storage_click(&mut self, view: DevtoolsView, cursor: Option<(f64, f64)>) -> bool {
+        let now = Instant::now();
+        let double = cursor.is_some_and(|(x, y)| {
+            self.last_storage_click
+                .is_some_and(|(at, (last_x, last_y))| {
+                    now.duration_since(at) < DOUBLE_CLICK
+                        && (x - last_x).abs() <= DOUBLE_CLICK_SLOP
+                        && (y - last_y).abs() <= DOUBLE_CLICK_SLOP
+                })
+        });
+        self.last_storage_click = if double {
+            None
+        } else {
+            cursor.map(|cursor| (now, cursor))
+        };
+        let Some(panel) = self.devtools_view(view) else {
+            return false;
+        };
+        match panel.storage.click(cursor, double) {
+            StorageClick::Action(intent) => {
+                self.perform_storage_intent(intent, None);
+                true
+            }
+            StorageClick::Changed | StorageClick::FocusFilter => true,
+            StorageClick::Ignored => false,
+        }
+    }
+
+    /// Offers a pressed key to the Storage tab of `view` when it has
+    /// keyboard focus. While its filter or editor is focused every key is
+    /// consumed, so typing never reaches the page or the Console prompt;
+    /// the focused table consumes only the keys it uses. Shortcut chords
+    /// (Control, or Command on macOS) are left to the browser. Returns
+    /// whether the key was consumed.
+    fn storage_key(&mut self, view: DevtoolsView, key: &Key<&str>) -> bool {
+        let modifiers = self.modifiers;
+        if modifiers.control_key() || (cfg!(target_os = "macos") && modifiers.super_key()) {
+            return false;
+        }
+        if view == DevtoolsView::Dock && self.browser_text_focused() {
+            return false;
+        }
+        let Some(panel) = self.devtools_view(view) else {
+            return false;
+        };
+        if panel.tab() != DockTab::Storage {
+            return false;
+        }
+        match panel.storage.key(key) {
+            StorageKeyResult::Ignored => return false,
+            StorageKeyResult::Handled => {}
+            StorageKeyResult::Action(intent, edit) => self.perform_storage_intent(intent, edit),
+        }
+        self.redraw();
+        true
+    }
+
+    /// Whether the address field or the find bar of the browser window has
+    /// keyboard focus; they take precedence over the docked Storage tab.
+    fn browser_text_focused(&self) -> bool {
+        self.tab.chrome.address_focused || self.tab.find.as_ref().is_some_and(|find| find.focused)
+    }
+
+    /// Whether the Storage tab of `view` would consume `key`, so its
+    /// release is kept from the page as well.
+    fn storage_captures_key(&self, view: DevtoolsView, key: &Key<&str>) -> bool {
+        if view == DevtoolsView::Dock && self.browser_text_focused() {
+            return false;
+        }
+        let panel = match view {
+            DevtoolsView::Dock => self.tab.elements.as_ref(),
+            DevtoolsView::Window => self.tab.devtools_panel.as_ref(),
+        };
+        panel
+            .is_some_and(|panel| panel.tab() == DockTab::Storage && panel.storage.captures_key(key))
     }
 
     /// Audits the loaded page off the UI thread; the result arrives as
@@ -2215,6 +2876,9 @@ impl App {
             .flatten()
         {
             panel.load_document(html);
+            // The old page session is unloaded; until the new one runs (see
+            // `about_to_wait`) Storage shows no origins.
+            panel.storage.set_snapshot(StorageSnapshot::default());
         }
         self.frame_key = None;
         self.redraw();
@@ -2332,6 +2996,10 @@ impl App {
             self.tab.next_animation_frame = None;
             return None;
         };
+        // Events from a layout built this frame fire even if nothing is
+        // left to animate, such as `animationend` of a short animation.
+        let events = layout.take_animation_events();
+        self.tab.page_events.animation_events(events);
         if !layout.is_animating() {
             self.tab.next_animation_frame = None;
             return None;
@@ -2341,6 +3009,9 @@ impl App {
             return Some(due);
         }
         layout.animate(now.saturating_duration_since(clock));
+        self.tab
+            .page_events
+            .animation_events(layout.take_animation_events());
         record_events(&self.tab.performance, layout.take_timeline());
         if let Some(find) = &mut self.tab.find {
             // Highlights follow text that the animation moved.
@@ -2477,7 +3148,110 @@ impl App {
         }
     }
 
+    fn tab_drag_escape(&mut self, key: &Key) -> bool {
+        if *key == Key::Named(NamedKey::Escape) && self.tab_drag.is_some() {
+            self.cancel_tab_drag();
+            return true;
+        }
+        false
+    }
+
+    fn cancel_tab_drag(&mut self) {
+        let had_feedback = self.tab_drag.take().is_some()
+            || self.tab_motion.is_some()
+            || self.tab_pressed.is_some();
+        self.tab_motion = None;
+        self.next_tab_frame = None;
+        if had_feedback {
+            self.tab_pressed = None;
+            self.redraw();
+        }
+    }
+
+    /// Runs before page hover and DevTools resizing while a tab is held.
+    fn move_tab_pointer(&mut self, cursor: Option<(f64, f64)>) -> bool {
+        let now = Instant::now();
+        let from = self.strip();
+        let Some(mut drag) = self.tab_drag.take() else {
+            return false;
+        };
+        let base = self.base_strip();
+        drag.update(&base, cursor);
+        if drag.moving {
+            let target = base.preview(drag);
+            if self.reduced_tab_motion {
+                self.tab_motion = Some(TabMotion::new(&target, &target, now));
+            } else if self
+                .tab_motion
+                .as_ref()
+                .is_none_or(|motion| !motion.matches(&target, drag.id))
+            {
+                self.tab_motion = Some(TabMotion::new(&from, &target, now));
+            }
+        }
+        self.tab_drag = Some(drag);
+        self.cursor = cursor;
+        self.redraw();
+        true
+    }
+
+    fn finish_tab_drag(&mut self) -> bool {
+        let from = self.strip();
+        let Some(mut drag) = self.tab_drag.take() else {
+            return false;
+        };
+        drag.update(&self.base_strip(), self.cursor);
+        if !drag.moving {
+            return false;
+        }
+        self.tab_pressed = None;
+        if let Some((position, _)) = drag.target {
+            self.tabs.move_tab(drag.id, position);
+        }
+        self.tab_motion = if self.reduced_tab_motion {
+            None
+        } else {
+            Some(TabMotion::new(&from, &self.base_strip(), Instant::now()))
+        };
+        self.next_tab_frame = None;
+        self.redraw();
+        true
+    }
+
+    fn pump_tab_motion_at(&mut self, now: Instant) -> Option<Instant> {
+        let running = self
+            .tab_motion
+            .as_ref()
+            .is_some_and(|motion| motion.running(now));
+        if !running {
+            self.next_tab_frame = None;
+            if self.tab_drag.is_none() && self.tab_motion.take().is_some() {
+                self.redraw();
+            }
+            return None;
+        }
+        let due = *self.next_tab_frame.get_or_insert(now);
+        if now >= due {
+            self.redraw();
+            self.next_tab_frame = Some(now + Duration::from_millis(16));
+        }
+        self.next_tab_frame
+    }
+
     fn left_mouse_input(&mut self, state: ElementState) {
+        if state == ElementState::Released && self.finish_tab_drag() {
+            return;
+        }
+        // A press anywhere outside the dock takes keyboard focus from the
+        // Storage tab's filter, editor, or table.
+        if state == ElementState::Pressed
+            && let Some(panel) = &mut self.tab.elements
+            && !panel.contains(self.cursor)
+            && panel.storage.has_focus()
+        {
+            panel.storage.blur();
+            self.redraw();
+        }
         if self.tab.chrome.address_focused
             && let Some(window) = &self.window
             && let Some(index) = toolbar::suggestion_at(
@@ -2561,6 +3335,12 @@ impl App {
             match state {
                 ElementState::Pressed => {
                     self.tab_pressed = action;
+                    let base = self.base_strip();
+                    let visual = self.strip();
+                    self.tab_drag = TabDrag::new(action, self.cursor);
+                    if let Some(drag) = &mut self.tab_drag {
+                        drag.anchor(&base, &visual);
+                    }
                     self.page_press = false;
                     if action.is_none() {
                         self.set_hovered(None);
@@ -2591,6 +3371,7 @@ impl App {
                     }
                 }
             }
+            self.redraw();
             return;
         }
         if self.tab.page_source.is_some() {
@@ -2667,12 +3448,36 @@ impl App {
                         self.page_press = false;
                         self.tab.chrome.address_focused = false;
                         if let Some(tab) = tab {
+                            self.last_elements_click = None;
                             self.select_dock_tab(tab);
-                        } else if let Some(panel) = &mut self.tab.elements
-                            && panel.click(self.cursor)
-                        {
-                            self.redraw();
+                        } else if panel.tab() == DockTab::Storage {
+                            if self.storage_click(DevtoolsView::Dock, self.cursor) {
+                                self.redraw();
+                            }
+                        } else if let Some(panel) = &mut self.tab.elements {
+                            let node = panel.tree_row_node_at(self.cursor);
+                            let now = Instant::now();
+                            let double = node.is_some_and(|node| {
+                                self.last_elements_click.is_some_and(|(last, last_node)| {
+                                    last_node == node && now.duration_since(last) < DOUBLE_CLICK
+                                })
+                            });
+                            self.last_elements_click = node.map(|node| (now, node));
+                            let changed = if double {
+                                self.last_elements_click = None;
+                                panel.double_click(self.cursor)
+                            } else {
+                                panel.click(self.cursor)
+                            };
+                            if changed {
+                                self.redraw();
+                            }
                         }
+                        self.tab.console_input.focused = self
+                            .tab
+                            .elements
+                            .as_ref()
+                            .is_some_and(|panel| panel.tab() == DockTab::Console);
                     }
                     ElementState::Released => {
                         if self.elements_close_pressed && close {
@@ -2686,11 +3491,15 @@ impl App {
             }
         }
         match state {
-            ElementState::Pressed => self.pressed(),
+            ElementState::Pressed => {
+                self.tab.console_input.focused = false;
+                self.pressed();
+            }
             ElementState::Released => {
                 let page_press = self.page_press;
                 self.page_press = false;
                 let page_target = self.cursor.and_then(|(x, y)| self.page_node_at(x, y));
+                let retry_pressed = self.is_error_retry(self.tab.selector_state.active);
                 if self.tab.selector_state.active.take().is_some() {
                     self.invalidate_page_style();
                 }
@@ -2712,35 +3521,85 @@ impl App {
                     && let Some((x, y)) = self.cursor
                     && self.pointer_is_on_page(x, y)
                 {
-                    self.tab.page_events.click(page_target);
+                    if let Some(panel) = &mut self.tab.elements
+                        && panel.inspect_enabled()
+                    {
+                        panel.select_inspected_element(page_target);
+                        self.redraw();
+                    } else if self.is_error_retry(page_target) {
+                        if retry_pressed {
+                            self.retry_error();
+                        }
+                    } else {
+                        let modifiers = self.page_modifiers();
+                        self.tab
+                            .page_events
+                            .click_with_modifiers(page_target, modifiers);
+                    }
                 }
             }
         }
     }
 
+    /// Recognizes only a button in the browser-owned error document.
+    fn is_error_retry(&self, target: Option<html::NodeID>) -> bool {
+        if !self.tab.error_document {
+            return false;
+        }
+        let Some(page) = &self.tab.loaded_page else {
+            return false;
+        };
+        let document = html::parse_raw_html(page.html.clone());
+        let Some(button) = document.get_element_by_id("browser-error-retry") else {
+            return false;
+        };
+        let mut node = target;
+        while let Some(id) = node {
+            if id == button {
+                return true;
+            }
+            node = document.get_node(id).and_then(|node| node.get_parent());
+        }
+        false
+    }
+
+    fn retry_error(&mut self) {
+        if !self.tab.error_document || self.tab.navigation_loading.is_some() {
+            return;
+        }
+        if let Some(address) = self.tab.failed_address.clone() {
+            self.start_navigation(&address);
+        }
+    }
+
+    /// Prepares history movement separately from dispatching its async load.
+    fn history_target(&mut self, control: Control) -> Option<String> {
+        let previous = self
+            .tab
+            .history_rollback
+            .clone()
+            .unwrap_or_else(|| self.tab.browser_state.clone());
+        let address = if control == Control::Back && self.tab.error_document {
+            // Failed targets never entered history. The first Back restores
+            // the current successful entry without moving the cursor.
+            self.tab.browser_state.current_url().map(str::to_owned)
+        } else {
+            match control {
+                Control::Back => self.tab.browser_state.go_back(),
+                Control::Forward => self.tab.browser_state.go_forward(),
+                _ => None,
+            }
+        };
+        if address.is_some() {
+            self.tab.history_rollback = Some(previous);
+        }
+        address
+    }
+
     fn activate(&mut self, control: Control) {
         match control {
             Control::Back | Control::Forward => {
-                let can_move = match control {
-                    Control::Back => self.tab.browser_state.can_go_back(),
-                    Control::Forward => self.tab.browser_state.can_go_forward(),
-                    _ => false,
-                };
-                if !can_move {
-                    return;
-                }
-                let previous = self
-                    .tab
-                    .history_rollback
-                    .clone()
-                    .unwrap_or_else(|| self.tab.browser_state.clone());
-                let address = match control {
-                    Control::Back => self.tab.browser_state.go_back(),
-                    Control::Forward => self.tab.browser_state.go_forward(),
-                    _ => None,
-                };
-                if let Some(address) = address {
-                    self.tab.history_rollback = Some(previous);
+                if let Some(address) = self.history_target(control) {
                     self.start_navigation_with_behavior(&address, NavigationBehavior::History);
                 }
             }
@@ -2792,7 +3651,8 @@ impl App {
             return;
         }
         self.ensure_welcome_loaded();
-        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back();
+        self.tab.chrome.can_go_back = self.tab.browser_state.can_go_back()
+            || (self.tab.error_document && self.tab.browser_state.current_url().is_some());
         self.tab.chrome.can_go_forward = self.tab.browser_state.can_go_forward();
         let strip_entries = self.tab_entries();
         let strip = self.strip();
@@ -2843,13 +3703,17 @@ impl App {
             // unable to finish. `about_to_wait` starts it after this frame.
             self.tab.page = card.and_then(|card| {
                 let css_size = crate::content::css_viewport(card.width, card.height, page_scale);
+                let media = crate::content::PageMedia {
+                    prefers_dark: self.tab.chrome.dark,
+                    device_pixel_ratio: page_scale as f32,
+                };
                 let layout_changed = self.tab.page_layout_stale
                     || self
                         .tab
                         .page_layout
                         .as_ref()
-                        .map(|layout| layout.css_size())
-                        != Some(css_size);
+                        .map(|layout| (layout.css_size(), layout.media()))
+                        != Some((css_size, media));
                 if layout_changed {
                     self.tab.page_layout_stale = false;
                     let live = self
@@ -2858,11 +3722,21 @@ impl App {
                         .as_ref()
                         .filter(|(document, _)| *document == self.tab.document_id)
                         .map(|(_, dom)| dom);
-                    let mut layout = crate::content::PageLayout::new_with_document_state_at(
+                    // A scrolled field shows its value from the first
+                    // visible character.
+                    let scrolled = visible_control_text(&self.tab).and_then(|(node, text)| {
+                        let mut dom = live?.clone();
+                        dom.set_attribute(node, "value", &text).ok()?;
+                        Some(dom)
+                    });
+                    let live_stylesheets = live.and(self.tab.live_stylesheets.as_deref());
+                    let live = scrolled.as_ref().or(live);
+                    let mut layout = crate::content::PageLayout::new_with_media(
                         self.tab.loaded_page.as_ref().expect("page was loaded"),
                         live,
-                        css_size.0,
-                        css_size.1,
+                        live_stylesheets,
+                        css_size,
+                        media,
                         self.tab.selector_state,
                         animation_clock.elapsed(),
                     );
@@ -2898,7 +3772,32 @@ impl App {
                     )
                 });
                 record_events(&self.tab.performance, [paint]);
-                page.map(|page| ((card.width, card.height), page))
+                let caret = self.tab.page_focus.text.as_ref().filter(|_| {
+                    !self.tab.chrome.address_focused
+                        && !self.tab.find.as_ref().is_some_and(|find| find.focused)
+                        && self
+                            .tab
+                            .live_document
+                            .as_ref()
+                            .is_some_and(|(document, _)| *document == self.tab.document_id)
+                });
+                let scroll = self
+                    .tab
+                    .control_scroll
+                    .filter(|(node, _)| caret.is_some_and(|state| state.node == *node))
+                    .map_or(0, |(_, scroll)| scroll);
+                page.map(|mut page| {
+                    if let Some(state) = caret {
+                        crate::content::draw_text_control_overlay(
+                            &mut page,
+                            layout,
+                            &crate::content::scrolled_control_state(state, scroll),
+                            page_scale,
+                            self.tab.scroll_y,
+                        );
+                    }
+                    ((card.width, card.height), page)
+                })
             });
             full = true;
             if let Some(layout) = &self.tab.page_layout {
@@ -2955,6 +3854,7 @@ impl App {
             &strip_entries,
             self.font.as_ref(),
         );
+        strip.draw_drag(&mut composed, scale, dark, self.tab_drag);
         if let Some(find) = &self.tab.find {
             find.draw(
                 &mut composed,
@@ -2970,6 +3870,36 @@ impl App {
                 &self.tab.console,
                 &self.tab.performance,
             );
+            if let Some(layout) = &self.tab.page_layout {
+                let selected = panel.selected_element();
+                panel.set_element_details(selected.and_then(|node| layout.element_details(node)));
+                let selected_box = selected.and_then(|node| layout.element_box_model(node));
+                let selected_position = selected
+                    .and_then(|node| layout.node_rect(node))
+                    .map(|rect| [rect.x, rect.y]);
+                panel.set_layout_info(selected_box, selected_position);
+                if let (Some(node), Some(card)) = (panel.highlighted_element(), card)
+                    && let Some(rect) = layout.node_rect(node)
+                {
+                    let page_scale = (scale * self.tab.page_zoom) as f32;
+                    if let Some(path) = tiny_skia::Rect::from_xywh(
+                        card.x as f32 + rect.x * page_scale,
+                        card.y as f32 + (rect.y - self.tab.scroll_y) * page_scale,
+                        rect.width.max(1.0) * page_scale,
+                        rect.height.max(1.0) * page_scale,
+                    )
+                    .map(tiny_skia::PathBuilder::from_rect)
+                    {
+                        toolbar::stroke(
+                            &mut composed,
+                            &path,
+                            toolbar::rgba(0x1a, 0x73, 0xe8, 220),
+                            (2.0 * scale) as f32,
+                            tiny_skia::Transform::identity(),
+                        );
+                    }
+                }
+            }
             panel.draw(
                 &mut composed,
                 scale,
@@ -3040,6 +3970,9 @@ impl App {
     }
 
     fn cursor_moved(&mut self, x: f64, y: f64) {
+        if self.move_tab_pointer(Some((x, y))) {
+            return;
+        }
         let Some(window) = &self.window else {
             return;
         };
@@ -3068,6 +4001,23 @@ impl App {
         let strip = self.strip();
         let tab_hover_changed = strip.action_at(self.cursor) != strip.action_at(Some((x, y)));
         self.cursor = Some((x, y));
+        let inspect_page = self
+            .tab
+            .elements
+            .as_ref()
+            .is_some_and(|panel| panel.page_inspection_active_at(self.cursor));
+        let page_node = if inspect_page {
+            self.page_node_at(x, y)
+        } else {
+            None
+        };
+        let mut inspector_changed = false;
+        if let Some(panel) = &mut self.tab.elements {
+            let old_highlight = panel.highlighted_element();
+            panel.hover_tree_at(self.cursor);
+            panel.set_page_hovered(page_node);
+            inspector_changed = old_highlight != panel.highlighted_element();
+        }
         if self.hover_update_after.is_none() {
             self.update_page_hover();
         }
@@ -3077,7 +4027,7 @@ impl App {
         {
             self.drag_address_to(offset);
         }
-        if left_elements || tab_hover_changed {
+        if left_elements || tab_hover_changed || inspector_changed {
             self.redraw();
         }
         if self.context_menu.is_some()
@@ -3142,7 +4092,23 @@ impl App {
         if let Some(control) = self.tab.chrome.hovered {
             if control == Control::Address {
                 if let Some(offset) = self.address_offset_under_pointer() {
-                    self.press_address_at(offset);
+                    let now = Instant::now();
+                    let double = self.cursor.is_some_and(|(x, y)| {
+                        self.last_address_click
+                            .is_some_and(|(at, (last_x, last_y))| {
+                                now.duration_since(at) < DOUBLE_CLICK
+                                    && (x - last_x).abs() <= DOUBLE_CLICK_SLOP
+                                    && (y - last_y).abs() <= DOUBLE_CLICK_SLOP
+                            })
+                    });
+                    // A third click starts over rather than counting as
+                    // another double-click.
+                    self.last_address_click = if double {
+                        None
+                    } else {
+                        self.cursor.map(|cursor| (now, cursor))
+                    };
+                    self.press_address(offset, double);
                 }
             } else if control != Control::SiteInfo {
                 self.tab.chrome.address_focused = false;
@@ -3190,6 +4156,12 @@ impl App {
                 layout.set_selection(self.tab.selection);
             }
             let target = self.cursor.and_then(|(x, y)| self.page_node_at(x, y));
+            // Keys go to the page after a press on it, not the address bar.
+            if self.tab.chrome.address_focused {
+                self.tab.chrome.address_focused = false;
+                self.frame_key = None;
+            }
+            self.tab.page_events.pointer_down(target);
             self.tab.selector_state.active = target;
             self.tab.selector_state.focused = target.filter(|node| {
                 self.tab
@@ -3364,6 +4336,13 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
+                    if self.tab.console_input.focused {
+                        self.key_input(event);
+                        return;
+                    }
+                    if self.storage_key(DevtoolsView::Window, &event.logical_key.as_ref()) {
+                        return;
+                    }
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             if let Some(panel) = &mut self.tab.devtools_panel
@@ -3379,6 +4358,17 @@ impl ApplicationHandler<UserEvent> for App {
                         Key::Named(NamedKey::Delete) => {
                             let tab = self.tab.devtools_panel.as_ref().map(ElementsPanel::tab);
                             match tab {
+                                // Clear: the selected row, else the selected
+                                // origin or category.
+                                Some(DockTab::Storage) => {
+                                    if let Some(intent) =
+                                        self.tab.devtools_panel.as_ref().and_then(|panel| {
+                                            panel.storage.clear_or_delete_intent()
+                                        })
+                                    {
+                                        self.perform_storage_intent(intent, None);
+                                    }
+                                }
                                 Some(DockTab::Network) => self.tab.network_log.clear(),
                                 Some(DockTab::Performance) => self.clear_performance(),
                                 Some(DockTab::Console) => {
@@ -3429,11 +4419,37 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         let changed = match panel.tab_at(Some(cursor)) {
                             Some(tab) => {
+                                self.last_elements_click = None;
                                 panel.set_tab(tab);
+                                if tab == DockTab::Storage {
+                                    self.refresh_storage();
+                                }
                                 true
                             }
-                            None => panel.click(Some(cursor)),
+                            None if panel.tab() == DockTab::Storage => {
+                                self.storage_click(DevtoolsView::Window, Some(cursor))
+                            }
+                            None => {
+                                let node = panel.tree_row_node_at(Some(cursor));
+                                let now = Instant::now();
+                                let double = node.is_some_and(|node| {
+                                    self.last_elements_click.is_some_and(|(last, last_node)| {
+                                        last_node == node && now.duration_since(last) < DOUBLE_CLICK
+                                    })
+                                });
+                                self.last_elements_click = node.map(|node| (now, node));
+                                if double {
+                                    self.last_elements_click = None;
+                                    panel.double_click(Some(cursor))
+                                } else {
+                                    panel.click(Some(cursor))
+                                }
+                            }
                         };
+                        if let Some(panel) = &mut self.tab.devtools_panel {
+                            self.tab.console_input.focused = panel.tab() == DockTab::Console;
+                            panel.set_console_prompt(self.tab.console_input.text().to_owned());
+                        }
                         if changed && let Some(window) = &self.devtools_window {
                             window.request_redraw();
                         }
@@ -3466,7 +4482,7 @@ impl ApplicationHandler<UserEvent> for App {
                         (&mut self.tab.devtools_panel, self.devtools_cursor)
                         && panel.contains(Some(cursor))
                     {
-                        panel.scroll(rows);
+                        panel.wheel(Some(cursor), rows);
                         if let Some(window) = &self.devtools_window {
                             window.request_redraw();
                         }
@@ -3498,6 +4514,28 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 log::trace!("key event: {:?}", event.state);
+                if event.state == ElementState::Pressed && self.tab_drag_escape(&event.logical_key)
+                {
+                    return;
+                }
+                if self.tab.console_input.focused && event.state == ElementState::Pressed {
+                    self.key_input(event);
+                    return;
+                }
+                // The docked Storage tab's filter, editor, or focused table
+                // keeps the keys it uses from the page and the browser.
+                let key = event.logical_key.as_ref();
+                match event.state {
+                    ElementState::Pressed if self.storage_key(DevtoolsView::Dock, &key) => {
+                        return;
+                    }
+                    ElementState::Released
+                        if self.storage_captures_key(DevtoolsView::Dock, &key) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
                 if event.state == ElementState::Released {
                     let modifiers = self.modifiers;
                     let page_has_focus = !self.tab.chrome.address_focused
@@ -3516,23 +4554,19 @@ impl ApplicationHandler<UserEvent> for App {
                         );
                     }
                 }
-                if event.state == ElementState::Pressed {
-                    let modifiers = self.modifiers;
-                    let page_has_focus = !self.tab.chrome.address_focused
-                        && !self.tab.find.as_ref().is_some_and(|find| find.focused)
-                        && self.tab.page_source.is_none();
-                    if page_has_focus
-                        && !self.tab.page_events.keydown(
-                            Self::page_key_name(&event.logical_key.as_ref()),
-                            Self::page_key_code(&event),
-                            0,
-                            modifiers.control_key(),
-                            modifiers.shift_key(),
-                            modifiers.alt_key(),
-                            modifiers.super_key(),
-                            event.repeat,
-                        )
-                    {
+                if event.state == ElementState::Pressed && self.page_has_keyboard_focus() {
+                    let outcome = self.tab.page_events.key(browser::KeyInput {
+                        key: Self::page_key_name(&event.logical_key.as_ref()),
+                        code: Self::page_key_code(&event),
+                        text: event.text.as_ref().map(ToString::to_string),
+                        location: 0,
+                        modifiers: self.page_modifiers(),
+                        repeat: event.repeat,
+                    });
+                    // The session published the new caret before answering.
+                    let focus = self.tab.page_events.focus();
+                    self.apply_page_focus(focus);
+                    if !outcome.allowed || outcome.handled {
                         return;
                     }
                 }
@@ -3559,6 +4593,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ThemeChanged(theme) => self.set_system_appearance(Some(theme)),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.cancel_tab_drag();
                 self.sync_platform_window();
                 if log::log_enabled!(log::Level::Debug) {
                     match &event {
@@ -3595,6 +4630,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor_moved(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.cancel_tab_drag();
                 self.cursor = None;
                 self.redraw();
                 self.page_press = false;
@@ -3636,6 +4672,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.cancel_tab_drag();
                 if let Some(panel) = &mut self.tab.elements {
                     panel.dock_mouse(None, false);
                 }
@@ -3664,7 +4701,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if let Some(panel) = &mut self.tab.elements
                     && panel.contains(self.cursor)
                 {
-                    panel.scroll(rows);
+                    panel.wheel(self.cursor, rows);
                     self.redraw();
                 } else if self
                     .cursor
@@ -3678,7 +4715,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::OpenDevtools { tab, document } => {
                 if self
@@ -3686,7 +4723,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .is_some_and(|state| state.document_id == document)
                 {
                     self.switch_tab(tab);
-                    self.open_devtools_window(event_loop);
+                    self.toggle_elements();
                 }
             }
             event => self.handle_user_event(event),
@@ -3707,11 +4744,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.settle_scroll_hover(Instant::now());
         let animation_frame = self.pump_animations();
         let loading_frame = self.pump_loading_bar_at(Instant::now());
+        let tab_frame = self.pump_tab_motion_at(Instant::now());
         event_loop.set_control_flow(
             match self
                 .wakeup_deadline(Instant::now(), animation_frame)
                 .into_iter()
                 .chain(loading_frame)
+                .chain(tab_frame)
                 .min()
             {
                 Some(deadline) => ControlFlow::WaitUntil(deadline),
@@ -3719,6 +4758,15 @@ impl ApplicationHandler<UserEvent> for App {
             },
         );
 
+        self.evaluate_pending_scripts();
+        self.answer_mcp_waiters();
+    }
+}
+
+impl App {
+    /// Hands the shown document to its page session once a frame is on
+    /// screen, so its scripts run.
+    fn evaluate_pending_scripts(&mut self) {
         // `frame_key` is set only after a frame has been presented, so the
         // window is on screen before the page script can request an alert.
         if self.tab.scripts_evaluated || self.frame_key.is_none() {
@@ -3757,16 +4805,39 @@ impl ApplicationHandler<UserEvent> for App {
             }
         });
         let proxy = self.proxy.clone();
-        self.tab.page_events.watch_dom(Arc::new(move |dom| {
+        self.tab.page_events.watch_focus(Arc::new(move |focus| {
             if let Some(proxy) = &proxy {
-                let _ = proxy.send_event(UserEvent::DomChanged {
+                let _ = proxy.send_event(UserEvent::FocusChanged {
                     tab,
                     document,
-                    dom: Box::new(dom),
+                    focus: Box::new(focus),
                 });
             }
         }));
-        self.tab.page_events.load_with_viewport(
+        let proxy = self.proxy.clone();
+        self.tab
+            .page_events
+            .watch_dom(Arc::new(move |dom, stylesheets| {
+                if let Some(proxy) = &proxy {
+                    let _ = proxy.send_event(UserEvent::DomChanged {
+                        tab,
+                        document,
+                        dom: Box::new(dom),
+                        stylesheets,
+                    });
+                }
+            }));
+        let fetch_proxy = self.proxy.clone();
+        let fetch_observer: Option<webapis::FetchObserver> = fetch_proxy.map(|proxy| {
+            Arc::new(move |record| {
+                let _ = proxy.send_event(UserEvent::FetchRequestCompleted {
+                    tab,
+                    document,
+                    record,
+                });
+            }) as webapis::FetchObserver
+        });
+        self.tab.page_events.load_with_viewport_and_fetch_observer(
             &page,
             Arc::new(crate::content::DevtoolsConsole(Arc::clone(
                 &self.tab.console,
@@ -3777,7 +4848,11 @@ impl ApplicationHandler<UserEvent> for App {
             viewport,
             navigate,
             Some(Arc::clone(&self.tab.performance)),
+            fetch_observer,
         );
+        // Storage left open across navigation reads the new page's session,
+        // whose scripts are queued ahead of the read.
+        self.refresh_storage();
         // A dock left on Compatibility across navigation audits the new
         // page now that its scripts are queued ahead of the audit.
         if self.tab.elements.as_ref().is_some_and(|panel| {
@@ -3790,8 +4865,25 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.tab.page_events.unload();
+        for tab in self.inactive.values() {
+            tab.page_events.unload();
+        }
         self.alerts.shutdown();
     }
+}
+
+/// The focused single-line field of `tab` and the part of its value it
+/// shows while scrolled horizontally; `None` when it is not scrolled.
+fn visible_control_text(tab: &TabState) -> Option<(html::NodeID, String)> {
+    let (node, scroll) = tab.control_scroll?;
+    let state = tab
+        .page_focus
+        .text
+        .as_ref()
+        .filter(|state| state.node == node)?;
+    let scroll = scroll.min(state.selection.start);
+    Some((node, state.value.get(scroll..)?.to_owned()))
 }
 
 /// Adds `events` to the Performance timeline `log`. A free function so
@@ -3976,15 +5068,21 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         common::logging::init_from_command_line_with_default_file(default_log.clone());
     if command_line.help_requested {
         println!(
-            "Usage: {} [options]\n\n{}\n\n{}",
+            "Usage: {} [options]\n\n{}\n\n{}\n\n{}",
             env!("CARGO_PKG_NAME"),
+            crate::mcp_bridge::USAGE,
             common::logging::USAGE,
             browser::log_file_help(default_log.as_deref())
         );
         return Ok(());
     }
+    let mut mcp = false;
     for argument in &command_line.remaining {
-        log::warn!("ignoring unrecognized argument `{argument}`");
+        if argument == crate::mcp_bridge::FLAG {
+            mcp = true;
+        } else {
+            log::warn!("ignoring unrecognized argument `{argument}`");
+        }
     }
     log::info!(
         "starting BYUI Browser {} on {}",
@@ -3992,12 +5090,16 @@ pub fn run(platform: Platform) -> Result<(), EventLoopError> {
         std::env::consts::OS
     );
     crate::content::load_page_font((platform.page_font_files)());
+    crate::page_fonts::load_page_font_faces((platform.page_font_faces)());
     log::debug!("creating event loop");
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(platform);
     app.alerts.set_proxy(event_loop.create_proxy());
     app.proxy = Some(event_loop.create_proxy());
+    if mcp {
+        crate::mcp_bridge::spawn(event_loop.create_proxy());
+    }
     let result = event_loop.run_app(&mut app);
     log::info!("event loop exited");
     result
@@ -4019,6 +5121,9 @@ mod tests {
             from_cache: false,
             redirect_count: 0,
             redirect_target: None,
+            method: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
         };
         let timeline = network_phase_timeline(&[
             event(NetworkPhase::Started, 0),
@@ -4056,6 +5161,7 @@ mod tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -4655,6 +5761,18 @@ mod tests {
     }
 
     #[test]
+    fn devtools_shortcut_toggles_the_inspector_dock() {
+        let mut app = app();
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+        app.key_pressed(&Key::Character("h".into()));
+        assert!(app.tab.elements.is_some());
+
+        app.key_pressed(&Key::Character("h".into()));
+        assert!(app.tab.elements.is_none());
+    }
+
+    #[test]
     fn view_page_source_shows_loaded_html_without_fetching_executing_or_changing_history() {
         let mut app = app();
         let page = browser::Page {
@@ -4843,6 +5961,60 @@ mod tests {
         assert!(app.tab.loaded_page.is_some());
         assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
         assert_eq!(app.tab.browser_state.visited_urls(), &["byui://welcome"]);
+    }
+
+    #[test]
+    fn mcp_waiters_are_answered_once_the_tab_is_idle() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::WhenIdle(sender)));
+
+        // No frame has been presented, so the page's scripts have not started.
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err());
+        app.tab.scripts_evaluated = true;
+        app.tab.chrome.loading = true;
+        app.answer_mcp_waiters();
+        assert!(receiver.try_recv().is_err(), "a load is still in flight");
+
+        app.tab.chrome.loading = false;
+        app.answer_mcp_waiters();
+        let active = receiver.try_recv().expect("an idle tab answers");
+        assert_eq!(active.tab, app.tab.id);
+        assert_eq!(active.document_id, app.tab.document_id);
+        assert_eq!(active.url, app.tab.loaded_page.as_ref().unwrap().url);
+        assert!(!active.failed);
+        assert!(app.mcp_waiters.is_empty());
+    }
+
+    #[test]
+    fn mcp_requests_act_like_the_toolbar() {
+        use crate::mcp_bridge::McpRequest;
+        let mut app = app();
+        app.ensure_welcome_loaded();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Back(sender)));
+        assert!(!receiver.recv().unwrap(), "no earlier page");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Forward(sender)));
+        assert!(!receiver.recv().unwrap(), "no later page");
+
+        app.tab.address = "typed text".into();
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Navigate(
+            "byui://welcome".into(),
+        )));
+        assert_eq!(app.tab.address, "byui://welcome");
+        assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
+
+        assert!(!app.exit_requested);
+        app.handle_user_event(UserEvent::Mcp(McpRequest::Closed));
+        assert!(
+            app.exit_requested,
+            "the client that started the browser left"
+        );
     }
 
     #[test]
@@ -5204,6 +6376,29 @@ mod tests {
     }
 
     #[test]
+    fn double_clicking_the_focused_address_selects_all_of_it() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+
+        // Focus the field and place the caret with ordinary clicks.
+        app.press_address_at(4);
+        app.release_address();
+        app.press_address_at(4);
+        app.release_address();
+        assert_eq!(app.tab.chrome.address_selection(&app.tab.address), None);
+
+        // The second click of a double-click selects the whole address,
+        // and a small pointer wobble before release does not shrink it.
+        app.press_address(4, true);
+        app.drag_address_to(6);
+        app.release_address();
+        assert_eq!(
+            app.tab.chrome.address_selection(&app.tab.address),
+            Some((0, app.tab.address.len()))
+        );
+    }
+
+    #[test]
     fn arrow_keys_collapse_a_partial_selection_to_its_edge() {
         let mut app = app();
         app.ensure_welcome_loaded();
@@ -5305,6 +6500,262 @@ mod tests {
         );
     }
 
+    fn show_test_error(app: &mut App, address: &str) {
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation(
+                address,
+                Err(browser::LoadError::Status {
+                    status: 503,
+                    status_text: "Unavailable".into(),
+                }),
+            ),
+            NavigationBehavior::Auto,
+        );
+    }
+
+    #[test]
+    fn retry_uses_saved_target_and_ignores_overlap_then_accepts_success() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let target = "https://failed.test/original";
+        show_test_error(&mut app, target);
+        app.tab.address = "https://editing.test/".into();
+        let document = html::parse_raw_html(app.tab.loaded_page.as_ref().unwrap().html.clone());
+        let button = document.get_element_by_id("browser-error-retry").unwrap();
+        assert!(app.is_error_retry(Some(button)));
+        assert!(!app.is_error_retry(None));
+        let before = app.tab.navigation_id;
+        app.retry_error();
+        assert_eq!(app.tab.navigation_id, before + 1);
+        assert_eq!(app.tab.failed_address.as_deref(), Some(target));
+        // Model an outstanding loader task; a second click cannot start another.
+        app.tab.navigation_loading = Some((app.tab.navigation_id, app.tab.loading_id));
+        app.retry_error();
+        assert_eq!(app.tab.navigation_id, before + 1);
+        show_test_error(&mut app, target);
+        assert!(app.tab.navigation_loading.is_none());
+        assert!(app.tab.error_document);
+        assert_eq!(app.tab.browser_state.visited_urls(), &["byui://welcome"]);
+        app.retry_error();
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation(
+                target,
+                Ok(browser::Page {
+                    url: target.into(),
+                    html: "<body>Recovered</body>".into(),
+                    stylesheets: vec![],
+                    scripts: vec![],
+                    resources: Default::default(),
+                }),
+            ),
+            NavigationBehavior::Auto,
+        );
+        assert!(!app.tab.error_document);
+        assert!(app.tab.failed_address.is_none());
+        assert_eq!(app.tab.browser_state.current_url(), Some(target));
+        assert!(!app.is_error_retry(Some(button)));
+    }
+
+    #[test]
+    fn back_from_error_restores_current_successful_entry_then_forward_still_works() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        app.page_loaded("https://working.test/", browser::welcome_page());
+        let history = app.tab.browser_state.clone();
+        show_test_error(&mut app, "https://failed.test/");
+        app.sync_navigation_controls();
+        assert!(app.tab.chrome.can_go_back);
+        assert!(app.history_target(Control::Back).is_some());
+        assert_eq!(app.tab.browser_state, history);
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation("https://working.test/", Ok(browser::welcome_page())),
+            NavigationBehavior::History,
+        );
+        assert!(!app.tab.error_document);
+        assert_eq!(app.tab.browser_state, history);
+        assert!(app.history_target(Control::Back).is_some());
+        assert_eq!(app.tab.browser_state.current_url(), Some("byui://welcome"));
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation("byui://welcome", Ok(browser::welcome_page())),
+            NavigationBehavior::History,
+        );
+        assert!(app.history_target(Control::Forward).is_some());
+        assert_eq!(
+            app.tab.browser_state.current_url(),
+            Some("https://working.test/")
+        );
+    }
+
+    #[test]
+    fn retry_state_and_late_results_remain_scoped_to_the_owning_tab() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let first = app.tab.id;
+        show_test_error(&mut app, "https://first-failed.test/");
+        let old_request = app.tab.navigation_id;
+        app.retry_error();
+        let current_request = app.tab.navigation_id;
+        app.navigation_finished(
+            old_request,
+            navigation("https://stale.test/", Ok(browser::welcome_page())),
+            NavigationBehavior::Auto,
+        );
+        assert!(app.tab.error_document);
+        assert_eq!(
+            app.tab.failed_address.as_deref(),
+            Some("https://first-failed.test/")
+        );
+        app.new_tab();
+        let second = app.tab.id;
+        let page = app.tab.loaded_page.clone();
+        app.with_tab(first, |app| {
+            app.navigation_finished(
+                current_request,
+                navigation("https://first-failed.test/", Ok(browser::welcome_page())),
+                NavigationBehavior::Auto,
+            );
+        });
+        assert_eq!(app.tab.id, second);
+        assert_eq!(app.tab.loaded_page, page);
+        assert!(app.tab.failed_address.is_none());
+        app.switch_tab(first);
+        assert!(!app.tab.error_document);
+        assert_eq!(
+            app.tab.browser_state.current_url(),
+            Some("https://first-failed.test/")
+        );
+    }
+
+    #[test]
+    fn retry_hit_test_tracks_error_button_geometry_in_both_themes_and_sizes() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        show_test_error(&mut app, "https://failed.test/");
+        for dark in [false, true] {
+            for width in [320, 800] {
+                let mut page = app.tab.loaded_page.clone().unwrap();
+                page.stylesheets = vec![browser::error_page_stylesheet(dark)];
+                let layout = crate::content::PageLayout::new(&page, width, 600);
+                let hits: Vec<_> = (0..500)
+                    .step_by(4)
+                    .flat_map(|y| (0..width).step_by(4).map(move |x| (x, y)))
+                    .filter_map(|(x, y)| layout.hit_test(x as f32, y as f32, 0.0))
+                    .filter(|node| app.is_error_retry(Some(*node)))
+                    .collect();
+                assert!(!hits.is_empty());
+                assert!(!app.is_error_retry(layout.hit_test(0.0, 0.0, 0.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn error_warning_vector_paints_blue_in_both_appearances() {
+        let mut page = browser::error_page(
+            "https://example.test/",
+            &browser::LoadError::Status {
+                status: 503,
+                status_text: "Unavailable".into(),
+            },
+        );
+        assert!(page.html.contains("aria-label=\"Warning\""));
+        assert!(!page.html.contains("<div class=\"error-icon\">"));
+        for dark in [false, true] {
+            page.stylesheets = vec![browser::error_page_stylesheet(dark)];
+            let layout = crate::content::PageLayout::new(&page, 800, 600);
+            let image =
+                crate::content::render_page_with_find(&layout, 800, 600, 1.0, 0.0, None, dark);
+            let image = image.unwrap();
+            // The warning sits above the heading. Count actual blue pixels
+            // there so a missing SVG or a text-only substitute fails.
+            let blue = (48..96)
+                .flat_map(|y| (24..300).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let pixel = image.pixel(x, y).unwrap();
+                    pixel.blue() > 150 && i16::from(pixel.blue()) > i16::from(pixel.red()) + 40
+                })
+                .count();
+            assert!(blue > 100);
+        }
+    }
+
+    #[test]
+    fn error_text_keeps_url_characters_together_in_layout() {
+        let url = "https://example.test/missing";
+        let error = browser::LoadError::Status {
+            status: 503,
+            status_text: "Unavailable".into(),
+        };
+        let page = browser::error_page(url, &error);
+        let layout = crate::content::PageLayout::new(&page, 800, 600);
+        let text = layout
+            .find_text()
+            .into_iter()
+            .map(|run| run.text)
+            .collect::<String>();
+        assert!(text.contains(url));
+        assert!(text.contains("503 Unavailable"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn error_document_can_use_the_platform_ui_font_without_a_network_request() {
+        let mut app = app();
+        app.platform.ui_font_files = || {
+            vec![
+                PathBuf::from("/System/Library/Fonts/SFNS.ttf"),
+                PathBuf::from("/System/Library/Fonts/Helvetica.ttc"),
+            ]
+        };
+        let mut page = browser::error_page(
+            "https://example.test",
+            &browser::LoadError::Status {
+                status: 404,
+                status_text: "Not Found".into(),
+            },
+        );
+        app.attach_error_font(&mut page);
+        assert_eq!(page.resources.fonts.len(), 1);
+        assert_eq!(page.resources.fonts[0].family, "Browser Error UI");
+        assert!(page.resources.fonts[0].url.is_empty());
+        assert!(page.url.is_empty());
+    }
+
+    #[test]
+    fn error_document_follows_appearance_without_changing_history_or_address() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let history = app.tab.browser_state.clone();
+        let address = app.tab.address.clone();
+        app.navigation_finished(
+            app.tab.navigation_id,
+            navigation(
+                "https://example.test/",
+                Err(browser::LoadError::Status {
+                    status: 503,
+                    status_text: "Unavailable".into(),
+                }),
+            ),
+            NavigationBehavior::Auto,
+        );
+        let html = app.tab.loaded_page.as_ref().unwrap().html.clone();
+        app.set_appearance(Appearance::Dark);
+        let page = app.tab.loaded_page.as_ref().unwrap();
+        assert_eq!(page.stylesheets, [browser::error_page_stylesheet(true)]);
+        assert_eq!(page.html, html);
+        assert!(page.url.is_empty());
+        assert_eq!(app.tab.browser_state, history);
+        assert_eq!(app.tab.address, address);
+        app.set_appearance(Appearance::Light);
+        assert_eq!(
+            app.tab.loaded_page.as_ref().unwrap().stylesheets,
+            [browser::error_page_stylesheet(false)]
+        );
+    }
+
     #[test]
     fn failed_navigation_shows_an_error_page_and_keeps_the_typed_address() {
         let mut app = app();
@@ -5373,6 +6824,7 @@ mod tab_tests {
                 window_changed: |_| false,
                 ui_font_files: Vec::new,
                 page_font_files: Vec::new,
+                page_font_faces: Vec::new,
                 window_controls_inset: 0.0,
             },
             browser::BrowserRuntime::in_memory(),
@@ -5388,6 +6840,283 @@ mod tab_tests {
             scripts: vec![],
             resources: Default::default(),
         }
+    }
+
+    fn tab_body(app: &App, id: TabId) -> (f64, f64) {
+        let strip = app.strip();
+        let (_, rect) = strip
+            .regions
+            .iter()
+            .find(|(action, _)| *action == TabAction::Select(id))
+            .unwrap();
+        (f64::from(rect.x() + 10.0), f64::from(rect.y() + 12.0))
+    }
+
+    fn drag_tab_to(app: &mut App, id: TabId, destination: (f64, f64)) {
+        app.reduced_tab_motion = true;
+        app.tab_motion = None;
+        app.cursor = Some(tab_body(app, id));
+        app.left_mouse_input(ElementState::Pressed);
+        app.cursor_moved(destination.0, destination.1);
+        assert!(app.tab_drag.as_ref().unwrap().moving);
+        app.left_mouse_input(ElementState::Released);
+    }
+
+    #[test]
+    fn close_press_feedback_never_starts_drag_and_only_closes_its_own_tab() {
+        let mut app = app();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        let strip = app.strip();
+        let target = strip
+            .regions
+            .iter()
+            .find(|(a, _)| *a == TabAction::Close(first))
+            .unwrap()
+            .1;
+        let cursor = (f64::from(target.x() + 10.0), f64::from(target.y() + 10.0));
+        app.cursor = Some(cursor);
+        app.left_mouse_input(ElementState::Pressed);
+        assert!(app.tab_drag.is_none());
+        assert_eq!(app.strip().pressed, Some(TabAction::Close(first)));
+        assert_eq!(app.strip().hovered, Some(TabAction::Close(first)));
+        app.cursor = Some((cursor.0, 100.0));
+        assert!(app.strip().hovered.is_none());
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs.tab_count(), 2);
+
+        app.cursor = Some(cursor);
+        app.left_mouse_input(ElementState::Pressed);
+        app.cancel_tab_drag();
+        assert!(app.tab_pressed.is_none());
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs.tab_count(), 2);
+
+        app.left_mouse_input(ElementState::Pressed);
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs.tab_count(), 1);
+        assert_eq!(app.tabs.active(), Some(second));
+        assert_eq!(app.tab.id, second);
+    }
+
+    #[test]
+    fn animated_drag_commits_only_on_drop_and_stops_scheduling_after_settling() {
+        let mut app = app();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        let order = app.tabs.clone();
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        let end = tab_body(&app, second);
+        app.cursor_moved(end.0 + 35.0, end.1);
+        assert_eq!(app.tabs, order);
+        assert!(app.tab_motion.is_some());
+        let now = Instant::now();
+        assert!(app.pump_tab_motion_at(now).is_some());
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert_eq!(app.tabs.active(), Some(second));
+        assert!(app.tab_motion.is_some());
+        assert_eq!(
+            app.pump_tab_motion_at(now + Duration::from_millis(250)),
+            None
+        );
+        assert!(app.tab_motion.is_none());
+        assert_eq!(
+            app.pump_tab_motion_at(now + Duration::from_millis(500)),
+            None
+        );
+
+        let order = app.tabs.clone();
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        let end = tab_body(&app, second);
+        app.cursor_moved(end.0, end.1);
+        assert!(app.tab_drag_escape(&Key::Named(NamedKey::Escape)));
+        assert!(app.tab_motion.is_none());
+        assert_eq!(app.tabs, order);
+    }
+
+    #[test]
+    fn reduced_motion_keeps_pointer_tracking_and_snaps_neighbors_without_frame_loops() {
+        let mut app = app();
+        app.reduced_tab_motion = true;
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        let end = tab_body(&app, second);
+        app.cursor_moved(end.0 + 20.0, end.1);
+        assert_eq!(app.pump_tab_motion_at(Instant::now()), None);
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert!(app.tab_motion.is_none());
+    }
+
+    #[test]
+    fn native_drag_coordinates_reorder_neighbors_and_feed_the_next_strip_frame() {
+        for scale in [1.0, 2.0] {
+            let mut app = app();
+            app.reduced_tab_motion = true;
+            app.platform.window_controls_inset = 88.0;
+            let first = app.tab.id;
+            app.new_tab();
+            let second = app.tab.id;
+            let active = app.tab.id;
+            for (start, end, expected) in [
+                ((351.0, 20.0), (227.82, 19.64), vec![second, first]),
+                ((187.85, 22.51), (359.88, 26.51), vec![first, second]),
+            ] {
+                // winit supplies physical positions; the event handler converts
+                // them exactly once before calling cursor_moved.
+                let to_logical = |point: (f64, f64)| {
+                    let physical =
+                        winit::dpi::PhysicalPosition::new(point.0 * scale, point.1 * scale);
+                    physical.to_logical::<f64>(scale)
+                };
+                let start = to_logical(start);
+                app.cursor = Some((start.x, start.y));
+                app.left_mouse_input(ElementState::Pressed);
+                let end = to_logical(end);
+                app.cursor_moved(end.x, end.y);
+                let drag = app.tab_drag.unwrap();
+                assert!(drag.moving);
+                assert!(drag.target.is_some());
+                let mut preview = Pixmap::new(1120, 100).unwrap();
+                app.strip().draw_drag(&mut preview, 1.0, false, Some(drag));
+                assert!(preview.pixels().iter().any(|pixel| pixel.alpha() > 0));
+                app.left_mouse_input(ElementState::Released);
+                assert_eq!(
+                    app.tab_entries()
+                        .iter()
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                let next_frame = app.strip();
+                assert_eq!(next_frame.tab_at(Some((110.0, 20.0))), Some(expected[0]));
+                assert_eq!(app.tabs.active(), Some(active));
+                assert!(app.tab_drag.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn tab_drag_moves_both_directions_without_switching_or_reloading() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        app.new_tab();
+        let active = app.tab.id;
+        app.tab.page_zoom = 1.5;
+        app.tab.scroll_y = 30.0;
+        let mut find = FindInPage::default();
+        find.insert("welcome");
+        app.tab.find = Some(find);
+        let title = app.tab.title.clone();
+        let address = app.tab.address.clone();
+        let background = app.inactive.get(&first).unwrap().loaded_page.clone();
+        let page = app.tab.loaded_page.clone();
+        let history = app.tab.browser_state.clone();
+        let document = app.tab.document_id;
+        let navigation = app.tab.navigation_id;
+        let left = tab_body(&app, first);
+        drag_tab_to(&mut app, active, left);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [active, first, second]
+        );
+        let right = {
+            let strip = app.strip();
+            let (_, rect) = strip
+                .regions
+                .iter()
+                .find(|(a, _)| *a == TabAction::Select(second))
+                .unwrap();
+            (f64::from(rect.right() - 1.0), 20.0)
+        };
+        drag_tab_to(&mut app, active, right);
+        assert_eq!(
+            app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [first, second, active]
+        );
+        // Moving a background tab must keep the current tab active too.
+        let left = tab_body(&app, first);
+        drag_tab_to(&mut app, second, left);
+        assert_eq!(app.tab.id, active);
+        assert_eq!(app.tabs.active(), Some(active));
+        assert_eq!(app.tab.loaded_page, page);
+        assert_eq!(app.tab.browser_state, history);
+        assert_eq!(app.tab.document_id, document);
+        assert_eq!(app.tab.navigation_id, navigation);
+        assert_eq!(app.tab.page_zoom, 1.5);
+        assert_eq!(app.tab.scroll_y, 30.0);
+        assert_eq!(app.tab.title, title);
+        assert_eq!(app.tab.address, address);
+        assert_eq!(app.tab.find.as_ref().unwrap().query, "welcome");
+        assert_eq!(app.inactive.get(&first).unwrap().loaded_page, background);
+    }
+
+    #[test]
+    fn tab_switch_and_close_cancel_a_pending_drag() {
+        let mut app = app();
+        let first = app.tab.id;
+        app.new_tab();
+        let second = app.tab.id;
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((200.0, 20.0)));
+        app.switch_tab(first);
+        assert!(app.tab_drag.is_none());
+        app.cursor = Some(tab_body(&app, first));
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((200.0, 20.0)));
+        app.close_tab(second);
+        assert!(app.tab_drag.is_none());
+        assert_eq!(app.tab.id, first);
+    }
+
+    #[test]
+    fn small_tab_movements_remain_clicks_and_escape_or_outside_cancel() {
+        let mut app = app();
+        app.new_tab();
+        let first = app.tabs.tabs()[0].id;
+        let start = tab_body(&app, first);
+        app.cursor = Some(start);
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((start.0 + 3.0, start.1)));
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tab.id, first);
+        let order = app.tabs.clone();
+
+        app.cursor = Some(start);
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((start.0 + 100.0, start.1)));
+        assert!(app.tab_drag_escape(&Key::Named(NamedKey::Escape)));
+        app.left_mouse_input(ElementState::Released);
+        assert_eq!(app.tabs, order);
+
+        drag_tab_to(&mut app, first, (0.0, 200.0));
+        assert_eq!(app.tabs, order);
+        app.cursor = Some(start);
+        app.left_mouse_input(ElementState::Pressed);
+        app.move_tab_pointer(Some((start.0 + 100.0, start.1)));
+        // Focus loss, cursor exit and resize share this cancellation path.
+        app.cancel_tab_drag();
+        assert!(app.tab_drag.is_none());
+        assert!(app.tab_pressed.is_none());
+        assert_eq!(app.tabs, order);
     }
 
     #[test]
@@ -5507,9 +7236,18 @@ mod tab_tests {
     }
 
     #[test]
-    fn appearance_repaints_find_highlights_and_keeps_the_current_query() {
+    fn appearance_restyles_pages_and_keeps_the_find_query() {
         let mut app = app();
         app.tab.page = Some(((1, 1), Pixmap::new(1, 1).unwrap()));
+        app.set_appearance(Appearance::Dark);
+        // Pages see the appearance as `prefers-color-scheme` and the
+        // color-scheme client hint, so they are restyled and repainted.
+        assert!(app.tab.page.is_none());
+        assert!(app.tab.page_layout_stale);
+        assert!(app.client_hints.prefers_dark());
+        // Choosing the appearance already in effect changes nothing.
+        app.tab.page = Some(((1, 1), Pixmap::new(1, 1).unwrap()));
+        app.tab.page_layout_stale = false;
         app.set_appearance(Appearance::Dark);
         assert!(app.tab.page.is_some());
 
@@ -6391,6 +8129,102 @@ mod tab_tests {
         assert!(panel.shows_element("article"));
         assert_eq!(panel.tab(), DockTab::Network);
     }
+
+    #[test]
+    fn storage_tab_loads_on_selection_routes_focus_and_survives_navigation() {
+        use crate::storage_panel::{
+            StorageCategory, StorageCategorySnapshot, StorageOriginSnapshot, StorageRow,
+            StorageState,
+        };
+        let mut app = app();
+        let first = fixture_page("https://first.test/", "first");
+        app.page_loaded(&first.url, first.clone());
+        app.show_elements();
+        app.select_dock_tab(DockTab::Storage);
+        let panel = app.tab.elements.as_mut().unwrap();
+        assert_eq!(panel.tab(), DockTab::Storage);
+        // No page session ran, so Storage shows every category, no origins.
+        assert_eq!(*panel.storage.snapshot(), StorageSnapshot::default());
+        let mut pixmap = Pixmap::new(1000, 700).unwrap();
+        panel.draw(&mut pixmap, 1.0, false, None, None, None);
+
+        // Clicking the filter focuses it; typing never reaches the Console
+        // prompt or the page, and Escape blurs it without closing the dock.
+        app.cursor = app.tab.elements.as_ref().unwrap().storage.filter_center();
+        app.left_mouse_input(ElementState::Pressed);
+        app.left_mouse_input(ElementState::Released);
+        assert!(!app.tab.console_input.focused);
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Character("ab")));
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Named(NamedKey::Backspace)));
+        assert!(app.storage_captures_key(DevtoolsView::Dock, &Key::Character("c")));
+        let storage = &app.tab.elements.as_ref().unwrap().storage;
+        assert_eq!(storage.filter(), "a");
+        assert_eq!(app.tab.console_input.text(), "");
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Named(NamedKey::Escape)));
+        assert!(app.tab.elements.is_some());
+        assert!(!app.storage_key(DevtoolsView::Dock, &Key::Character("c")));
+
+        // The address field outranks a focused filter.
+        app.tab.elements.as_mut().unwrap().storage.focus_filter();
+        app.begin_address_edit();
+        assert!(!app.storage_key(DevtoolsView::Dock, &Key::Character("c")));
+        app.cancel_address_edit();
+
+        // A double-click edits a row; saving performs the intent, and with
+        // no live page the panel falls back to the default snapshot.
+        let snapshot = StorageSnapshot {
+            categories: vec![StorageCategorySnapshot {
+                category: StorageCategory::LocalStorage,
+                state: StorageState::Available,
+                origins: vec![StorageOriginSnapshot {
+                    origin: "https://first.test".into(),
+                    state: StorageState::Available,
+                    rows: vec![StorageRow::new("theme", "dark")],
+                }],
+            }],
+        };
+        let storage = &mut app.tab.elements.as_mut().unwrap().storage;
+        storage.set_snapshot(snapshot);
+        storage.select(StorageCategory::LocalStorage, Some("https://first.test"));
+        let row = storage.row_center(0);
+        assert!(app.storage_click(DevtoolsView::Dock, row));
+        assert!(app.storage_click(DevtoolsView::Dock, row));
+        assert!(app.tab.elements.as_ref().unwrap().storage.editing());
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Character("!")));
+        assert!(app.storage_key(DevtoolsView::Dock, &Key::Named(NamedKey::Enter)));
+        let storage = &app.tab.elements.as_ref().unwrap().storage;
+        assert!(!storage.editing());
+        assert_eq!(*storage.snapshot(), StorageSnapshot::default());
+
+        // A click on the page takes focus back from the Storage tab.
+        app.tab.elements.as_mut().unwrap().storage.focus_filter();
+        app.cursor = Some((20.0, toolbar::PAGE_TOP + 20.0));
+        app.left_mouse_input(ElementState::Pressed);
+        app.left_mouse_input(ElementState::Released);
+        assert!(!app.tab.elements.as_ref().unwrap().storage.has_focus());
+
+        // The DevTools window keeps its own Storage tab across navigation.
+        app.ensure_devtools_panel();
+        app.tab
+            .devtools_panel
+            .as_mut()
+            .unwrap()
+            .set_tab(DockTab::Storage);
+        app.refresh_storage();
+        let second = fixture_page("https://second.test/", "second");
+        app.page_loaded(&second.url, second.clone());
+        for panel in [&app.tab.elements, &app.tab.devtools_panel] {
+            let panel = panel.as_ref().unwrap();
+            assert_eq!(panel.tab(), DockTab::Storage);
+            assert_eq!(*panel.storage.snapshot(), StorageSnapshot::default());
+        }
+        // Leaving the tab drops Storage focus so keys reach other tabs.
+        let panel = app.tab.elements.as_mut().unwrap();
+        panel.storage.focus_filter();
+        panel.set_tab(DockTab::Network);
+        assert!(!panel.storage.has_focus());
+        assert!(!app.storage_key(DevtoolsView::Dock, &Key::Character("c")));
+    }
     #[test]
     fn completed_network_diagnostics_update_only_the_background_owner() {
         let mut app = app();
@@ -6413,6 +8247,9 @@ mod tab_tests {
                 from_cache: false,
                 redirect_count: 0,
                 redirect_target: None,
+                method: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
             },
             NetworkEvent {
                 request_id: 1,
@@ -6423,6 +8260,9 @@ mod tab_tests {
                 from_cache: false,
                 redirect_count: 0,
                 redirect_target: None,
+                method: None,
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
             },
         ];
         app.handle_user_event(UserEvent::Navigated {

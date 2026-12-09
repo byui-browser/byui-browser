@@ -7,10 +7,13 @@
 //! are applied before inheritance passes values to children, so an animated
 //! `color` is inherited like any other.
 //!
-//! Timing follows Web Animations 1 §4 ("Timing model") with every animation's
-//! start time at the origin of the document timeline, so `time` is the time
-//! since the document was first styled. Keyframe intervals are eased with the
-//! keyframe's `animation-timing-function`, or the element's.
+//! Timing follows Web Animations 1 §4 ("Timing model"). Without an
+//! [`AnimationRegistry`](crate::AnimationRegistry), every animation's start
+//! time is the origin of the document timeline, so `time` is the time since
+//! the document was first styled. With one, each animation has its own start
+//! time and play-state hold; see [`crate::AnimationRegistry`]. Keyframe
+//! intervals are eased with the keyframe's `animation-timing-function`, or the
+//! element's.
 //!
 //! Interpolation (CSS Values 4 §3): colors interpolate in premultiplied sRGB;
 //! numbers, percentages, and lengths interpolate component-wise in
@@ -20,11 +23,14 @@
 //! discretely halfway through the interval.
 //!
 //! Limitations:
-//! - Animations start when the document is first styled, not when an element
-//!   starts matching `animation-name`, because the cascade keeps no state
-//!   between runs. A `paused` animation therefore holds its frame at time 0.
-//! - Animation events, `animation-composition`, `animation-timeline`, and the
-//!   `linear()` easing function are not supported.
+//! - The cascade itself keeps no state between runs. Callers that want
+//!   per-element start times, paused animations that hold and resume, and
+//!   animation events pass an [`AnimationRegistry`](crate::AnimationRegistry)
+//!   to [`PreparedStyles::style_with_animations`](crate::PreparedStyles::style_with_animations).
+//!   Plain `style_document*` calls start every animation at the timeline
+//!   origin and hold a `paused` animation at time 0.
+//! - `animation-composition`, `animation-timeline`, and the `linear()` easing
+//!   function are not supported.
 //! - Viewport-relative lengths and percentages only interpolate against the
 //!   same unit; mixed with other units they animate discretely.
 //! - `@keyframes` inside conditional rules such as `@media` are ignored, as
@@ -35,7 +41,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::color::{CssColor, parse_color};
 use crate::rule_index::compile_declarations;
 use crate::shorthands::split_components;
-use crate::stylesheet::{Declaration, Stylesheet};
+use crate::stylesheet::{AtRule, Declaration, Stylesheet};
 use crate::values::{self, LengthContext, parse_length, parse_number, parse_percentage};
 
 /// The `animation-*` longhands the `animation` shorthand sets, in the order
@@ -67,6 +73,8 @@ pub(crate) enum TimingFunction {
     /// `steps(count, position)`, `step-start`, and `step-end`.
     Steps(u32, StepPosition),
 }
+
+impl Eq for TimingFunction {}
 
 /// The `<step-position>` of a `steps()` easing function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,29 +392,48 @@ enum FillMode {
 
 /// One animation an element runs: the `n`th entry of each `animation-*` list.
 #[derive(Debug, Clone, PartialEq)]
-struct Animation {
-    name: String,
+pub(crate) struct Animation {
+    pub(crate) name: String,
     /// Iteration duration in seconds.
-    duration: f64,
+    pub(crate) duration: f64,
     timing: TimingFunction,
-    /// Seconds from the timeline origin to the start of the first iteration.
-    /// May be negative, which starts the animation partway through.
-    delay: f64,
+    /// Seconds from the animation's start to the start of the first
+    /// iteration. May be negative, which starts the animation partway through.
+    pub(crate) delay: f64,
     /// Number of iterations; may be fractional or infinite.
-    iterations: f64,
+    pub(crate) iterations: f64,
     direction: Direction,
     fill: FillMode,
-    paused: bool,
+    /// Whether `animation-play-state` is `paused`.
+    pub(crate) paused: bool,
+}
+
+impl Eq for Animation {}
+
+/// Where an animation is relative to its active interval (Web Animations 1
+/// §4.6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// In the delay before the first iteration.
+    Before,
+    /// Playing an iteration.
+    Active,
+    /// Past the last iteration.
+    After,
 }
 
 /// The result of sampling an animation's timing at one moment.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Sample {
+pub(crate) struct Sample {
     /// Progress through the current iteration after applying the direction,
     /// from 0 to 1, or `None` when the animation has no effect right now.
     progress: Option<f64>,
     /// Whether the animation's output can still change as time advances.
-    running: bool,
+    pub(crate) running: bool,
+    /// The animation's phase.
+    pub(crate) phase: Phase,
+    /// The zero-based iteration being played (or last played).
+    pub(crate) iteration: f64,
 }
 
 impl Animation {
@@ -415,7 +442,7 @@ impl Animation {
     /// `animation-name` decides how many animations run; the other lists are
     /// repeated or truncated to match (CSS Animations 1 §3.2). A list that
     /// fails to parse uses the property's initial value.
-    fn list(properties: &BTreeMap<String, String>) -> Vec<Self> {
+    pub(crate) fn list(properties: &BTreeMap<String, String>) -> Vec<Self> {
         let Some(names) = properties.get("animation-name") else {
             return Vec::new();
         };
@@ -503,11 +530,19 @@ impl Animation {
             .collect()
     }
 
-    /// Samples the animation `time` seconds after the timeline origin
-    /// (Web Animations 1 §4.6–4.9 with a start time of zero, no end delay,
-    /// and a playback rate of one).
-    fn sample(&self, time: f64) -> Sample {
-        let time = if self.paused { 0.0 } else { time };
+    /// The seconds of local time the animation lasts across all iterations.
+    pub(crate) fn active_duration(&self) -> f64 {
+        if self.duration == 0.0 || self.iterations == 0.0 {
+            0.0
+        } else {
+            self.duration * self.iterations
+        }
+    }
+
+    /// Samples the animation `time` seconds after its start (Web Animations 1
+    /// §4.6–4.9 with no end delay and a playback rate of one). The caller
+    /// decides what `time` means for a paused animation.
+    pub(crate) fn sample(&self, time: f64) -> Sample {
         let active_duration = if self.duration == 0.0 || self.iterations == 0.0 {
             0.0
         } else {
@@ -517,12 +552,6 @@ impl Animation {
         let before_active = self.delay.min(end_time).max(0.0);
         let active_after = (self.delay + active_duration).min(end_time).max(0.0);
         let local = time - self.delay;
-        #[derive(PartialEq)]
-        enum Phase {
-            Before,
-            Active,
-            After,
-        }
         let phase = if time < before_active {
             Phase::Before
         } else if time >= active_after {
@@ -546,6 +575,8 @@ impl Animation {
                 return Sample {
                     progress: None,
                     running,
+                    phase,
+                    iteration: 0.0,
                 };
             }
         };
@@ -591,6 +622,8 @@ impl Animation {
         Sample {
             progress: Some(if forwards { simple } else { 1.0 - simple }),
             running,
+            phase,
+            iteration,
         }
     }
 }
@@ -671,7 +704,22 @@ impl KeyframesRegistry {
     /// last in document order wins (CSS Animations 1 §3).
     pub(crate) fn new(stylesheets: &[Stylesheet]) -> Self {
         let mut sets = HashMap::new();
-        for rule in stylesheets.iter().flat_map(|sheet| &sheet.at_rules) {
+        // A `media` attribute on a stylesheet element wraps the whole sheet
+        // in `@media`, so keyframes one `@media` level down count too. Their
+        // condition is not checked: a name only matters when an element
+        // that matched a rule refers to it.
+        let mut pending: Vec<&AtRule> = stylesheets
+            .iter()
+            .flat_map(|sheet| &sheet.at_rules)
+            .collect();
+        let mut index = 0;
+        while index < pending.len() {
+            let rule = pending[index];
+            index += 1;
+            if rule.name == "media" {
+                pending.extend(&rule.at_rules);
+                continue;
+            }
             if !matches!(
                 rule.name.as_str(),
                 "keyframes" | "-webkit-keyframes" | "-moz-keyframes"
@@ -706,6 +754,9 @@ pub(crate) struct ElementContext<'a> {
     /// Properties whose cascaded value came from an `!important`
     /// declaration; animations do not override them.
     pub(crate) important: &'a [&'a str],
+    /// The per-element animation state and the element's node, when the
+    /// caller supplied an [`AnimationRegistry`](crate::AnimationRegistry).
+    pub(crate) timeline: Option<(&'a crate::animation_timeline::AnimationRegistry, usize)>,
 }
 
 /// Replaces the element's values in `properties` with its animations' values
@@ -720,25 +771,31 @@ pub(crate) fn apply_animations(
     properties: &mut BTreeMap<String, String>,
     time: f64,
     element: &ElementContext<'_>,
-) -> usize {
+) -> Applied {
+    let mut applied = Applied::default();
     if registry.is_empty() {
-        return 0;
+        return applied;
     }
-    let mut running = 0;
     let mut effects = Vec::new();
     for animation in Animation::list(properties) {
         let Some(set) = registry.sets.get(&animation.name) else {
             log::trace!("animation-name {:?} has no @keyframes", animation.name);
             continue;
         };
-        let sample = animation.sample(time);
-        running += usize::from(sample.running);
+        let elapsed = match element.timeline {
+            Some((timeline, node)) => timeline.elapsed(node, &animation, time),
+            None if animation.paused => 0.0,
+            None => time,
+        };
+        let sample = animation.sample(elapsed);
+        applied.running += usize::from(sample.running);
         if let Some(progress) = sample.progress {
             effects.push((set, progress, animation.timing));
         }
+        applied.observed.push(animation);
     }
     if effects.is_empty() {
-        return running;
+        return applied;
     }
 
     // `font-size` first, as `em` in other properties resolves against it.
@@ -788,7 +845,16 @@ pub(crate) fn apply_animations(
             }
         }
     }
-    running
+    applied
+}
+
+/// What [`apply_animations`] found on one element.
+#[derive(Debug, Default)]
+pub(crate) struct Applied {
+    /// How many animations can still change as time advances.
+    pub(crate) running: usize,
+    /// Every animation of the element whose `@keyframes` exist.
+    pub(crate) observed: Vec<Animation>,
 }
 
 /// The initial value used where an animated property has no cascaded value,
@@ -1190,7 +1256,7 @@ mod tests {
             ("animation-play-state", "paused"),
         ]);
         let sample = paused.sample(0.5);
-        assert_eq!(sample.progress, Some(0.0));
+        assert_eq!(sample.progress, Some(0.5));
         assert!(!sample.running);
     }
 
@@ -1201,6 +1267,7 @@ mod tests {
             parent_font_size: 16.0,
             root_font_size: 16.0,
             important: &[],
+            timeline: None,
         };
         let context = LengthContext {
             font_size: 10.0,

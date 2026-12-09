@@ -66,3 +66,21 @@ fn typed_arrays_store_bytes_and_reject_bad_lengths() {
         Value::Number(4.0)
     );
 }
+
+#[test]
+fn typed_arrays_copy_from_array_likes_and_set_ranges() {
+    // The pattern protobuf serializers use to concatenate byte chunks.
+    let realm = Realm::new();
+    assert_eq!(
+        realm
+            .evaluate_script(
+                "var out = new Uint8Array(6); out.set([1, 2]); out.set(new Uint8Array([3, 260]), 2);\
+                 out.set({length: 1, 0: 9}, 5);\
+                 var copy = new Uint8Array(out); var words = new Uint16Array(new Uint8Array([7, 8]));\
+                 var threw = ''; try { out.set([1, 2], 5); } catch (e) { threw = e.name; }\
+                 [Array.prototype.join.call(out, '-'), copy.length, copy[3], words.length, words[1], threw].join()",
+            )
+            .unwrap(),
+        Value::String("1-2-3-4-0-9,6,4,2,8,RangeError".into())
+    );
+}

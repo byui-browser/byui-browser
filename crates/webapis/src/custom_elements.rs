@@ -519,7 +519,7 @@ mod tests {
         let constructor = Vm::new().execute(&chunk).unwrap();
         let mut realm = Realm::new();
         register_window(&mut realm).unwrap();
-        let html_document = html::parse_raw_html("<main id='root'></main>".into());
+        let html_document = html::parse_raw_html("<main id='root'></main>");
         crate::register_document(
             &mut realm,
             crate::Document::from_html_document(&html_document),
@@ -542,7 +542,7 @@ mod tests {
         let constructor = Vm::new()
             .execute(&bytecode::compile(&program).unwrap())
             .unwrap();
-        let html_document = html::parse_raw_html("<x-panel id='existing'></x-panel>".into());
+        let html_document = html::parse_raw_html("<x-panel id='existing'></x-panel>");
         let mut realm = Realm::new();
         register_window(&mut realm).unwrap();
         crate::register_document(
@@ -612,7 +612,7 @@ mod tests {
         );
 
         let html_document =
-            html::parse_raw_html("<x-panel id='panel' data-state='from-parser'></x-panel>".into());
+            html::parse_raw_html("<x-panel id='panel' data-state='from-parser'></x-panel>");
         let mut realm = Realm::new();
         register_window(&mut realm).unwrap();
         crate::register_document(

@@ -26,6 +26,52 @@ pub enum Instruction {
     },
     /// Discards the value at the top of the stack.
     Pop,
+    /// Moves the value `n` places below the top to the top: with `n = 2`,
+    /// `[a, b, c]` becomes `[b, c, a]`. The inverse of [`Self::MoveTop`].
+    Lift(u16),
+    /// Pushes the next value of the active iterator (see
+    /// [`Self::IteratorStart`]), or `undefined` once it is exhausted. Array
+    /// destructuring uses it for each element.
+    IteratorStep,
+    /// Pushes a new array holding every remaining value of the active
+    /// iterator. Array destructuring uses it for a rest element.
+    IteratorRest,
+    /// Object destructuring rest: pops `count` keys, then the source, and
+    /// pushes a new object with the source's own enumerable properties
+    /// except those keys.
+    ObjectRest(u16),
+    /// Replaces the innermost scope with a fresh scope holding the same
+    /// values, so closures created in one iteration of a `for (let ...)`
+    /// loop keep that iteration's bindings.
+    RenewScope,
+    /// Pushes a new array of the call arguments from this zero-based
+    /// position on; used for rest parameters.
+    LoadArgumentsFrom(u16),
+    /// Pushes `new.target`: the constructor of the running construction, or
+    /// `undefined` in an ordinary call.
+    LoadNewTarget,
+    /// `super(...args)` with spread arguments: pops the argument array and
+    /// runs the parent constructor like [`Self::SuperCall`].
+    SuperCallSpread,
+    /// Reads `super[key]`: pops the key and pushes the property from the
+    /// home object's prototype.
+    LoadSuperComputedProperty,
+    /// Suspends the running async function until the popped value settles.
+    /// When resumed, the fulfilled value is pushed, or the rejection reason
+    /// is thrown at this point.
+    Await,
+    /// Suspends the running generator, producing the popped value from
+    /// `next()`. When resumed, the value passed to `next` is pushed, or the
+    /// value passed to `throw` is thrown at this point.
+    Yield,
+    /// Pops a value and pushes its iterator, from its `Symbol.iterator`
+    /// method.
+    GetIterator,
+    /// One step of `yield*`: with `[iterator, received]` on the stack, calls
+    /// `iterator.next(received)`. When the result is done, both are replaced
+    /// by its value and execution jumps to the target; otherwise the
+    /// iterator stays and the result's value is pushed for re-yielding.
+    DelegateNext(usize),
     /// Swaps the two values at the top of the stack.
     Swap,
     /// Jumps unconditionally to an instruction offset.
@@ -127,6 +173,10 @@ pub enum Instruction {
     /// Pushes the call argument at this position, or `undefined` when the
     /// caller passed fewer arguments.
     LoadArgument(u16),
+    /// Pushes the running function's arguments as an array-like value with
+    /// indexed elements and a `length` property. Arrow functions inherit this
+    /// binding lexically and therefore do not emit this instruction.
+    LoadArguments,
     /// Reads a binding captured by the running function.
     LoadCapture {
         /// Capture index.
@@ -196,6 +246,44 @@ pub enum Instruction {
         /// Constant-pool index of the method name string.
         name: u16,
     },
+    /// Adds a method to the class constructor itself.
+    DefineStaticMethod {
+        /// Index of the method template in the function pool.
+        function: u16,
+        /// Constant-pool index of the method name.
+        name: u16,
+    },
+    /// Adds a method whose key is the value on top of the class.
+    DefineComputedMethod {
+        /// Index of the method template in the function pool.
+        function: u16,
+        /// Whether the method is static.
+        is_static: bool,
+    },
+    /// Adds or updates a script getter/setter on the class or prototype.
+    DefineAccessor {
+        /// Index of the method template in the function pool.
+        function: u16,
+        /// Property name constant, or `u16::MAX` for a computed key.
+        name: u16,
+        /// Getter or setter.
+        is_setter: bool,
+        /// Whether the accessor belongs to the constructor.
+        is_static: bool,
+    },
+    /// Pops a getter or setter function and installs it as an accessor of
+    /// the object literal left below it. For a computed key (`name` is
+    /// `u16::MAX`) the key is popped from just below the function first.
+    DefineObjectAccessor {
+        /// Property name constant, or `u16::MAX` for a computed key.
+        name: u16,
+        /// Setter (`set key(v) {}`) rather than getter (`get key() {}`).
+        is_setter: bool,
+    },
+    /// Defines a named static field on the class constructor.
+    DefineStaticField(u16),
+    /// Defines a static field using the key on top of the class.
+    DefineComputedStaticField,
     /// Throws the value popped from the stack as an exception.
     ///
     /// The VM unwinds to the innermost active handler, which may belong to a
@@ -295,6 +383,15 @@ pub enum Instruction {
     },
     /// Reports an assignment to a name that is not declared in the compiled program.
     StoreUnresolved {
+        /// Index into the chunk binding-name pool.
+        name: u16,
+    },
+    /// `typeof` of a name that is not declared in this chunk.
+    ///
+    /// At runtime the VM looks up persistent globals and builtins. A missing
+    /// name yields `"undefined"` instead of a ReferenceError; a declared but
+    /// uninitialized lexical binding still raises a TDZ error.
+    TypeofUnresolved {
         /// Index into the chunk binding-name pool.
         name: u16,
     },

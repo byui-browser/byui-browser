@@ -143,6 +143,11 @@ and thrown errors may be handled by JavaScript handlers when the VM contract
 allows it. Syntax and limit errors are not converted into ordinary fallback;
 they return to the host exactly as they do today.
 
+A running backend reports a guard failure with `BackendOutcome::Deoptimized`,
+carrying a safe-point identity and the materialized frame state. The VM
+validates it and continues from it, or fails closed with a
+`JsErrorCategory::Jit` error; see `jit-vm-integration.md`.
+
 ## Native code ownership and safety
 
 All executable-memory ownership belongs inside `crates/js`. The public engine
@@ -162,6 +167,15 @@ reviewed for platform, licensing, and failure behavior before it is enabled.
 No JIT artifact may outlive the `Chunk`, function identity, runtime assumptions,
 or host state it relies on.
 
+### Implementation status (issue #496)
+
+`jit::native` implements this section without `unsafe`: `CodeMemory` enforces
+the writable/executable/released lifecycle, `NativeCode` refuses to run after
+invalidation and waits for in-flight calls before scrubbing, and only a
+portable image target is supported. Machine-code targets return
+`BackendError::UnsupportedTarget`. See `docs/adr/0001-jit-native-backend.md`
+for the dependency and licensing decision.
+
 ## Calling convention and host boundary
 
 The internal compiled-code calling convention should be explicit before code
@@ -177,6 +191,13 @@ does not directly manipulate host objects or bypass `Value` semantics. Calls
 to JavaScript functions, host functions, property accessors, allocation,
 exceptions, and operations outside the supported subset return through VM
 helpers.
+
+The concrete convention implemented by `jit::native` is
+`execute(args, fuel) -> Exit::Return(value) | Exit::Deopt { bytecode_offset,
+reason }`. Compiled code has no host or script calls and never raises a
+JavaScript error: anything that could is a deopt, and the VM re-runs the call
+from the start (valid because compiled code has no observable effects). The
+full contract is in the `jit::native` module docs.
 
 Host functions continue to use the existing `HostFunction` result boundary:
 `JsResult<Value>`. A host callback may return a value or any existing
