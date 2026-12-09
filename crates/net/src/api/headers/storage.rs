@@ -55,6 +55,9 @@ impl HeaderStore {
                 continue;
             }
 
+            if name.eq_ignore_ascii_case("set-cookie") {
+                return Some(header_value_string(value));
+            }
             match &mut combined {
                 Some(combined) => {
                     combined.push_str(", ");
