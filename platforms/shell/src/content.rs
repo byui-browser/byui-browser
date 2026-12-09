@@ -351,6 +351,9 @@ pub(crate) struct PageLayout {
     /// redo style and layout.
     document: html::HTMLDocument,
     stylesheets: Vec<css::Stylesheet>,
+    /// Compiled CSS shared by animation frames. A new PageLayout prepares
+    /// fresh CSS for navigation, viewport, and media changes.
+    prepared_styles: Option<css::PreparedStyles>,
     /// The pointer and focus state the tree was styled with; animation frames
     /// reuse it.
     state: css::SelectorState,
@@ -525,9 +528,10 @@ impl PageLayout {
             timeline.push(event);
         }
         let fonts = page_fonts(page);
+        let mut prepared_styles = None;
         let (tree, running_animations, computed_styles, events) = style_and_layout(
             &document,
-            &stylesheets,
+            (&stylesheets, &mut prepared_styles),
             (&fonts, &mut images),
             media.style_context((width, height)),
             state,
@@ -545,6 +549,7 @@ impl PageLayout {
             fonts,
             document,
             stylesheets,
+            prepared_styles,
             state,
             selection: std::cell::Cell::new(None),
             running_animations,
@@ -564,7 +569,7 @@ impl PageLayout {
     pub(crate) fn animate(&mut self, elapsed: Duration) {
         let (tree, running_animations, computed_styles, events) = style_and_layout(
             &self.document,
-            &self.stylesheets,
+            (&self.stylesheets, &mut self.prepared_styles),
             (&self.fonts, &mut self.images),
             self.media.style_context(self.css_size),
             self.state,
@@ -1257,7 +1262,7 @@ pub(crate) fn draw_text_control_overlay(
 /// events for the style (named `style_label`) and layout stages.
 fn style_and_layout(
     document: &html::HTMLDocument,
-    stylesheets: &[css::Stylesheet],
+    (stylesheets, prepared): (&[css::Stylesheet], &mut Option<css::PreparedStyles>),
     (fonts, images): (&FontCollection, &mut ImageStore),
     context: css::StyleContext,
     state: css::SelectorState,
@@ -1266,13 +1271,9 @@ fn style_and_layout(
 ) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
     let (width, height) = (context.viewport_width, context.viewport_height);
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
-        let styles = css::style_document_with_state_context_at(
-            document,
-            stylesheets,
-            state,
-            elapsed,
-            context,
-        );
+        let prepared =
+            prepared.get_or_insert_with(|| css::PreparedStyles::new(stylesheets, context));
+        let styles = prepared.style(document, state, elapsed);
         // Inline SVG is drawn with the colors this styling gave it.
         images.insert_inline_svgs(document, &styles);
         styles
