@@ -51,6 +51,7 @@ mod global_functions;
 pub(crate) mod intrinsics;
 mod json;
 pub use json::parse_json;
+mod intl;
 mod object;
 mod object_builtins;
 mod operators;

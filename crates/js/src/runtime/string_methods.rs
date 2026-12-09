@@ -137,13 +137,7 @@ pub(super) fn install_string_methods(prototype: &Object) {
         Arc::new(|args| {
             let text = this_text();
             let other = to_js_string(&argument(args, 0));
-            Ok(Value::Number(
-                match text.encode_utf16().cmp(other.encode_utf16()) {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                },
-            ))
+            super::intl::locale_compare(&text, &other, args.get(1), args.get(2))
         }),
     );
     method(
@@ -315,7 +309,7 @@ pub(super) fn install_number_methods(prototype: &Object) {
         prototype,
         "toLocaleString",
         0,
-        Arc::new(|_| Ok(Value::String(number_to_string(this_number())))),
+        Arc::new(|args| super::intl::number_to_locale_string(this_number(), args)),
     );
     method(
         prototype,
