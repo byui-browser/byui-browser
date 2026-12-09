@@ -286,6 +286,7 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         Namespace::Svg | Namespace::MathMl => element.local_name.clone(),
     };
     object.set_read_only("tagName", Value::String(tag_name));
+    crate::scroll::define_scroll_properties(object, node, document);
     let offset_parent_document = document.clone();
     object.define_accessor(
         "offsetParent",
