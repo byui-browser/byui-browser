@@ -267,6 +267,56 @@ impl Context<'_> {
         }
     }
 
+    /// Applies `text-overflow: ellipsis` to every line: the first fragment
+    /// that crosses `right` (the content box's right edge, in the lines'
+    /// coordinate space) ends the line. An overflowing text run is cut so
+    /// that it and `…` fit; an overflowing atomic inline is dropped and the
+    /// nearest preceding text run on the line takes the `…` instead. All
+    /// later fragments on the line are removed, so the marker also works
+    /// across `<span>`/`<b>` wrappers that split a line into several runs.
+    ///
+    /// Partial support: left-to-right lines only; a line whose overflowing
+    /// atomic inline has no earlier text run is merely clipped, and the
+    /// marker is always `…`.
+    pub(crate) fn truncate_with_ellipsis(&self, lines: &mut [LineBox], right: f32) {
+        let width_of = |text: &str, font, size, spacing: f32| {
+            self.fonts.font_text_width(font, text, size) + text.chars().count() as f32 * spacing
+        };
+        for line in lines {
+            let Some(overflowing) = line.fragments.iter().position(|fragment| match fragment {
+                LineFragment::Text(text) => text.rect.right() > right,
+                LineFragment::Atomic(atomic) => atomic.rect.right() > right,
+                LineFragment::InlineBox(_) => false,
+            }) else {
+                continue;
+            };
+            let target = match &line.fragments[overflowing] {
+                LineFragment::Text(_) => Some(overflowing),
+                _ => line.fragments[..overflowing]
+                    .iter()
+                    .rposition(|fragment| matches!(fragment, LineFragment::Text(_))),
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            line.fragments.truncate(target + 1);
+            let Some(LineFragment::Text(text)) = line.fragments.last_mut() else {
+                continue;
+            };
+            let marker = width_of("…", text.font, text.font_size, text.letter_spacing);
+            let available = (right - text.rect.x - marker).max(0.0);
+            while !text.text.is_empty()
+                && (text.text.ends_with(char::is_whitespace)
+                    || width_of(&text.text, text.font, text.font_size, text.letter_spacing)
+                        > available)
+            {
+                text.text.pop();
+            }
+            text.text.push('…');
+            text.rect.width = width_of(&text.text, text.font, text.font_size, text.letter_spacing);
+        }
+    }
+
     /// Applies `-webkit-line-clamp`: keeps the first `max_lines` of `lines`
     /// and ends the last kept line's last text run with `…`, removing
     /// characters (and any later fragments on that line) until the run and

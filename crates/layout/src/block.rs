@@ -677,8 +677,8 @@ impl Context<'_> {
         for line in &mut lines {
             line.translate(padding.left, padding.top + line_offset);
         }
-        // Text overflow is supported for left-to-right text runs. Atomic inline
-        // content and bidi marker placement are not yet truncated.
+        // Text overflow ellipsis spans inline elements and stops before atomic
+        // inlines; bidi marker placement and custom markers are not supported.
         if style.clip_overflow && !block.clips_contents {
             let clip = Rect {
                 x: padding.left,
@@ -686,31 +686,8 @@ impl Context<'_> {
                 width: content_width,
                 height: content_height,
             };
-            for line in &mut lines {
-                for fragment in &mut line.fragments {
-                    if let LineFragment::Text(text) = fragment
-                        && style.ellipsis
-                        && text.rect.right() > clip.right()
-                    {
-                        let marker = self.fonts.font_text_width(text.font, "…", text.font_size)
-                            + text.letter_spacing;
-                        let available = (clip.right() - text.rect.x - marker).max(0.0);
-                        while !text.text.is_empty()
-                            && self
-                                .fonts
-                                .font_text_width(text.font, &text.text, text.font_size)
-                                + text.text.chars().count() as f32 * text.letter_spacing
-                                > available
-                        {
-                            text.text.pop();
-                        }
-                        text.text.push('…');
-                        text.rect.width =
-                            self.fonts
-                                .font_text_width(text.font, &text.text, text.font_size)
-                                + text.text.chars().count() as f32 * text.letter_spacing;
-                    }
-                }
+            if style.ellipsis {
+                self.truncate_with_ellipsis(&mut lines, clip.right());
             }
             clip_text(&mut lines, clip);
         }

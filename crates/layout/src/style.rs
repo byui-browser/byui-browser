@@ -810,6 +810,11 @@ pub(crate) struct ComputedStyle {
     pub nowrap: bool,
     /// Normal, break-all, keep-all, or the legacy break-word mode.
     pub word_break: String,
+    /// `overflow-wrap` (and its legacy alias `word-wrap`), inherited: `normal`,
+    /// `break-word`, or `anywhere`. `break-word` and `anywhere` break an
+    /// otherwise unbreakable word that overflows its line; only `anywhere`
+    /// also lowers min-content sizes.
+    pub overflow_wrap: String,
     pub cursor: String,
     pub user_select: String,
     /// Rendering hint: optimizeSpeed snaps glyph origins; other modes retain precision.
@@ -1155,6 +1160,7 @@ impl ComputedStyle {
             transform: None,
             nowrap: parent.is_some_and(|p| p.nowrap),
             word_break: parent.map_or_else(|| "normal".into(), |p| p.word_break.clone()),
+            overflow_wrap: parent.map_or_else(|| "normal".into(), |p| p.overflow_wrap.clone()),
             cursor: parent.map_or_else(|| "auto".into(), |p| p.cursor.clone()),
             user_select: parent.map_or_else(|| "auto".into(), |p| p.user_select.clone()),
             text_rendering: parent.map_or_else(|| "auto".into(), |p| p.text_rendering.clone()),
@@ -1286,6 +1292,13 @@ impl ComputedStyle {
             .filter(|v| ["normal", "break-all", "keep-all", "break-word"].contains(v))
         {
             style.word_break = value.to_owned();
+        }
+        if let Some(value) = get("overflow-wrap")
+            .or_else(|| get("word-wrap"))
+            .map(str::to_ascii_lowercase)
+            .filter(|v| ["normal", "break-word", "anywhere"].contains(&v.as_str()))
+        {
+            style.overflow_wrap = value;
         }
         if let Some(value) = get("cursor") {
             // Image cursors use their required keyword fallback.
