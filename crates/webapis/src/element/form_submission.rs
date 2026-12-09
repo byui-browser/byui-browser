@@ -674,10 +674,10 @@ pub(crate) fn is_submit_button(source: &HTMLDocument, node: NodeID) -> bool {
             _ => {
                 attribute(source, node, "command").is_none()
                     && attribute(source, node, "commandfor").is_none()
-                    && !source
+                    && source
                         .get_node(node)
                         .and_then(|node| node.get_parent())
-                        .is_some_and(|parent| element_name(source, parent) == Some("select"))
+                        .is_none_or(|parent| element_name(source, parent) != Some("select"))
             }
         },
         Some("input") => matches!(kind.as_deref(), Some("submit" | "image")),
