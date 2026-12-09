@@ -507,22 +507,9 @@ fn register_mutation_observer(realm: &mut Realm, registry: Arc<Registry>) -> JsR
     interfaces::expose(realm, "MutationRecord", Value::Function(record_constructor))
 }
 
-/// A `DOMRectReadOnly`-like object at the origin with the given size.
+/// A `DOMRectReadOnly` at the origin with the given size.
 fn rect(width: f64, height: f64) -> Value {
-    let rect = Object::with_prototype(Some(interfaces::shared_prototype("DOMRectReadOnly")));
-    for (name, value) in [
-        ("x", 0.0),
-        ("y", 0.0),
-        ("top", 0.0),
-        ("left", 0.0),
-        ("width", width),
-        ("height", height),
-        ("right", width),
-        ("bottom", height),
-    ] {
-        rect.set(name, Value::Number(value));
-    }
-    Value::Object(rect)
+    Value::Object(crate::geometry::dom_rect_read_only(0.0, 0.0, width, height))
 }
 
 /// The state behind an `IntersectionObserver` or `ResizeObserver`.
@@ -823,12 +810,7 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
     };
     register_geometry_observer(realm, Geometry::Intersection, context.clone())?;
     register_geometry_observer(realm, Geometry::Resize, context)?;
-    let (rect_constructor, _) = interfaces::define("DOMRectReadOnly", None, None);
-    rect_constructor.set_read_only_property(
-        "prototype",
-        Value::Object(interfaces::shared_prototype("DOMRectReadOnly")),
-    );
-    interfaces::expose(realm, "DOMRectReadOnly", Value::Function(rect_constructor))
+    Ok(())
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use js::{Function, JsError, JsResult, Object, Realm, Value, WeakObject};
 type BlobEntry = (WeakObject, Arc<Vec<u8>>);
 static BLOBS: Mutex<Vec<BlobEntry>> = Mutex::new(Vec::new());
 
+/// The bytes of a Blob wrapper, or `None` when `object` is not a Blob.
 pub(crate) fn bytes_of(object: &Object) -> Option<Arc<Vec<u8>>> {
     BLOBS
         .lock()
