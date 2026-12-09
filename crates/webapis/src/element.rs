@@ -275,7 +275,8 @@ fn select_remove_index(value: &Value) -> i32 {
 }
 
 /// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`, `clientHeight`,
-/// `clientTop`, `ownerDocument`, and `querySelectorAll` on an element wrapper.
+/// `clientTop`, `offsetHeight`, `ownerDocument`, and `querySelectorAll` on an
+/// element wrapper.
 fn define_element_properties(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     let node = element.node;
     // An element's qualified name never changes, so `tagName` is a constant:
@@ -427,6 +428,19 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         Arc::new(move || {
             let client_top = client_top_document.lock().unwrap().client_top(node);
             Ok(Value::Number(client_top))
+        }),
+        None,
+    );
+
+    // CSSOM View §7: offsetHeight is the integer height of the first border
+    // box. The Command Node bridge supplies the supported border-box model;
+    // detached, display:none, and inline elements have no associated box.
+    let offset_height_document = document.clone();
+    object.define_accessor(
+        "offsetHeight",
+        Arc::new(move || {
+            let height = offset_height_document.lock().unwrap().offset_height(node);
+            Ok(Value::Number(height))
         }),
         None,
     );
@@ -1213,6 +1227,34 @@ mod tests {
         assert_eq!(
             eval(&mut realm, "document.createElement('div').clientTop"),
             Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_offset_height_reports_the_cssom_border_box_height() {
+        let mut realm = realm_with(
+            "<div id='content' style='height: 40px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='border' style='box-sizing: border-box; height: 50px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='fractional' style='height: 10.5px'></div>\
+             <div id='hidden' style='display: none; height: 20px'></div>\
+             <span id='inline' style='display: inline; height: 20px'></span>",
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('content').offsetHeight + ':' + \
+                 document.getElementById('border').offsetHeight + ':' + \
+                 document.getElementById('fractional').offsetHeight"
+            ),
+            string("55:50:11")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('hidden').offsetHeight + ':' + \
+                 document.getElementById('inline').offsetHeight"
+            ),
+            string("0:0")
         );
     }
 

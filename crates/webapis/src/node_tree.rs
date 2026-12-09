@@ -3,8 +3,9 @@
 //! These [`Document`] methods implement the tree algorithms behind
 //! `Element.querySelectorAll()`, `removeChild()`, `replaceChild()`,
 //! `replaceChildren()`, `before()`, `outerHTML`, and the
-//! `clientWidth`/`clientHeight` getters. They operate on the document's HTML
-//! arena by [`NodeID`], so nodes keep their stable IDs when they move.
+//! `clientWidth`/`clientHeight`/`offsetHeight` getters. They operate on the
+//! document's HTML arena by [`NodeID`], so nodes keep their stable IDs when
+//! they move.
 
 use css::ComputedStyles;
 use html::{HTMLDocument, NodeID, NodeKind};
@@ -539,6 +540,26 @@ impl Document {
             return 0.0;
         }
         style_px(&styles, node, "border-top-width").round()
+    }
+
+    /// Implements the CSSOM View `Element.offsetHeight` getter for `node`.
+    ///
+    /// The result is the height of the supported first border box in CSS
+    /// pixels, rounded to the nearest integer as required by CSSOM View.
+    /// Detached elements and elements whose computed display is `none` or
+    /// `inline` have no associated box and return `0`. The Command Node bridge
+    /// does not yet model viewport scrolling or intrinsic/percentage layout,
+    /// so those cases use the same supported absolute-pixel box model as
+    /// `client_size`.
+    pub fn offset_height(&self, node: NodeID) -> f64 {
+        let Some(source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+        border_box_height(source, &styles, node).round()
     }
 
     /// Returns the supported client-rect fragments for `node`.
@@ -1179,6 +1200,20 @@ mod tests {
                 "{zero}"
             );
         }
+    }
+
+    #[test]
+    fn offset_height_uses_the_border_box_and_zeroes_boxless_elements() {
+        let document = document(
+            "<div id='box' style='height: 40px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='bb' style='box-sizing: border-box; height: 50px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='hidden' style='display: none; height: 10px'></div>\
+             <span id='inline' style='display: inline; height: 10px'></span>",
+        );
+        assert_eq!(document.offset_height(id(&document, "box")), 55.0);
+        assert_eq!(document.offset_height(id(&document, "bb")), 50.0);
+        assert_eq!(document.offset_height(id(&document, "hidden")), 0.0);
+        assert_eq!(document.offset_height(id(&document, "inline")), 0.0);
     }
 
     #[test]
