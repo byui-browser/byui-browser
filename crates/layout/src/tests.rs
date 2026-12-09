@@ -2950,3 +2950,28 @@ fn line_clamp_leaves_short_text_alone() {
     );
     assert_eq!(texts(box_for(&tree, &document, "s")), ["short"]);
 }
+
+#[test]
+fn contain_size_sizes_the_box_as_if_empty() {
+    let (document, tree) = lay_out(
+        "<div id=t><div style='height:40px'></div></div>\
+         <div id=u><div style='height:40px'></div></div>",
+        "#t { contain: size }",
+        400.0,
+    );
+    assert_eq!(box_for(&tree, &document, "t").rect.height, 0.0);
+    assert_eq!(box_for(&tree, &document, "u").rect.height, 40.0);
+}
+
+#[test]
+fn appearance_none_drops_native_arrows_and_toggle_glyphs() {
+    let html = "<select id=s><option>A</option></select><input id=k type=checkbox checked>";
+    let (document, tree) = lay_out(html, "", 400.0);
+    assert!(box_for(&tree, &document, "s").select_arrow);
+    assert!(box_for(&tree, &document, "k").control.is_some());
+    let (document, tree) = lay_out(html, "select, input { appearance: none }", 400.0);
+    assert!(!box_for(&tree, &document, "s").select_arrow);
+    assert!(box_for(&tree, &document, "k").control.is_none());
+    let (document, tree) = lay_out(html, "select, input { -webkit-appearance: none }", 400.0);
+    assert!(!box_for(&tree, &document, "s").select_arrow);
+}

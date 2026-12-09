@@ -54,6 +54,7 @@ mod query_selector;
 mod reset;
 mod select;
 mod select_selected_index;
+mod shadow_root;
 pub(crate) mod style;
 mod textarea;
 
@@ -225,6 +226,7 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
     options::install(&object, &element, &document);
     class_list::install(&object, &element, &document);
     class_name::install(&object, &element, &document);
+    shadow_root::install(&object, &element, &document);
     closest::install(&object, &element, &document);
     dataset::install(&object, &element, &document);
     focus::install(&object, &element, &document);
@@ -286,6 +288,7 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         Namespace::Svg | Namespace::MathMl => element.local_name.clone(),
     };
     object.set_read_only("tagName", Value::String(tag_name));
+    crate::scroll::define_scroll_properties(object, node, document);
     let offset_parent_document = document.clone();
     object.define_accessor(
         "offsetParent",

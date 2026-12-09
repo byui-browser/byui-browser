@@ -620,6 +620,10 @@ impl Context<'_> {
         {
             flow.height = flow.height.max(bottom);
         }
+        if style.contain_size {
+            // Size containment: `auto` height as if the box were empty.
+            flow.height = 0.0;
+        }
         let content_height = specified_height
             .unwrap_or(flow.height.max(control.min_height))
             .min(
@@ -677,8 +681,8 @@ impl Context<'_> {
         for line in &mut lines {
             line.translate(padding.left, padding.top + line_offset);
         }
-        // Text overflow is supported for left-to-right text runs. Atomic inline
-        // content and bidi marker placement are not yet truncated.
+        // Text overflow ellipsis spans inline elements and stops before atomic
+        // inlines; bidi marker placement and custom markers are not supported.
         if style.clip_overflow && !block.clips_contents {
             let clip = Rect {
                 x: padding.left,
@@ -686,31 +690,8 @@ impl Context<'_> {
                 width: content_width,
                 height: content_height,
             };
-            for line in &mut lines {
-                for fragment in &mut line.fragments {
-                    if let LineFragment::Text(text) = fragment
-                        && style.ellipsis
-                        && text.rect.right() > clip.right()
-                    {
-                        let marker = self.fonts.font_text_width(text.font, "…", text.font_size)
-                            + text.letter_spacing;
-                        let available = (clip.right() - text.rect.x - marker).max(0.0);
-                        while !text.text.is_empty()
-                            && self
-                                .fonts
-                                .font_text_width(text.font, &text.text, text.font_size)
-                                + text.text.chars().count() as f32 * text.letter_spacing
-                                > available
-                        {
-                            text.text.pop();
-                        }
-                        text.text.push('…');
-                        text.rect.width =
-                            self.fonts
-                                .font_text_width(text.font, &text.text, text.font_size)
-                                + text.text.chars().count() as f32 * text.letter_spacing;
-                    }
-                }
+            if style.ellipsis {
+                self.truncate_with_ellipsis(&mut lines, clip.right());
             }
             clip_text(&mut lines, clip);
         }
@@ -737,7 +718,7 @@ impl Context<'_> {
         };
         // A positioned box is the containing block of its absolutely
         // positioned descendants: its padding box (CSS 2.2 §10.1).
-        if style.is_positioned() && !absolutes.is_empty() {
+        if style.contains_absolute() && !absolutes.is_empty() {
             let b = style.borders.border_width;
             let padding_box = Rect {
                 x: b.left,
@@ -771,13 +752,14 @@ impl Context<'_> {
                 placement: placement(style),
                 children,
                 lines,
-                select_arrow: block.is_drop_down(),
+                select_arrow: block.is_drop_down() && !style.appearance_none,
                 image: match &block.contents {
                     BlockContents::Replaced(replaced) => replaced.key.clone(),
                     _ => None,
                 },
                 control: match &block.contents {
-                    BlockContents::Replaced(replaced) => replaced.control,
+                    // `appearance: none` drops the native check mark / dot.
+                    BlockContents::Replaced(replaced) if !style.appearance_none => replaced.control,
                     _ => None,
                 },
                 embed: match &block.contents {
@@ -1680,6 +1662,9 @@ impl Context<'_> {
     /// The min-content and max-content widths of a block container's content
     /// box (CSS Sizing 3 §5).
     pub(crate) fn intrinsic_content_sizes(&self, block: &BlockBox) -> (f32, f32) {
+        if block.style.contain_size {
+            return (0.0, 0.0);
+        }
         if let Some(width) = self.control_size(block, None, None).width {
             return (width, width);
         }
@@ -1968,7 +1953,9 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         border_radius: style.border_radius,
         box_shadow: Arc::clone(&style.box_shadow),
         opacity: style.opacity,
+        filter: Arc::clone(&style.filter),
         backdrop_blur: style.backdrop_blur,
+        effects: style.effects.clone(),
         transform: style.transform.clone(),
         z_index: style
             .z_index
@@ -1976,6 +1963,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         paints_atomically: style.grid_item,
         clip_x: style.clip_x,
         clip_y: style.clip_y,
+        contains_absolute: style.contain_layout || style.contain_paint,
         webkit_overflow_scrolling_touch: style.webkit_overflow_scrolling_touch,
         native_control_frame: false,
         object_fit: style.object_fit,

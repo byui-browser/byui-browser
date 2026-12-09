@@ -1,6 +1,8 @@
 //! Paint data types.
 
-pub use layout::{Affine, CornerRadii, CornerRadius, FontId, ImageKey, ObjectFit, Rect};
+pub use layout::{
+    Affine, CornerRadii, CornerRadius, FontId, ImageKey, MaskComposite, ObjectFit, Rect,
+};
 
 /// An RGBA color with 8 bits per channel and straight (non-premultiplied)
 /// alpha.

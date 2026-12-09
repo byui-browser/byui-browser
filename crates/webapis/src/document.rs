@@ -475,7 +475,10 @@ pub(crate) fn register_shared_document(
     crate::document_properties::register_image_constructor(realm, &shared_document)?;
     crate::event_constructors::register(realm)?;
     crate::abort::register(realm)?;
+    crate::message_channel::register(realm)?;
     crate::observers::register(realm, &shared_document)?;
+    crate::web_animations::register(realm, &document_object)?;
+    crate::dom_parser::register(realm, &shared_document)?;
     let document_value = Value::Object(document_object.clone());
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
@@ -622,6 +625,9 @@ pub(crate) fn register_shared_document(
     );
     if let Some(get_selection) = window_object.get("getSelection") {
         realm.register_global_value("getSelection", get_selection)?;
+    }
+    if let Some(fonts) = crate::window_misc::new_font_face_set(realm) {
+        document_object.set_read_only("fonts", fonts);
     }
     window_object.set_read_only("document", document_value.clone());
     realm.register_global_value("document", document_value)?;
@@ -907,6 +913,8 @@ pub struct Document {
     input_selections: HashMap<NodeID, InputSelectionState>,
     /// Non-empty custom validity messages set on input elements.
     input_custom_validity: HashMap<NodeID, String>,
+    /// Per-element scroll offsets set via `scrollTop`/`scrollLeft`.
+    pub(crate) scroll_offsets: HashMap<(NodeID, crate::scroll::ScrollAxis), f64>,
     /// Live selectedness and dirtiness for option elements.
     option_selection: HashMap<NodeID, OptionSelectionState>,
     /// The element last passed to `Element.focus()`, retained until another
@@ -1017,6 +1025,7 @@ impl Document {
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
@@ -1095,6 +1104,7 @@ impl Document {
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,

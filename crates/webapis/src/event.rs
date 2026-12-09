@@ -1025,6 +1025,45 @@ pub fn dispatch_click_at_live_with_modifiers(
     dispatch_click_at_in(&snapshot, node, Arc::clone(document), modifiers)
 }
 
+/// Dispatches a CSS `AnimationEvent` at the element containing `node` in the
+/// live document, as the browser's frame loop does for CSS animations.
+///
+/// `event_type` is `animationstart`, `animationiteration`, `animationend`, or
+/// `animationcancel`. The event bubbles, is not cancelable, and carries
+/// `animationName`, `elapsedTime` (seconds), and `pseudoElement` (an empty
+/// string for the element itself). A non-element `node` targets its nearest
+/// element ancestor; when none exists nothing is dispatched and `false` is
+/// returned. Otherwise the result is the `dispatchEvent` return value.
+///
+/// Limitation: the event is a plain `Event` with the `AnimationEvent`
+/// fields set on it; `event instanceof AnimationEvent` is not guaranteed.
+pub fn dispatch_animation_event_live(
+    document: &Arc<Mutex<Document>>,
+    node: NodeID,
+    event_type: &str,
+    animation_name: &str,
+    elapsed_time: f64,
+    pseudo_element: &str,
+) -> JsResult<Value> {
+    let snapshot = document.lock().unwrap().clone();
+    let Some(element) = nearest_element(&snapshot, node) else {
+        log::debug!("animation event target {node:?} has no element");
+        return Ok(Value::Boolean(false));
+    };
+    let options = Object::new();
+    options.set("bubbles", Value::Boolean(true));
+    options.set("cancelable", Value::Boolean(false));
+    let event = event_constructor(&[Value::String(event_type.into()), Value::Object(options)])?;
+    if let Value::Object(event) = &event {
+        event.set("animationName", Value::String(animation_name.into()));
+        event.set("elapsedTime", Value::Number(elapsed_time));
+        event.set("pseudoElement", Value::String(pseudo_element.into()));
+    }
+    let target_node = element.node;
+    let target = element_object(element, Arc::clone(document));
+    dispatch_event_at(&snapshot, Some(target_node), &target, &[event])
+}
+
 fn dispatch_click_at_in(
     document: &Document,
     node: NodeID,

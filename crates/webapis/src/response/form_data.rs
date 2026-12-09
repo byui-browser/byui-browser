@@ -2,18 +2,18 @@
 
 use std::sync::{Arc, Mutex};
 
-use js::{JsError, JsResult, Object, Value};
+use js::{Object, Value};
 use net::{Blob, FormData, FormDataEntry, Headers};
 
 use super::{ResponseBody, fulfilled, rejected};
+use crate::form_data::Entry;
 
 /// Adds the form-data reader using the same consumption state as the other
 /// response body readers.
 ///
-/// The returned Promise resolves to an object that
-/// supports `get`, `getAll`, and `has`. It has no global FormData
-/// constructor, mutation methods, or iterator protocol. File parts expose
-/// `name`, `size`, `type`, and `text()`.
+/// The returned Promise resolves to a global-`FormData` instance. File parts
+/// are `File` objects whose `lastModified` is 0, because multipart bodies
+/// carry no modification time.
 pub(super) fn install(
     response: &Object,
     body: Arc<Mutex<ResponseBody>>,
@@ -36,86 +36,29 @@ pub(super) fn install(
     );
 }
 
-fn field_name(args: &[Value]) -> JsResult<String> {
-    args.first()
-        .map(Value::to_string)
-        .ok_or_else(|| JsError::new("TypeError: field name is required"))
-}
-
 fn form_object(form: &FormData) -> Object {
-    let entries: Arc<[(String, Value)]> = form
+    let entries = form
         .entries()
         .map(|(name, entry)| {
-            let value = match entry {
-                FormDataEntry::Text(text) => Value::String(text.clone()),
+            let entry = match entry {
+                FormDataEntry::Text(text) => Entry::Text(text.clone()),
                 FormDataEntry::File { blob, filename } => {
-                    Value::Object(file_object(blob, filename.as_deref().unwrap_or("blob")))
+                    Entry::File(file_object(blob, filename.as_deref().unwrap_or("blob")))
                 }
             };
-            (name.to_owned(), value)
+            (name.to_owned(), entry)
         })
         .collect();
-    let object = Object::new();
-    let entries_for_get = Arc::clone(&entries);
-    object.set_method(
-        "get",
-        Arc::new(move |args| {
-            let name = field_name(args)?;
-            Ok(entries_for_get
-                .iter()
-                .find(|(key, _)| key == &name)
-                .map_or(Value::Null, |(_, value)| value.clone()))
-        }),
-    );
-    let entries_for_get_all = Arc::clone(&entries);
-    object.set_method(
-        "getAll",
-        Arc::new(move |args| {
-            let name = field_name(args)?;
-            let array = Object::new();
-            let mut length = 0;
-            for (index, (_, value)) in entries_for_get_all
-                .iter()
-                .filter(|(key, _)| key == &name)
-                .enumerate()
-            {
-                array.set(index.to_string(), value.clone());
-                length = index + 1;
-            }
-            array.set("length", Value::Number(length as f64));
-            Ok(Value::Array(array))
-        }),
-    );
-    object.set_method(
-        "has",
-        Arc::new(move |args| {
-            let name = field_name(args)?;
-            Ok(Value::Boolean(entries.iter().any(|(key, _)| key == &name)))
-        }),
-    );
-    object
+    crate::form_data::new_form_data(entries)
 }
 
 fn file_object(blob: &Blob, filename: &str) -> Object {
-    let file = Object::new();
-    let bytes = blob.bytes().to_vec();
     let media_type = blob
         .media_type()
         .and_then(|header| header.to_str().ok())
         .unwrap_or("text/plain")
         .to_ascii_lowercase();
-    file.set_read_only("name", Value::String(filename.to_owned()));
-    file.set_read_only("size", Value::Number(bytes.len() as f64));
-    file.set_read_only("type", Value::String(media_type));
-    file.set_method(
-        "text",
-        Arc::new(move |_| {
-            Ok(fulfilled(Value::String(
-                String::from_utf8_lossy(&bytes).into_owned(),
-            )))
-        }),
-    );
-    file
+    crate::blob::file_object(blob.bytes().to_vec(), media_type, filename, 0.0)
 }
 
 #[cfg(test)]

@@ -1586,6 +1586,31 @@ impl PageSession {
         result
     }
 
+    /// Fires the CSS animation `events` a frame loop collected from
+    /// [`css::AnimationRegistry::update`] at their elements, then drains
+    /// microtasks.
+    ///
+    /// Each event bubbles from its element as an `AnimationEvent`-shaped
+    /// event with `animationName`, `elapsedTime`, and `pseudoElement`. Node
+    /// IDs are those of this session's document, which layouts built from
+    /// [`Self::live_document`] share. A listener error is logged and does not
+    /// stop later events.
+    pub fn dispatch_animation_events(&self, events: &[css::AnimationEvent]) -> JsResult<()> {
+        for event in events {
+            if let Err(error) = webapis::dispatch_animation_event_live(
+                &self.document,
+                event.node,
+                event.kind.event_type(),
+                &event.animation_name,
+                event.elapsed_time,
+                &event.pseudo_element,
+            ) {
+                log::warn!("{} listener failed: {error}", event.kind.event_type());
+            }
+        }
+        webapis::run_window_microtasks(&self.window).map(|_| ())
+    }
+
     /// Fires this document's trusted `window` `unload` event before its
     /// session is discarded.
     ///

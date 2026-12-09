@@ -127,7 +127,11 @@ fn wrap_optional(document: &Arc<Mutex<Document>>, node: Option<NodeID>) -> JsRes
 }
 
 fn install_tree_accessors(object: &Object, document: &Arc<Mutex<Document>>) {
-    for (property, kind) in [("documentElement", None), ("head", Some("head"))] {
+    for (property, kind) in [
+        ("documentElement", None),
+        ("scrollingElement", None),
+        ("head", Some("head")),
+    ] {
         let getter_document = Arc::clone(document);
         object.define_accessor(
             property,

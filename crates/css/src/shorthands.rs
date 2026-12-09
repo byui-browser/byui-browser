@@ -153,7 +153,16 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             "flex" => return expand_flex(&declaration.value),
             "flex-flow" => return expand_flex_flow(&declaration.value),
             "flex-wrap" | "flex-direction" | "order" => (property, declaration.value.clone()),
-            _ => return vec![declaration.clone()],
+            "mask-composite" => ("mask-composite", legacy_mask_composite(&declaration.value)),
+            _ => match webkit_alias(property) {
+                Some(standard) => {
+                    return expand(&Declaration {
+                        property: standard,
+                        value: declaration.value.clone(),
+                    });
+                }
+                None => return vec![declaration.clone()],
+            },
         };
         return expand(&Declaration {
             property: property.to_owned(),
@@ -174,6 +183,9 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     if declaration.property == "background" {
         return crate::background::expand(&declaration.value);
     }
+    if declaration.property == "mask" {
+        return crate::mask::expand(&declaration.value);
+    }
     if declaration.property == "outline" {
         return expand_outline(&declaration.value);
     }
@@ -188,6 +200,30 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     }
     if declaration.property == "flex-flow" {
         return expand_flex_flow(&declaration.value);
+    }
+    if declaration.property == "container" {
+        // `container: <name> [/ <type>]`; without a type it is `normal`.
+        let value = declaration.value.trim();
+        let (name, kind) = match value.split_once('/') {
+            Some((name, kind)) => (name.trim(), kind.trim()),
+            None if CSS_WIDE_KEYWORDS
+                .iter()
+                .any(|word| value.eq_ignore_ascii_case(word)) =>
+            {
+                (value, value)
+            }
+            None => (value, "normal"),
+        };
+        return vec![
+            Declaration {
+                property: "container-name".to_owned(),
+                value: name.to_owned(),
+            },
+            Declaration {
+                property: "container-type".to_owned(),
+                value: kind.to_owned(),
+            },
+        ];
     }
     if declaration.property == "font" {
         return expand_font(&declaration.value).unwrap_or_else(|| {
@@ -321,6 +357,81 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             value: value.to_owned(),
         })
         .collect()
+}
+
+/// The standard property a `-webkit-` prefixed legacy property (given without
+/// the prefix) aliases, when the value syntax is unchanged.
+///
+/// Covers the flow-relative `-webkit-margin-*`, `-webkit-padding-*`, and
+/// `-webkit-border-*` spellings (`before`/`after`/`start`/`end` become the
+/// block/inline start/end logical properties, which the cascade resolves
+/// through `direction` and `writing-mode`), plus `background-clip`,
+/// `transition*`, `animation-*`, `mask*`, `appearance`, and `line-clamp`.
+/// Limitation: aliasing only renames the property. `background-clip: text`
+/// is accepted but not painted (the clip stays `border-box`).
+/// `-webkit-mask-composite` additionally needs value translation and is
+/// handled by [`legacy_mask_composite`]. Properties with no standard
+/// counterpart here (for example `-webkit-margin-before-collapse`) return
+/// `None`.
+fn webkit_alias(property: &str) -> Option<String> {
+    for head in ["margin", "padding", "border"] {
+        let Some(rest) = property
+            .strip_prefix(head)
+            .and_then(|r| r.strip_prefix('-'))
+        else {
+            continue;
+        };
+        let (edge, tail) = match rest.split_once('-') {
+            Some((edge, tail)) => (edge, Some(tail)),
+            None => (rest, None),
+        };
+        let logical = match edge {
+            "before" => "block-start",
+            "after" => "block-end",
+            "start" => "inline-start",
+            "end" => "inline-end",
+            _ => return None,
+        };
+        return match (head, tail) {
+            ("border", Some("color" | "style" | "width")) | ("border", None) => Some(format!(
+                "border-{logical}{}",
+                tail.map_or(String::new(), |t| format!("-{t}"))
+            )),
+            ("margin" | "padding", None) => Some(format!("{head}-{logical}")),
+            _ => None,
+        };
+    }
+    match property {
+        "background-clip" | "appearance" | "line-clamp" | "transition" | "mask" => {
+            Some(property.to_owned())
+        }
+        _ if property.starts_with("transition-")
+            || property.starts_with("animation-")
+            || property.starts_with("mask-") =>
+        {
+            Some(property.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Translates the legacy `-webkit-mask-composite` keywords in a
+/// comma-separated list to `mask-composite` values: `source-over` is `add`,
+/// `source-in` is `intersect`, `source-out` is `subtract`, and `xor` is
+/// `exclude`. Other tokens (including `clear`, `copy`, and the standard
+/// keywords) pass through unchanged.
+fn legacy_mask_composite(value: &str) -> String {
+    value
+        .split(',')
+        .map(|item| match item.trim().to_ascii_lowercase().as_str() {
+            "source-over" => "add".to_owned(),
+            "source-in" => "intersect".to_owned(),
+            "source-out" => "subtract".to_owned(),
+            "xor" => "exclude".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Maps the legacy WebKit `display` spellings to their standard flexbox
@@ -864,6 +975,87 @@ mod tests {
             ]
         );
         assert_eq!(expanded("color", "red"), [("color".into(), "red".into())]);
+    }
+
+    #[test]
+    fn webkit_legacy_aliases_map_to_standard_properties() {
+        let one = |property: &str, value: &str| expanded(property, value);
+        let pair = |p: &str, v: &str| vec![(p.to_owned(), v.to_owned())];
+        assert_eq!(
+            one("-webkit-margin-before", "4px"),
+            pair("margin-block-start", "4px")
+        );
+        assert_eq!(
+            one("-webkit-margin-after", "4px"),
+            pair("margin-block-end", "4px")
+        );
+        assert_eq!(
+            one("-webkit-margin-start", "4px"),
+            pair("margin-inline-start", "4px")
+        );
+        assert_eq!(
+            one("-webkit-margin-end", "4px"),
+            pair("margin-inline-end", "4px")
+        );
+        assert_eq!(
+            one("-webkit-padding-start", "4px"),
+            pair("padding-inline-start", "4px")
+        );
+        assert_eq!(
+            one("-webkit-border-before-width", "2px"),
+            pair("border-block-start-width", "2px")
+        );
+        assert_eq!(
+            one("-webkit-border-start-color", "red"),
+            pair("border-inline-start-color", "red")
+        );
+        assert!(
+            one("-webkit-border-end", "2px solid red")
+                .iter()
+                .all(|(p, _)| p.starts_with("border-inline-end-"))
+        );
+        assert_eq!(
+            one("-webkit-background-clip", "text"),
+            pair("background-clip", "text")
+        );
+        assert_eq!(
+            one("-webkit-transition", "all 1s"),
+            pair("transition", "all 1s")
+        );
+        assert_eq!(
+            one("-webkit-transition-duration", "1s"),
+            pair("transition-duration", "1s")
+        );
+        assert_eq!(
+            one("-webkit-animation-name", "fade"),
+            pair("animation-name", "fade")
+        );
+        assert_eq!(
+            one("-webkit-mask-image", "none"),
+            pair("mask-image", "none")
+        );
+        assert_eq!(
+            one("-webkit-appearance", "none"),
+            pair("appearance", "none")
+        );
+        assert_eq!(one("-webkit-line-clamp", "2"), pair("line-clamp", "2"));
+        assert_eq!(
+            one("-webkit-mask-composite", "source-over, xor"),
+            pair("mask-composite", "add, exclude")
+        );
+        assert_eq!(
+            one("-webkit-mask-composite", "source-in"),
+            pair("mask-composite", "intersect")
+        );
+        assert_eq!(
+            one("-webkit-mask-composite", "source-out"),
+            pair("mask-composite", "subtract")
+        );
+        // No standard counterpart: kept as written.
+        assert_eq!(
+            one("-webkit-margin-before-collapse", "collapse"),
+            pair("-webkit-margin-before-collapse", "collapse")
+        );
     }
 
     #[test]

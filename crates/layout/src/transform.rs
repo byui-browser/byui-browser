@@ -244,6 +244,62 @@ pub(crate) fn parse_rotate(value: &str) -> Option<Vec<TransformFunction>> {
     }
 }
 
+/// Parses the individual `translate` property: `none`, or one to three
+/// lengths or percentages (the z length is validated and ignored). Yields
+/// the equivalent `translate()` function; `None` for invalid values.
+pub(crate) fn parse_translate(
+    value: &str,
+    context: &LengthContext,
+) -> Option<Vec<TransformFunction>> {
+    let parts: Vec<_> = value.split_ascii_whitespace().collect();
+    let zero = LengthPercentage::Px(0.0);
+    match parts.as_slice() {
+        [none] if none.eq_ignore_ascii_case("none") => Some(Vec::new()),
+        [x] => Some(vec![TransformFunction::Translate(
+            parse_length_percentage(x, context)?,
+            zero,
+        )]),
+        [x, y] => Some(vec![TransformFunction::Translate(
+            parse_length_percentage(x, context)?,
+            parse_length_percentage(y, context)?,
+        )]),
+        [x, y, z] => {
+            parse_length(z)?;
+            Some(vec![TransformFunction::Translate(
+                parse_length_percentage(x, context)?,
+                parse_length_percentage(y, context)?,
+            )])
+        }
+        _ => None,
+    }
+}
+
+/// Parses the individual `scale` property: `none`, or one to three numbers
+/// or percentages (the z factor is validated and ignored). One value scales
+/// both axes. `None` for invalid values.
+pub(crate) fn parse_scale(value: &str) -> Option<Vec<TransformFunction>> {
+    let parts: Vec<_> = value.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        [none] if none.eq_ignore_ascii_case("none") => Some(Vec::new()),
+        [s] => {
+            let s = parse_factor(s)?;
+            Some(vec![TransformFunction::Scale(s, s)])
+        }
+        [x, y] => Some(vec![TransformFunction::Scale(
+            parse_factor(x)?,
+            parse_factor(y)?,
+        )]),
+        [x, y, z] => {
+            parse_factor(z)?;
+            Some(vec![TransformFunction::Scale(
+                parse_factor(x)?,
+                parse_factor(y)?,
+            )])
+        }
+        _ => None,
+    }
+}
+
 /// Parses a length or percentage, resolving lengths with `context`.
 fn parse_length_percentage(value: &str, context: &LengthContext) -> Option<LengthPercentage> {
     if let Some(percent) = parse_percentage(value) {

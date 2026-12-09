@@ -146,7 +146,7 @@ fn components(value: &str) -> Option<[String; 7]> {
     ])
 }
 
-fn is_image(token: &str) -> bool {
+pub(crate) fn is_image(token: &str) -> bool {
     token == "none"
         || token.split_once('(').is_some_and(|(name, _)| {
             name.ends_with("gradient")
@@ -154,17 +154,17 @@ fn is_image(token: &str) -> bool {
         })
 }
 
-fn is_position(token: &str) -> bool {
+pub(crate) fn is_position(token: &str) -> bool {
     matches!(token, "left" | "right" | "top" | "bottom" | "center") || length(token).is_some()
 }
 
-fn is_size(token: &str) -> bool {
+pub(crate) fn is_size(token: &str) -> bool {
     matches!(token, "auto" | "cover" | "contain") || length(token).is_some()
 }
 
 /// Splits `value` into comma-separated layers of white-space-separated
 /// tokens. A `/` outside parentheses and quotes is a token of its own.
-fn layers(value: &str) -> Vec<Vec<&str>> {
+pub(crate) fn layers(value: &str) -> Vec<Vec<&str>> {
     let mut layers = Vec::new();
     let mut layer = Vec::new();
     let mut depth = 0_usize;
@@ -211,9 +211,10 @@ fn layers(value: &str) -> Vec<Vec<&str>> {
 /// declaration in effect. The layout crate's background module mirrors these
 /// rules; change both together.
 ///
-/// Limitations: images are limited to `none`, `url()`, and
-/// `linear-gradient()` with the layout crate's directions, stops, and
-/// colors. `space` and `round` are accepted, though they draw as `repeat`.
+/// Limitations: images are limited to `none`, `url()`, the linear, radial,
+/// and conic gradient functions (and their `repeating-` forms) with the
+/// layout crate's preludes, stops, and colors, and `image-set()` of those
+/// (see [`image_set_choice`]); `cross-fade()` is not supported. `space` and `round` are accepted, though they draw as `repeat`.
 pub(crate) fn is_valid_longhand(property: &str, value: &str) -> bool {
     let valid: fn(&[&str]) -> bool = match property {
         "background-image" => |tokens| matches!(tokens, [image] if valid_image(image)),
@@ -308,9 +309,25 @@ fn valid_repeat(tokens: &[&str]) -> bool {
 }
 
 fn valid_image(token: &str) -> bool {
-    token == "none"
-        || function(token, "url").is_some()
-        || function(token, "linear-gradient").is_some_and(valid_gradient)
+    if token == "none" {
+        return true;
+    }
+    let Some((name, _)) = token.split_once('(') else {
+        return false;
+    };
+    match name {
+        "url" => function(token, "url").is_some(),
+        "linear-gradient" | "repeating-linear-gradient" => function(token, name)
+            .is_some_and(|arguments| valid_gradient(arguments, GradientKind::Linear)),
+        "radial-gradient" | "repeating-radial-gradient" => function(token, name)
+            .is_some_and(|arguments| valid_gradient(arguments, GradientKind::Radial)),
+        "conic-gradient" | "repeating-conic-gradient" => function(token, name)
+            .is_some_and(|arguments| valid_gradient(arguments, GradientKind::Conic)),
+        "image-set" | "-webkit-image-set" => {
+            image_set_choice(token).is_some_and(|(image, _)| valid_image(&image))
+        }
+        _ => false,
+    }
 }
 
 /// The arguments of `text` when it is a call of the function `name`.
@@ -320,12 +337,91 @@ fn function<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     (called == name).then_some(arguments)
 }
 
-/// Whether `arguments` are `[<direction>,]? <color-stop>, <color-stop>#`.
-fn valid_gradient(arguments: &str) -> bool {
+/// The image of the `image-set()` candidate to use, and its density in
+/// image pixels per CSS pixel (`1x` is `1.0`).
+///
+/// `token` is one `image-set()` (or `-webkit-image-set()`) call, in any
+/// letter case. The candidate with density `1x` is chosen, else the highest
+/// density, since layout does not know the device pixel ratio. A candidate
+/// without a resolution is `1x`. The returned image is the candidate's
+/// `url()` or gradient, unchanged. Limitations: bare-string candidates
+/// (`image-set("a.png" 1x)`), `type()` filtering, and `cross-fade()` are
+/// not supported; a call with such a candidate, or none, returns `None`.
+pub fn image_set_choice(token: &str) -> Option<(String, f32)> {
+    let token = token.trim();
+    let lower = token.to_ascii_lowercase();
+    let open = lower.find('(')?;
+    if !matches!(&lower[..open], "image-set" | "-webkit-image-set") {
+        return None;
+    }
+    let arguments = token[open + 1..].strip_suffix(')')?;
+    let mut candidates: Vec<(String, f32)> = Vec::new();
+    for candidate in split(arguments, ',') {
+        let parts = split(candidate, ' ');
+        let (image, rest) = parts.split_first()?;
+        if !image.contains('(') {
+            return None;
+        }
+        let mut density = 1.0;
+        for part in rest {
+            let part = part.to_ascii_lowercase();
+            if part.starts_with("type(") {
+                continue;
+            }
+            let (number, scale) = if let Some(number) = part.strip_suffix("dppx") {
+                (number, 1.0)
+            } else if let Some(number) = part.strip_suffix("dpcm") {
+                (number, 2.54 / 96.0)
+            } else if let Some(number) = part.strip_suffix("dpi") {
+                (number, 1.0 / 96.0)
+            } else {
+                (part.strip_suffix('x')?, 1.0)
+            };
+            let value = crate::values::parse_number(number)? * scale;
+            if value <= 0.0 {
+                return None;
+            }
+            density = value;
+        }
+        candidates.push(((*image).to_owned(), density));
+    }
+    candidates
+        .iter()
+        .find(|(_, density)| (density - 1.0).abs() < 1e-3)
+        .or_else(|| {
+            candidates
+                .iter()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .cloned()
+}
+
+/// The kind of a gradient function, which decides its prelude and the
+/// units of its stop positions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GradientKind {
+    Linear,
+    Radial,
+    Conic,
+}
+
+/// Whether `arguments` are `[<prelude>,]? <color-stop>, <color-stop>#`.
+fn valid_gradient(arguments: &str, kind: GradientKind) -> bool {
     let mut parts = split(arguments, ',');
-    if valid_direction(parts[0]) {
+    let prelude = match kind {
+        GradientKind::Linear => valid_direction(parts[0]),
+        GradientKind::Radial => valid_radial_prelude(parts[0]),
+        GradientKind::Conic => valid_conic_prelude(parts[0]),
+    };
+    if prelude {
         parts.remove(0);
     }
+    let position = |token: &str| match kind {
+        GradientKind::Conic => {
+            (token.ends_with('%') && length(token).is_some()) || valid_angle(token)
+        }
+        _ => length(token).is_some(),
+    };
     parts.len() >= 2
         && parts.iter().all(|part| {
             let color = |token: &str| {
@@ -335,14 +431,83 @@ fn valid_gradient(arguments: &str) -> bool {
             // The color may come before or after up to two positions.
             match split(part, ' ').as_slice() {
                 [first, positions @ ..] if positions.len() <= 2 && color(first) => {
-                    positions.iter().all(|position| length(position).is_some())
+                    positions.iter().all(|token| position(token))
                 }
                 [positions @ .., last] if positions.len() <= 2 && color(last) => {
-                    positions.iter().all(|position| length(position).is_some())
+                    positions.iter().all(|token| position(token))
                 }
                 _ => false,
             }
         })
+}
+
+/// Whether `text` is a dimensioned `<angle>`.
+fn valid_angle(text: &str) -> bool {
+    ["deg", "grad", "rad", "turn"]
+        .iter()
+        .find_map(|unit| text.strip_suffix(unit))
+        .is_some_and(|number| crate::values::parse_number(number).is_some())
+}
+
+/// Splits a gradient prelude at `at` into the part before it and the
+/// position tokens after it.
+fn split_at_position<'a>(tokens: &'a [&'a str]) -> (&'a [&'a str], Option<&'a [&'a str]>) {
+    match tokens.iter().position(|token| *token == "at") {
+        Some(at) => (&tokens[..at], Some(&tokens[at + 1..])),
+        None => (tokens, None),
+    }
+}
+
+/// Whether `text` is `[<shape> || <size>]? [at <position>]?` of a
+/// `radial-gradient()`: a circle takes one length or a size keyword, an
+/// ellipse two length-percentages or a size keyword.
+fn valid_radial_prelude(text: &str) -> bool {
+    let tokens = split(text, ' ');
+    let (head, position) = split_at_position(&tokens);
+    if position.is_some_and(|position| !valid_position(position)) {
+        return false;
+    }
+    if head.is_empty() && position.is_none() {
+        return false;
+    }
+    let (mut shape, mut keyword, mut lengths) = (None, false, Vec::new());
+    for token in head {
+        match *token {
+            "circle" | "ellipse" if shape.is_none() => shape = Some(*token),
+            "closest-side" | "farthest-side" | "closest-corner" | "farthest-corner"
+                if !keyword && lengths.is_empty() =>
+            {
+                keyword = true;
+            }
+            _ if !keyword
+                && length(token).is_some_and(|(px, percent)| px >= 0.0 && percent >= 0.0) =>
+            {
+                lengths.push(*token);
+            }
+            _ => return false,
+        }
+    }
+    match lengths.as_slice() {
+        [] => true,
+        [one] => shape != Some("ellipse") && !one.ends_with('%'),
+        [_, _] => shape != Some("circle"),
+        _ => false,
+    }
+}
+
+/// Whether `text` is `[from <angle>]? [at <position>]?` of a
+/// `conic-gradient()`.
+fn valid_conic_prelude(text: &str) -> bool {
+    let tokens = split(text, ' ');
+    let (head, position) = split_at_position(&tokens);
+    if position.is_some_and(|position| !valid_position(position)) {
+        return false;
+    }
+    match head {
+        [] => position.is_some(),
+        ["from", angle] => valid_angle(angle) || crate::values::parse_number(angle) == Some(0.0),
+        _ => false,
+    }
 }
 
 /// Whether `text` is an `<angle>`, the legacy unitless zero, or
@@ -426,10 +591,15 @@ pub fn url_argument(token: &str) -> Option<String> {
 
 /// The URLs ([`url_argument`]) of the `url()` layers of a `background-image`
 /// value, topmost layer first. Other layers (`none`, gradients) are skipped.
+/// An `image-set()` layer contributes its chosen candidate
+/// ([`image_set_choice`]) when that is a `url()`.
 pub fn background_image_urls(value: &str) -> Vec<String> {
     split(value, ',')
         .into_iter()
-        .filter_map(url_argument)
+        .filter_map(|layer| match image_set_choice(layer) {
+            Some((image, _)) => url_argument(&image),
+            None => url_argument(layer),
+        })
         .collect()
 }
 
@@ -683,6 +853,32 @@ mod tests {
     }
 
     #[test]
+    fn image_sets_pick_one_x_then_the_highest_density() {
+        let choice = |text: &str| crate::image_set_choice(text);
+        assert_eq!(
+            choice("image-set(url(a.png) 2x, url(b.png) 1x)"),
+            Some(("url(b.png)".to_owned(), 1.0))
+        );
+        assert_eq!(
+            choice("IMAGE-SET(url(a.png) 2x, url(b.png) 3x)"),
+            Some(("url(b.png)".to_owned(), 3.0))
+        );
+        assert_eq!(
+            choice("-webkit-image-set(url(a.png))"),
+            Some(("url(a.png)".to_owned(), 1.0))
+        );
+        assert_eq!(
+            choice("image-set(url(a.png) 96dpi)").map(|c| c.1),
+            Some(1.0)
+        );
+        assert_eq!(choice("url(a.png)"), None);
+        assert_eq!(
+            crate::background_image_urls("image-set(url(a.png) 1x, url(b.png) 2x), url(c.png)"),
+            ["a.png", "c.png"]
+        );
+    }
+
+    #[test]
     fn longhands_accept_what_layout_draws() {
         for (property, valid, invalid) in [
             (
@@ -694,6 +890,15 @@ mod tests {
                     "linear-gradient(to top left, red 10%, currentcolor 20px 30%, blue)",
                     "linear-gradient(0.25turn, 10% red, calc(50% - 2px) blue)",
                     "linear-gradient(0, transparent, red)",
+                    "radial-gradient(red, blue)",
+                    "radial-gradient(circle closest-side at 10px 20%, red, blue 50%)",
+                    "radial-gradient(10px 20px, red, blue)",
+                    "repeating-radial-gradient(circle 5px, red, blue 10px)",
+                    "conic-gradient(red, blue)",
+                    "conic-gradient(from 45deg at center, red 10%, blue 0.5turn)",
+                    "repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px)",
+                    "image-set(url(a.png) 1x, url(b.png) 2x)",
+                    "image-set(linear-gradient(red, blue) 1x)",
                 ][..],
                 &[
                     "linear-gradient(red)",
@@ -701,7 +906,13 @@ mod tests {
                     "linear-gradient(10, red, blue)",
                     "linear-gradient(red 1px 2px 3px, blue)",
                     "linear-gradient(red, 50%, blue)",
-                    "radial-gradient(red, blue)",
+                    "radial-gradient(circle 10px 20px, red, blue)",
+                    "radial-gradient(ellipse 10px, red, blue)",
+                    "conic-gradient(red 10px, blue)",
+                    "conic-gradient(from 10px, red, blue)",
+                    "cross-fade(url(a.png), url(b.png), 50%)",
+                    "image-set(\"a.png\" 1x)",
+                    "image-set()",
                     "none,",
                     "image",
                 ][..],

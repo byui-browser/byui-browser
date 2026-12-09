@@ -517,6 +517,21 @@ fn visual_paint_properties_are_not_flagged_as_missing() {
 }
 
 #[test]
+fn filter_is_probed_through_the_display_list() {
+    let report = audit(
+        "",
+        &[".a { filter: grayscale(1) blur(1px) drop-shadow(1px 1px 2px red) }"],
+        &[],
+        None,
+    );
+    assert!(
+        !has(&report, Area::CssProperty, "filter"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
 fn interaction_and_text_quality_limitations_are_reported_precisely() {
     let report = audit(
         "",

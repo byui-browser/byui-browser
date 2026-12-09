@@ -772,6 +772,17 @@ pub(crate) struct ComputedStyle {
     /// out as a block container, as in Chrome. Lines in nested block
     /// children are not counted.
     pub line_clamp: Option<usize>,
+    /// Whether `contain` includes size containment (`size`, `strict`, or
+    /// `inline-size`): the box is sized as if it had no contents.
+    /// `inline-size` is treated like `size` for both axes.
+    pub contain_size: bool,
+    /// Whether `contain` includes layout containment (`layout`, `content`,
+    /// or `strict`): the box is an independent formatting context and the
+    /// containing block of absolutely positioned descendants.
+    pub contain_layout: bool,
+    /// Whether `contain` includes paint containment (`paint`, `content`, or
+    /// `strict`): descendants are clipped to the padding box.
+    pub contain_paint: bool,
     /// Whether text runs are clipped (and ellipsized) at the content edge:
     /// the used `overflow-x` is not `visible`.
     pub clip_overflow: bool,
@@ -794,9 +805,15 @@ pub(crate) struct ComputedStyle {
     ///
     /// [`StyleMap`]: crate::box_tree::StyleMap
     pub opacity: f32,
+    /// The computed `filter` functions in application order; empty for
+    /// `none`. `url()` references are unsupported and invalidate the value.
+    pub filter: Arc<[crate::FilterFunction]>,
     /// Blur radius for the supported `backdrop-filter: blur(<px>)` subset.
     /// Zero represents `none`; other filter functions and units are ignored.
     pub backdrop_blur: f32,
+    /// The computed `clip`, `clip-path`, and `mask-*` properties; `None`
+    /// when none applies.
+    pub effects: Option<Arc<crate::LayerEffects>>,
     /// The computed `z-index`; `None` for `auto`.
     pub z_index: Option<i32>,
     /// Whether the element is a flex item, for which `z-index` applies
@@ -810,6 +827,11 @@ pub(crate) struct ComputedStyle {
     pub nowrap: bool,
     /// Normal, break-all, keep-all, or the legacy break-word mode.
     pub word_break: String,
+    /// `overflow-wrap` (and its legacy alias `word-wrap`), inherited: `normal`,
+    /// `break-word`, or `anywhere`. `break-word` and `anywhere` break an
+    /// otherwise unbreakable word that overflows its line; only `anywhere`
+    /// also lowers min-content sizes.
+    pub overflow_wrap: String,
     pub cursor: String,
     pub user_select: String,
     /// Rendering hint: optimizeSpeed snaps glyph origins; other modes retain precision.
@@ -899,6 +921,10 @@ pub(crate) struct ComputedStyle {
     /// `appearance` is not `none` and no author-origin declaration sets its
     /// border or background (HTML §15.5.1). Meaningless for other elements.
     pub native_appearance: bool,
+    /// Whether `appearance` (or `-webkit-appearance`) is `none`: native
+    /// widget decorations such as drop-down arrows and checkbox / radio
+    /// glyphs are not painted, leaving a plain box styled by author CSS.
+    pub appearance_none: bool,
     pub background_color: Option<CssColor>,
     /// The computed `background-image` list, first (topmost) layer first.
     pub background_layers: Arc<[BackgroundLayer]>,
@@ -999,6 +1025,34 @@ impl ComputedStyle {
     pub(crate) fn is_positioned(&self) -> bool {
         self.position != Position::Static
     }
+
+    /// Whether the box is the containing block of absolutely positioned
+    /// descendants: it is positioned, or contains layout or paint.
+    pub(crate) fn contains_absolute(&self) -> bool {
+        self.is_positioned() || self.contain_layout || self.contain_paint
+    }
+}
+
+/// Parses a `contain` value into `(size, layout, paint)` containment.
+/// `style` containment has no observable effect here and is ignored.
+/// Returns `None` for an invalid value (treated as `none`).
+fn parse_contain(value: &str) -> Option<(bool, bool, bool)> {
+    let value = value.trim().to_ascii_lowercase();
+    let value = value.trim_end_matches("!important").trim();
+    let mut result = (false, false, false);
+    for token in value.split_ascii_whitespace() {
+        match token {
+            "none" if value == "none" => {}
+            "strict" => result = (true, true, true),
+            "content" => (result.1, result.2) = (true, true),
+            "size" | "inline-size" => result.0 = true,
+            "layout" => result.1 = true,
+            "paint" => result.2 = true,
+            "style" => {}
+            _ => return None,
+        }
+    }
+    Some(result)
 }
 
 /// The used overflow clipping per axis for computed `overflow-x` and
@@ -1142,19 +1196,25 @@ impl ComputedStyle {
             hidden: false,
             ellipsis: false,
             line_clamp: parent.and_then(|p| p.line_clamp),
+            contain_size: false,
+            contain_layout: false,
+            contain_paint: false,
             clip_overflow: false,
             clip_x: false,
             clip_y: false,
             scroll_container: false,
             webkit_overflow_scrolling_touch: false,
             opacity: 1.0,
+            filter: Arc::from(Vec::new()),
             backdrop_blur: 0.0,
+            effects: None,
             z_index: None,
             flex_item: false,
             grid_item: false,
             transform: None,
             nowrap: parent.is_some_and(|p| p.nowrap),
             word_break: parent.map_or_else(|| "normal".into(), |p| p.word_break.clone()),
+            overflow_wrap: parent.map_or_else(|| "normal".into(), |p| p.overflow_wrap.clone()),
             cursor: parent.map_or_else(|| "auto".into(), |p| p.cursor.clone()),
             user_select: parent.map_or_else(|| "auto".into(), |p| p.user_select.clone()),
             text_rendering: parent.map_or_else(|| "auto".into(), |p| p.text_rendering.clone()),
@@ -1200,6 +1260,7 @@ impl ComputedStyle {
             border_collapse: parent.is_some_and(|parent| parent.border_collapse),
             caption_bottom: parent.is_some_and(|parent| parent.caption_bottom),
             native_appearance: true,
+            appearance_none: false,
             background_color: None,
             background_layers: Arc::from(Vec::new()),
             background_color_clip: crate::BackgroundBox::BorderBox,
@@ -1287,6 +1348,13 @@ impl ComputedStyle {
         {
             style.word_break = value.to_owned();
         }
+        if let Some(value) = get("overflow-wrap")
+            .or_else(|| get("word-wrap"))
+            .map(str::to_ascii_lowercase)
+            .filter(|v| ["normal", "break-word", "anywhere"].contains(&v.as_str()))
+        {
+            style.overflow_wrap = value;
+        }
         if let Some(value) = get("cursor") {
             // Image cursors use their required keyword fallback.
             style.cursor = value
@@ -1348,6 +1416,18 @@ impl ComputedStyle {
         }
         (style.clip_x, style.clip_y) = used_overflow(get("overflow-x"), get("overflow-y"));
         style.clip_overflow = style.clip_x;
+        if let Some(value) = get("contain") {
+            (
+                style.contain_size,
+                style.contain_layout,
+                style.contain_paint,
+            ) = parse_contain(value).unwrap_or_default();
+            if style.contain_paint {
+                // Paint containment clips at the padding box like
+                // `overflow: clip`, whatever `overflow` says.
+                (style.clip_x, style.clip_y, style.clip_overflow) = (true, true, true);
+            }
+        }
         style.scroll_container = [get("overflow-x"), get("overflow-y")].iter().any(|value| {
             value.is_some_and(|value| {
                 ["hidden", "scroll", "auto", "overlay"]
@@ -1472,10 +1552,11 @@ impl ComputedStyle {
         }
         style.text_align = TextAlign::compute(get("text-align"), parent_text_align);
         style.block_align = BlockAlign::parse(get("text-align"));
-        style.native_appearance = !get("appearance")
+        style.appearance_none = get("appearance")
             .or_else(|| get("-webkit-appearance"))
-            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
-            && get(css::AUTHOR_STYLED_PROPERTY).is_none_or(str::is_empty);
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"));
+        style.native_appearance =
+            !style.appearance_none && get(css::AUTHOR_STYLED_PROPERTY).is_none_or(str::is_empty);
         style.table_role = get("display").map_or(TableRole::None, TableRole::parse);
         style.border_collapse =
             get("border-collapse").is_some_and(|value| value.eq_ignore_ascii_case("collapse"));
@@ -1780,14 +1861,29 @@ impl ComputedStyle {
             Some(parsed)
         };
         style.flex_basis = dimension("flex-basis", true, false).unwrap_or(Dimension::Auto);
-        if get("transform").is_some() || get("rotate").is_some() {
+        if ["transform", "rotate", "translate", "scale"]
+            .iter()
+            .any(|property| get(property).is_some())
+        {
+            // The effective transform is translate * rotate * scale *
+            // transform (CSS Transforms 2 §6), the first being outermost.
+            let translate = get("translate")
+                .and_then(|value| crate::transform::parse_translate(value, &context))
+                .unwrap_or_default();
+            let scale = get("scale")
+                .and_then(crate::transform::parse_scale)
+                .unwrap_or_default();
             let rotate = get("rotate")
                 .and_then(crate::transform::parse_rotate)
                 .unwrap_or_default();
             let transform = get("transform")
                 .and_then(|value| crate::transform::parse_transform(value, &context))
                 .unwrap_or_default();
-            if !rotate.is_empty() || !transform.is_empty() {
+            if !translate.is_empty()
+                || !rotate.is_empty()
+                || !scale.is_empty()
+                || !transform.is_empty()
+            {
                 let origin = get("transform-origin")
                     .and_then(|origin| {
                         let parsed = crate::transform::parse_transform_origin(origin, &context);
@@ -1803,7 +1899,12 @@ impl ComputedStyle {
                         LengthPercentage::Percent(50.0),
                     ));
                 style.transform = Some(crate::Transform {
-                    functions: rotate.into_iter().chain(transform).collect(),
+                    functions: translate
+                        .into_iter()
+                        .chain(rotate)
+                        .chain(scale)
+                        .chain(transform)
+                        .collect(),
                     origin,
                 });
             }
@@ -2001,11 +2102,24 @@ impl ComputedStyle {
                 }
             }
         }
+        style.effects = crate::effects::parse(
+            &get,
+            style.is_absolutely_positioned(),
+            &context,
+            style.color,
+        );
         if let Some(value) = get("box-shadow") {
             match parse_box_shadow(value, &context, style.color) {
                 Some(shadows) => style.box_shadow = shadows.into(),
                 None if is_css_wide_keyword(value) => {}
                 None => log::debug!("ignoring invalid box-shadow value {value:?}; using none"),
+            }
+        }
+        if let Some(value) = get("filter") {
+            match crate::filter::parse_filter(value, &context, style.color) {
+                Some(functions) => style.filter = functions.into(),
+                None if is_css_wide_keyword(value) => {}
+                None => log::debug!("ignoring invalid filter value {value:?}; using none"),
             }
         }
         style

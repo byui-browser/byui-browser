@@ -209,6 +209,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
     }
     let alpha = style.opacity * inherited;
     style.opacity = 1.0;
+    // Filters do not apply to non-replaced inline boxes here.
+    style.filter = std::sync::Arc::from(Vec::new());
     if alpha < 1.0 {
         style.color = fade(style.color, alpha);
         style.background_color = style.background_color.map(|color| fade(color, alpha));
@@ -649,7 +651,11 @@ impl Builder<'_> {
             style: Rc::clone(style),
             // Floats and absolutely positioned boxes establish a new block
             // formatting context (CSS 2.2 §9.4.1).
-            establishes_bfc: is_root || flow_root || style.is_out_of_flow(),
+            establishes_bfc: is_root
+                || flow_root
+                || style.is_out_of_flow()
+                || style.contain_layout
+                || style.contain_paint,
             control,
             clips_contents: false,
             centers_lines: false,

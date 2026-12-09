@@ -8,7 +8,8 @@
 //! getters agree and `getTimezoneOffset()` is `0`. `Date.parse` accepts the
 //! ISO 8601 forms the specification requires plus common
 //! `"Tue, 08 Dec 2026 10:00:00 GMT"` / `"Dec 8, 2026 10:00"` spellings;
-//! other formats are invalid. Locale methods use fixed English formats.
+//! other formats are invalid. The `toLocale*String` methods format through `Intl.DateTimeFormat`
+//! (English only, see `intl.rs`).
 
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,7 +19,7 @@ use super::intrinsics::{range_error, type_error};
 use super::{Function, Object, host_this};
 use crate::{HostFunction, JsResult, Value};
 
-const SLOT: &str = "[[DateValue]]";
+pub(super) const SLOT: &str = "[[DateValue]]";
 const MS_PER_DAY: f64 = 86_400_000.0;
 const MAX_TIME: f64 = 8.64e15;
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -27,7 +28,7 @@ const MONTH_NAMES: [&str; 12] = [
 ];
 
 /// The current time in milliseconds since the epoch.
-fn now() -> f64 {
+pub(super) fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as f64)
@@ -91,18 +92,18 @@ fn make_time(fields: [f64; 7]) -> f64 {
 
 /// The fields of a time value: year, month (0-11), day, hours, minutes,
 /// seconds, milliseconds, and weekday (0 = Sunday).
-struct Fields {
-    year: i64,
-    month: i64,
-    day: i64,
-    hours: i64,
-    minutes: i64,
-    seconds: i64,
-    millis: i64,
-    weekday: i64,
+pub(super) struct Fields {
+    pub(super) year: i64,
+    pub(super) month: i64,
+    pub(super) day: i64,
+    pub(super) hours: i64,
+    pub(super) minutes: i64,
+    pub(super) seconds: i64,
+    pub(super) millis: i64,
+    pub(super) weekday: i64,
 }
 
-fn fields(time: f64) -> Fields {
+pub(super) fn fields(time: f64) -> Fields {
     let days = (time / MS_PER_DAY).floor() as i64;
     let in_day = time.rem_euclid(MS_PER_DAY) as i64;
     let (year, month, day) = civil_from_days(days);
@@ -530,38 +531,50 @@ fn install_prototype(prototype: &Object) {
             })
         }),
     );
-    for name in ["toString", "toLocaleString"] {
+    method(
+        "toString",
+        0,
+        Arc::new(|_| Ok(Value::String(date_string(this_time()?)))),
+    );
+    method(
+        "toDateString",
+        0,
+        Arc::new(|_| {
+            let time = this_time()?;
+            Ok(Value::String(if time.is_nan() {
+                "Invalid Date".into()
+            } else {
+                date_part(&fields(time))
+            }))
+        }),
+    );
+    method(
+        "toTimeString",
+        0,
+        Arc::new(|_| {
+            let time = this_time()?;
+            Ok(Value::String(if time.is_nan() {
+                "Invalid Date".into()
+            } else {
+                time_part(&fields(time))
+            }))
+        }),
+    );
+    // The locale methods route through `Intl.DateTimeFormat`.
+    for (name, required, defaults) in [
+        ("toLocaleString", "any", "all"),
+        ("toLocaleDateString", "date", "date"),
+        ("toLocaleTimeString", "time", "time"),
+    ] {
         method(
             name,
             0,
-            Arc::new(|_| Ok(Value::String(date_string(this_time()?)))),
-        );
-    }
-    for name in ["toDateString", "toLocaleDateString"] {
-        method(
-            name,
-            0,
-            Arc::new(|_| {
+            Arc::new(move |args| {
                 let time = this_time()?;
-                Ok(Value::String(if time.is_nan() {
-                    "Invalid Date".into()
-                } else {
-                    date_part(&fields(time))
-                }))
-            }),
-        );
-    }
-    for name in ["toTimeString", "toLocaleTimeString"] {
-        method(
-            name,
-            0,
-            Arc::new(|_| {
-                let time = this_time()?;
-                Ok(Value::String(if time.is_nan() {
-                    "Invalid Date".into()
-                } else {
-                    time_part(&fields(time))
-                }))
+                if time.is_nan() {
+                    return Ok(Value::String("Invalid Date".into()));
+                }
+                super::intl::date_to_locale(time, args, required, defaults)
             }),
         );
     }

@@ -15,7 +15,7 @@ use crate::{BackgroundLayer, BorderRadius, BoxShadow, Edges, ImageKey, Rect, Tog
 ///
 /// Colors, borders, corner radii, outlines, text decorations, outer box
 /// shadows, opacity, transforms, and overflow clipping are painted today.
-/// Background layers paint linear gradients only; see [`BackgroundLayer`].
+/// Background layers paint gradients and loaded images; see [`BackgroundLayer`].
 /// Inset shadows are not supported yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxStyle {
@@ -66,9 +66,18 @@ pub struct BoxStyle {
     /// opacity. Always 1 on inline box fragments, whose opacity layout folds
     /// into their colors and their text's colors.
     pub opacity: f32,
+    /// The computed `filter` functions, applied in order to the box's
+    /// painted group (its content and descendants) before opacity and
+    /// transform. A non-empty list makes the box a layer and a stacking
+    /// context. Empty on inline box fragments, which filters do not apply to.
+    pub filter: Arc<[crate::FilterFunction]>,
     /// Backdrop blur radius in CSS pixels from `backdrop-filter: blur(...)`;
     /// zero means no backdrop effect. Other filter functions are unsupported.
     pub backdrop_blur: f32,
+    /// The `clip`, `clip-path`, and `mask-*` effects that cut this box and
+    /// its descendants; `None` when there are none. A box with effects is a
+    /// layer ([`LayoutBox::is_layer`]).
+    pub effects: Option<Arc<crate::LayerEffects>>,
     /// The `transform` and `transform-origin`; `None` for `none` and on
     /// inline box fragments, which transforms do not apply to. Resolve it
     /// with [`LayoutBox::transform_matrix`].
@@ -87,6 +96,10 @@ pub struct BoxStyle {
     pub clip_x: bool,
     /// Whether descendants are clipped vertically at the padding box.
     pub clip_y: bool,
+    /// Whether the box is the containing block of absolutely positioned
+    /// descendants only because of `contain: layout` or `contain: paint`
+    /// (positioned and transformed boxes are recognized by other means).
+    pub contains_absolute: bool,
     /// Whether the legacy `-webkit-overflow-scrolling: touch` value creates
     /// a stacking context. Touch momentum scrolling is not modeled.
     pub webkit_overflow_scrolling_touch: bool,
@@ -125,12 +138,15 @@ impl Default for BoxStyle {
             outline_style: "none".to_owned(),
             box_shadow: Arc::from(Vec::new()),
             opacity: 1.0,
+            filter: Arc::from(Vec::new()),
             backdrop_blur: 0.0,
+            effects: None,
             transform: None,
             z_index: None,
             paints_atomically: false,
             clip_x: false,
             clip_y: false,
+            contains_absolute: false,
             webkit_overflow_scrolling_touch: false,
             native_control_frame: false,
             object_fit: crate::ObjectFit::Fill,
@@ -252,11 +268,15 @@ impl LayoutBox {
     }
 
     /// Whether the box is painted as a group that is blended or transformed
-    /// as a whole: its opacity is below 1 or it has a transform. Such boxes
+    /// as a whole: its opacity is below 1, it has a transform, or it has a
+    /// `filter`. Such boxes
     /// appear between [`PaintItem::BeginLayer`] and [`PaintItem::EndLayer`].
     pub fn is_layer(&self) -> bool {
         self.kind != BoxKind::Viewport
-            && (self.style.opacity < 1.0 || self.style.transform.is_some())
+            && (self.style.opacity < 1.0
+                || self.style.transform.is_some()
+                || !self.style.filter.is_empty()
+                || self.style.effects.is_some())
     }
 
     /// Whether the box creates a stacking context (CSS 2.2 §9.9.1, CSS
@@ -717,6 +737,7 @@ impl Clips {
         };
         let contains_absolute = layout_box.placement.is_positioned()
             || layout_box.style.transform.is_some()
+            || layout_box.style.contains_absolute
             || layout_box.kind == BoxKind::Viewport;
         Self {
             flow,

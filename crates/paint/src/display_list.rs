@@ -1,8 +1,38 @@
 //! Display-list commands.
 
 use crate::{
-    Affine, Color, CornerRadii, FontId, GradientStop, ImageKey, ObjectFit, PaintBox, Rect,
+    Affine, Color, CornerRadii, FontId, GradientStop, ImageKey, MaskComposite, ObjectFit, PaintBox,
+    Rect,
 };
+
+/// The geometry of a [`DisplayItem::LinearGradient`], which despite its name
+/// paints every gradient function.
+///
+/// Stop offsets (see [`GradientStop`]) are fractions of the gradient line
+/// for [`Self::Linear`], of the horizontal radius for [`Self::Radial`], and
+/// of a full turn for [`Self::Conic`]. Offsets outside 0 to 1 are allowed;
+/// repeating gradients are expanded into enough stops to cover the range.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum GradientShape {
+    /// A straight gradient line from the item's `start` to its `end`.
+    #[default]
+    Linear,
+    /// An ellipse around `center`. Both are in CSS pixels relative to the
+    /// tile's top-left corner; a circle has equal radii.
+    Radial {
+        /// The center of the gradient `(x, y)`.
+        center: (f32, f32),
+        /// The horizontal and vertical radius.
+        radius: (f32, f32),
+    },
+    /// A sweep around `center`, clockwise from straight up.
+    Conic {
+        /// The center of the gradient `(x, y)` relative to the tile.
+        center: (f32, f32),
+        /// The angle in degrees, clockwise from the top, where offset 0 is.
+        from_degrees: f32,
+    },
+}
 
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,11 +63,12 @@ pub enum DisplayItem {
         /// Opaque or translucent fill color.
         color: Color,
     },
-    /// Fills a rectangle, optionally rounded, with linear gradient tiles.
+    /// Fills a rectangle, optionally rounded, with gradient tiles.
     ///
-    /// Painted for each `linear-gradient()` background layer. Colors are
-    /// interpolated with premultiplied alpha, and the first and last stops'
-    /// colors extend past the ends of the line.
+    /// Painted for each gradient background layer; `shape` selects linear,
+    /// radial, or conic geometry. Colors are interpolated with
+    /// premultiplied alpha, and the first and last stops' colors extend
+    /// past the ends of the line.
     LinearGradient {
         /// Rectangle to fill.
         rect: Rect,
@@ -50,13 +81,17 @@ pub enum DisplayItem {
         repeat_x: bool,
         /// Whether tiles repeat vertically to cover `rect`.
         repeat_y: bool,
-        /// The gradient line's start `(x, y)`, relative to the tile's
-        /// top-left corner.
+        /// For [`GradientShape::Linear`], the gradient line's start
+        /// `(x, y)`, relative to the tile's top-left corner; ignored for
+        /// other shapes.
         start: (f32, f32),
-        /// The gradient line's end, relative to the tile's top-left corner.
+        /// For [`GradientShape::Linear`], the gradient line's end, relative
+        /// to the tile's top-left corner; ignored for other shapes.
         end: (f32, f32),
         /// At least two stops whose offsets never decrease.
         stops: Vec<GradientStop>,
+        /// The gradient's geometry.
+        shape: GradientShape,
     },
     /// Fills a rectangle, optionally rounded, with tiles of a picture.
     ///
@@ -177,17 +212,71 @@ pub enum DisplayItem {
     /// are drawn onto a transparent surface, which is then mapped through
     /// `transform` and blended over what is below at `opacity`.
     ///
-    /// Painted for boxes with an `opacity` below 1 or a `transform`. Groups
+    /// Painted for boxes with an `opacity` below 1, a `transform` or a `filter`. Groups
     /// nest.
     BeginLayer {
         /// Group opacity, from 0 to 1.
         opacity: f32,
+        /// Filter functions applied to the group's pixels, in order, before
+        /// `opacity` and `transform`; empty for none.
+        filter: std::sync::Arc<[layout::FilterFunction]>,
         /// Maps the group's content (CSS pixels) to where it is drawn;
         /// `None` draws it in place.
         transform: Option<Affine>,
     },
     /// Ends the group the matching [`DisplayItem::BeginLayer`] started.
     EndLayer,
+    /// Cuts away part of the group the enclosing [`DisplayItem::BeginLayer`]
+    /// started, once the group is finished. Appears directly after the
+    /// `BeginLayer`; several apply together, multiplying their coverage.
+    /// Ignored outside a layer.
+    LayerEffect(LayerEffect),
+}
+
+/// How a group is cut: a clip shape (`clip`, `clip-path`) or an alpha mask
+/// (`mask-image`). Coordinates are in the group's own space (before its
+/// transform), in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerEffect {
+    /// Keeps only what is inside the shape. Edges are antialiased.
+    Shape(ClipShape),
+    /// Multiplies the group's alpha by the coverage of the mask layers.
+    Mask(Vec<MaskLayerItems>),
+}
+
+/// A region a group is clipped to, in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipShape {
+    /// A rectangle. A zero width or height clips everything.
+    Rect(Rect),
+    /// A rectangle with elliptical corners.
+    RoundedRect {
+        /// The rectangle.
+        rect: Rect,
+        /// Corner radii, already fit to `rect`.
+        radii: CornerRadii,
+    },
+    /// The ellipse inscribed in a bounding rectangle.
+    Ellipse(Rect),
+    /// A closed polygon through `points`.
+    Polygon {
+        /// The vertices `(x, y)` in order; fewer than three clip everything.
+        points: Vec<(f32, f32)>,
+        /// Whether the even-odd fill rule applies instead of non-zero.
+        even_odd: bool,
+    },
+}
+
+/// One layer of a mask: ordinary paint items whose alpha (not color) is the
+/// layer's coverage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskLayerItems {
+    /// Items drawn, in order, onto a transparent surface the size of the
+    /// group. Empty means the layer covers nothing.
+    pub items: Vec<DisplayItem>,
+    /// How this layer combines with the layers after it in the list, which
+    /// are below it. The last layer's value has no effect.
+    pub composite: MaskComposite,
 }
 
 /// An ordered list of paint commands, drawn back to front.

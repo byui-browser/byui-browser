@@ -23,6 +23,7 @@ mod document_lifecycle;
 mod document_properties;
 mod dom_exception;
 mod dom_interfaces;
+mod dom_parser;
 pub mod editing;
 mod element;
 mod event;
@@ -30,10 +31,15 @@ mod event_constructors;
 mod event_handler;
 mod event_interfaces;
 mod fetch;
+mod file_reader;
+mod form_data;
+mod geometry;
 mod headers;
+mod image_bitmap;
 mod interfaces;
 pub mod local_storage;
 mod location;
+mod message_channel;
 mod node;
 mod node_tree;
 mod observers;
@@ -41,6 +47,7 @@ mod performance_timing;
 mod range;
 mod request;
 mod response;
+mod scroll;
 mod selection;
 mod selector;
 pub mod session_storage;
@@ -48,8 +55,10 @@ mod style_sheets;
 mod timer;
 mod tree_walker;
 mod url;
+mod web_animations;
 mod window;
 mod window_extras;
+mod window_misc;
 mod xhr;
 
 pub use alert::{AlertSink, alert, register_alert};
@@ -67,7 +76,7 @@ pub use dom_exception::DomException;
 pub use element::{Element, get_attribute};
 pub use event::{
     ClickModifiers, abort_controller_constructor, add_event_listener, custom_event_constructor,
-    dispatch_click, dispatch_click_at, dispatch_click_at_live,
+    dispatch_animation_event_live, dispatch_click, dispatch_click_at, dispatch_click_at_live,
     dispatch_click_at_live_with_modifiers, dispatch_event, event_constructor,
     hashchange_event_constructor, input_event_constructor, remove_event_listener,
     report_window_error,
@@ -80,6 +89,7 @@ pub use location::{
     LocationNavigate, NavigationBehavior, register_location, register_location_with_navigation,
 };
 pub use node_tree::{ClientSize, NodeInput};
+pub use scroll::ScrollAxis;
 pub use selector::SelectorError;
 pub use style_sheets::{OwnedStyleSheet, absolutize_css_urls, stylesheet_media_condition};
 pub use timer::{MIN_INTERVAL_REPEAT, TimerId, TimerQueue};

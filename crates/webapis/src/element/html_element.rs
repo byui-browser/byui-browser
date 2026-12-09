@@ -321,7 +321,7 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
         "getBoundingClientRect",
         Arc::new(move |_| {
             let bounds = rect_document.lock().unwrap().bounding_client_rect(node);
-            Ok(Value::Object(rect(
+            Ok(Value::Object(crate::geometry::dom_rect(
                 bounds.x,
                 bounds.y,
                 bounds.width,
@@ -334,26 +334,11 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
         "getClientRects",
         Arc::new(move |_| {
             let bounds = rects_document.lock().unwrap().client_rects(node);
-            let list = Object::new();
-            let count = bounds.len();
-            for (index, bounds) in bounds.into_iter().enumerate() {
-                let value = Value::Object(rect(bounds.x, bounds.y, bounds.width, bounds.height));
-                list.set(index.to_string(), value);
-            }
-            let items = list.clone();
-            list.set_method(
-                "item",
-                Arc::new(move |arguments| {
-                    let index = arguments
-                        .first()
-                        .and_then(|value| value.to_string().parse::<usize>().ok());
-                    Ok(index
-                        .and_then(|index| items.get(&index.to_string()))
-                        .unwrap_or(Value::Null))
-                }),
-            );
-            list.set("length", Value::Number(count as f64));
-            Ok(Value::Object(list))
+            let rects = bounds
+                .into_iter()
+                .map(|b| crate::geometry::dom_rect(b.x, b.y, b.width, b.height))
+                .collect();
+            Ok(Value::Object(crate::geometry::dom_rect_list(rects)))
         }),
     );
     let offset_document = Arc::clone(document);
@@ -381,26 +366,6 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
             Ok(Value::Undefined)
         }),
     );
-}
-
-/// Builds a `DOMRect`-shaped object at the origin with the given size.
-fn rect(x: f64, y: f64, width: f64, height: f64) -> Object {
-    let rect = Object::new();
-    for (name, value) in [
-        ("x", x),
-        ("y", y),
-        ("top", y),
-        ("left", x),
-        ("width", width),
-        ("height", height),
-        ("right", x + width),
-        ("bottom", y + height),
-    ] {
-        rect.set(name, Value::Number(value));
-    }
-    let json = rect.clone();
-    rect.set_method("toJSON", Arc::new(move |_| Ok(Value::Object(json.clone()))));
-    rect
 }
 
 /// Installs the `on*` event handler IDL attributes.
@@ -554,6 +519,19 @@ mod tests {
                 "var r = document.getElementById('d').getBoundingClientRect(); [r.x,r.y,r.width,r.height,r.left,r.top,r.right,r.bottom].join(',')"
             ),
             Value::String("12,7,16,10,12,7,28,17".into())
+        );
+    }
+
+    #[test]
+    fn geometry_getters_return_dom_rect_instances() {
+        let realm = realm_with("<div id='d' style='width: 10px; height: 4px'></div>");
+        assert_eq!(
+            eval(
+                &realm,
+                "var e = document.getElementById('d'); var r = e.getBoundingClientRect(); var l = e.getClientRects();\
+                 [r instanceof DOMRect, r instanceof DOMRectReadOnly, l instanceof DOMRectList, l[0] instanceof DOMRect, r.toJSON().width].join()"
+            ),
+            Value::String("true,true,true,true,10".into())
         );
     }
 

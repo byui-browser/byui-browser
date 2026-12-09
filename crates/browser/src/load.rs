@@ -1010,12 +1010,17 @@ fn background_image_sources(
             .flat_map(|declarations| {
                 declarations
                     .iter()
-                    .filter(|declaration| declaration.property == "background-image")
+                    .filter(|declaration| {
+                        matches!(
+                            declaration.property.as_str(),
+                            "background-image" | "mask-image"
+                        )
+                    })
                     .map(|declaration| declaration.value.as_str())
             });
-        let values = styles
-            .value_for(node, "background-image")
+        let values = ["background-image", "mask-image"]
             .into_iter()
+            .filter_map(|property| styles.value_for(node, property))
             .chain(pseudo);
         for url in values.flat_map(css::background_image_urls) {
             if sources.len() >= MAX_BACKGROUND_IMAGES {

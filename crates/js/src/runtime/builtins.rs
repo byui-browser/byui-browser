@@ -200,6 +200,7 @@ const EXTRA_GLOBALS: &[&str] = &[
     "Promise",
     "Proxy",
     "BigInt",
+    "DataView",
     "TextDecoder",
     "WeakRef",
     "FinalizationRegistry",
@@ -218,6 +219,7 @@ fn extra_value(name: &str) -> Option<Value> {
         "Proxy" => super::proxy::proxy_constructor(),
         "BigInt" => super::proxy::bigint_function(),
         "TextDecoder" => text_decoder_constructor(),
+        "DataView" => super::data_view::constructor(),
         "WeakRef" => super::weak_refs::weak_ref_constructor(),
         "FinalizationRegistry" => super::weak_refs::finalization_registry_constructor(),
         _ => return None,
@@ -539,6 +541,13 @@ fn array_buffer_constructor() -> Function {
             let prototype = array_buffer_prototype();
             prototype.set_constructor(&constructor);
             constructor.set_own_property("prototype", Value::Object(prototype));
+            constructor.set_own(
+                "isView",
+                Value::Function(Function::from_host(
+                    "isView",
+                    Arc::new(is_array_buffer_view),
+                )),
+            );
             constructor
         })
         .clone()
@@ -569,6 +578,20 @@ pub(super) fn array_buffer_prototype() -> Object {
             prototype
         })
         .clone()
+}
+
+/// `ArrayBuffer.isView(value)`: true for `DataView`s and typed arrays.
+fn is_array_buffer_view(args: &[Value]) -> JsResult<Value> {
+    let Some(Value::Object(object)) = args.first() else {
+        return Ok(Value::Boolean(false));
+    };
+    Ok(Value::Boolean(
+        super::data_view::is_data_view(object)
+            || object.is_uint8_view()
+            || object
+                .prototype()
+                .is_some_and(|prototype| prototype == typed_array_prototype()),
+    ))
 }
 
 fn uint8_array_constructor() -> Function {

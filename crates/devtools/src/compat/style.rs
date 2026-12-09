@@ -137,6 +137,12 @@ const UNOBSERVABLE: &[&str] = &[
     "transition-delay",
     "transition-behavior",
     "-webkit-transition",
+    "-webkit-transition-property",
+    "-webkit-transition-duration",
+    "-webkit-transition-timing-function",
+    "-webkit-transition-delay",
+    // No scrollbars are drawn, so these can never have an observable effect.
+    "-ms-overflow-style",
     "-webkit-tap-highlight-color",
     "-webkit-font-smoothing",
     "-moz-osx-font-smoothing",
@@ -439,7 +445,22 @@ const VALUE_FEATURES: &[ValueFeature] = &[
     ValueFeature {
         name: "Gradients (linear-gradient(), …)",
         detect: |_, v| v.contains("gradient("),
-        check: || differs("#t{background-image:linear-gradient(#ff0000, #0000ff)}", ""),
+        check: || {
+            for image in [
+                "linear-gradient(#ff0000, #0000ff)",
+                "repeating-linear-gradient(#ff0000, #0000ff 10px)",
+                "radial-gradient(circle, #ff0000, #0000ff)",
+                "repeating-radial-gradient(#ff0000, #0000ff 10px)",
+                "conic-gradient(#ff0000, #0000ff)",
+                "image-set(linear-gradient(#ff0000, #0000ff) 1x)",
+            ] {
+                let outcome = differs(&format!("#t{{background-image:{image}}}"), "");
+                if outcome != Outcome::Works {
+                    return outcome;
+                }
+            }
+            Outcome::Works
+        },
     },
     ValueFeature {
         name: "Background url() images",
@@ -1199,13 +1220,33 @@ fn audit_properties<E: PageScriptEngine>(
         .iter()
         .filter(|(p, _)| UNOBSERVABLE.contains(&p.as_str()))
     {
-        report.unverified_push(
-            property,
-            used.location.as_deref(),
-            "interactive or print-only CSS property",
-        );
+        let reason = if matches!(property.as_str(), "-ms-overflow-style")
+            || property.starts_with("scrollbar-")
+        {
+            "this engine draws no scrollbars, so the property cannot be observed"
+        } else {
+            "interactive or print-only CSS property"
+        };
+        report.unverified_push(property, used.location.as_deref(), reason);
     }
 }
+
+/// Whether `appearance: none` changes how native form controls paint
+/// compared with `auto`.
+fn appearance_paints(property: &str) -> Outcome {
+    const HTML: &str = "<!DOCTYPE html><html><body><input id=\"k\" type=\"checkbox\" checked>\
+        <select id=\"s\"><option>One</option></select><input id=\"i\" type=\"text\"></body></html>";
+    let auto = super::render::render(HTML, "");
+    let none = super::render::render(HTML, &format!("input,select{{{property}:none}}"));
+    match (auto, none) {
+        (Some(auto), Some(none)) => (auto.list != none.list).into(),
+        _ => Outcome::Broken,
+    }
+}
+
+/// Keyframes the animation timing probes run: the height grows from 20px to
+/// 120px.
+const ANIMATION_PROBE: &str = "@keyframes probe{from{height:20px}to{height:120px}}";
 
 /// Whether setting `property` to any of the page's `values` or a generic
 /// candidate changes the fixture's rendering in any context.
@@ -1316,8 +1357,56 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             &format!("#t{{transform:scale(.5);{property}:left 0}}"),
             "#t{transform:scale(.5)}",
         )),
+        // Individual transform properties need a visible transformed box.
+        "translate" => Some(differs("#t{translate:30px 10px}", "")),
+        "scale" => Some(differs("#t{scale:2}", "")),
+        // Paint containment clips overflowing content to the padding box.
+        "contain" => Some(differs("#t{height:5px;contain:paint}", "#t{height:5px}")),
+        // `appearance` only shows on native form controls, which the shared
+        // fixture lacks, so probe a document with a checkbox and a select.
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => {
+            Some(appearance_paints(property))
+        }
         // `fill` paints SVG shapes, which the fixture has none of.
         "fill" => Some(super::pictures::fill_paints_svg_shapes()),
+        // Filters wrap the element in a layer that carries the functions.
+        "filter" => Some(fixture("#t{filter:invert(1) blur(2px)}", |page| {
+            page.list.items.iter().any(|item| {
+                matches!(item, paint::DisplayItem::BeginLayer { filter, .. } if filter.len() == 2)
+            })
+        })),
+        // `clip` only applies to absolutely positioned boxes.
+        "clip" => Some(differs(
+            "#t{position:absolute;clip:rect(0 0 0 0)}",
+            "#t{position:absolute}",
+        )),
+        "clip-path" => Some(differs(&format!("#t{{{property}:circle(40%)}}"), "")),
+        // Masks need an image to take the alpha of.
+        "mask-image" => Some(differs(
+            "#t{mask-image:linear-gradient(black,transparent)}",
+            "",
+        )),
+        "mask-size" | "mask-repeat" | "mask-position" | "mask-origin" => Some(differs(
+            &format!(
+                "#t{{mask-image:linear-gradient(black,transparent);mask-size:10px 10px;\
+                 {property}:{}}}",
+                match property {
+                    "mask-size" => "20px 20px",
+                    "mask-repeat" => "no-repeat",
+                    "mask-position" => "5px 5px",
+                    _ => "content-box",
+                }
+            ),
+            "#t{mask-image:linear-gradient(black,transparent);mask-size:10px 10px}",
+        )),
+        // Compositing needs two layers to combine.
+        "mask-composite" => Some(differs(
+            "#t{mask-image:linear-gradient(black,transparent),linear-gradient(black,black);\
+             mask-size:10px 10px,20px 20px;mask-composite:exclude}",
+            "#t{mask-image:linear-gradient(black,transparent),linear-gradient(black,black);\
+             mask-size:10px 10px,20px 20px}",
+        )),
+        "mask" => Some(differs("#t{mask:linear-gradient(black,transparent)}", "")),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
             page.list.items.iter().any(|item| {
                 matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)
@@ -1389,6 +1478,23 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             "#t{text-decoration:underline;text-decoration-skip-ink:none}",
         )),
 
+        // The probe renders a single frame at the start of the timeline, so
+        // a negative delay is what puts the animation partway through where
+        // duration, delay, and easing change the sampled height.
+        "animation-duration" | "-webkit-animation-duration" => Some(differs(
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear -1s;{property}:2s}}"),
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear -1s}}"),
+        )),
+        "animation-delay" | "-webkit-animation-delay" => Some(differs(
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear;{property}:-5s}}"),
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear}}"),
+        )),
+        "animation-timing-function" | "-webkit-animation-timing-function" => Some(differs(
+            &format!(
+                "{ANIMATION_PROBE}#t{{animation:probe 10s -5s;{property}:cubic-bezier(0.9,0,1,0.1)}}"
+            ),
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s -5s;{property}:linear}}"),
+        )),
         "animation" | "-webkit-animation" => Some(same(
             &format!(
                 "@keyframes probe{{from{{height:40px}}to{{height:40px}}}}\
@@ -1451,22 +1557,10 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
     for declaration in declarations {
         let value = declaration.value.trim().to_ascii_lowercase();
         let gap = match declaration.property.as_str() {
-            "background" | "background-image"
-                if [
-                    "radial-gradient",
-                    "conic-gradient",
-                    "repeating-linear-gradient",
-                    "image-set",
-                    "cross-fade",
-                ]
-                .iter()
-                .any(|name| calls(&value, name)) =>
-            {
-                Some((
-                    "Non-linear gradients and image functions",
-                    "Only linear-gradient() paints. Radial, conic, and repeating gradients, image-set(), and cross-fade() are dropped, leaving the earlier background-image in effect.",
-                ))
-            }
+            "background" | "background-image" if calls(&value, "cross-fade") => Some((
+                "cross-fade()",
+                "cross-fade() is not supported and is dropped, leaving the earlier background-image in effect. Linear, radial, conic, and repeating gradients and image-set() (the 1x candidate, else the highest resolution) paint; gradient color hints, interpolation color spaces, and bare-string image-set() candidates are not supported.",
+            )),
             "cursor" if calls(&value, "url") => Some((
                 "Image cursors",
                 "Custom cursor images and hotspots are not implemented; the native cursor uses the keyword fallback.",
@@ -1515,7 +1609,7 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
             )),
             "animation" | "animation-name" if value != "none" => Some((
                 "Animation timeline limitations",
-                "Animations use the document timeline origin. Starting an animation after first style and resuming paused animations do not maintain an element-specific playback position; animation events are not implemented.",
+                "Per-element start times, paused holds, and animationstart/iteration/end/cancel events need a css::AnimationRegistry, which the shell keeps for the page; other embedders that style once start every animation at the timeline origin. Animations on ::before/::after report no events, and the linear() easing function and transition events are not implemented.",
             )),
             "overflow" | "overflow-x" | "overflow-y"
                 if ["scroll", "auto"]
@@ -1769,6 +1863,19 @@ mod tests {
     }
 
     #[test]
+    fn webkit_aliases_have_observable_effects_and_ms_overflow_style_is_unverified() {
+        for property in [
+            "-webkit-margin-before",
+            "-webkit-margin-start",
+            "-webkit-padding-end",
+            "-webkit-background-clip",
+        ] {
+            assert!(property_has_effect(property, &[]), "{property}");
+        }
+        assert!(UNOBSERVABLE.contains(&"-ms-overflow-style"));
+    }
+
+    #[test]
     fn border_left_width_probe_uses_visible_border_style() {
         assert!(property_has_effect("border-left-width", &[]));
     }
@@ -1788,6 +1895,18 @@ mod tests {
             "background-clip",
             "object-fit",
             "object-position",
+            "translate",
+            "scale",
+            "contain",
+            "appearance",
+            "clip",
+            "clip-path",
+            "mask",
+            "mask-image",
+            "mask-size",
+            "mask-repeat",
+            "mask-position",
+            "mask-composite",
         ] {
             assert!(property_has_effect(property, &[]), "{property}");
         }
@@ -1809,6 +1928,35 @@ mod tests {
             .find(|probe| probe.name == "initial")
             .expect("initial probe");
         assert_eq!((probe.check)(), Outcome::Works);
+    }
+
+    #[test]
+    fn animation_timing_longhands_have_an_observable_effect() {
+        for property in [
+            "animation-duration",
+            "animation-delay",
+            "animation-timing-function",
+        ] {
+            assert!(property_has_effect(property, &[]), "{property}");
+        }
+    }
+
+    #[test]
+    fn color_mix_property_and_container_probes_work() {
+        for name in ["color-mix()", "Gradients (linear-gradient(), …)"] {
+            let value = VALUE_FEATURES
+                .iter()
+                .find(|probe| probe.name == name)
+                .unwrap_or_else(|| panic!("missing {name} probe"));
+            assert_eq!((value.check)(), Outcome::Works, "{name}");
+        }
+        for (name, feature) in [("property", "@property"), ("container", "@container")] {
+            let probe = AT_RULES
+                .iter()
+                .find(|probe| probe.names.contains(&name))
+                .unwrap_or_else(|| panic!("missing {feature} probe"));
+            assert_eq!((probe.check)(), Outcome::Works, "{feature}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub(super) fn install(state: &super::GlobalState) {
     state.install_host("Infinity", Value::Number(f64::INFINITY));
     state.install_host("Math", Value::Object(math_namespace()));
     state.install_host("JSON", Value::Object(json_namespace()));
+    state.install_host("Intl", Value::Object(super::intl::intl_namespace()));
 }
 
 /// Returns a fresh standard global for the standalone VM environment.
@@ -26,6 +27,7 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         "Boolean" => Some(Value::Function(boolean_constructor())),
         "Math" => Some(Value::Object(math_namespace())),
         "JSON" => Some(Value::Object(json_namespace())),
+        "Intl" => Some(Value::Object(super::intl::intl_namespace())),
         "NaN" => Some(Value::Number(f64::NAN)),
         "Infinity" => Some(Value::Number(f64::INFINITY)),
         _ => None,
@@ -92,6 +94,33 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+/// `Math.round`: rounds half-way cases toward +Infinity and keeps `-0`.
+fn js_round(value: f64) -> f64 {
+    if !value.is_finite() || value.fract() == 0.0 {
+        return value;
+    }
+    let floor = value.floor();
+    let rounded = if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    if rounded == 0.0 && value < 0.0 {
+        -0.0
+    } else {
+        rounded
+    }
+}
+
+/// `Math.clz32`: leading zero bits of the argument's `ToUint32` value.
+fn clz32(value: f64) -> f64 {
+    f64::from(
+        to_int32(&Value::Number(value))
+            .cast_unsigned()
+            .leading_zeros(),
+    )
+}
+
 fn math_namespace() -> Object {
     let math = Object::new();
     for (name, value) in [
@@ -109,7 +138,11 @@ fn math_namespace() -> Object {
         ("abs", f64::abs as fn(f64) -> f64),
         ("floor", f64::floor),
         ("ceil", f64::ceil),
-        ("round", f64::round),
+        ("round", js_round),
+        ("clz32", clz32),
+        ("asin", f64::asin),
+        ("atan", f64::atan),
+        ("log2", f64::log2),
         ("trunc", f64::trunc),
         ("sqrt", f64::sqrt),
         ("sin", f64::sin),
@@ -124,6 +157,7 @@ fn math_namespace() -> Object {
         ("cbrt", f64::cbrt),
         ("cosh", f64::cosh),
         ("sinh", f64::sinh),
+        ("tanh", f64::tanh),
         ("expm1", f64::exp_m1),
         ("log1p", f64::ln_1p),
         ("log10", f64::log10),
