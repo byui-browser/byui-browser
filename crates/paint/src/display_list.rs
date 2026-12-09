@@ -1,7 +1,8 @@
 //! Display-list commands.
 
 use crate::{
-    Affine, Color, CornerRadii, FontId, GradientStop, ImageKey, ObjectFit, PaintBox, Rect,
+    Affine, Color, CornerRadii, FontId, GradientStop, ImageKey, MaskComposite, ObjectFit, PaintBox,
+    Rect,
 };
 
 /// One ordered drawing command. Coordinates are CSS pixels.
@@ -188,6 +189,57 @@ pub enum DisplayItem {
     },
     /// Ends the group the matching [`DisplayItem::BeginLayer`] started.
     EndLayer,
+    /// Cuts away part of the group the enclosing [`DisplayItem::BeginLayer`]
+    /// started, once the group is finished. Appears directly after the
+    /// `BeginLayer`; several apply together, multiplying their coverage.
+    /// Ignored outside a layer.
+    LayerEffect(LayerEffect),
+}
+
+/// How a group is cut: a clip shape (`clip`, `clip-path`) or an alpha mask
+/// (`mask-image`). Coordinates are in the group's own space (before its
+/// transform), in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerEffect {
+    /// Keeps only what is inside the shape. Edges are antialiased.
+    Shape(ClipShape),
+    /// Multiplies the group's alpha by the coverage of the mask layers.
+    Mask(Vec<MaskLayerItems>),
+}
+
+/// A region a group is clipped to, in CSS pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipShape {
+    /// A rectangle. A zero width or height clips everything.
+    Rect(Rect),
+    /// A rectangle with elliptical corners.
+    RoundedRect {
+        /// The rectangle.
+        rect: Rect,
+        /// Corner radii, already fit to `rect`.
+        radii: CornerRadii,
+    },
+    /// The ellipse inscribed in a bounding rectangle.
+    Ellipse(Rect),
+    /// A closed polygon through `points`.
+    Polygon {
+        /// The vertices `(x, y)` in order; fewer than three clip everything.
+        points: Vec<(f32, f32)>,
+        /// Whether the even-odd fill rule applies instead of non-zero.
+        even_odd: bool,
+    },
+}
+
+/// One layer of a mask: ordinary paint items whose alpha (not color) is the
+/// layer's coverage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskLayerItems {
+    /// Items drawn, in order, onto a transparent surface the size of the
+    /// group. Empty means the layer covers nothing.
+    pub items: Vec<DisplayItem>,
+    /// How this layer combines with the layers after it in the list, which
+    /// are below it. The last layer's value has no effect.
+    pub composite: MaskComposite,
 }
 
 /// An ordered list of paint commands, drawn back to front.

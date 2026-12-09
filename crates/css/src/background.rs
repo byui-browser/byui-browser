@@ -146,7 +146,7 @@ fn components(value: &str) -> Option<[String; 7]> {
     ])
 }
 
-fn is_image(token: &str) -> bool {
+pub(crate) fn is_image(token: &str) -> bool {
     token == "none"
         || token.split_once('(').is_some_and(|(name, _)| {
             name.ends_with("gradient")
@@ -154,17 +154,17 @@ fn is_image(token: &str) -> bool {
         })
 }
 
-fn is_position(token: &str) -> bool {
+pub(crate) fn is_position(token: &str) -> bool {
     matches!(token, "left" | "right" | "top" | "bottom" | "center") || length(token).is_some()
 }
 
-fn is_size(token: &str) -> bool {
+pub(crate) fn is_size(token: &str) -> bool {
     matches!(token, "auto" | "cover" | "contain") || length(token).is_some()
 }
 
 /// Splits `value` into comma-separated layers of white-space-separated
 /// tokens. A `/` outside parentheses and quotes is a token of its own.
-fn layers(value: &str) -> Vec<Vec<&str>> {
+pub(crate) fn layers(value: &str) -> Vec<Vec<&str>> {
     let mut layers = Vec::new();
     let mut layer = Vec::new();
     let mut depth = 0_usize;
