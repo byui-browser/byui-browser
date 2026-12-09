@@ -17,6 +17,8 @@ fn math_clz32_and_other_functions() {
     assert_eq!(num("Math.clz32(0)"), 32.0);
     assert_eq!(num("Math.clz32(-1)"), 0.0);
     assert_eq!(num("Math.clz32(4294967296)"), 32.0);
+    assert_eq!(num("Math.tanh(0)"), 0.0);
+    assert!((num("Math.tanh(1)") - 1f64.tanh()).abs() < 1e-12);
     assert_eq!(num("Math.log2(8)"), 3.0);
     assert_eq!(num("Math.asin(0)"), 0.0);
     assert_eq!(num("Math.atan(0)"), 0.0);

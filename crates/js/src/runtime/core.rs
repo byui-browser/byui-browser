@@ -155,6 +155,7 @@ fn math_namespace() -> Object {
         ("cbrt", f64::cbrt),
         ("cosh", f64::cosh),
         ("sinh", f64::sinh),
+        ("tanh", f64::tanh),
         ("expm1", f64::exp_m1),
         ("log1p", f64::ln_1p),
         ("log10", f64::log10),
