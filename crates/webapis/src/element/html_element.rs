@@ -13,6 +13,9 @@
 //!   [`Document::bounding_client_rect`]. Inline fragmentation, scrolling, and
 //!   normal-flow placement are not modeled yet, so those positions remain at
 //!   the viewport origin.
+//! - `getClientRects()` exposes one origin-based rectangle for the supported
+//!   CSS client box. It returns an array-like `DOMRectList` object, but cannot
+//!   expose multiple inline fragments until script bindings can read layout.
 //! - `<img>` `width`/`height` reflect the content attributes (0 when absent)
 //!   because image dimensions are not decoded here; `complete` is `true` and
 //!   `naturalWidth`/`naturalHeight` are 0.
@@ -319,16 +322,31 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
     object.set_method(
         "getClientRects",
         Arc::new(move |_| {
-            let size = rects_document.lock().unwrap().client_size(node);
+            let bounds = rects_document.lock().unwrap().bounding_client_rect(node);
             let list = Object::new();
-            let count = if size.width > 0.0 || size.height > 0.0 {
-                list.set("0", Value::Object(rect(0.0, 0.0, size.width, size.height)));
+            let count = if bounds.width > 0.0 || bounds.height > 0.0 {
+                let value = Value::Object(rect(bounds.x, bounds.y, bounds.width, bounds.height));
+                list.set("0", value.clone());
+                list.set_method(
+                    "item",
+                    Arc::new(move |arguments| {
+                        let index = arguments
+                            .first()
+                            .and_then(|value| value.to_string().parse::<usize>().ok());
+                        Ok(if index == Some(0) {
+                            value.clone()
+                        } else {
+                            Value::Null
+                        })
+                    }),
+                );
                 1.0
             } else {
+                list.set_method("item", Arc::new(|_| Ok(Value::Null)));
                 0.0
             };
             list.set("length", Value::Number(count));
-            Ok(Value::Array(list))
+            Ok(Value::Object(list))
         }),
     );
     object.set_method(
@@ -504,13 +522,36 @@ mod tests {
     fn get_bounding_client_rect_reports_border_box_and_position() {
         let realm = realm_with(
             "<div id='d' style='position: absolute; left: 12px; top: 7px; width: 10px; height: 4px; padding: 2px; border: 1px solid black'></div>",
+    }
+
+    #[test]
+    fn get_client_rects_returns_a_dom_rect_list_shape() {
+        let realm = realm_with(
+            "<div id='box' style='width: 10px; height: 4px'></div>\
+             <div id='hidden' style='display: none; width: 10px; height: 4px'></div>",
         );
         assert_eq!(
             eval(
                 &realm,
+<<<<<<< HEAD
                 "var r = document.getElementById('d').getBoundingClientRect(); [r.x,r.y,r.width,r.height,r.left,r.top,r.right,r.bottom].join(',')"
             ),
             Value::String("12,7,16,10,12,7,28,17".into())
+=======
+                "var list = document.getElementById('box').getClientRects();\
+                 var r = list.item(0);\
+                 Array.isArray(list) + ',' + list.length + ',' +\
+                 r.width + ',' + r.height + ',' + (list.item(1) === null)"
+            ),
+            Value::String("false,1,10,4,true".into())
+        );
+        assert_eq!(
+            eval(
+                &realm,
+                "document.getElementById('hidden').getClientRects().length"
+            ),
+            Value::Number(0.0)
+>>>>>>> d57dc69c (Implement Element.getClientRects)
         );
     }
 }
