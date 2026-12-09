@@ -274,9 +274,9 @@ fn select_remove_index(value: &Value) -> i32 {
     }
 }
 
-/// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`,
-/// `clientHeight`, `ownerDocument`, and `querySelectorAll` on an element
-/// wrapper.
+/// Defines `tagName`, `attributes`, `outerHTML`, `clientWidth`, `clientHeight`,
+/// `clientTop`, `offsetHeight`, `ownerDocument`, and `querySelectorAll` on an
+/// element wrapper.
 fn define_element_properties(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     let node = element.node;
     // An element's qualified name never changes, so `tagName` is a constant:
@@ -419,6 +419,44 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
             None,
         );
     }
+
+    // CSSOM View: clientTop is the top border edge width, or zero when the
+    // element has no associated CSS box.
+    let client_top_document = document.clone();
+    object.define_accessor(
+        "clientTop",
+        Arc::new(move || {
+            let client_top = client_top_document.lock().unwrap().client_top(node);
+            Ok(Value::Number(client_top))
+        }),
+        None,
+    );
+
+    // CSSOM View §6: clientLeft is the physical left border width plus any
+    // scrollbar occupying the space between the left padding and border
+    // edges. The Command Node bridge does not currently model scrollbars.
+    let client_left_document = document.clone();
+    object.define_accessor(
+        "clientLeft",
+        Arc::new(move || {
+            let client_left = client_left_document.lock().unwrap().client_left(node);
+            Ok(Value::Number(client_left))
+        }),
+        None,
+    );
+
+    // CSSOM View §7: offsetHeight is the integer height of the first border
+    // box. The Command Node bridge supplies the supported border-box model;
+    // detached, display:none, and inline elements have no associated box.
+    let offset_height_document = document.clone();
+    object.define_accessor(
+        "offsetHeight",
+        Arc::new(move || {
+            let height = offset_height_document.lock().unwrap().offset_height(node);
+            Ok(Value::Number(height))
+        }),
+        None,
+    );
 
     // CSSOM View §7: offsetLeft is zero for the body and for elements without
     // an associated box. The webapis command-node path does not expose layout
@@ -1177,6 +1215,85 @@ mod tests {
                  created.setAttribute('style', 'width: 10px'); created.clientWidth"
             ),
             Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_client_top_reports_top_border_or_zero_without_a_box() {
+        let mut realm = realm_with(
+            "<div id='box' style='border-top-width: 3px; border-top-style: solid'></div>\
+             <div id='hidden' style='display: none; border-top-width: 7px'></div>\
+             <span id='inline' style='display: inline; border-top-width: 9px'></span>",
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('box').clientTop"),
+            Value::Number(3.0)
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('hidden').clientTop"),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('inline').clientTop"),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            eval(&mut realm, "document.createElement('div').clientTop"),
+            Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_client_left_reports_physical_left_border_or_zero_without_a_box() {
+        let mut realm = realm_with(
+            "<div id='ltr' style='border-left: 3px solid; border-right: 7px solid'></div>\
+             <div id='rtl' style='direction: rtl; border-left: 3px solid; border-right: 7px solid'></div>\
+             <span id='inline' style='display: inline; border-left: 9px solid'></span>",
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('ltr').clientLeft + ':' + \
+                 document.getElementById('rtl').clientLeft + ':' + \
+                 document.getElementById('inline').clientLeft"
+            ),
+            string("3:3:0")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var detached = document.createElement('div'); \
+                 detached.style.borderLeft = '11px solid'; detached.clientLeft"
+            ),
+            Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_offset_height_reports_the_cssom_border_box_height() {
+        let mut realm = realm_with(
+            "<div id='content' style='height: 40px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='border' style='box-sizing: border-box; height: 50px; padding: 5px; border-top-width: 2px; border-bottom-width: 3px'></div>\
+             <div id='fractional' style='height: 10.5px'></div>\
+             <div id='hidden' style='display: none; height: 20px'></div>\
+             <span id='inline' style='display: inline; height: 20px'></span>",
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('content').offsetHeight + ':' + \
+                 document.getElementById('border').offsetHeight + ':' + \
+                 document.getElementById('fractional').offsetHeight"
+            ),
+            string("55:50:11")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('hidden').offsetHeight + ':' + \
+                 document.getElementById('inline').offsetHeight"
+            ),
+            string("0:0")
         );
     }
 
