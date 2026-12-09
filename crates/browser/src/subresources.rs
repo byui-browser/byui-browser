@@ -367,12 +367,13 @@ impl SubresourceLoader {
         loop {
             let next = {
                 let mut state = self.lock();
-                let ticket = state
-                    .pending
-                    .iter()
-                    .find(|(_, pending)| pending.result.is_some())
-                    .map(|(ticket, _)| *ticket);
-                ticket.and_then(|ticket| state.pending.remove(&ticket))
+                let Some((&ticket, pending)) = state.pending.iter().next() else {
+                    break;
+                };
+                if pending.result.is_none() {
+                    break;
+                }
+                state.pending.remove(&ticket)
             };
             let Some(pending) = next else {
                 break;

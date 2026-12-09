@@ -50,6 +50,7 @@ mod function_builtins;
 mod global_functions;
 pub(crate) mod intrinsics;
 mod json;
+pub use json::parse_json;
 mod object;
 mod object_builtins;
 mod operators;

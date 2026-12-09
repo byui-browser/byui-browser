@@ -420,6 +420,20 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         );
     }
 
+    // CSSOM View §7: offsetLeft is zero for the body and for elements without
+    // an associated box. The webapis command-node path does not expose layout
+    // box positions yet, so the supported result is zero for all snapshots.
+    let offset_left_document = document.clone();
+    object.define_accessor(
+        "offsetLeft",
+        Arc::new(move || {
+            let document = offset_left_document.lock().unwrap();
+            let _ = document.element_snapshot(node);
+            Ok(Value::Number(0.0))
+        }),
+        None,
+    );
+
     let query_document = document.clone();
     object.set_method(
         "querySelectorAll",

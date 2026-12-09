@@ -1098,7 +1098,7 @@ fn register_window_object(
     crate::url::register(realm)?;
     crate::headers::register(realm, &window)?;
     crate::blob::register(realm)?;
-    crate::response::register(realm, &window)?;
+    crate::response::register(realm, &window, &location)?;
     if let Some(console) = realm.registered_global_value("console") {
         window.set_read_only("console", console);
     }
@@ -2397,6 +2397,7 @@ fn register_window_object(
     window.set_method(
         "dispatchEvent",
         Arc::new(move |arguments| {
+            crate::event::prepare_script_dispatch(arguments)?;
             dispatch_event_target(&dispatch_window_event_target, &dispatch_window, arguments)
         }),
     );

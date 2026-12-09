@@ -29,8 +29,8 @@
 //! requests, so `method="post"` submissions are logged and not navigated;
 //! `method="dialog"` closes nothing because `<dialog>` is not modeled; file
 //! inputs contribute an empty value; the `formdata` event is not fired; and
-//! the HTML Standard's re-entrancy flags (`firing submission events`,
-//! `constructing entry list`) are not modeled. A disabled `<fieldset>`
+//! the HTML Standard's `constructing entry list` flag is not modeled.
+//! A disabled `<fieldset>`
 //! disables all of its descendant controls, including ones inside its first
 //! `<legend>`.
 
@@ -61,26 +61,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
                 Ok(Value::Undefined)
             }),
         );
-        let request_document = Arc::clone(document);
-        object.set_method(
-            "requestSubmit",
-            Arc::new(move |arguments| {
-                let submitter = match arguments.first() {
-                    None | Some(Value::Undefined | Value::Null) => None,
-                    Some(Value::Object(submitter)) => {
-                        Some(submitter_node(&request_document, node, submitter)?)
-                    }
-                    Some(_) => {
-                        return Err(exception(
-                            "TypeError",
-                            "requestSubmit() expects a submit button or nothing",
-                        ));
-                    }
-                };
-                submit(&request_document, node, submitter, false)?;
-                Ok(Value::Undefined)
-            }),
-        );
+        object.set_method("requestSubmit", Arc::new(request_submit));
         return;
     }
     if is_listed(&element.local_name) {
@@ -104,41 +85,60 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     }
 }
 
+fn request_submit(arguments: &[Value]) -> JsResult<Value> {
+    let (document, form) = crate::node::node_of(&js::runtime::host_this())
+        .map_err(|_| crate::interfaces::illegal_invocation())?;
+    if !document
+        .lock()
+        .unwrap()
+        .element_snapshot(form)
+        .is_some_and(|element| {
+            element.namespace == html::Namespace::Html && element.local_name == "form"
+        })
+    {
+        return Err(crate::interfaces::illegal_invocation());
+    }
+    let submitter = match arguments.first() {
+        None | Some(Value::Undefined | Value::Null) => None,
+        Some(value) => Some(submitter_node(&document, form, value)?),
+    };
+    submit(&document, form, submitter, false)?;
+    Ok(Value::Undefined)
+}
+
 /// Resolves the `submitter` argument of `requestSubmit()`, which must be a
 /// submit button owned by `form`.
 fn submitter_node(
     document: &Arc<Mutex<Document>>,
     form: NodeID,
-    submitter: &Object,
+    submitter: &Value,
 ) -> JsResult<NodeID> {
-    let document = document.lock().unwrap();
-    let source = document
-        .html_document()
-        .ok_or_else(|| exception("TypeError", "requestSubmit() has no document"))?;
-    let node = source
-        .get_nodes()
-        .iter()
-        .enumerate()
-        .map(|(index, _)| NodeID::new(index))
-        .find(|node| {
-            document
-                .cached_script_element(*node)
-                .is_some_and(|object| object == *submitter)
-        })
-        .ok_or_else(|| exception("TypeError", "requestSubmit() submitter is not an element"))?;
+    let invalid = || {
+        JsError::thrown(crate::interfaces::type_error(
+            "requestSubmit() expects a submit button",
+        ))
+    };
+    let (owner, node) = crate::node::node_of(submitter).map_err(|_| invalid())?;
+    let current = owner.lock().unwrap();
+    let source = current.html_document().ok_or_else(invalid)?;
     if !is_submit_button(source, node) {
-        return Err(exception(
-            "TypeError",
-            "requestSubmit() submitter is not a submit button",
-        ));
+        return Err(invalid());
     }
-    if form_owner(source, node) != Some(form) {
+    if !Arc::ptr_eq(document, &owner) || form_owner(source, node) != Some(form) {
         return Err(exception(
             "NotFoundError",
             "requestSubmit() submitter is not owned by this form",
         ));
     }
     Ok(node)
+}
+
+struct FiringSubmit<'a>(&'a Mutex<Document>, NodeID);
+
+impl Drop for FiringSubmit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().firing_submit_events.remove(&self.1);
+    }
 }
 
 /// Creates a thrown DOM-style exception with `name` and `message`.
@@ -165,6 +165,10 @@ pub(crate) fn submit(
         return Ok(());
     }
     if !from_submit_method {
+        if !document.lock().unwrap().firing_submit_events.insert(form) {
+            return Ok(());
+        }
+        let _firing = FiringSubmit(document, form);
         let novalidate = {
             let document = document.lock().unwrap();
             let source = document.html_document();
@@ -192,7 +196,9 @@ pub(crate) fn submit(
             None => Value::Null,
         };
         let event = event_object("submit".to_owned(), true, true);
-        event.set("submitter", submitter_value);
+        crate::event_interfaces::set_interface(&event, "SubmitEvent");
+        event.set_read_only("submitter", submitter_value);
+        event.set_read_only("isTrusted", Value::Boolean(true));
         let snapshot = document.lock().unwrap().clone();
         let allowed = dispatch_event_at(&snapshot, Some(form), &target, &[Value::Object(event)])?;
         if matches!(allowed, Value::Boolean(false)) {
@@ -640,10 +646,8 @@ pub(crate) fn form_owner(source: &HTMLDocument, control: NodeID) -> Option<NodeI
             let Some(entry) = source.get_node(node) else {
                 continue;
             };
-            if element_name(source, node) == Some("form")
-                && attribute(source, node, "id").as_deref() == Some(form_id.as_str())
-            {
-                return Some(node);
+            if attribute(source, node, "id").as_deref() == Some(form_id.as_str()) {
+                return (element_name(source, node) == Some("form")).then_some(node);
             }
             stack.extend(entry.get_children().iter().rev().copied());
         }
@@ -664,7 +668,18 @@ pub(crate) fn form_owner(source: &HTMLDocument, control: NodeID) -> Option<NodeI
 pub(crate) fn is_submit_button(source: &HTMLDocument, node: NodeID) -> bool {
     let kind = attribute(source, node, "type").map(|kind| kind.to_ascii_lowercase());
     match element_name(source, node) {
-        Some("button") => !matches!(kind.as_deref(), Some("reset" | "button")),
+        Some("button") => match kind.as_deref() {
+            Some("submit") => true,
+            Some("reset" | "button") => false,
+            _ => {
+                attribute(source, node, "command").is_none()
+                    && attribute(source, node, "commandfor").is_none()
+                    && !source
+                        .get_node(node)
+                        .and_then(|node| node.get_parent())
+                        .is_some_and(|parent| element_name(source, parent) == Some("select"))
+            }
+        },
         Some("input") => matches!(kind.as_deref(), Some("submit" | "image")),
         _ => false,
     }
