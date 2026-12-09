@@ -6,6 +6,7 @@
 //! `clientWidth`/`clientHeight` getters. They operate on the document's HTML
 //! arena by [`NodeID`], so nodes keep their stable IDs when they move.
 
+use css::ComputedStyles;
 use html::{HTMLDocument, NodeID, NodeKind};
 
 use crate::document::{Document, collect_elements};
@@ -578,6 +579,52 @@ impl Document {
         }
 
         BoundingClientRect { x, y, width, height }
+
+    }
+
+    /// Implements the CSSOM View `Element.offsetTop` getter for `node`.
+    ///
+    /// The result is the first border box's vertical position in CSS pixels,
+    /// relative to the padding edge of the element's offset parent. This
+    /// Command Node implementation supports connected block boxes with
+    /// absolute-pixel sizes and margins. Percentage, intrinsic, inline,
+    /// `display: none`, transformed, and fully laid-out text geometry are not
+    /// represented by the script-side layout model and therefore contribute
+    /// no offset. The returned value is rounded to the integer required by
+    /// CSSOM View; detached or boxless elements return `0`.
+    pub(crate) fn offset_top(&self, node: NodeID) -> f64 {
+        let Some(source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+
+        let position = styles.value_for(node, "position");
+        if matches!(position, Some("fixed")) {
+            return parse_px(styles.value_for(node, "top").unwrap_or("0")).unwrap_or(0.0);
+        }
+        if matches!(position, Some("absolute")) {
+            return parse_px(styles.value_for(node, "top").unwrap_or("0"))
+                .unwrap_or(0.0)
+                .round();
+        }
+
+        let offset_parent = offset_parent_node(source, &styles, node);
+        let mut current = node;
+        let mut top = 0.0;
+        while let Some(parent) = source
+            .get_node(current)
+            .and_then(|entry| entry.get_parent())
+        {
+            top += child_flow_top(source, &styles, parent, current);
+            if Some(parent) == offset_parent {
+                break;
+            }
+            current = parent;
+        }
+        top.round()
     }
 
     /// Checks the DOM's pre-insertion validity for inserting `nodes` (plus
@@ -692,6 +739,107 @@ fn parse_px(value: &str) -> Option<f64> {
         return Some(0.0);
     }
     value.strip_suffix("px")?.trim().parse().ok()
+}
+
+fn has_layout_box(
+    document: &Document,
+    node: NodeID,
+    styles: &ComputedStyles,
+) -> bool {
+    document.is_connected(node)
+        && !matches!(styles.value_for(node, "display"), Some("none" | "inline"))
+}
+
+fn style_px(styles: &ComputedStyles, node: NodeID, property: &str) -> f64 {
+    styles
+        .value_for(node, property)
+        .and_then(parse_px)
+        .unwrap_or(0.0)
+}
+
+fn offset_parent_node(
+    source: &HTMLDocument,
+    styles: &ComputedStyles,
+    node: NodeID,
+) -> Option<NodeID> {
+    if styles.value_for(node, "position") == Some("fixed") {
+        return None;
+    }
+    let mut current = source.get_node(node).and_then(|entry| entry.get_parent());
+    while let Some(id) = current {
+        if let Some(NodeKind::Element(element)) = source.get_node(id).map(|entry| entry.get_kind())
+        {
+            if styles
+                .value_for(id, "position")
+                .is_some_and(|value| !value.eq_ignore_ascii_case("static"))
+                || element.get_name() == "body"
+            {
+                return Some(id);
+            }
+        }
+        current = source.get_node(id).and_then(|entry| entry.get_parent());
+    }
+    None
+}
+
+fn child_flow_top(
+    source: &HTMLDocument,
+    styles: &ComputedStyles,
+    parent: NodeID,
+    child: NodeID,
+) -> f64 {
+    let Some(parent_node) = source.get_node(parent) else {
+        return 0.0;
+    };
+    let Some(position) = parent_node
+        .get_children()
+        .iter()
+        .position(|candidate| *candidate == child)
+    else {
+        return 0.0;
+    };
+    let mut top = style_px(styles, child, "margin-top");
+    for sibling in &parent_node.get_children()[..position] {
+        if has_layout_box_for_tree(source, *sibling, styles)
+            && styles.value_for(*sibling, "position") != Some("absolute")
+            && styles.value_for(*sibling, "position") != Some("fixed")
+        {
+            top += style_px(styles, *sibling, "margin-top")
+                + border_box_height(source, styles, *sibling)
+                + style_px(styles, *sibling, "margin-bottom");
+        }
+    }
+    top
+}
+
+fn has_layout_box_for_tree(
+    source: &HTMLDocument,
+    node: NodeID,
+    styles: &ComputedStyles,
+) -> bool {
+    source.get_node(node).is_some_and(|entry| {
+        matches!(entry.get_kind(), NodeKind::Element(_))
+            && !matches!(styles.value_for(node, "display"), Some("none" | "inline"))
+    })
+}
+
+fn border_box_height(
+    source: &HTMLDocument,
+    styles: &crate::style_sheets::ComputedStyles,
+    node: NodeID,
+) -> f64 {
+    if !has_layout_box_for_tree(source, node, styles) {
+        return 0.0;
+    }
+    let padding = style_px(styles, node, "padding-top") + style_px(styles, node, "padding-bottom");
+    let borders =
+        style_px(styles, node, "border-top-width") + style_px(styles, node, "border-bottom-width");
+    let height = style_px(styles, node, "height");
+    if styles.value_for(node, "box-sizing") == Some("border-box") {
+        height
+    } else {
+        height + padding + borders
+    }
 }
 
 /// The first `<body>` element of a parsed document, in tree order.

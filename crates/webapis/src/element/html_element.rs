@@ -16,6 +16,13 @@
 //! - `getClientRects()` exposes one origin-based rectangle for the supported
 //!   CSS client box. It returns an array-like `DOMRectList` object, but cannot
 //!   expose multiple inline fragments until script bindings can read layout.
+//! - `offsetTop` reports the supported block-flow position from the Command
+//!   Node geometry model; detached, inline, and `display: none` elements
+//!   report 0, and percentage/intrinsic layout is not represented.
+//! - `offsetLeft` follows CSSOM View's zero result for elements without an
+//!   associated layout box. Layout positions are not yet exposed through the
+//!   webapis document/command-node path, so elements with boxes also currently
+//!   report 0.
 //! - `<img>` `width`/`height` reflect the content attributes (0 when absent)
 //!   because image dimensions are not decoded here; `complete` is `true` and
 //!   `naturalWidth`/`naturalHeight` are 0.
@@ -349,6 +356,15 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
             Ok(Value::Object(list))
         }),
     );
+    let offset_document = Arc::clone(document);
+    object.define_accessor(
+        "offsetTop",
+        Arc::new(move || {
+            let offset = offset_document.lock().unwrap().offset_top(node);
+            Ok(Value::Number(offset))
+        }),
+        None,
+    );
     object.set_method(
         "scrollIntoView",
         Arc::new(|_| {
@@ -522,6 +538,11 @@ mod tests {
     fn get_bounding_client_rect_reports_border_box_and_position() {
         let realm = realm_with(
             "<div id='d' style='position: absolute; left: 12px; top: 7px; width: 10px; height: 4px; padding: 2px; border: 1px solid black'></div>",
+        );
+        assert_eq!(
+            eval(&realm, "var r = document.getElementById('d').getBoundingClientRect(); [r.x,r.y,r.width,r.height,r.left,r.top,r.right,r.bottom].join(',')"),
+            Value::String("12,7,16,10,12,7,28,17".into())
+        );
     }
 
     #[test]
@@ -531,27 +552,30 @@ mod tests {
              <div id='hidden' style='display: none; width: 10px; height: 4px'></div>",
         );
         assert_eq!(
-            eval(
-                &realm,
-<<<<<<< HEAD
-                "var r = document.getElementById('d').getBoundingClientRect(); [r.x,r.y,r.width,r.height,r.left,r.top,r.right,r.bottom].join(',')"
-            ),
-            Value::String("12,7,16,10,12,7,28,17".into())
-=======
-                "var list = document.getElementById('box').getClientRects();\
-                 var r = list.item(0);\
-                 Array.isArray(list) + ',' + list.length + ',' +\
-                 r.width + ',' + r.height + ',' + (list.item(1) === null)"
-            ),
+            eval(&realm, "var list = document.getElementById('box').getClientRects(); var r = list.item(0); Array.isArray(list) + ',' + list.length + ',' + r.width + ',' + r.height + ',' + (list.item(1) === null)"),
             Value::String("false,1,10,4,true".into())
         );
         assert_eq!(
-            eval(
-                &realm,
-                "document.getElementById('hidden').getClientRects().length"
-            ),
+            eval(&realm, "document.getElementById('hidden').getClientRects().length"),
             Value::Number(0.0)
->>>>>>> d57dc69c (Implement Element.getClientRects)
         );
+    }
+
+    #[test]
+    fn offset_left_returns_zero_without_layout_position() {
+        let realm = realm_with("<body><div id='positioned' style='position: absolute; left: 37px'></div></body>");
+        assert_eq!(eval(&realm, "document.body.offsetLeft + ',' + document.getElementById('positioned').offsetLeft"), Value::String("0,0".into()));
+    }
+
+    #[test]
+    fn offset_top_reports_block_flow_position_from_offset_parent() {
+        let realm = realm_with("<body><div id='parent' style='position: relative; padding-top: 3px'><div style='height: 7px'></div><div id='child' style='height: 2px; margin-top: 4px'></div></div></body>");
+        assert_eq!(eval(&realm, "document.getElementById('child').offsetTop"), Value::Number(11.0));
+    }
+
+    #[test]
+    fn offset_top_is_zero_without_a_css_box() {
+        let realm = realm_with("<div id='hidden' style='display: none; margin-top: 10px'></div><span id='inline' style='margin-top: 10px'></span>");
+        assert_eq!(eval(&realm, "document.getElementById('hidden').offsetTop + ',' + document.getElementById('inline').offsetTop"), Value::String("0,0".into()));
     }
 }
