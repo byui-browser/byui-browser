@@ -87,7 +87,6 @@ impl HeaderStore {
             }
         }
 
-        combined.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
         combined
     }
 
