@@ -476,6 +476,7 @@ pub(crate) fn register_shared_document(
     crate::event_constructors::register(realm)?;
     crate::abort::register(realm)?;
     crate::observers::register(realm, &shared_document)?;
+    crate::web_animations::register(realm, &document_object)?;
     let document_value = Value::Object(document_object.clone());
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,

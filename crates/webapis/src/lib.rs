@@ -48,6 +48,7 @@ mod style_sheets;
 mod timer;
 mod tree_walker;
 mod url;
+mod web_animations;
 mod window;
 mod window_extras;
 mod xhr;
