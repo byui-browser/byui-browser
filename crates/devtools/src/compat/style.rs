@@ -137,6 +137,12 @@ const UNOBSERVABLE: &[&str] = &[
     "transition-delay",
     "transition-behavior",
     "-webkit-transition",
+    "-webkit-transition-property",
+    "-webkit-transition-duration",
+    "-webkit-transition-timing-function",
+    "-webkit-transition-delay",
+    // No scrollbars are drawn, so these can never have an observable effect.
+    "-ms-overflow-style",
     "-webkit-tap-highlight-color",
     "-webkit-font-smoothing",
     "-moz-osx-font-smoothing",
@@ -1199,11 +1205,14 @@ fn audit_properties<E: PageScriptEngine>(
         .iter()
         .filter(|(p, _)| UNOBSERVABLE.contains(&p.as_str()))
     {
-        report.unverified_push(
-            property,
-            used.location.as_deref(),
-            "interactive or print-only CSS property",
-        );
+        let reason = if matches!(property.as_str(), "-ms-overflow-style")
+            || property.starts_with("scrollbar-")
+        {
+            "this engine draws no scrollbars, so the property cannot be observed"
+        } else {
+            "interactive or print-only CSS property"
+        };
+        report.unverified_push(property, used.location.as_deref(), reason);
     }
 }
 
@@ -1766,6 +1775,19 @@ mod tests {
     #[test]
     fn text_decoration_skip_ink_changes_underlined_descenders() {
         assert!(property_has_effect("text-decoration-skip-ink", &[]));
+    }
+
+    #[test]
+    fn webkit_aliases_have_observable_effects_and_ms_overflow_style_is_unverified() {
+        for property in [
+            "-webkit-margin-before",
+            "-webkit-margin-start",
+            "-webkit-padding-end",
+            "-webkit-background-clip",
+        ] {
+            assert!(property_has_effect(property, &[]), "{property}");
+        }
+        assert!(UNOBSERVABLE.contains(&"-ms-overflow-style"));
     }
 
     #[test]
