@@ -189,6 +189,30 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     if declaration.property == "flex-flow" {
         return expand_flex_flow(&declaration.value);
     }
+    if declaration.property == "container" {
+        // `container: <name> [/ <type>]`; without a type it is `normal`.
+        let value = declaration.value.trim();
+        let (name, kind) = match value.split_once('/') {
+            Some((name, kind)) => (name.trim(), kind.trim()),
+            None if CSS_WIDE_KEYWORDS
+                .iter()
+                .any(|word| value.eq_ignore_ascii_case(word)) =>
+            {
+                (value, value)
+            }
+            None => (value, "normal"),
+        };
+        return vec![
+            Declaration {
+                property: "container-name".to_owned(),
+                value: name.to_owned(),
+            },
+            Declaration {
+                property: "container-type".to_owned(),
+                value: kind.to_owned(),
+            },
+        ];
+    }
     if declaration.property == "font" {
         return expand_font(&declaration.value).unwrap_or_else(|| {
             log::debug!(

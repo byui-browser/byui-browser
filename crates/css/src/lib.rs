@@ -24,6 +24,7 @@ mod cascade;
 mod color;
 mod color_mix;
 mod computed;
+pub mod container;
 pub mod fonts;
 pub mod grid;
 mod matching;
@@ -49,6 +50,7 @@ pub use cascade::{
 pub use color::{CssColor, parse_color};
 pub use color_mix::{resolve_color_functions, resolve_color_mix};
 pub use computed::{ComputedStyles, PseudoElement};
+pub use container::{ContainerBox, ContainerKind, ContainerSizes};
 pub use fonts::{FontFaceRule, FontSource, font_face_rules, parse_font_family_list};
 pub use matching::{SelectorMatcher, SelectorState};
 pub use parser::{parse_stylesheet, parse_stylesheet_with_errors};

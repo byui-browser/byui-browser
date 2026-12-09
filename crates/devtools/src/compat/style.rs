@@ -1812,6 +1812,22 @@ mod tests {
     }
 
     #[test]
+    fn color_mix_property_and_container_probes_work() {
+        let value = VALUE_FEATURES
+            .iter()
+            .find(|probe| probe.name == "color-mix()")
+            .expect("color-mix probe");
+        assert_eq!((value.check)(), Outcome::Works, "color-mix()");
+        for (name, feature) in [("property", "@property"), ("container", "@container")] {
+            let probe = AT_RULES
+                .iter()
+                .find(|probe| probe.names.contains(&name))
+                .unwrap_or_else(|| panic!("missing {feature} probe"));
+            assert_eq!((probe.check)(), Outcome::Works, "{feature}");
+        }
+    }
+
+    #[test]
     fn keyframes_probe_reports_animations_as_working() {
         let probe = AT_RULES
             .iter()

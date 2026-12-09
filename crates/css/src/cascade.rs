@@ -5,6 +5,7 @@
 
 use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
 use crate::computed::{ComputedStyles, PseudoElement};
+use crate::container::{self, ContainerQuery, ContainerSizes};
 use crate::matching::{ElementTree, SelectorState, attribute};
 use crate::parser::parse_declarations;
 use crate::registered::PropertyRegistry;
@@ -93,6 +94,8 @@ pub struct PreparedStyles {
     index: RuleIndex,
     keyframes: KeyframesRegistry,
     registry: PropertyRegistry,
+    /// The `@container` query sets that tagged rules refer to.
+    containers: Vec<Vec<ContainerQuery>>,
     context: StyleContext,
 }
 
@@ -106,14 +109,17 @@ impl PreparedStyles {
             USER_AGENT_NORMAL,
             USER_AGENT_IMPORTANT,
         );
+        let mut containers = Vec::new();
         for (position, sheet) in stylesheets.iter().enumerate() {
-            let compiled = CompiledSheet::compile(&expand_stylesheet(sheet, context));
+            let (expanded, tags) = expand_stylesheet(sheet, context, &mut containers);
+            let compiled = CompiledSheet::compile_tagged(&expanded, &tags);
             index.add_sheet(&compiled, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
         }
         Self {
             index,
             keyframes: KeyframesRegistry::new(stylesheets),
             registry: PropertyRegistry::new(stylesheets),
+            containers,
             context,
         }
     }
@@ -122,7 +128,28 @@ impl PreparedStyles {
     ///
     /// `time` is elapsed time since the document animation timeline began.
     pub fn style(&self, dom: &Dom, state: SelectorState, time: Duration) -> ComputedStyles {
-        style_prepared(dom, self, state, time).0
+        style_prepared(dom, self, state, time, &ContainerSizes::default()).0
+    }
+
+    /// Whether any author sheet has an `@container` rule, so that
+    /// [`Self::style_with_containers`] can differ from [`Self::style`].
+    pub fn has_container_queries(&self) -> bool {
+        !self.containers.is_empty()
+    }
+
+    /// Like [`Self::style`], additionally applying `@container` rules whose
+    /// queries hold for the nearest matching container ancestor in `sizes`
+    /// (see the [`crate::container`] docs for the resulting
+    /// style, layout, restyle loop and its limits). With empty `sizes`, no
+    /// container rule applies.
+    pub fn style_with_containers(
+        &self,
+        dom: &Dom,
+        state: SelectorState,
+        time: Duration,
+        sizes: &ContainerSizes,
+    ) -> ComputedStyles {
+        style_prepared(dom, self, state, time, sizes).0
     }
 }
 
@@ -266,7 +293,7 @@ fn style_document_with_stats_context(
     }
 
     let prepared = PreparedStyles::new(stylesheets, context);
-    style_prepared(dom, &prepared, state, time)
+    style_prepared(dom, &prepared, state, time, &ContainerSizes::default())
 }
 
 fn style_prepared(
@@ -274,6 +301,7 @@ fn style_prepared(
     prepared: &PreparedStyles,
     state: SelectorState,
     time: Duration,
+    sizes: &ContainerSizes,
 ) -> (ComputedStyles, CascadeStats) {
     let context = prepared.context;
     let index = &prepared.index;
@@ -288,6 +316,8 @@ fn style_prepared(
         tree: &tree,
         keyframes,
         registry,
+        containers: &prepared.containers,
+        sizes,
         time,
         context,
         initial_color: &initial_color,
@@ -385,6 +415,8 @@ struct CascadeRun<'a> {
     tree: &'a ElementTree<'a>,
     keyframes: &'a KeyframesRegistry,
     registry: &'a PropertyRegistry,
+    containers: &'a [Vec<ContainerQuery>],
+    sizes: &'a ContainerSizes,
     /// Seconds since the origin of the document timeline.
     time: f64,
     context: StyleContext,
@@ -469,6 +501,16 @@ impl CascadeRun<'_> {
             let indexed = &self.index.rules[candidate as usize];
             stats.selectors_checked += 1;
             if !self.tree.matches(&indexed.rule.selector, node_index) {
+                continue;
+            }
+            if let Some(scope) = indexed.rule.container
+                && !container::queries_hold(
+                    &self.containers[scope],
+                    self.dom,
+                    node_index,
+                    self.sizes,
+                )
+            {
                 continue;
             }
             stats.selectors_matched += 1;
@@ -622,59 +664,108 @@ impl CascadeRun<'_> {
     }
 }
 
-fn expand_stylesheet(sheet: &Stylesheet, context: StyleContext) -> Stylesheet {
-    let mut expanded = Stylesheet {
-        source: sheet.source.clone(),
+/// Rules of one style sheet after nesting and conditional groups are
+/// flattened, with the container-query scope of each rule.
+struct Expanded<'a> {
+    rules: Vec<Rule>,
+    /// For each of `rules`, the index in `conditions` of the `@container`
+    /// queries that must hold for it, if it sits inside any.
+    tags: Vec<Option<usize>>,
+    /// Container query sets shared by every sheet of a [`PreparedStyles`].
+    conditions: &'a mut Vec<Vec<ContainerQuery>>,
+}
+
+impl Expanded<'_> {
+    /// The scope inside `scope` of an `@container` rule with `prelude`.
+    fn enter_container(&mut self, scope: Option<usize>, prelude: &str) -> Option<usize> {
+        let mut queries = scope.map_or_else(Vec::new, |scope| self.conditions[scope].clone());
+        queries.push(ContainerQuery::parse(prelude));
+        self.conditions.push(queries);
+        Some(self.conditions.len() - 1)
+    }
+}
+
+fn expand_stylesheet(
+    sheet: &Stylesheet,
+    context: StyleContext,
+    conditions: &mut Vec<Vec<ContainerQuery>>,
+) -> (Stylesheet, Vec<Option<usize>>) {
+    let mut out = Expanded {
         rules: Vec::new(),
+        tags: Vec::new(),
+        conditions,
+    };
+    for rule in &sheet.rules {
+        expand_rule(rule, None, &mut out, None, context);
+    }
+    for at_rule in &sheet.at_rules {
+        expand_nested_at_rule(at_rule, None, &mut out, None, context);
+    }
+    let expanded = Stylesheet {
+        source: sheet.source.clone(),
+        rules: out.rules,
         at_rules: Vec::new(),
         errors: sheet.errors.clone(),
     };
-    for rule in &sheet.rules {
-        expand_rule(rule, None, &mut expanded.rules, context);
+    (expanded, out.tags)
+}
+
+/// Expands `at_rule` into `out` if it applies: `@media` and similar group
+/// rules directly, `@container` with a new container-query scope.
+fn expand_nested_at_rule(
+    at_rule: &AtRule,
+    parent: Option<&str>,
+    out: &mut Expanded,
+    scope: Option<usize>,
+    context: StyleContext,
+) {
+    if at_rule.name == "container" {
+        let scope = out.enter_container(scope, &at_rule.prelude);
+        expand_at_rule(at_rule, parent, out, scope, context);
+    } else if at_rule_applies(at_rule, context) {
+        expand_at_rule(at_rule, parent, out, scope, context);
     }
-    for at_rule in &sheet.at_rules {
-        if at_rule_applies(at_rule, context) {
-            expand_at_rule(at_rule, None, &mut expanded.rules, context);
-        }
-    }
-    expanded
 }
 
 fn expand_at_rule(
     at_rule: &AtRule,
     parent: Option<&str>,
-    output: &mut Vec<Rule>,
+    out: &mut Expanded,
+    scope: Option<usize>,
     context: StyleContext,
 ) {
     for rule in &at_rule.rules {
-        expand_rule(rule, parent, output, context);
+        expand_rule(rule, parent, out, scope, context);
     }
     for nested in &at_rule.at_rules {
-        if at_rule_applies(nested, context) {
-            expand_at_rule(nested, parent, output, context);
-        }
+        expand_nested_at_rule(nested, parent, out, scope, context);
     }
 }
 
-fn expand_rule(rule: &Rule, parent: Option<&str>, output: &mut Vec<Rule>, context: StyleContext) {
+fn expand_rule(
+    rule: &Rule,
+    parent: Option<&str>,
+    out: &mut Expanded,
+    scope: Option<usize>,
+    context: StyleContext,
+) {
     let selector = match parent {
         Some(parent) if rule.selector.0.contains('&') => rule.selector.0.replace('&', parent),
         Some(parent) => format!("{parent} {}", rule.selector.0.trim()),
         None => rule.selector.0.trim().to_owned(),
     };
-    output.push(Rule {
+    out.rules.push(Rule {
         selector: Selector(selector.clone()),
         declarations: rule.declarations.clone(),
         nested_rules: Vec::new(),
         nested_at_rules: Vec::new(),
     });
+    out.tags.push(scope);
     for child in &rule.nested_rules {
-        expand_rule(child, Some(&selector), output, context);
+        expand_rule(child, Some(&selector), out, scope, context);
     }
     for at_rule in &rule.nested_at_rules {
-        if at_rule_applies(at_rule, context) {
-            expand_at_rule(at_rule, Some(&selector), output, context);
-        }
+        expand_nested_at_rule(at_rule, Some(&selector), out, scope, context);
     }
 }
 
