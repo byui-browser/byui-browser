@@ -113,10 +113,8 @@ fn angle(text: &str) -> Option<f32> {
         (n, 0.9)
     } else if let Some(n) = text.strip_suffix("rad") {
         (n, 180.0 / std::f32::consts::PI)
-    } else if let Some(n) = text.strip_suffix("turn") {
-        (n, 360.0)
     } else {
-        return None;
+        (text.strip_suffix("turn")?, 360.0)
     };
     let value = number.trim().parse::<f32>().ok()? * scale;
     value.is_finite().then_some(value)
