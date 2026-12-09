@@ -542,16 +542,14 @@ impl Document {
             return BoundingClientRect::default();
         }
 
-        let length = |id: NodeID, property: &str| {
-            value(id, property).and_then(parse_px).unwrap_or(0.0)
-        };
+        let length =
+            |id: NodeID, property: &str| value(id, property).and_then(parse_px).unwrap_or(0.0);
         let width = length(node, "width");
         let height = length(node, "height");
         let padding_width = length(node, "padding-left") + length(node, "padding-right");
         let padding_height = length(node, "padding-top") + length(node, "padding-bottom");
         let border_width = length(node, "border-left-width") + length(node, "border-right-width");
-        let border_height =
-            length(node, "border-top-width") + length(node, "border-bottom-width");
+        let border_height = length(node, "border-top-width") + length(node, "border-bottom-width");
         let (width, height) = if value(node, "box-sizing") == Some("border-box") {
             (width.max(0.0), height.max(0.0))
         } else {
@@ -575,11 +573,15 @@ impl Document {
                 .as_ref()
                 .and_then(|document| document.get_node(id))
                 .and_then(|data| data.get_parent())
-                .filter(|parent| *parent != self.source_document.as_ref().unwrap().get_root());
+                .filter(|parent| *parent != *self.source_document.as_ref().unwrap().get_root());
         }
 
-        BoundingClientRect { x, y, width, height }
-
+        BoundingClientRect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Implements the CSSOM View `Element.offsetTop` getter for `node`.
@@ -741,11 +743,7 @@ fn parse_px(value: &str) -> Option<f64> {
     value.strip_suffix("px")?.trim().parse().ok()
 }
 
-fn has_layout_box(
-    document: &Document,
-    node: NodeID,
-    styles: &ComputedStyles,
-) -> bool {
+fn has_layout_box(document: &Document, node: NodeID, styles: &ComputedStyles) -> bool {
     document.is_connected(node)
         && !matches!(styles.value_for(node, "display"), Some("none" | "inline"))
 }
@@ -768,14 +766,12 @@ fn offset_parent_node(
     let mut current = source.get_node(node).and_then(|entry| entry.get_parent());
     while let Some(id) = current {
         if let Some(NodeKind::Element(element)) = source.get_node(id).map(|entry| entry.get_kind())
-        {
-            if styles
+            && (styles
                 .value_for(id, "position")
                 .is_some_and(|value| !value.eq_ignore_ascii_case("static"))
-                || element.get_name() == "body"
-            {
-                return Some(id);
-            }
+                || element.get_name() == "body")
+        {
+            return Some(id);
         }
         current = source.get_node(id).and_then(|entry| entry.get_parent());
     }
@@ -812,22 +808,14 @@ fn child_flow_top(
     top
 }
 
-fn has_layout_box_for_tree(
-    source: &HTMLDocument,
-    node: NodeID,
-    styles: &ComputedStyles,
-) -> bool {
+fn has_layout_box_for_tree(source: &HTMLDocument, node: NodeID, styles: &ComputedStyles) -> bool {
     source.get_node(node).is_some_and(|entry| {
         matches!(entry.get_kind(), NodeKind::Element(_))
             && !matches!(styles.value_for(node, "display"), Some("none" | "inline"))
     })
 }
 
-fn border_box_height(
-    source: &HTMLDocument,
-    styles: &crate::style_sheets::ComputedStyles,
-    node: NodeID,
-) -> f64 {
+fn border_box_height(source: &HTMLDocument, styles: &css::ComputedStyles, node: NodeID) -> f64 {
     if !has_layout_box_for_tree(source, node, styles) {
         return 0.0;
     }
