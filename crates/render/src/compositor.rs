@@ -1364,7 +1364,9 @@ impl Compositor {
                         self.draw_items(&mut surface, &mask.items, fonts, images, scale);
                         let alphas = surface
                             .pixels
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|pixel| f32::from(pixel[3]) / 255.0);
                         combined = Some(match combined {
                             None => alphas.collect(),
@@ -1384,7 +1386,7 @@ impl Compositor {
                 }
             }
         }
-        for (pixel, value) in layer.pixels.chunks_exact_mut(4).zip(coverage) {
+        for (pixel, value) in layer.pixels.as_chunks_mut::<4>().0.iter_mut().zip(coverage) {
             if value < 1.0 {
                 pixel[3] = (f32::from(pixel[3]) * value.clamp(0.0, 1.0)).round() as u8;
             }

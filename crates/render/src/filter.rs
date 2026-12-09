@@ -46,7 +46,7 @@ pub(crate) fn apply(
             ),
             _ => {
                 let matrix = color_matrix(filter);
-                for pixel in pixels.chunks_exact_mut(4) {
+                for pixel in pixels.as_chunks_mut::<4>().0.iter_mut() {
                     let input = [
                         f32::from(pixel[0]) / 255.0,
                         f32::from(pixel[1]) / 255.0,
@@ -200,7 +200,9 @@ fn color_matrix(filter: &FilterFunction) -> [[f32; 5]; 4] {
 
 fn premultiplied(pixels: &[u8]) -> Vec<f32> {
     pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| {
             let alpha = f32::from(p[3]) / 255.0;
             [
@@ -214,7 +216,12 @@ fn premultiplied(pixels: &[u8]) -> Vec<f32> {
 }
 
 fn unpremultiply(buffer: &[f32], pixels: &mut [u8]) {
-    for (source, pixel) in buffer.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+    for (source, pixel) in buffer
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels.as_chunks_mut::<4>().0.iter_mut())
+    {
         let alpha = source[3] / 255.0;
         if alpha <= 0.0 {
             pixel.copy_from_slice(&[0, 0, 0, 0]);
@@ -306,7 +313,12 @@ fn drop_shadow(
     }
     blur(&mut mask, width, height, sigma);
     let tint = f32::from(color[3]) / 255.0;
-    for (pixel, shadow) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    for (pixel, shadow) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.as_chunks::<4>().0.iter())
+    {
         let shadow_alpha = shadow[3] / 255.0 * tint;
         let source_alpha = f32::from(pixel[3]) / 255.0;
         let out_alpha = source_alpha + shadow_alpha * (1.0 - source_alpha);
