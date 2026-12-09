@@ -92,6 +92,33 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+/// `Math.round`: rounds half-way cases toward +Infinity and keeps `-0`.
+fn js_round(value: f64) -> f64 {
+    if !value.is_finite() || value.fract() == 0.0 {
+        return value;
+    }
+    let floor = value.floor();
+    let rounded = if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    if rounded == 0.0 && value < 0.0 {
+        -0.0
+    } else {
+        rounded
+    }
+}
+
+/// `Math.clz32`: leading zero bits of the argument's `ToUint32` value.
+fn clz32(value: f64) -> f64 {
+    f64::from(
+        to_int32(&Value::Number(value))
+            .cast_unsigned()
+            .leading_zeros(),
+    )
+}
+
 fn math_namespace() -> Object {
     let math = Object::new();
     for (name, value) in [
@@ -109,7 +136,11 @@ fn math_namespace() -> Object {
         ("abs", f64::abs as fn(f64) -> f64),
         ("floor", f64::floor),
         ("ceil", f64::ceil),
-        ("round", f64::round),
+        ("round", js_round),
+        ("clz32", clz32),
+        ("asin", f64::asin),
+        ("atan", f64::atan),
+        ("log2", f64::log2),
         ("trunc", f64::trunc),
         ("sqrt", f64::sqrt),
         ("sin", f64::sin),
