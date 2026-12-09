@@ -265,10 +265,31 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
     if let Some(value) = init.get("headers") {
         crate::request::apply_headers_init(request, &value)?;
     }
-    if let Some(Value::String(body)) = init.get("body") {
-        request
-            .set_body(Some(net::Body::from_bytes(body.as_bytes().to_vec())))
-            .map_err(|error| JsError::new(error.to_string()))?;
+    match init.get("body") {
+        Some(Value::String(body)) => {
+            request
+                .set_body(Some(net::Body::from_bytes(body.as_bytes().to_vec())))
+                .map_err(|error| JsError::new(error.to_string()))?;
+        }
+        Some(value) => {
+            if let Some((bytes, content_type)) = crate::form_data::encode_body(&value) {
+                request
+                    .set_body(Some(net::Body::from_bytes(bytes)))
+                    .map_err(|error| JsError::new(error.to_string()))?;
+                if let Some(content_type) = content_type
+                    && request.headers().get("content-type").is_none()
+                {
+                    request
+                        .append_header(
+                            net::HeaderName::from_static("content-type"),
+                            net::HeaderValue::from_str(&content_type)
+                                .map_err(|error| JsError::new(error.to_string()))?,
+                        )
+                        .map_err(|error| JsError::new(error.to_string()))?;
+                }
+            }
+        }
+        None => {}
     }
     if let Some(value) = init.get("mode") {
         let Value::String(mode) = value else {

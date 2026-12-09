@@ -15,7 +15,9 @@
 //! - `upload` is an inert object, `timeout` is stored but not enforced, and
 //!   `abort()` cannot cancel a request already running: it only suppresses
 //!   the events of a queued one.
-//! - Request bodies are sent as strings (`ToString` of the argument).
+//! - Request bodies are sent as strings (`ToString` of the argument), except
+//!   `FormData`, `Blob`/`File`, and `URLSearchParams`, which are serialized
+//!   with their natural bytes and `Content-Type`.
 //! - `sendBeacon()` queues a `POST` the same way and always returns `true`
 //!   for a parsable URL; its outcome is not reported to the page.
 
@@ -77,7 +79,7 @@ impl Network {
         method: &str,
         url: &str,
         headers: &[(String, String)],
-        body: Option<String>,
+        body: Option<Vec<u8>>,
     ) -> Result<Completed, String> {
         let mut request = Request::get(url);
         if let Some(base_url) = &self.base_url {
@@ -96,13 +98,15 @@ impl Network {
             header_object.set(name.clone(), Value::String(value.clone()));
         }
         init.set("headers", Value::Object(header_object));
+        crate::fetch::apply_init(&mut request, Some(&Value::Object(init)))
+            .map_err(|error| error.to_string())?;
         if let Some(body) = body
             && !matches!(method, "GET" | "HEAD")
         {
-            init.set("body", Value::String(body));
+            request
+                .set_body(Some(net::Body::from_bytes(body)))
+                .map_err(|error| error.to_string())?;
         }
-        crate::fetch::apply_init(&mut request, Some(&Value::Object(init)))
-            .map_err(|error| error.to_string())?;
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|error| format!("unable to start network runtime: {error}"))?;
         let response = runtime
@@ -256,7 +260,10 @@ fn send_beacon(
         .map_err(|error| JsError::new(format!("TypeError: invalid beacon URL: {error}")))?;
     let body = match arguments.get(1) {
         None | Some(Value::Undefined | Value::Null) => None,
-        Some(value) => Some(value.to_string()),
+        Some(value) => Some(
+            crate::form_data::encode_body(value)
+                .map_or_else(|| value.to_string().into_bytes(), |(bytes, _)| bytes),
+        ),
     };
     let network = network.clone();
     let task = move || {
@@ -269,7 +276,10 @@ fn send_beacon(
 }
 
 /// Runs `task` from a zero-delay timer, or immediately without timers.
-fn queue(set_timeout: Option<&Function>, task: impl Fn() + Send + Sync + 'static) -> JsResult<()> {
+pub(crate) fn queue(
+    set_timeout: Option<&Function>,
+    task: impl Fn() + Send + Sync + 'static,
+) -> JsResult<()> {
     match set_timeout {
         Some(set_timeout) => {
             let callback = Function::from_host(
@@ -476,7 +486,8 @@ fn new_request(
     object.set_method(
         "send",
         Arc::new(move |arguments| {
-            let (method, url, headers, asynchronous, generation) = {
+            let encoded = arguments.first().and_then(crate::form_data::encode_body);
+            let (method, url, mut headers, asynchronous, generation) = {
                 let mut state = send_state.lock().unwrap();
                 if state.method.is_empty() || state.sent {
                     return Err(JsError::new(
@@ -492,9 +503,19 @@ fn new_request(
                     state.generation,
                 )
             };
-            let body = match arguments.first() {
-                None | Some(Value::Undefined | Value::Null) => None,
-                Some(value) => Some(value.to_string()),
+            let body = match (arguments.first(), encoded) {
+                (None | Some(Value::Undefined | Value::Null), _) => None,
+                (_, Some((bytes, content_type))) => {
+                    if let Some(content_type) = content_type
+                        && !headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.push(("Content-Type".to_owned(), content_type));
+                    }
+                    Some(bytes)
+                }
+                (Some(value), None) => Some(value.to_string().into_bytes()),
             };
             let Some(object) = send_object.upgrade() else {
                 return Ok(Value::Undefined);

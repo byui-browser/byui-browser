@@ -254,8 +254,10 @@ fn json_body(value: Option<&Value>) -> JsResult<Vec<u8>> {
 }
 
 fn construct(arguments: &[Value]) -> JsResult<Value> {
+    let encoded = arguments.first().and_then(crate::form_data::encode_body);
     let body = match arguments.first() {
         None | Some(Value::Null) | Some(Value::Undefined) => None,
+        Some(_) if encoded.is_some() => encoded.as_ref().map(|(bytes, _)| bytes.clone()),
         Some(Value::String(value)) => Some(value.as_bytes().to_vec()),
         Some(value @ Value::Object(object)) => Some(
             object
@@ -283,7 +285,13 @@ fn construct(arguments: &[Value]) -> JsResult<Value> {
     }
     let status_text = status_text(init.and_then(|value| value.get("statusText")).as_ref())?;
     let headers_value = init.and_then(|value| value.get("headers"));
-    let headers = header_list(headers_value.as_ref())?;
+    let mut headers = header_list(headers_value.as_ref())?;
+    if let Some((_, Some(content_type))) = &encoded
+        && headers.get("content-type").is_none()
+    {
+        // `set_str` fails only for invalid values; generated types are valid.
+        let _ = headers.set_str("content-type", content_type);
+    }
     Ok(Value::Object(make_response(
         body,
         status,

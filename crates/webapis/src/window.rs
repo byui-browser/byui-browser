@@ -1099,6 +1099,8 @@ fn register_window_object(
     crate::url::register(realm)?;
     crate::headers::register(realm, &window)?;
     crate::blob::register(realm)?;
+    crate::form_data::register(realm)?;
+    crate::file_reader::register(realm, &window)?;
     crate::response::register(realm, &window, &location)?;
     if let Some(console) = realm.registered_global_value("console") {
         window.set_read_only("console", console);
