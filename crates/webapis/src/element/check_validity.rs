@@ -7,19 +7,19 @@ use html::{Attribute, NodeID, NodeKind};
 use js::{Object, Value};
 
 use crate::document::Document;
+use crate::element::form_submission::form_owner;
+use crate::element::options::option_nodes_from_source;
 use crate::element::{Element, element_object};
 use crate::event::{dispatch_event_at, event_object};
 
-/// Installs `HTMLFormElement.checkValidity()` and `reportValidity()` on form
-/// elements.
+/// Installs `HTMLFormElement.checkValidity()`, `reportValidity()`, and
+/// `submit()` on form elements.
 ///
 /// Both methods validate the associated controls, dispatching a non-bubbling
 /// `invalid` event at every invalid control before returning the aggregate
 /// result. `reportValidity()` has the same observable behavior as
 /// `checkValidity()` in this engine because it does not yet have a browser UI
-/// validity bubble to display. `submit()` and `requestSubmit()` are installed
-/// by the form submission module. Other element types do not expose these
-/// form-only methods.
+/// validity bubble to display. The submission methods are installed separately.
 pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<Document>>) {
     if element.local_name != "form" {
         return;
@@ -32,8 +32,7 @@ pub(super) fn install(object: &Object, element: &Element, document: &Arc<Mutex<D
     }
 }
 
-/// Validates the controls `form` owns, firing `invalid` at each invalid one,
-/// and returns whether all of them are valid.
+/// Validates the form's current controls and fires an invalid event for each failure.
 pub(super) fn validate_form(document: &Arc<Mutex<Document>>, form: NodeID) -> js::JsResult<Value> {
     let (snapshot, invalid) = {
         let document = document.lock().unwrap();
@@ -72,15 +71,7 @@ pub(super) fn validate_input(
         let mut document = document.lock().unwrap();
         let value = document.input_value(input);
         let snapshot = document.clone();
-        let invalid = snapshot.html_document().is_some_and(|source| {
-            is_invalid_control(
-                source,
-                input,
-                &[input],
-                value.as_deref(),
-                snapshot.input_custom_validity(input).is_some(),
-            )
-        });
+        let invalid = is_invalid_control(&snapshot, input, &[input], value.as_deref());
         (snapshot, invalid)
     };
 
@@ -104,36 +95,18 @@ fn invalid_controls(document: &Document, form: NodeID) -> Vec<NodeID> {
     let Some(source) = document.html_document() else {
         return Vec::new();
     };
-    let Some(form_element) = source
-        .get_node(form)
-        .and_then(|node| match node.get_kind() {
-            NodeKind::Element(element) => Some(element),
-            _ => None,
-        })
-    else {
-        return Vec::new();
-    };
-
-    let form_id = attribute(form_element.get_attributes(), "id");
     let mut controls = Vec::new();
-    collect_controls(
-        source,
-        *source.get_root(),
-        form,
-        form_id.as_deref(),
-        &mut controls,
-    );
+    collect_controls(source, *source.get_root(), form, &mut controls);
 
     controls
         .iter()
         .copied()
         .filter(|node| {
             is_invalid_control(
-                source,
+                document,
                 *node,
                 &controls,
-                None,
-                document.input_custom_validity(*node).is_some(),
+                document.dirty_input_value(*node),
             )
         })
         .collect()
@@ -143,56 +116,32 @@ fn collect_controls(
     source: &html::HTMLDocument,
     node: NodeID,
     form: NodeID,
-    form_id: Option<&str>,
     controls: &mut Vec<NodeID>,
 ) {
     let Some(entry) = source.get_node(node) else {
         return;
     };
-    if let NodeKind::Element(element) = entry.get_kind() {
-        let listed = matches!(
-            element.get_name().as_str(),
-            "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
-        );
-        let has_form_owner = element
-            .get_attributes()
-            .iter()
-            .find(|attribute| attribute.get_name() == "form")
-            .map_or(form == nearest_form(source, node), |attribute| {
-                form_id.is_some_and(|id| attribute.get_value() == id)
-            });
-        if listed && has_form_owner {
-            controls.push(node);
-        }
+    if let NodeKind::Element(element) = entry.get_kind()
+        && matches!(element.get_name().as_str(), "input" | "select" | "textarea")
+        && *element.get_namespace() == html::Namespace::Html
+        && form_owner(source, node) == Some(form)
+    {
+        controls.push(node);
     }
     for child in entry.get_children() {
-        collect_controls(source, *child, form, form_id, controls);
+        collect_controls(source, *child, form, controls);
     }
-}
-
-fn nearest_form(source: &html::HTMLDocument, node: NodeID) -> NodeID {
-    let mut current = source.get_node(node).and_then(|entry| entry.get_parent());
-    while let Some(candidate) = current {
-        if source
-            .get_node(candidate)
-            .is_some_and(|entry| matches!(entry.get_kind(), NodeKind::Element(element) if element.get_name() == "form"))
-        {
-            return candidate;
-        }
-        current = source
-            .get_node(candidate)
-            .and_then(|entry| entry.get_parent());
-    }
-    NodeID::new(usize::MAX)
 }
 
 fn is_invalid_control(
-    source: &html::HTMLDocument,
+    document: &Document,
     node: NodeID,
     controls: &[NodeID],
     current_value: Option<&str>,
-    custom_error: bool,
 ) -> bool {
+    let Some(source) = document.html_document() else {
+        return false;
+    };
     let Some(entry) = source.get_node(node) else {
         return false;
     };
@@ -202,18 +151,22 @@ fn is_invalid_control(
     let name = element.get_name().as_str();
     if !matches!(name, "input" | "select" | "textarea")
         || is_barred(element)
-        || is_disabled(source, node)
+        || is_disabled_or_in_datalist(source, node)
     {
         return false;
     }
-    if custom_error {
+    if document.input_custom_validity(node).is_some() {
         return true;
+    }
+
+    let required = has_attribute(element.get_attributes(), "required");
+    if name == "select" {
+        return required && select_value_missing(document, source, node, element);
     }
 
     let value = current_value
         .map(str::to_owned)
         .unwrap_or_else(|| control_value(source, node, element));
-    let required = has_attribute(element.get_attributes(), "required");
     if required && is_required_missing(source, element, &value, node, controls) {
         return true;
     }
@@ -349,8 +302,17 @@ fn is_required_missing(
         let input_type = attribute(element.get_attributes(), "type")
             .unwrap_or_else(|| "text".to_owned())
             .to_ascii_lowercase();
-        if matches!(input_type.as_str(), "checkbox" | "radio") {
+        if input_type == "checkbox" {
+            return !has_attribute(element.get_attributes(), "checked");
+        }
+        if input_type == "radio" {
+            if has_attribute(element.get_attributes(), "checked") {
+                return false;
+            }
             let group = attribute(element.get_attributes(), "name");
+            let Some(group) = group.as_deref().filter(|name| !name.is_empty()) else {
+                return true;
+            };
             return !controls.iter().any(|candidate| {
                 *candidate != node
                     && source.get_node(*candidate).is_some_and(|entry| {
@@ -358,10 +320,10 @@ fn is_required_missing(
                             if other.get_name() == "input"
                                 && attribute(other.get_attributes(), "type")
                                     .is_some_and(|kind| kind.eq_ignore_ascii_case(&input_type))
-                                && attribute(other.get_attributes(), "name") == group
+                                && attribute(other.get_attributes(), "name").as_deref() == Some(group)
                                 && has_attribute(other.get_attributes(), "checked"))
                     })
-            }) && !has_attribute(element.get_attributes(), "checked");
+            });
         }
     }
     value.is_empty()
@@ -370,44 +332,69 @@ fn is_required_missing(
 fn control_value(source: &html::HTMLDocument, node: NodeID, element: &html::ElementData) -> String {
     match element.get_name().as_str() {
         "textarea" => source.text_content(node).unwrap_or_default(),
-        "select" => selected_value(source, node),
         _ => attribute(element.get_attributes(), "value").unwrap_or_default(),
     }
 }
 
-fn selected_value(source: &html::HTMLDocument, select: NodeID) -> String {
-    let Some(node) = source.get_node(select) else {
-        return String::new();
-    };
-    for child in node.get_children() {
-        let Some(option) = source.get_node(*child) else {
-            continue;
-        };
-        if let NodeKind::Element(element) = option.get_kind()
-            && element.get_name() == "option"
-            && has_attribute(element.get_attributes(), "selected")
-        {
-            return attribute(element.get_attributes(), "value")
-                .or_else(|| source.text_content(*child))
-                .unwrap_or_default();
-        }
-    }
-    String::new()
+fn select_value_missing(
+    document: &Document,
+    source: &html::HTMLDocument,
+    select: NodeID,
+    element: &html::ElementData,
+) -> bool {
+    let options = option_nodes_from_source(source, select);
+    let attributes = element.get_attributes();
+    let is_single_row = !has_attribute(attributes, "multiple")
+        && attribute(attributes, "size")
+            .and_then(|size| size.parse::<u32>().ok())
+            .is_none_or(|size| size <= 1);
+    let placeholder = options.first().copied().filter(|first| {
+        is_single_row
+            && source.get_node(*first).is_some_and(|node| {
+                node.get_parent() == Some(select)
+                    && matches!(node.get_kind(), NodeKind::Element(option)
+                    if attribute(option.get_attributes(), "value").map_or_else(
+                        || source.text_content(*first).unwrap_or_default().trim().is_empty(),
+                        |value| value.is_empty(),
+                    ))
+            })
+    });
+    !options
+        .into_iter()
+        .any(|option| Some(option) != placeholder && document.option_selected(option))
 }
 
-fn is_disabled(source: &html::HTMLDocument, node: NodeID) -> bool {
+fn is_disabled_or_in_datalist(source: &html::HTMLDocument, node: NodeID) -> bool {
     let mut current = Some(node);
+    let mut child = None;
     while let Some(candidate) = current {
-        if source.get_node(candidate).is_some_and(|entry| {
-            matches!(entry.get_kind(), NodeKind::Element(element)
-                if has_attribute(element.get_attributes(), "disabled")
-                    && (candidate == node || element.get_name() == "fieldset"))
-        }) {
-            return true;
+        let Some(entry) = source.get_node(candidate) else {
+            break;
+        };
+        if let NodeKind::Element(element) = entry.get_kind()
+            && *element.get_namespace() == html::Namespace::Html
+        {
+            if element.get_name() == "datalist" {
+                return true;
+            }
+            if has_attribute(element.get_attributes(), "disabled")
+                && (candidate == node || element.get_name() == "fieldset")
+            {
+                let first_legend = || {
+                    entry.get_children().iter().copied().find(|id| {
+                        source.get_node(*id).is_some_and(|child| {
+                            matches!(child.get_kind(), NodeKind::Element(data)
+                                if data.get_name() == "legend" && *data.get_namespace() == html::Namespace::Html)
+                        })
+                    })
+                };
+                if child.is_none() || child != first_legend() {
+                    return true;
+                }
+            }
         }
-        current = source
-            .get_node(candidate)
-            .and_then(|entry| entry.get_parent());
+        child = current;
+        current = entry.get_parent();
     }
     false
 }

@@ -4,7 +4,7 @@ use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
-use super::{Blob, Body, BodyPhase, FormData, RequestError, form_data, metadata};
+use super::{Blob, Body, BodyPhase, FormData, RequestError, metadata};
 
 impl Body {
     /// Claims this body for one of the consuming helper methods.
@@ -86,6 +86,6 @@ impl Body {
             .to_str()
             .map_err(|_| RequestError::BodyFormData("invalid Content-Type".into()))?;
         let bytes = self.bytes().await?;
-        form_data::parse(content_type, &bytes)
+        FormData::from_bytes(content_type, &bytes)
     }
 }

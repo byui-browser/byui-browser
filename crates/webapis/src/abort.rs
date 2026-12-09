@@ -21,6 +21,7 @@ use crate::interfaces;
 struct SignalState {
     object: js::WeakObject,
     target: EventTargetRef,
+    network_controller: net::AbortController,
     /// Signals created by `AbortSignal.any()` that follow this one.
     dependents: Mutex<Vec<(js::WeakObject, Arc<SignalState>)>>,
 }
@@ -111,6 +112,7 @@ fn abort(state: &Arc<SignalState>, reason: Value) {
     }
     object.set("aborted", Value::Boolean(true));
     object.set("reason", reason.clone());
+    state.network_controller.abort();
     let dependents = std::mem::take(&mut *state.dependents.lock().unwrap());
     interfaces::fire_simple_event(&state.target, &object, "abort");
     for (_, dependent) in dependents {
@@ -145,6 +147,7 @@ impl Abort {
         let state = Arc::new(SignalState {
             object: object.downgrade(),
             target,
+            network_controller: net::AbortController::new(),
             dependents: Mutex::new(Vec::new()),
         });
         object.set_internal(Arc::clone(&state));
@@ -158,6 +161,12 @@ fn signal_state(value: &Value) -> Option<Arc<SignalState>> {
         Value::Object(object) => object.internal::<SignalState>(),
         _ => None,
     }
+}
+
+/// Returns the network cancellation signal represented by a JavaScript
+/// `AbortSignal`, when `value` is one of this binding's signals.
+pub(crate) fn network_signal(value: &Value) -> Option<net::AbortSignal> {
+    signal_state(value).map(|state| state.network_controller.signal())
 }
 
 /// Registers `AbortController`, `AbortSignal`, and `DOMException`.
