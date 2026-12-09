@@ -456,3 +456,47 @@ fn transformed_content_scrolled_into_view_is_painted() {
     let frame = Compositor::new(WIDTH, HEIGHT).compose_paint(&list);
     assert_pixel(&frame, 10, 30, RED);
 }
+
+#[test]
+fn individual_translate_and_scale_render_like_transform_functions() {
+    let html = "<div id=t></div>";
+    let base = "#t { width: 20px; height: 20px; background-color: red;";
+    let render_with = |decl: &str| render(html, &format!("{base} {decl} }}"));
+    assert_eq!(
+        render_with("translate: 30px 10px"),
+        render_with("transform: translate(30px, 10px)")
+    );
+    assert_eq!(
+        render_with("scale: 2; transform-origin: left top"),
+        render_with("transform: scale(2); transform-origin: left top")
+    );
+    assert_eq!(
+        render_with("scale: 2 1; transform-origin: left top"),
+        render_with("transform: scale(2, 1); transform-origin: left top")
+    );
+    assert_pixel(&render_with("translate: none"), 1, 1, RED);
+    // Spec order: translate, rotate, scale, then transform.
+    assert_eq!(
+        render_with("transform: rotate(10deg); scale: 2; rotate: 30deg; translate: 5px"),
+        render_with("transform: translate(5px) rotate(30deg) scale(2) rotate(10deg)")
+    );
+}
+
+#[test]
+fn contain_paint_clips_to_the_padding_box_and_holds_absolutes() {
+    let html = "<div id=t><div id=c></div></div>";
+    let css = |contain: &str| {
+        format!(
+            "#t {{ width: 20px; height: 20px; {contain} }}
+             #c {{ position: absolute; left: 0; top: 0; width: 60px; height: 60px; background-color: red }}"
+        )
+    };
+    assert_pixel(&render(html, &css("")), 50, 50, RED);
+    for contain in ["contain: paint", "contain: strict", "contain: content"] {
+        let frame = render(html, &css(contain));
+        assert_pixel(&frame, 10, 10, RED);
+        assert_pixel(&frame, 50, 50, WHITE);
+    }
+    // `layout` alone is the containing block but does not clip.
+    assert_pixel(&render(html, &css("contain: layout")), 50, 50, RED);
+}

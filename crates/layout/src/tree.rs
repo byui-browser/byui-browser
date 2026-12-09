@@ -87,6 +87,10 @@ pub struct BoxStyle {
     pub clip_x: bool,
     /// Whether descendants are clipped vertically at the padding box.
     pub clip_y: bool,
+    /// Whether the box is the containing block of absolutely positioned
+    /// descendants only because of `contain: layout` or `contain: paint`
+    /// (positioned and transformed boxes are recognized by other means).
+    pub contains_absolute: bool,
     /// Whether the legacy `-webkit-overflow-scrolling: touch` value creates
     /// a stacking context. Touch momentum scrolling is not modeled.
     pub webkit_overflow_scrolling_touch: bool,
@@ -131,6 +135,7 @@ impl Default for BoxStyle {
             paints_atomically: false,
             clip_x: false,
             clip_y: false,
+            contains_absolute: false,
             webkit_overflow_scrolling_touch: false,
             native_control_frame: false,
             object_fit: crate::ObjectFit::Fill,
@@ -717,6 +722,7 @@ impl Clips {
         };
         let contains_absolute = layout_box.placement.is_positioned()
             || layout_box.style.transform.is_some()
+            || layout_box.style.contains_absolute
             || layout_box.kind == BoxKind::Viewport;
         Self {
             flow,

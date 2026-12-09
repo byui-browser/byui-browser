@@ -2009,7 +2009,7 @@ impl Context<'_> {
                 x: 0.0,
                 y: 0.0,
             };
-            if !style.is_positioned() || block.style.position == Position::Fixed {
+            if !style.contains_absolute() || block.style.position == Position::Fixed {
                 absolutes.push(pending);
                 continue;
             }
