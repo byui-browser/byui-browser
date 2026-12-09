@@ -22,6 +22,7 @@ pub mod animation;
 mod background;
 mod cascade;
 mod color;
+mod color_mix;
 mod computed;
 pub mod fonts;
 pub mod grid;
@@ -45,6 +46,7 @@ pub use cascade::{
     style_document_with_state_context_at,
 };
 pub use color::{CssColor, parse_color};
+pub use color_mix::{resolve_color_functions, resolve_color_mix};
 pub use computed::{ComputedStyles, PseudoElement};
 pub use fonts::{FontFaceRule, FontSource, font_face_rules, parse_font_family_list};
 pub use matching::{SelectorMatcher, SelectorState};

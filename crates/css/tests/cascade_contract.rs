@@ -515,3 +515,23 @@ fn wide_documents_inherit_per_parent_and_keep_document_order() {
         );
     }
 }
+
+#[test]
+fn color_mix_resolves_after_var_substitution_and_current_color() {
+    let document = parse_raw_html("<p id='target'>Hello</p>");
+    let sheet = parse_stylesheet(
+        "p { --a: red; color: #000000; \
+         background-color: color-mix(in srgb, var(--a) 50%, blue); \
+         border-top-color: color-mix(in srgb, currentcolor, white); }",
+    );
+    let styles = style_document(&document, &[sheet]);
+    let node = document.get_element_by_id("target").unwrap();
+    assert_eq!(
+        styles.color_for(node, "background-color"),
+        css::parse_color("rgb(128, 0, 128)")
+    );
+    assert_eq!(
+        styles.color_for(node, "border-top-color"),
+        css::parse_color("rgb(128, 128, 128)")
+    );
+}

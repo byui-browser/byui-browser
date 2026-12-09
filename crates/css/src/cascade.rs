@@ -1170,6 +1170,15 @@ fn resolve_computed_values(properties: &mut BTreeMap<String, String>) {
         {
             value = resolved;
         }
+        if !property.starts_with("--") && value.to_ascii_lowercase().contains("color-mix(") {
+            // `currentcolor` inside color-mix() is this element's own color;
+            // the `color` property itself has no earlier value to use.
+            let current = (property != "color")
+                .then(|| properties.get("color"))
+                .flatten()
+                .map(|color| crate::resolve_color_functions(color, None));
+            value = crate::resolve_color_functions(&value, current.as_deref());
+        }
         properties.insert(property, value);
     }
 }
