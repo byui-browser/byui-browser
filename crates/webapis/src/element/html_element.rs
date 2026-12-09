@@ -333,30 +333,26 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
     object.set_method(
         "getClientRects",
         Arc::new(move |_| {
-            let bounds = rects_document.lock().unwrap().bounding_client_rect(node);
+            let bounds = rects_document.lock().unwrap().client_rects(node);
             let list = Object::new();
-            let count = if bounds.width > 0.0 || bounds.height > 0.0 {
+            let count = bounds.len();
+            for (index, bounds) in bounds.into_iter().enumerate() {
                 let value = Value::Object(rect(bounds.x, bounds.y, bounds.width, bounds.height));
-                list.set("0", value.clone());
-                list.set_method(
-                    "item",
-                    Arc::new(move |arguments| {
-                        let index = arguments
-                            .first()
-                            .and_then(|value| value.to_string().parse::<usize>().ok());
-                        Ok(if index == Some(0) {
-                            value.clone()
-                        } else {
-                            Value::Null
-                        })
-                    }),
-                );
-                1.0
-            } else {
-                list.set_method("item", Arc::new(|_| Ok(Value::Null)));
-                0.0
-            };
-            list.set("length", Value::Number(count));
+                list.set(index.to_string(), value);
+            }
+            let items = list.clone();
+            list.set_method(
+                "item",
+                Arc::new(move |arguments| {
+                    let index = arguments
+                        .first()
+                        .and_then(|value| value.to_string().parse::<usize>().ok());
+                    Ok(index
+                        .and_then(|index| items.get(&index.to_string()))
+                        .unwrap_or(Value::Null))
+                }),
+            );
+            list.set("length", Value::Number(count as f64));
             Ok(Value::Object(list))
         }),
     );
@@ -580,6 +576,42 @@ mod tests {
                 "document.getElementById('hidden').getClientRects().length"
             ),
             Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn get_client_rects_includes_zero_size_block_boxes() {
+        let realm = realm_with("<div id='zero' style='width: 0px; height: 0px'></div>");
+        assert_eq!(
+            eval(
+                &realm,
+                "var list = document.getElementById('zero').getClientRects(); list.length + ',' + list.item(0).width + ',' + list.item(0).height"
+            ),
+            Value::String("1,0,0".into())
+        );
+    }
+
+    #[test]
+    fn get_bounding_client_rect_returns_zero_size_fragment() {
+        let realm = realm_with("<div id='zero' style='width: 0px; height: 0px'></div>");
+        assert_eq!(
+            eval(
+                &realm,
+                "var r = document.getElementById('zero').getBoundingClientRect(); r.width + ',' + r.height"
+            ),
+            Value::String("0,0".into())
+        );
+    }
+
+    #[test]
+    fn get_client_rects_keeps_zero_sized_block_fragment() {
+        let realm = realm_with("<div id='zero' style='width: 0; height: 0'></div>");
+        assert_eq!(
+            eval(
+                &realm,
+                "var e = document.getElementById('zero'); var list = e.getClientRects(); var r = list.item(0); list.length + ',' + r.width + ',' + r.height + ',' + e.getBoundingClientRect().width + ',' + e.getBoundingClientRect().height"
+            ),
+            Value::String("1,0,0,0,0".into())
         );
     }
 

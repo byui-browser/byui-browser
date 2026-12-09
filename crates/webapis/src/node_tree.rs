@@ -524,22 +524,26 @@ impl Document {
         }
     }
 
-    /// Implements the CSSOM View `getBoundingClientRect()` algorithm for the
-    /// layout information available to script bindings.
+    /// Returns the supported client-rect fragments for `node`.
     ///
     /// The result is the connected element's border box.  `display:none`,
     /// detached, and inline elements have no supported layout box and return
     /// an empty rectangle.  Absolute and relative `left`/`top` offsets are
     /// accumulated through element ancestors; normal-flow layout and viewport
     /// scrolling are not yet represented by the Command Node bridge.
-    pub fn bounding_client_rect(&self, node: NodeID) -> BoundingClientRect {
+    ///
+    /// The Command Node layout bridge currently exposes one border-box
+    /// fragment for connected block boxes. A zero-sized block still has a
+    /// fragment, while detached, `display:none`, and unsupported inline boxes
+    /// have no fragments.
+    pub fn client_rects(&self, node: NodeID) -> Vec<BoundingClientRect> {
         if !self.is_connected(node) {
-            return BoundingClientRect::default();
+            return Vec::new();
         }
         let styles = self.computed_styles();
         let value = |id: NodeID, property: &str| styles.value_for(id, property);
         if matches!(value(node, "display"), Some("none" | "inline")) {
-            return BoundingClientRect::default();
+            return Vec::new();
         }
 
         let length =
@@ -576,11 +580,54 @@ impl Document {
                 .filter(|parent| *parent != *self.source_document.as_ref().unwrap().get_root());
         }
 
-        BoundingClientRect {
+        vec![BoundingClientRect {
             x,
             y,
             width,
             height,
+        }]
+    }
+
+    /// Implements the CSSOM View bounding-box algorithm for the layout
+    /// information available to script bindings.
+    ///
+    /// The bounding rectangle is the union of non-empty client-rect
+    /// fragments. If every fragment is empty, the first fragment is returned;
+    /// with no fragments, an all-zero rectangle is returned.
+    pub fn bounding_client_rect(&self, node: NodeID) -> BoundingClientRect {
+        let rects = self.client_rects(node);
+        let Some(first) = rects.first().copied() else {
+            return BoundingClientRect::default();
+        };
+        let non_empty = rects
+            .iter()
+            .copied()
+            .filter(|rect| rect.width != 0.0 || rect.height != 0.0)
+            .collect::<Vec<_>>();
+        if non_empty.is_empty() {
+            return first;
+        }
+        let left = non_empty
+            .iter()
+            .map(|rect| rect.x)
+            .fold(f64::INFINITY, f64::min);
+        let top = non_empty
+            .iter()
+            .map(|rect| rect.y)
+            .fold(f64::INFINITY, f64::min);
+        let right = non_empty
+            .iter()
+            .map(|rect| rect.right())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let bottom = non_empty
+            .iter()
+            .map(|rect| rect.bottom())
+            .fold(f64::NEG_INFINITY, f64::max);
+        BoundingClientRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
         }
     }
 
