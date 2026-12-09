@@ -542,6 +542,21 @@ impl Document {
         style_px(&styles, node, "border-top-width").round()
     }
 
+    /// Implements the CSSOM View `Element.clientLeft` getter for `node`.
+    ///
+    /// The value is the physical left border width in CSS pixels, rounded to
+    /// an integer. Scrollbars are not yet modeled by the Command Node bridge,
+    /// so no scrollbar width is added. Detached elements and elements without
+    /// a supported layout box (`display: none` or `display: inline`) return
+    /// `0`.
+    pub fn client_left(&self, node: NodeID) -> f64 {
+        let styles = self.computed_styles();
+        if !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+        style_px(&styles, node, "border-left-width").round()
+    }
+
     /// Implements the CSSOM View `Element.offsetHeight` getter for `node`.
     ///
     /// The result is the height of the supported first border box in CSS

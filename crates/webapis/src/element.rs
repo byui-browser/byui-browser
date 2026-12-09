@@ -432,6 +432,19 @@ fn define_element_properties(object: &Object, element: &Element, document: &Arc<
         None,
     );
 
+    // CSSOM View §6: clientLeft is the physical left border width plus any
+    // scrollbar occupying the space between the left padding and border
+    // edges. The Command Node bridge does not currently model scrollbars.
+    let client_left_document = document.clone();
+    object.define_accessor(
+        "clientLeft",
+        Arc::new(move || {
+            let client_left = client_left_document.lock().unwrap().client_left(node);
+            Ok(Value::Number(client_left))
+        }),
+        None,
+    );
+
     // CSSOM View §7: offsetHeight is the integer height of the first border
     // box. The Command Node bridge supplies the supported border-box model;
     // detached, display:none, and inline elements have no associated box.
@@ -1226,6 +1239,32 @@ mod tests {
         );
         assert_eq!(
             eval(&mut realm, "document.createElement('div').clientTop"),
+            Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn element_client_left_reports_physical_left_border_or_zero_without_a_box() {
+        let mut realm = realm_with(
+            "<div id='ltr' style='border-left: 3px solid; border-right: 7px solid'></div>\
+             <div id='rtl' style='direction: rtl; border-left: 3px solid; border-right: 7px solid'></div>\
+             <span id='inline' style='display: inline; border-left: 9px solid'></span>",
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "document.getElementById('ltr').clientLeft + ':' + \
+                 document.getElementById('rtl').clientLeft + ':' + \
+                 document.getElementById('inline').clientLeft"
+            ),
+            string("3:3:0")
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var detached = document.createElement('div'); \
+                 detached.style.borderLeft = '11px solid'; detached.clientLeft"
+            ),
             Value::Number(0.0)
         );
     }
