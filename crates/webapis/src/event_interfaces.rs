@@ -97,12 +97,40 @@ const INTERFACES: &[Entry] = &[
     ("PromiseRejectionEvent", Some("Event"), None),
     ("AnimationEvent", Some("Event"), None),
     ("TransitionEvent", Some("Event"), None),
-    ("SubmitEvent", Some("Event"), None),
+    ("SubmitEvent", Some("Event"), Some(submit_event_constructor)),
     ("StorageEvent", Some("Event"), None),
     ("BeforeUnloadEvent", Some("Event"), None),
     ("CloseEvent", Some("Event"), None),
     ("SecurityPolicyViolationEvent", Some("Event"), None),
 ];
+
+fn submit_event_constructor(arguments: &[Value]) -> JsResult<Value> {
+    let Value::Object(event) = constructors::plain_event_constructor(arguments)? else {
+        unreachable!("Event construction returns an object");
+    };
+    let submitter = match arguments.get(1) {
+        Some(Value::Object(options) | Value::Array(options)) => {
+            options.get_property("submitter")?
+        }
+        _ => None,
+    };
+    let submitter = match submitter {
+        None | Some(Value::Null | Value::Undefined) => Value::Null,
+        Some(value) => {
+            let (document, node) = crate::node::node_of(&value).map_err(|_| {
+                js::JsError::thrown(crate::interfaces::type_error("Expected an Element"))
+            })?;
+            if document.lock().unwrap().element_snapshot(node).is_none() {
+                return Err(js::JsError::thrown(crate::interfaces::type_error(
+                    "Expected an Element",
+                )));
+            }
+            value
+        }
+    };
+    event.set_read_only("submitter", submitter);
+    Ok(Value::Object(event))
+}
 
 /// The phase constants shared by `Event` and `Event.prototype`.
 const PHASES: [(&str, f64); 4] = [

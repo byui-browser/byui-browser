@@ -88,9 +88,8 @@ fn capture_headers(headers: &net::Headers) -> Vec<(String, String)> {
 /// JavaScript-facing `fetch` implementation.
 ///
 /// The networking crate performs Fetch policy and transport work. The JS
-/// engine currently has no native Promise, stream, or byte-sequence values, so
-/// this binding exposes an immediately-settled thenable and a Response-shaped
-/// object whose `text()` and `json()` methods consume a buffered body.
+/// binding returns a native Promise for a Response with a buffered body.
+/// Live JavaScript response streams are not available.
 pub fn fetch(
     controller: &RequestController,
     base_url: Option<&str>,
@@ -190,6 +189,7 @@ fn fetch_with_observer(
     let url = response.url.clone();
     let redirected = response.redirected;
     let response_headers = capture_headers(&headers);
+    let has_body = response.has_body();
     // Read the transport body once for the Web API object. The observer uses
     // the same bounded preview after the body has been read; cloning the
     // transport body here can stall clients whose body is not replayable.
@@ -230,7 +230,7 @@ fn fetch_with_observer(
         });
     }
     Ok(fulfilled(Value::Object(crate::response::make_response(
-        body,
+        has_body.then_some(body),
         status,
         status_text,
         headers,
@@ -325,6 +325,12 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             "follow" => RedirectMode::Follow,
             _ => return Err(JsError::new("TypeError: invalid redirect mode")),
         });
+    }
+    if let Some(value) = init.get("signal") {
+        request.set_signal(
+            crate::abort::network_signal(&value)
+                .ok_or_else(|| JsError::new("TypeError: signal must be an AbortSignal"))?,
+        );
     }
     Ok(())
 }

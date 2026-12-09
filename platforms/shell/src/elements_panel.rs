@@ -84,6 +84,9 @@ pub(crate) struct ElementsPanel {
     wheel_remainder: f64,
     layout_offset: usize,
     layout_wheel_remainder: f64,
+    /// First CSS property row shown in the Styles pane.
+    styles_offset: usize,
+    styles_wheel_remainder: f64,
     bounds: Option<Rect>,
     dock: DockPosition,
     extent: Option<f64>,
@@ -159,6 +162,8 @@ impl ElementsPanel {
             wheel_remainder: 0.0,
             layout_offset: 0,
             layout_wheel_remainder: 0.0,
+            styles_offset: 0,
+            styles_wheel_remainder: 0.0,
             bounds: None,
             dock: DockPosition::Bottom,
             extent: None,
@@ -199,6 +204,8 @@ impl ElementsPanel {
         self.wheel_remainder = 0.0;
         self.layout_offset = 0;
         self.layout_wheel_remainder = 0.0;
+        self.styles_offset = 0;
+        self.styles_wheel_remainder = 0.0;
         self.compat = CompatView::new();
         self.network_view.close_menu();
         // The next `draw` resizes, re-fitting rows around any new footer.
@@ -276,8 +283,21 @@ impl ElementsPanel {
         false
     }
 
+    /// Shows `details` in the Styles pane. Selecting a different element
+    /// scrolls its CSS properties back to the top; refreshing the same
+    /// element keeps the scroll position.
     pub(crate) fn set_element_details(&mut self, details: Option<ElementDetails>) {
+        let same_node = matches!(
+            (&self.details, &details),
+            (Some(old), Some(new)) if old.node == new.node
+        );
         self.details = details;
+        if same_node {
+            self.styles_offset = self.styles_offset.min(self.styles_max_offset());
+        } else {
+            self.styles_offset = 0;
+            self.styles_wheel_remainder = 0.0;
+        }
     }
 
     pub(crate) fn set_layout_info(
@@ -880,6 +900,29 @@ impl ElementsPanel {
         }
     }
 
+    /// Top of the first CSS property row in the Styles pane.
+    fn styles_list_top(styles_pane: Rect) -> f32 {
+        styles_pane.top() + SUBHEADER + TREE_PAD + 34.0 + 22.0
+    }
+
+    /// CSS property rows that fit in the Styles pane at once.
+    fn styles_page_rows(&self) -> usize {
+        let Some(bounds) = self.bounds else {
+            return 0;
+        };
+        let (_, pane, _) = Self::element_panes(bounds);
+        ((pane.bottom() - Self::styles_list_top(pane) - TREE_PAD) / STYLE_ROW).max(0.0) as usize
+    }
+
+    fn styles_max_offset(&self) -> usize {
+        self.details.as_ref().map_or(0, |details| {
+            details
+                .computed_styles
+                .len()
+                .saturating_sub(self.styles_page_rows())
+        })
+    }
+
     fn layout_max_offset(&self) -> usize {
         let Some(bounds) = self.bounds else {
             return 0;
@@ -936,13 +979,24 @@ impl ElementsPanel {
             .min(self.max_offset());
     }
 
-    /// Scrolls the content under the pointer, including the Layout pane's
-    /// independently scrollable details section.
+    /// Scrolls the content under the pointer, including the Styles pane's
+    /// CSS properties and the Layout pane's details, which each scroll on
+    /// their own.
     pub(crate) fn scroll_at(&mut self, rows: f64, cursor: Option<(f64, f64)>) {
         if self.tab == DockTab::Elements
             && let Some(bounds) = self.bounds
         {
-            let (_, _, layout) = Self::element_panes(bounds);
+            let (_, styles, layout) = Self::element_panes(bounds);
+            if Self::in_rect(Some(styles), cursor) {
+                self.styles_wheel_remainder += rows;
+                let whole = self.styles_wheel_remainder.trunc() as isize;
+                self.styles_wheel_remainder -= whole as f64;
+                self.styles_offset = self
+                    .styles_offset
+                    .saturating_add_signed(whole)
+                    .min(self.styles_max_offset());
+                return;
+            }
             if Self::in_rect(Some(layout), cursor) {
                 self.layout_wheel_remainder += rows;
                 let whole = self.layout_wheel_remainder.trunc() as isize;
@@ -1826,8 +1880,16 @@ impl ElementsPanel {
                     palette.text_muted,
                     &html_line,
                 );
-                for (index, property) in details.computed_styles.iter().take(26).enumerate() {
-                    let y = detail_top + 22.0 + index as f32 * 22.0;
+                let list_top = Self::styles_list_top(styles_pane);
+                let page = self.styles_page_rows();
+                for (index, property) in details
+                    .computed_styles
+                    .iter()
+                    .skip(self.styles_offset)
+                    .take(page)
+                    .enumerate()
+                {
+                    let y = list_top + index as f32 * STYLE_ROW;
                     let name = format!("{}:", property.name);
                     let pen = toolbar::draw_text(
                         frame,
@@ -1849,6 +1911,22 @@ impl ElementsPanel {
                         palette.text,
                         &property.value,
                     );
+                }
+                let styles_max = self.styles_max_offset();
+                if styles_max > 0 && page > 0 {
+                    let track_height = (styles_pane.bottom() - TREE_PAD - list_top).max(0.0);
+                    let total = details.computed_styles.len() as f32;
+                    let thumb_height = (track_height * page as f32 / total).max(18.0);
+                    let progress = self.styles_offset as f32 / styles_max as f32;
+                    if let Some(path) = toolbar::rounded_rect(
+                        styles_pane.right() - 8.0,
+                        list_top + (track_height - thumb_height).max(0.0) * progress,
+                        4.0,
+                        thumb_height.min(track_height),
+                        2.0,
+                    ) {
+                        toolbar::fill(frame, &path, colors.scrollbar, transform);
+                    }
                 }
             }
         } else {
@@ -2779,6 +2857,8 @@ const ROW: f32 = 20.0;
 const INDENT: f32 = 16.0;
 /// Vertical padding above and below the tree in logical pixels.
 const TREE_PAD: f32 = 6.0;
+/// Height of one CSS property row in the Styles pane, in logical pixels.
+const STYLE_ROW: f32 = 22.0;
 /// Status footer height in logical pixels, shown only with a message.
 const FOOTER: f32 = 26.0;
 /// Width reserved on the right for the scrollbar, in logical pixels.
@@ -3416,6 +3496,62 @@ mod tests {
             )),
         );
         assert!(panel.layout_offset > 0);
+    }
+
+    #[test]
+    fn styles_pane_scrolls_its_css_properties_and_resets_for_a_new_element() {
+        use devtools::elements::details::StyleProperty;
+        let mut panel = ElementsPanel::new(Some("<body><div></div><p></p></body>"));
+        panel.resize(900.0, 600.0);
+        let (_, styles, layout) = ElementsPanel::element_panes(panel.bounds.unwrap());
+        let nodes = panel.row_nodes.clone();
+        let details = |node| ElementDetails {
+            node,
+            tag_name: "div".to_owned(),
+            attributes: Vec::new(),
+            outer_html: "<div></div>".to_owned(),
+            computed_styles: (0..80)
+                .map(|index| StyleProperty {
+                    name: format!("prop-{index}"),
+                    value: "1px".to_owned(),
+                })
+                .collect(),
+        };
+        panel.set_element_details(Some(details(nodes[0])));
+        let page = panel.styles_page_rows();
+        assert!(page > 0 && page < 80);
+        let over_styles = Some((
+            f64::from(styles.left() + 20.0),
+            f64::from(ElementsPanel::styles_list_top(styles) + 30.0),
+        ));
+
+        panel.scroll_at(3.0, over_styles);
+        assert_eq!(panel.styles_offset, 3);
+        assert_eq!(panel.offset, 0, "the element tree does not scroll");
+        assert_eq!(panel.layout_offset, 0, "the Layout pane does not scroll");
+
+        // Scrolling stops once the last property is in view.
+        panel.scroll_at(1000.0, over_styles);
+        assert_eq!(panel.styles_offset, 80 - page);
+        panel.scroll_at(-1000.0, over_styles);
+        assert_eq!(panel.styles_offset, 0);
+
+        // Scrolling the Layout pane leaves the properties where they are.
+        panel.scroll_at(2.0, over_styles);
+        panel.scroll_at(
+            100.0,
+            Some((
+                f64::from(layout.left() + 20.0),
+                f64::from(layout.top() + SUBHEADER + 40.0),
+            )),
+        );
+        assert_eq!(panel.styles_offset, 2);
+
+        // Refreshing the same element keeps the position; a new one resets.
+        panel.set_element_details(Some(details(nodes[0])));
+        assert_eq!(panel.styles_offset, 2);
+        panel.set_element_details(Some(details(nodes[1])));
+        assert_eq!(panel.styles_offset, 0);
     }
 
     #[test]

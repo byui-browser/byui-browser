@@ -81,6 +81,20 @@ fn main() {
     let styles = css::style_document(&dom, std::slice::from_ref(&sheet));
     let cascade = start.elapsed();
 
+    let start = Instant::now();
+    let prepared =
+        css::PreparedStyles::new(std::slice::from_ref(&sheet), css::StyleContext::default());
+    let preparation = start.elapsed();
+    let start = Instant::now();
+    for frame in 0..10 {
+        std::hint::black_box(prepared.style(
+            &dom,
+            css::SelectorState::default(),
+            std::time::Duration::from_millis(frame * 16),
+        ));
+    }
+    let restyle = start.elapsed() / 10;
+
     println!(
         "stylesheet: {} bytes, {} rules; document: {} nodes",
         css.len(),
@@ -92,4 +106,6 @@ fn main() {
         "cascade: {cascade:?} ({} styled elements)",
         styles.styles.len()
     );
+    println!("prepare: {preparation:?}");
+    println!("cached restyle: {restyle:?} (mean of 10 passes)");
 }

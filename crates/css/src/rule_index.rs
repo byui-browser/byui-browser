@@ -8,6 +8,9 @@
 //! filed under its own ID, classes, attribute names, and tag, plus the
 //! universal ones, because a selector can only match an element its rightmost
 //! compound matches.
+//! Attribute-prefix selectors also use a byte trie to exclude unrelated
+//! values before full matching. The trie folds ASCII case conservatively;
+//! the matcher retains responsibility for exact case and namespace checks.
 //!
 //! Compiling also does once-per-rule work up front: selectors are parsed,
 //! specificity is computed, `!important` is split off, and shorthands are
@@ -16,7 +19,9 @@
 use crate::animation;
 use crate::computed::PseudoElement;
 use crate::matching::compound_never_matches;
-use crate::selector::{ComplexSelector, CompoundSelector, SimpleSelector, parse_selector_list};
+use crate::selector::{
+    AttributeOperator, ComplexSelector, CompoundSelector, SimpleSelector, parse_selector_list,
+};
 use crate::shorthands;
 use crate::specificity::complex_specificity;
 use crate::stylesheet::{Declaration, Specificity, Stylesheet};
@@ -104,7 +109,7 @@ fn split_important(value: &str) -> (&str, bool) {
 }
 
 /// One complex selector of a stylesheet rule, with its declarations.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct CompiledRule {
     /// The parsed selector.
     pub(crate) selector: ComplexSelector,
@@ -229,8 +234,9 @@ impl CompiledSheet {
 }
 
 /// A rule filed in the index, with its origin's cascade levels.
-pub(crate) struct IndexedRule<'r> {
-    pub(crate) rule: &'r CompiledRule,
+#[derive(Debug)]
+pub(crate) struct IndexedRule {
+    pub(crate) rule: CompiledRule,
     /// Position of the rule's stylesheet among all applied sheets.
     pub(crate) sheet_index: usize,
     /// Cascade level of the rule's normal declarations.
@@ -240,20 +246,68 @@ pub(crate) struct IndexedRule<'r> {
 }
 
 /// The rule hash: compiled rules filed by a key of their rightmost compound.
-#[derive(Default)]
-pub(crate) struct RuleIndex<'r> {
-    pub(crate) rules: Vec<IndexedRule<'r>>,
-    by_id: HashMap<&'r str, Vec<u32>>,
-    by_class: HashMap<&'r str, Vec<u32>>,
+#[derive(Debug, Default)]
+pub(crate) struct RuleIndex {
+    pub(crate) rules: Vec<IndexedRule>,
+    by_id: HashMap<String, Vec<u32>>,
+    by_class: HashMap<String, Vec<u32>>,
     by_attribute: HashMap<String, Vec<u32>>,
+    by_attribute_prefix: HashMap<String, PrefixIndex>,
     by_tag: HashMap<String, Vec<u32>>,
     universal: Vec<u32>,
+}
+
+/// An arena trie avoids scanning every `[attr^=value]` rule for each element.
+/// ASCII folding deliberately admits extra candidates: full matching still
+/// enforces the selector's actual case and namespace semantics.
+#[derive(Debug, Default)]
+struct PrefixIndex {
+    nodes: Vec<PrefixNode>,
+}
+
+#[derive(Debug, Default)]
+struct PrefixNode {
+    children: HashMap<u8, usize>,
+    rules: Vec<u32>,
+}
+
+impl PrefixIndex {
+    fn insert(&mut self, prefix: &str, rule: u32) {
+        if self.nodes.is_empty() {
+            self.nodes.push(PrefixNode::default());
+        }
+        let mut node = 0;
+        for byte in prefix.bytes().map(|byte| byte.to_ascii_lowercase()) {
+            node = match self.nodes[node].children.get(&byte) {
+                Some(&next) => next,
+                None => {
+                    let next = self.nodes.len();
+                    self.nodes.push(PrefixNode::default());
+                    self.nodes[node].children.insert(byte, next);
+                    next
+                }
+            };
+        }
+        self.nodes[node].rules.push(rule);
+    }
+
+    fn candidates(&self, value: &str, output: &mut Vec<u32>) {
+        let mut node = 0;
+        for byte in value.bytes().map(|byte| byte.to_ascii_lowercase()) {
+            let Some(&next) = self.nodes[node].children.get(&byte) else {
+                break;
+            };
+            node = next;
+            output.extend_from_slice(&self.nodes[node].rules);
+        }
+    }
 }
 
 enum Key<'r> {
     Id(&'r str),
     Class(&'r str),
     Attribute(String),
+    AttributePrefix(String, &'r str),
     Tag(String),
     Universal,
 }
@@ -275,10 +329,16 @@ fn key_for(compound: &CompoundSelector) -> Key<'_> {
         return Key::Class(class);
     }
 
-    if let Some(name) = simples.iter().find_map(|simple| match simple {
-        SimpleSelector::Attribute(attribute) => Some(attribute.name.to_ascii_lowercase()),
+    if let Some(attribute) = simples.iter().find_map(|simple| match simple {
+        SimpleSelector::Attribute(attribute) => Some(attribute),
         _ => None,
     }) {
+        let name = attribute.name.to_ascii_lowercase();
+        if attribute.operator == Some(AttributeOperator::Prefix)
+            && let Some(value) = attribute.value.as_deref().filter(|value| !value.is_empty())
+        {
+            return Key::AttributePrefix(name, value);
+        }
         return Key::Attribute(name);
     }
 
@@ -290,11 +350,11 @@ fn key_for(compound: &CompoundSelector) -> Key<'_> {
     }
 }
 
-impl<'r> RuleIndex<'r> {
+impl RuleIndex {
     /// Files every rule of `sheet` under the given origin levels.
     pub(crate) fn add_sheet(
         &mut self,
-        sheet: &'r CompiledSheet,
+        sheet: &CompiledSheet,
         sheet_index: usize,
         normal_level: u8,
         important_level: u8,
@@ -309,15 +369,24 @@ impl<'r> RuleIndex<'r> {
                 .expect("parsed selectors have a compound");
 
             match key_for(rightmost) {
-                Key::Id(id) => self.by_id.entry(id).or_default().push(position),
-                Key::Class(class) => self.by_class.entry(class).or_default().push(position),
+                Key::Id(id) => self.by_id.entry(id.to_owned()).or_default().push(position),
+                Key::Class(class) => self
+                    .by_class
+                    .entry(class.to_owned())
+                    .or_default()
+                    .push(position),
                 Key::Attribute(name) => self.by_attribute.entry(name).or_default().push(position),
+                Key::AttributePrefix(name, prefix) => self
+                    .by_attribute_prefix
+                    .entry(name)
+                    .or_default()
+                    .insert(prefix, position),
                 Key::Tag(tag) => self.by_tag.entry(tag).or_default().push(position),
                 Key::Universal => self.universal.push(position),
             }
 
             self.rules.push(IndexedRule {
-                rule,
+                rule: rule.clone(),
                 sheet_index,
                 normal_level,
                 important_level,
@@ -366,6 +435,9 @@ impl<'r> RuleIndex<'r> {
             if let Some(rules) = self.by_attribute.get(name) {
                 candidates.extend_from_slice(rules);
             }
+            if let Some(prefixes) = self.by_attribute_prefix.get(name) {
+                prefixes.candidates(value, candidates);
+            }
         }
 
         let tag = element.get_name();
@@ -386,6 +458,75 @@ impl<'r> RuleIndex<'r> {
 mod tests {
     use super::*;
     use crate::parse_stylesheet;
+
+    #[test]
+    fn prefix_index_agrees_with_exhaustive_matching() {
+        let sheet = parse_stylesheet(
+            r#"[href^='/a'] { color:red }
+               [href^='/ab'] { color:blue }
+               [href^='/ABC' i] { color:green }
+               [href^='/ABC' s] { color:purple }
+               [href^=''] { color:orange }
+               [href^='/é'] { color:yellow }
+               [href] { margin:1px }
+               [href$='z'] { padding:1px }
+               [type^='TE'] { width:1px }
+               a[href^='/a']::before { content:'x' }
+               .link[href^='/a'] { height:1px }
+               [*|href^='/a'] { border:0 }
+               [href^='/a'][title] { opacity:0.5 }"#,
+        );
+        let compiled = CompiledSheet::compile(&sheet);
+        let mut index = RuleIndex::default();
+        index.add_sheet(&compiled, 1, 2, 4);
+        let dom = html::parse_raw_html(
+            "<a href='/abc' title=x class=link></a><a href='/ABCz'></a><a href='/éclair'></a><a href=''></a><a></a><input type=text><svg><a href='/abc'/></svg>",
+        );
+        let tree = crate::matching::ElementTree::new(&dom, crate::SelectorState::default());
+        let mut candidates = Vec::new();
+        for (node, entry) in dom.get_nodes().iter().enumerate() {
+            let html::NodeKind::Element(element) = entry.get_kind() else {
+                continue;
+            };
+            index.candidates(element, &mut candidates);
+            let exhaustive: Vec<_> = index
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| tree.matches(&rule.rule.selector, node))
+                .map(|(position, _)| position as u32)
+                .collect();
+            let mut actual: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|position| {
+                    tree.matches(&index.rules[*position as usize].rule.selector, node)
+                })
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, exhaustive);
+        }
+    }
+
+    #[test]
+    fn unrelated_prefixes_do_not_become_candidates() {
+        let source: String = (0..1000)
+            .map(|n| format!("[href^='/path/{n}/'] {{ color:red }}"))
+            .collect();
+        let compiled = CompiledSheet::compile(&parse_stylesheet(&source));
+        let mut index = RuleIndex::default();
+        index.add_sheet(&compiled, 1, 2, 4);
+        let dom = html::parse_raw_html("<a href='/path/42/page'></a>");
+        let mut candidates = Vec::new();
+        for node in dom.get_nodes() {
+            if let html::NodeKind::Element(element) = node.get_kind()
+                && element.get_name() == "a"
+            {
+                index.candidates(element, &mut candidates);
+                assert_eq!(candidates, [42]);
+            }
+        }
+    }
 
     #[test]
     fn before_and_after_rules_are_kept_for_their_originating_element() {
