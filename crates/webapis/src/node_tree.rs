@@ -599,17 +599,24 @@ impl Document {
             return 0.0;
         };
         let styles = self.computed_styles();
+        // CSSOM View explicitly defines body.offsetTop as zero, regardless of
+        // the body's own box or position in the document.
+        if source.get_node(node).is_some_and(|entry| {
+            matches!(entry.get_kind(), NodeKind::Element(element) if element.get_name() == "body")
+        }) {
+            return 0.0;
+        }
         if !has_layout_box(self, node, &styles) {
             return 0.0;
         }
 
         let position = styles.value_for(node, "position");
-        if matches!(position, Some("fixed")) {
-            return parse_px(styles.value_for(node, "top").unwrap_or("0")).unwrap_or(0.0);
-        }
-        if matches!(position, Some("absolute")) {
-            return parse_px(styles.value_for(node, "top").unwrap_or("0"))
-                .unwrap_or(0.0)
+        if matches!(position, Some("absolute" | "fixed")) {
+            // In this layout model top positions the margin box; offsetTop is
+            // the border edge, so include the modeled top margin. For an
+            // absolute box, top is already relative to its offset parent's
+            // padding edge. Fixed boxes are relative to the initial viewport.
+            return (style_px(&styles, node, "top") + style_px(&styles, node, "margin-top"))
                 .round();
         }
 
@@ -626,7 +633,50 @@ impl Document {
             }
             current = parent;
         }
+        if position == Some("relative") {
+            top += style_px(&styles, node, "top");
+        }
         top.round()
+    }
+
+    /// Implements the CSSOM View `HTMLElement.offsetLeft` getter for `node`.
+    ///
+    /// The result is the first border box's horizontal position in CSS pixels,
+    /// relative to the padding edge of the element's offset parent. This
+    /// Command Node implementation supports connected block boxes with
+    /// absolute-pixel sizes and margins. Percentage, intrinsic, inline,
+    /// `display: none`, transformed, and fully laid-out text geometry are not
+    /// represented by the script-side layout model and therefore contribute
+    /// no offset. The returned value is rounded to the integer required by
+    /// CSSOM View; detached, body, or boxless elements return `0`.
+    pub(crate) fn offset_left(&self, node: NodeID) -> f64 {
+        let Some(source) = &self.source_document else {
+            return 0.0;
+        };
+        let styles = self.computed_styles();
+        if is_body_element(source, node) || !has_layout_box(self, node, &styles) {
+            return 0.0;
+        }
+
+        let position = styles.value_for(node, "position");
+        if matches!(position, Some("fixed" | "absolute")) {
+            return style_px(&styles, node, "left").round();
+        }
+
+        let offset_parent = offset_parent_node(source, &styles, node);
+        let mut current = node;
+        let mut left = 0.0;
+        while let Some(parent) = source
+            .get_node(current)
+            .and_then(|entry| entry.get_parent())
+        {
+            left += child_flow_left(source, &styles, parent, current);
+            if Some(parent) == offset_parent {
+                break;
+            }
+            current = parent;
+        }
+        left.round()
     }
 
     /// Checks the DOM's pre-insertion validity for inserting `nodes` (plus
@@ -778,6 +828,13 @@ fn offset_parent_node(
     None
 }
 
+fn is_body_element(source: &HTMLDocument, node: NodeID) -> bool {
+    matches!(
+        source.get_node(node).map(|entry| entry.get_kind()),
+        Some(NodeKind::Element(element)) if element.get_name() == "body"
+    )
+}
+
 fn child_flow_top(
     source: &HTMLDocument,
     styles: &ComputedStyles,
@@ -808,6 +865,36 @@ fn child_flow_top(
     top
 }
 
+fn child_flow_left(
+    source: &HTMLDocument,
+    styles: &ComputedStyles,
+    parent: NodeID,
+    child: NodeID,
+) -> f64 {
+    let Some(parent_node) = source.get_node(parent) else {
+        return 0.0;
+    };
+    let Some(position) = parent_node
+        .get_children()
+        .iter()
+        .position(|candidate| *candidate == child)
+    else {
+        return 0.0;
+    };
+    let mut left = style_px(styles, child, "margin-left");
+    for sibling in &parent_node.get_children()[..position] {
+        if has_layout_box_for_tree(source, *sibling, styles)
+            && styles.value_for(*sibling, "position") != Some("absolute")
+            && styles.value_for(*sibling, "position") != Some("fixed")
+        {
+            left += style_px(styles, *sibling, "margin-left")
+                + border_box_width(source, styles, *sibling)
+                + style_px(styles, *sibling, "margin-right");
+        }
+    }
+    left
+}
+
 fn has_layout_box_for_tree(source: &HTMLDocument, node: NodeID, styles: &ComputedStyles) -> bool {
     source.get_node(node).is_some_and(|entry| {
         matches!(entry.get_kind(), NodeKind::Element(_))
@@ -827,6 +914,21 @@ fn border_box_height(source: &HTMLDocument, styles: &css::ComputedStyles, node: 
         height
     } else {
         height + padding + borders
+    }
+}
+
+fn border_box_width(source: &HTMLDocument, styles: &css::ComputedStyles, node: NodeID) -> f64 {
+    if !has_layout_box_for_tree(source, node, styles) {
+        return 0.0;
+    }
+    let padding = style_px(styles, node, "padding-left") + style_px(styles, node, "padding-right");
+    let borders =
+        style_px(styles, node, "border-left-width") + style_px(styles, node, "border-right-width");
+    let width = style_px(styles, node, "width");
+    if styles.value_for(node, "box-sizing") == Some("border-box") {
+        width
+    } else {
+        width + padding + borders
     }
 }
 

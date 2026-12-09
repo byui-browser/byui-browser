@@ -19,10 +19,9 @@
 //! - `offsetTop` reports the supported block-flow position from the Command
 //!   Node geometry model; detached, inline, and `display: none` elements
 //!   report 0, and percentage/intrinsic layout is not represented.
-//! - `offsetLeft` follows CSSOM View's zero result for elements without an
-//!   associated layout box. Layout positions are not yet exposed through the
-//!   webapis document/command-node path, so elements with boxes also currently
-//!   report 0.
+//! - `offsetLeft` reports the supported block-flow position from the Command
+//!   Node geometry model; detached, body, inline, and `display: none` elements
+//!   report 0, and percentage/intrinsic layout is not represented.
 //! - `<img>` `width`/`height` reflect the content attributes (0 when absent)
 //!   because image dimensions are not decoded here; `complete` is `true` and
 //!   `naturalWidth`/`naturalHeight` are 0.
@@ -370,6 +369,15 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
         }),
         None,
     );
+    let offset_document = Arc::clone(document);
+    object.define_accessor(
+        "offsetLeft",
+        Arc::new(move || {
+            let offset = offset_document.lock().unwrap().offset_left(node);
+            Ok(Value::Number(offset))
+        }),
+        None,
+    );
     object.set_method(
         "scrollIntoView",
         Arc::new(|_| {
@@ -576,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn offset_left_returns_zero_without_layout_position() {
+    fn offset_left_reports_body_and_absolute_positions() {
         let realm = realm_with(
             "<body><div id='positioned' style='position: absolute; left: 37px'></div></body>",
         );
@@ -584,6 +592,31 @@ mod tests {
             eval(
                 &realm,
                 "document.body.offsetLeft + ',' + document.getElementById('positioned').offsetLeft"
+            ),
+            Value::String("0,37".into())
+        );
+    }
+
+    #[test]
+    fn offset_left_reports_block_flow_position_from_offset_parent() {
+        let realm = realm_with(
+            "<body><div id='parent' style='position: relative'><div style='width: 7px'></div><div id='child' style='width: 2px; margin-left: 4px'></div></div></body>",
+        );
+        assert_eq!(
+            eval(&realm, "document.getElementById('child').offsetLeft"),
+            Value::Number(11.0)
+        );
+    }
+
+    #[test]
+    fn offset_left_is_zero_without_a_css_box() {
+        let realm = realm_with(
+            "<div id='hidden' style='display: none; margin-left: 10px'></div><span id='inline' style='display: inline; margin-left: 10px'></span>",
+        );
+        assert_eq!(
+            eval(
+                &realm,
+                "document.getElementById('hidden').offsetLeft + ',' + document.getElementById('inline').offsetLeft"
             ),
             Value::String("0,0".into())
         );
@@ -611,6 +644,31 @@ mod tests {
                 "document.getElementById('hidden').offsetTop + ',' + document.getElementById('inline').offsetTop"
             ),
             Value::String("0,0".into())
+        );
+    }
+
+    #[test]
+    fn offset_top_is_zero_for_body() {
+        let realm = realm_with("<body style='position: relative; top: 24px'></body>");
+        assert_eq!(eval(&realm, "document.body.offsetTop"), Value::Number(0.0));
+    }
+
+    #[test]
+    fn offset_top_uses_positioned_coordinates_and_margin() {
+        let realm = realm_with(
+            "<body><div id='parent' style='position: relative; padding-top: 8px'>\
+             <div id='absolute' style='position: absolute; top: 11px; margin-top: 3px'></div>\
+             <div id='relative' style='position: relative; top: 5px; height: 2px'></div>\
+             </div><div id='fixed' style='position: fixed; top: 13px; margin-top: 2px'></div></body>",
+        );
+        assert_eq!(
+            eval(
+                &realm,
+                "document.getElementById('absolute').offsetTop + ',' +\
+                 document.getElementById('relative').offsetTop + ',' +\
+                 document.getElementById('fixed').offsetTop"
+            ),
+            Value::String("14,5,15".into())
         );
     }
 }
