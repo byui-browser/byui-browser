@@ -37,6 +37,37 @@ pub struct ClientSize {
     pub height: f64,
 }
 
+/// The viewport-relative border box returned by
+/// `Element.getBoundingClientRect()`.
+///
+/// Values are CSS pixels.  The current webapis layout bridge represents
+/// connected block boxes and the `left`/`top` offsets that are available from
+/// their computed styles; inline fragmentation and scrolling are not modeled
+/// yet, so those cases remain at the origin or report an empty rectangle.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BoundingClientRect {
+    /// The x-coordinate of the left edge, relative to the viewport.
+    pub x: f64,
+    /// The y-coordinate of the top edge, relative to the viewport.
+    pub y: f64,
+    /// The border-box width in CSS pixels.
+    pub width: f64,
+    /// The border-box height in CSS pixels.
+    pub height: f64,
+}
+
+impl BoundingClientRect {
+    /// Returns the right edge of this rectangle in CSS pixels.
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    /// Returns the bottom edge of this rectangle in CSS pixels.
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+}
+
 impl Document {
     /// Implements `Element.querySelectorAll(selectors)` for the element
     /// `root`.
@@ -490,6 +521,63 @@ impl Document {
             width: axis("width", "left", "right"),
             height: axis("height", "top", "bottom"),
         }
+    }
+
+    /// Implements the CSSOM View `getBoundingClientRect()` algorithm for the
+    /// layout information available to script bindings.
+    ///
+    /// The result is the connected element's border box.  `display:none`,
+    /// detached, and inline elements have no supported layout box and return
+    /// an empty rectangle.  Absolute and relative `left`/`top` offsets are
+    /// accumulated through element ancestors; normal-flow layout and viewport
+    /// scrolling are not yet represented by the Command Node bridge.
+    pub fn bounding_client_rect(&self, node: NodeID) -> BoundingClientRect {
+        if !self.is_connected(node) {
+            return BoundingClientRect::default();
+        }
+        let styles = self.computed_styles();
+        let value = |id: NodeID, property: &str| styles.value_for(id, property);
+        if matches!(value(node, "display"), Some("none" | "inline")) {
+            return BoundingClientRect::default();
+        }
+
+        let length = |id: NodeID, property: &str| {
+            value(id, property).and_then(parse_px).unwrap_or(0.0)
+        };
+        let width = length(node, "width");
+        let height = length(node, "height");
+        let padding_width = length(node, "padding-left") + length(node, "padding-right");
+        let padding_height = length(node, "padding-top") + length(node, "padding-bottom");
+        let border_width = length(node, "border-left-width") + length(node, "border-right-width");
+        let border_height =
+            length(node, "border-top-width") + length(node, "border-bottom-width");
+        let (width, height) = if value(node, "box-sizing") == Some("border-box") {
+            (width.max(0.0), height.max(0.0))
+        } else {
+            (
+                (width + padding_width + border_width).max(0.0),
+                (height + padding_height + border_height).max(0.0),
+            )
+        };
+
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut current = Some(node);
+        while let Some(id) = current {
+            let position = value(id, "position");
+            if matches!(position, Some("absolute" | "relative" | "fixed")) {
+                x += length(id, "left");
+                y += length(id, "top");
+            }
+            current = self
+                .source_document
+                .as_ref()
+                .and_then(|document| document.get_node(id))
+                .and_then(|data| data.get_parent())
+                .filter(|parent| *parent != self.source_document.as_ref().unwrap().get_root());
+        }
+
+        BoundingClientRect { x, y, width, height }
     }
 
     /// Checks the DOM's pre-insertion validity for inserting `nodes` (plus

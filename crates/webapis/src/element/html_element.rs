@@ -9,10 +9,10 @@
 //! - `click()` dispatches a bubbling, cancelable `click` event and runs the
 //!   same activation behavior as a user click (hyperlinks, submit and reset
 //!   buttons, checkboxes, radios); see `crate::element::activation`.
-//! - `getBoundingClientRect()` has no layout positions: `x`/`y`/`top`/`left`
-//!   are always 0, and the size is the element's CSS client size (see
-//!   `Document::client_size`), so inline and `display: none` elements report
-//!   an empty rectangle.
+//! - `getBoundingClientRect()` uses the connected block-box geometry exposed by
+//!   [`Document::bounding_client_rect`]. Inline fragmentation, scrolling, and
+//!   normal-flow placement are not modeled yet, so those positions remain at
+//!   the viewport origin.
 //! - `<img>` `width`/`height` reflect the content attributes (0 when absent)
 //!   because image dimensions are not decoded here; `complete` is `true` and
 //!   `naturalWidth`/`naturalHeight` are 0.
@@ -311,8 +311,8 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
     object.set_method(
         "getBoundingClientRect",
         Arc::new(move |_| {
-            let size = rect_document.lock().unwrap().client_size(node);
-            Ok(Value::Object(rect(size.width, size.height)))
+            let bounds = rect_document.lock().unwrap().bounding_client_rect(node);
+            Ok(Value::Object(rect(bounds.x, bounds.y, bounds.width, bounds.height)))
         }),
     );
     let rects_document = Arc::clone(document);
@@ -322,7 +322,7 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
             let size = rects_document.lock().unwrap().client_size(node);
             let list = Object::new();
             let count = if size.width > 0.0 || size.height > 0.0 {
-                list.set("0", Value::Object(rect(size.width, size.height)));
+                list.set("0", Value::Object(rect(0.0, 0.0, size.width, size.height)));
                 1.0
             } else {
                 0.0
@@ -341,17 +341,17 @@ fn install_geometry(object: &Object, node: NodeID, document: &Arc<Mutex<Document
 }
 
 /// Builds a `DOMRect`-shaped object at the origin with the given size.
-fn rect(width: f64, height: f64) -> Object {
+fn rect(x: f64, y: f64, width: f64, height: f64) -> Object {
     let rect = Object::new();
     for (name, value) in [
-        ("x", 0.0),
-        ("y", 0.0),
-        ("top", 0.0),
-        ("left", 0.0),
+        ("x", x),
+        ("y", y),
+        ("top", y),
+        ("left", x),
         ("width", width),
         ("height", height),
-        ("right", width),
-        ("bottom", height),
+        ("right", x + width),
+        ("bottom", y + height),
     ] {
         rect.set(name, Value::Number(value));
     }
@@ -497,6 +497,20 @@ mod tests {
                 "var r = document.getElementById('d').getBoundingClientRect(); r.width + ',' + r.height + ',' + r.top"
             ),
             Value::String("10,4,0".into())
+        );
+    }
+
+    #[test]
+    fn get_bounding_client_rect_reports_border_box_and_position() {
+        let realm = realm_with(
+            "<div id='d' style='position: absolute; left: 12px; top: 7px; width: 10px; height: 4px; padding: 2px; border: 1px solid black'></div>",
+        );
+        assert_eq!(
+            eval(
+                &realm,
+                "var r = document.getElementById('d').getBoundingClientRect(); [r.x,r.y,r.width,r.height,r.left,r.top,r.right,r.bottom].join(',')"
+            ),
+            Value::String("12,7,16,10,12,7,28,17".into())
         );
     }
 }
