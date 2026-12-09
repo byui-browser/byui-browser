@@ -161,6 +161,7 @@ fn paint(
                     filter: std::sync::Arc::clone(&layer.style.filter),
                     transform,
                 });
+                items.extend(crate::effects::layer_effects(layer, scroll_y));
             }
             PaintItem::EndLayer(_) => {
                 if transformed_layers.pop() == Some(true) {
@@ -1236,6 +1237,84 @@ mod tests {
         );
     }
 
+    fn effects_of(list: &DisplayList) -> Vec<&crate::LayerEffect> {
+        list.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::LayerEffect(effect) => Some(effect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clip_rect_clip_path_and_masks_become_layer_effects() {
+        let html = "<body style='margin:0'><div id=t></div></body>";
+        let base = "#t{position:absolute;left:10px;top:20px;width:40px;height:30px;background:red}";
+        let none = paint(html, base);
+        assert!(effects_of(&none).is_empty());
+        // The visually-hidden idiom clips everything.
+        let hidden = paint(html, &format!("{base}#t{{clip:rect(1px,1px,1px,1px)}}"));
+        match effects_of(&hidden)[..] {
+            [crate::LayerEffect::Shape(crate::ClipShape::Rect(rect))] => {
+                assert_eq!((rect.width, rect.height), (0.0, 0.0));
+            }
+            ref other => panic!("{other:?}"),
+        }
+        let inset = paint(html, &format!("{base}#t{{clip-path:inset(5px 10px)}}"));
+        match effects_of(&inset)[..] {
+            [crate::LayerEffect::Shape(crate::ClipShape::Rect(rect))] => {
+                assert_eq!(
+                    *rect,
+                    layout::Rect {
+                        x: 20.0,
+                        y: 25.0,
+                        width: 20.0,
+                        height: 20.0
+                    }
+                );
+            }
+            ref other => panic!("{other:?}"),
+        }
+        let circle = paint(html, &format!("{base}#t{{clip-path:circle(50% at 0 0)}}"));
+        assert!(matches!(
+            effects_of(&circle)[..],
+            [crate::LayerEffect::Shape(crate::ClipShape::Ellipse(_))]
+        ));
+        let polygon = paint(
+            html,
+            &format!("{base}#t{{clip-path:polygon(0 0, 100% 0, 50% 100%)}}"),
+        );
+        assert!(matches!(
+            effects_of(&polygon)[..],
+            [crate::LayerEffect::Shape(crate::ClipShape::Polygon { .. })]
+        ));
+        let masked = paint(
+            html,
+            &format!(
+                "{base}#t{{mask:linear-gradient(black,transparent) no-repeat,\
+                 linear-gradient(black,black) subtract}}"
+            ),
+        );
+        match effects_of(&masked)[..] {
+            [crate::LayerEffect::Mask(layers)] => {
+                assert_eq!(layers.len(), 2);
+                assert_eq!(layers[1].composite, crate::MaskComposite::Subtract);
+                assert!(matches!(
+                    layers[0].items[..],
+                    [DisplayItem::LinearGradient { .. }]
+                ));
+            }
+            ref other => panic!("{other:?}"),
+        }
+        // Without positioning, `clip` has no effect.
+        let static_clip = paint(
+            html,
+            "#t{width:40px;height:30px;background:red;clip:rect(0 0 0 0)}",
+        );
+        assert!(effects_of(&static_clip).is_empty());
+    }
+
     #[test]
     fn text_is_painted_at_its_baseline_after_all_block_backgrounds() {
         let list = paint(
@@ -1258,6 +1337,7 @@ mod tests {
                 DisplayItem::BackdropBlur { .. } => "backdrop blur".to_owned(),
                 DisplayItem::BeginLayer { .. } => "layer".to_owned(),
                 DisplayItem::EndLayer => "end layer".to_owned(),
+                DisplayItem::LayerEffect(_) => "layer effect".to_owned(),
             })
             .collect::<Vec<_>>();
         // Canvas, then both block backgrounds, then the text of both blocks

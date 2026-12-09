@@ -1356,6 +1356,38 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
                 matches!(item, paint::DisplayItem::BeginLayer { filter, .. } if filter.len() == 2)
             })
         })),
+        // `clip` only applies to absolutely positioned boxes.
+        "clip" => Some(differs(
+            "#t{position:absolute;clip:rect(0 0 0 0)}",
+            "#t{position:absolute}",
+        )),
+        "clip-path" => Some(differs(&format!("#t{{{property}:circle(40%)}}"), "")),
+        // Masks need an image to take the alpha of.
+        "mask-image" => Some(differs(
+            "#t{mask-image:linear-gradient(black,transparent)}",
+            "",
+        )),
+        "mask-size" | "mask-repeat" | "mask-position" | "mask-origin" => Some(differs(
+            &format!(
+                "#t{{mask-image:linear-gradient(black,transparent);mask-size:10px 10px;\
+                 {property}:{}}}",
+                match property {
+                    "mask-size" => "20px 20px",
+                    "mask-repeat" => "no-repeat",
+                    "mask-position" => "5px 5px",
+                    _ => "content-box",
+                }
+            ),
+            "#t{mask-image:linear-gradient(black,transparent);mask-size:10px 10px}",
+        )),
+        // Compositing needs two layers to combine.
+        "mask-composite" => Some(differs(
+            "#t{mask-image:linear-gradient(black,transparent),linear-gradient(black,black);\
+             mask-size:10px 10px,20px 20px;mask-composite:exclude}",
+            "#t{mask-image:linear-gradient(black,transparent),linear-gradient(black,black);\
+             mask-size:10px 10px,20px 20px}",
+        )),
+        "mask" => Some(differs("#t{mask:linear-gradient(black,transparent)}", "")),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
             page.list.items.iter().any(|item| {
                 matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)
@@ -1843,6 +1875,14 @@ mod tests {
             "scale",
             "contain",
             "appearance",
+            "clip",
+            "clip-path",
+            "mask",
+            "mask-image",
+            "mask-size",
+            "mask-repeat",
+            "mask-position",
+            "mask-composite",
         ] {
             assert!(property_has_effect(property, &[]), "{property}");
         }

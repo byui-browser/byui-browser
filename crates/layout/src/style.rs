@@ -811,6 +811,9 @@ pub(crate) struct ComputedStyle {
     /// Blur radius for the supported `backdrop-filter: blur(<px>)` subset.
     /// Zero represents `none`; other filter functions and units are ignored.
     pub backdrop_blur: f32,
+    /// The computed `clip`, `clip-path`, and `mask-*` properties; `None`
+    /// when none applies.
+    pub effects: Option<Arc<crate::LayerEffects>>,
     /// The computed `z-index`; `None` for `auto`.
     pub z_index: Option<i32>,
     /// Whether the element is a flex item, for which `z-index` applies
@@ -1204,6 +1207,7 @@ impl ComputedStyle {
             opacity: 1.0,
             filter: Arc::from(Vec::new()),
             backdrop_blur: 0.0,
+            effects: None,
             z_index: None,
             flex_item: false,
             grid_item: false,
@@ -2098,6 +2102,12 @@ impl ComputedStyle {
                 }
             }
         }
+        style.effects = crate::effects::parse(
+            &get,
+            style.is_absolutely_positioned(),
+            &context,
+            style.color,
+        );
         if let Some(value) = get("box-shadow") {
             match parse_box_shadow(value, &context, style.color) {
                 Some(shadows) => style.box_shadow = shadows.into(),

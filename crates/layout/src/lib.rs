@@ -16,6 +16,7 @@ mod background;
 mod block;
 mod box_tree;
 mod control;
+mod effects;
 mod filter;
 mod fonts;
 mod geometry;
@@ -37,6 +38,10 @@ pub use background::{
     BackgroundRepeat, BackgroundSize, ColorStop, GradientDirection, LinearGradient, UrlImage,
 };
 pub use control::{CHECKBOX_RADIO_SIZE, ControlKind, ToggleControl};
+pub use effects::{
+    BasicShape, ClipPath, ClipRect, LayerEffects, MaskComposite, MaskLayer, ReferenceBox,
+    ShapeRadius,
+};
 pub use filter::FilterFunction;
 pub use fonts::{FontId, FontMetrics, VerticalMetrics};
 pub use geometry::{Edges, Rect, Sides, Size};

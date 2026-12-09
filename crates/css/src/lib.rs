@@ -25,6 +25,7 @@ mod color;
 mod computed;
 pub mod fonts;
 pub mod grid;
+mod mask;
 mod matching;
 mod parser;
 mod presentational;

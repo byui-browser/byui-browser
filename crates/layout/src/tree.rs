@@ -74,6 +74,10 @@ pub struct BoxStyle {
     /// Backdrop blur radius in CSS pixels from `backdrop-filter: blur(...)`;
     /// zero means no backdrop effect. Other filter functions are unsupported.
     pub backdrop_blur: f32,
+    /// The `clip`, `clip-path`, and `mask-*` effects that cut this box and
+    /// its descendants; `None` when there are none. A box with effects is a
+    /// layer ([`LayoutBox::is_layer`]).
+    pub effects: Option<Arc<crate::LayerEffects>>,
     /// The `transform` and `transform-origin`; `None` for `none` and on
     /// inline box fragments, which transforms do not apply to. Resolve it
     /// with [`LayoutBox::transform_matrix`].
@@ -136,6 +140,7 @@ impl Default for BoxStyle {
             opacity: 1.0,
             filter: Arc::from(Vec::new()),
             backdrop_blur: 0.0,
+            effects: None,
             transform: None,
             z_index: None,
             paints_atomically: false,
@@ -270,7 +275,8 @@ impl LayoutBox {
         self.kind != BoxKind::Viewport
             && (self.style.opacity < 1.0
                 || self.style.transform.is_some()
-                || !self.style.filter.is_empty())
+                || !self.style.filter.is_empty()
+                || self.style.effects.is_some())
     }
 
     /// Whether the box creates a stacking context (CSS 2.2 §9.9.1, CSS

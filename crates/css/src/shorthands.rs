@@ -183,6 +183,9 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
     if declaration.property == "background" {
         return crate::background::expand(&declaration.value);
     }
+    if declaration.property == "mask" {
+        return crate::mask::expand(&declaration.value);
+    }
     if declaration.property == "outline" {
         return expand_outline(&declaration.value);
     }

@@ -1955,6 +1955,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         opacity: style.opacity,
         filter: Arc::clone(&style.filter),
         backdrop_blur: style.backdrop_blur,
+        effects: style.effects.clone(),
         transform: style.transform.clone(),
         z_index: style
             .z_index

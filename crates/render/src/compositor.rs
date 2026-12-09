@@ -282,7 +282,9 @@ fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
                     })
                     .map(|rect| transform.map_or(rect, |matrix| matrix.bounds(rect)))
             }
-            paint::DisplayItem::EndLayer | paint::DisplayItem::Clip { .. } => None,
+            paint::DisplayItem::EndLayer
+            | paint::DisplayItem::Clip { .. }
+            | paint::DisplayItem::LayerEffect(_) => None,
             paint::DisplayItem::BackdropBlur { rect, .. } => Some(*rect),
             paint::DisplayItem::FillRect { rect, .. }
             | paint::DisplayItem::FillRoundedRect { rect, .. }
@@ -390,8 +392,36 @@ fn translate_item(item: &paint::DisplayItem, dx: f32, dy: f32) -> paint::Display
             });
         }
         paint::DisplayItem::EndLayer => {}
+        paint::DisplayItem::LayerEffect(effect) => match effect {
+            paint::LayerEffect::Shape(shape) => *shape = translate_shape(shape, dx, dy),
+            paint::LayerEffect::Mask(layers) => {
+                for layer in layers {
+                    layer.items = layer
+                        .items
+                        .iter()
+                        .map(|item| translate_item(item, dx, dy))
+                        .collect();
+                }
+            }
+        },
     }
     item
+}
+
+/// `shape` moved by `(dx, dy)` CSS pixels.
+fn translate_shape(shape: &paint::ClipShape, dx: f32, dy: f32) -> paint::ClipShape {
+    match shape {
+        paint::ClipShape::Rect(rect) => paint::ClipShape::Rect(rect.translate(dx, dy)),
+        paint::ClipShape::RoundedRect { rect, radii } => paint::ClipShape::RoundedRect {
+            rect: rect.translate(dx, dy),
+            radii: *radii,
+        },
+        paint::ClipShape::Ellipse(rect) => paint::ClipShape::Ellipse(rect.translate(dx, dy)),
+        paint::ClipShape::Polygon { points, even_odd } => paint::ClipShape::Polygon {
+            points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+            even_odd: *even_odd,
+        },
+    }
 }
 
 /// A clip rectangle in device pixels: a pixel `(x, y)` may be drawn when
@@ -1129,6 +1159,12 @@ impl Compositor {
         } else {
             1.0
         };
+        // Effects come first in the group and apply to the finished surface.
+        let leading = items
+            .iter()
+            .take_while(|item| matches!(item, paint::DisplayItem::LayerEffect(_)))
+            .count();
+        let (effects, items) = items.split_at(leading);
         if opacity <= 0.0 || items.is_empty() {
             return;
         }
@@ -1169,6 +1205,7 @@ impl Compositor {
                 let (w, h) = (layer.width as usize, layer.height as usize);
                 crate::filter::apply(&mut layer.pixels, w, h, filter, scale);
             }
+            self.apply_effects(&mut layer, effects, fonts, images, scale);
             for y in canvas.kept(layer.rows.start + dest.top..layer.rows.end + dest.top) {
                 let y = y - dest.top;
                 for x in 0..layer.width {
@@ -1251,6 +1288,7 @@ impl Compositor {
                 scale,
             );
         }
+        self.apply_effects(&mut layer, effects, fonts, images, scale);
         let covered = device.bounds(paint::Rect {
             x: left as f32,
             y: top as f32,
@@ -1282,6 +1320,73 @@ impl Compositor {
                 if pixel[3] > 0 {
                     self.put_pixel(canvas, px, py, pixel);
                 }
+            }
+        }
+    }
+
+    /// Applies a group's [`paint::LayerEffect`]s to its finished surface:
+    /// every pixel's alpha is multiplied by the clip shapes' antialiased
+    /// coverage and by the combined coverage of the mask layers.
+    fn apply_effects(
+        &self,
+        layer: &mut Canvas,
+        effects: &[paint::DisplayItem],
+        fonts: FontChoice<'_>,
+        images: Option<&ImageStore>,
+        scale: f32,
+    ) {
+        if effects.is_empty() || layer.rows.is_empty() {
+            return;
+        }
+        let width = layer.width as usize;
+        let mut coverage = vec![1.0_f32; width * layer.rows.len()];
+        for effect in effects {
+            let paint::DisplayItem::LayerEffect(effect) = effect else {
+                continue;
+            };
+            match effect {
+                paint::LayerEffect::Shape(shape) => {
+                    let shape = DeviceShape::new(shape, scale, layer.origin);
+                    shape.multiply(&mut coverage, layer.width, layer.rows.start);
+                }
+                paint::LayerEffect::Mask(mask_layers) => {
+                    // Layers are listed topmost first; combine from the bottom.
+                    let mut combined: Option<Vec<f32>> = None;
+                    for mask in mask_layers.iter().rev() {
+                        let mut surface = Canvas::window(
+                            layer.width,
+                            layer.height,
+                            layer.rows.clone(),
+                            [0; 4],
+                            layer.origin,
+                        );
+                        surface.cull = layer.cull;
+                        self.draw_items(&mut surface, &mask.items, fonts, images, scale);
+                        let alphas = surface
+                            .pixels
+                            .chunks_exact(4)
+                            .map(|pixel| f32::from(pixel[3]) / 255.0);
+                        combined = Some(match combined {
+                            None => alphas.collect(),
+                            Some(below) => alphas
+                                .zip(below)
+                                .map(|(source, below)| {
+                                    composite_mask(mask.composite, source, below)
+                                })
+                                .collect(),
+                        });
+                    }
+                    if let Some(combined) = combined {
+                        for (value, mask) in coverage.iter_mut().zip(combined) {
+                            *value *= mask;
+                        }
+                    }
+                }
+            }
+        }
+        for (pixel, value) in layer.pixels.chunks_exact_mut(4).zip(coverage) {
+            if value < 1.0 {
+                pixel[3] = (f32::from(pixel[3]) * value.clamp(0.0, 1.0)).round() as u8;
             }
         }
     }
@@ -1466,6 +1571,7 @@ impl Compositor {
             paint::DisplayItem::Clip { .. }
             | paint::DisplayItem::BackdropBlur { .. }
             | paint::DisplayItem::BeginLayer { .. }
+            | paint::DisplayItem::LayerEffect(_)
             | paint::DisplayItem::EndLayer => {}
         }
     }
@@ -1824,6 +1930,178 @@ impl Compositor {
 /// and shift; the general case divides by the variable output alpha. Both
 /// give the same result as the general formula.
 #[inline]
+/// Combines a mask layer's coverage `source` with the combined coverage of
+/// the layers below it (CSS Masking 1 §6.5, Porter-Duff operators).
+fn composite_mask(operator: paint::MaskComposite, source: f32, below: f32) -> f32 {
+    match operator {
+        paint::MaskComposite::Add => source + below - source * below,
+        paint::MaskComposite::Subtract => source * (1.0 - below),
+        paint::MaskComposite::Intersect => source * below,
+        paint::MaskComposite::Exclude => source * (1.0 - below) + below * (1.0 - source),
+    }
+}
+
+/// A [`paint::ClipShape`] in a layer surface's device pixels.
+enum DeviceShape {
+    Rect([f32; 4]),
+    /// The bounds `[left, top, right, bottom]` and each corner's `(rx, ry)`
+    /// in top-left, top-right, bottom-right, bottom-left order.
+    Rounded([f32; 4], [(f32, f32); 4]),
+    /// The center and radii.
+    Ellipse(f32, f32, f32, f32),
+    Polygon(Vec<(f32, f32)>, bool),
+}
+
+impl DeviceShape {
+    fn new(shape: &paint::ClipShape, scale: f32, origin: (i32, i32)) -> Self {
+        let x = |value: f32| value * scale - origin.0 as f32;
+        let y = |value: f32| value * scale - origin.1 as f32;
+        let bounds = |rect: &paint::Rect| [x(rect.x), y(rect.y), x(rect.right()), y(rect.bottom())];
+        match shape {
+            paint::ClipShape::Rect(rect) => Self::Rect(bounds(rect)),
+            paint::ClipShape::RoundedRect { rect, radii } => Self::Rounded(
+                bounds(rect),
+                radii
+                    .into_array()
+                    .map(|radius| (radius.horizontal * scale, radius.vertical * scale)),
+            ),
+            paint::ClipShape::Ellipse(rect) => Self::Ellipse(
+                x(rect.x + rect.width / 2.0),
+                y(rect.y + rect.height / 2.0),
+                rect.width * scale / 2.0,
+                rect.height * scale / 2.0,
+            ),
+            paint::ClipShape::Polygon { points, even_odd } => Self::Polygon(
+                points.iter().map(|&(px, py)| (x(px), y(py))).collect(),
+                *even_odd,
+            ),
+        }
+    }
+
+    /// The device-pixel bounds `[left, top, right, bottom]` of the shape.
+    fn bounds(&self) -> [f32; 4] {
+        match self {
+            Self::Rect(bounds) | Self::Rounded(bounds, _) => *bounds,
+            Self::Ellipse(cx, cy, rx, ry) => [cx - rx, cy - ry, cx + rx, cy + ry],
+            Self::Polygon(points, _) => {
+                if points.len() < 3 {
+                    return [0.0; 4];
+                }
+                points.iter().fold(
+                    [
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ],
+                    |[l, t, r, b], &(x, y)| [l.min(x), t.min(y), r.max(x), b.max(y)],
+                )
+            }
+        }
+    }
+
+    /// Whether the point `(px, py)` is inside the shape.
+    fn contains(&self, px: f32, py: f32) -> bool {
+        match self {
+            Self::Rect([l, t, r, b]) => px >= *l && px < *r && py >= *t && py < *b,
+            Self::Rounded([l, t, r, b], radii) => {
+                if !(px >= *l && px < *r && py >= *t && py < *b) {
+                    return false;
+                }
+                // The center of each corner's arc and whether the point is
+                // in that corner's square.
+                let corners = [
+                    (
+                        *l + radii[0].0,
+                        *t + radii[0].1,
+                        px < *l + radii[0].0,
+                        py < *t + radii[0].1,
+                    ),
+                    (
+                        *r - radii[1].0,
+                        *t + radii[1].1,
+                        px > *r - radii[1].0,
+                        py < *t + radii[1].1,
+                    ),
+                    (
+                        *r - radii[2].0,
+                        *b - radii[2].1,
+                        px > *r - radii[2].0,
+                        py > *b - radii[2].1,
+                    ),
+                    (
+                        *l + radii[3].0,
+                        *b - radii[3].1,
+                        px < *l + radii[3].0,
+                        py > *b - radii[3].1,
+                    ),
+                ];
+                corners
+                    .iter()
+                    .zip(radii)
+                    .all(|(&(cx, cy, in_x, in_y), &(rx, ry))| {
+                        !(in_x && in_y && rx > 0.0 && ry > 0.0)
+                            || ((px - cx) / rx).powi(2) + ((py - cy) / ry).powi(2) <= 1.0
+                    })
+            }
+            Self::Ellipse(cx, cy, rx, ry) => {
+                *rx > 0.0 && *ry > 0.0 && ((px - cx) / rx).powi(2) + ((py - cy) / ry).powi(2) <= 1.0
+            }
+            Self::Polygon(points, even_odd) => {
+                if points.len() < 3 {
+                    return false;
+                }
+                let (mut crossings, mut winding) = (false, 0_i32);
+                for (index, &(x0, y0)) in points.iter().enumerate() {
+                    let (x1, y1) = points[(index + 1) % points.len()];
+                    if (y0 <= py) != (y1 <= py) {
+                        let at = x0 + (py - y0) / (y1 - y0) * (x1 - x0);
+                        if px < at {
+                            crossings = !crossings;
+                            winding += if y1 > y0 { 1 } else { -1 };
+                        }
+                    }
+                }
+                if *even_odd { crossings } else { winding != 0 }
+            }
+        }
+    }
+
+    /// Multiplies `coverage`, one value per pixel of the rows starting at
+    /// `first_row` of a surface `width` pixels wide, by this shape's
+    /// antialiased coverage of each pixel.
+    fn multiply(&self, coverage: &mut [f32], width: u32, first_row: u32) {
+        const GRID: usize = 3;
+        let [left, top, right, bottom] = self.bounds();
+        let exact = matches!(self, Self::Rect(_));
+        for (index, value) in coverage.iter_mut().enumerate() {
+            let (px, py) = (
+                (index % width as usize) as f32,
+                (index / width as usize + first_row as usize) as f32,
+            );
+            if px + 1.0 <= left || px >= right || py + 1.0 <= top || py >= bottom {
+                *value = 0.0;
+            } else if exact {
+                let across = (px + 1.0).min(right) - px.max(left);
+                let down = (py + 1.0).min(bottom) - py.max(top);
+                *value *= (across * down).clamp(0.0, 1.0);
+            } else {
+                let mut inside = 0;
+                for sy in 0..GRID {
+                    for sx in 0..GRID {
+                        let (x, y) = (
+                            px + (sx as f32 + 0.5) / GRID as f32,
+                            py + (sy as f32 + 0.5) / GRID as f32,
+                        );
+                        inside += usize::from(self.contains(x, y));
+                    }
+                }
+                *value *= inside as f32 / (GRID * GRID) as f32;
+            }
+        }
+    }
+}
+
 fn blend_pixel(destination: &mut [u8; 4], rgba: [u8; 4]) {
     let alpha = u32::from(rgba[3]);
     if alpha == 255 {
@@ -2168,6 +2446,144 @@ mod tests {
             assert_eq!(at(3.0, 9.0), [0, 0, 0, 255], "scale {scale}");
             assert_eq!(at(7.0, 9.0), [255, 255, 255, 255], "scale {scale}");
         }
+    }
+
+    /// A 10x10 CSS pixel page with one red layer carrying `effects`.
+    fn effect_frame(effects: Vec<paint::LayerEffect>, scale: f32) -> Frame {
+        let mut items = vec![paint::DisplayItem::BeginLayer {
+            opacity: 1.0,
+            transform: None,
+            filter: Default::default(),
+        }];
+        items.extend(effects.into_iter().map(paint::DisplayItem::LayerEffect));
+        items.push(fill(0.0, 0.0, 10.0, 10.0, color(255, 0, 0, 255)));
+        items.push(paint::DisplayItem::EndLayer);
+        let size = (10.0 * scale) as u32;
+        Compositor::new(size, size).compose_page(
+            &paint::DisplayList { items },
+            &FontCollection::new(None),
+            &ImageStore::default(),
+            scale,
+        )
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    #[test]
+    fn clip_shapes_keep_only_pixels_inside_them() {
+        let rect = |x: f32, y: f32, width: f32, height: f32| paint::Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        for scale in [1.0, 2.0] {
+            let at = |frame: &Frame, x: f32, y: f32| {
+                pixel(frame, (x * scale) as u32, (y * scale) as u32)
+            };
+            let frame = effect_frame(
+                vec![paint::LayerEffect::Shape(paint::ClipShape::Rect(rect(
+                    2.0, 2.0, 4.0, 4.0,
+                )))],
+                scale,
+            );
+            assert_eq!(at(&frame, 3.0, 3.0), RED, "rect inside at {scale}x");
+            assert_eq!(at(&frame, 7.0, 3.0), WHITE, "rect outside at {scale}x");
+            let frame = effect_frame(
+                vec![paint::LayerEffect::Shape(paint::ClipShape::Ellipse(rect(
+                    0.0, 0.0, 10.0, 10.0,
+                )))],
+                scale,
+            );
+            assert_eq!(at(&frame, 5.0, 5.0), RED, "ellipse center at {scale}x");
+            assert_eq!(at(&frame, 0.5, 0.5), WHITE, "ellipse corner at {scale}x");
+            let frame = effect_frame(
+                vec![paint::LayerEffect::Shape(paint::ClipShape::Polygon {
+                    points: vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)],
+                    even_odd: false,
+                })],
+                scale,
+            );
+            assert_eq!(at(&frame, 2.0, 2.0), RED, "triangle inside at {scale}x");
+            assert_eq!(at(&frame, 8.0, 8.0), WHITE, "triangle outside at {scale}x");
+            let frame = effect_frame(
+                vec![paint::LayerEffect::Shape(paint::ClipShape::Rect(rect(
+                    0.0, 0.0, 0.0, 0.0,
+                )))],
+                scale,
+            );
+            assert_eq!(at(&frame, 5.0, 5.0), WHITE, "empty clip hides at {scale}x");
+        }
+    }
+
+    #[test]
+    fn mask_layers_combine_with_their_composite_operator() {
+        let layer = |x: f32, y: f32, width: f32, height: f32, composite| paint::MaskLayerItems {
+            items: vec![fill(x, y, width, height, color(0, 0, 0, 255))],
+            composite,
+        };
+        let masked = |layers: Vec<paint::MaskLayerItems>| {
+            effect_frame(vec![paint::LayerEffect::Mask(layers)], 1.0)
+        };
+        // Top layer covers the top half, the layer below the left half.
+        let top = |composite| layer(0.0, 0.0, 10.0, 5.0, composite);
+        let below = layer(0.0, 0.0, 5.0, 10.0, paint::MaskComposite::Add);
+        let probes = [(2, 2), (7, 2), (2, 7), (7, 7)];
+        let colors = |composite| {
+            let frame = masked(vec![top(composite), below.clone()]);
+            probes.map(|(x, y)| pixel(&frame, x, y) == RED)
+        };
+        assert_eq!(colors(paint::MaskComposite::Add), [true, true, true, false]);
+        assert_eq!(
+            colors(paint::MaskComposite::Subtract),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            colors(paint::MaskComposite::Intersect),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            colors(paint::MaskComposite::Exclude),
+            [false, true, true, false]
+        );
+        // A gradient mask fades the layer out.
+        let gradient = paint::MaskLayerItems {
+            items: vec![paint::DisplayItem::LinearGradient {
+                rect: paint::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                radii: paint::CornerRadii::default(),
+                tile: paint::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                repeat_x: false,
+                repeat_y: false,
+                start: (0.0, 0.0),
+                end: (10.0, 0.0),
+                stops: vec![
+                    paint::GradientStop {
+                        offset: 0.0,
+                        color: color(0, 0, 0, 255),
+                    },
+                    paint::GradientStop {
+                        offset: 1.0,
+                        color: color(0, 0, 0, 0),
+                    },
+                ],
+            }],
+            composite: paint::MaskComposite::Add,
+        };
+        let frame = masked(vec![gradient]);
+        let (left, right) = (pixel(&frame, 0, 5), pixel(&frame, 9, 5));
+        assert!(left[1] < 40, "nearly opaque red: {left:?}");
+        assert!(right[1] > 200, "nearly transparent over white: {right:?}");
     }
 
     #[test]

@@ -497,7 +497,7 @@ pub(crate) fn resolve_images(
 /// Parses a lowercase `<length-percentage>`: a length, a percentage, or a
 /// `calc()`, `min()`, `max()`, or `clamp()` that reduces to a percentage
 /// plus a length. `css::validate` accepts the same tokens.
-fn parse_length(token: &str, context: &LengthContext) -> Option<BackgroundLength> {
+pub(crate) fn parse_length(token: &str, context: &LengthContext) -> Option<BackgroundLength> {
     if !token.contains('(') {
         if let Some(percent) = css::values::parse_percentage(token) {
             return Some(BackgroundLength::percent(percent));
@@ -657,7 +657,7 @@ pub(crate) fn parse_background_image(
 }
 
 /// The arguments of `text` when it is a call of the function `name`.
-fn function<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn function<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let (called, rest) = text.split_once('(')?;
     let arguments = rest.strip_suffix(')')?;
     called.eq_ignore_ascii_case(name).then_some(arguments)
@@ -765,7 +765,7 @@ fn parse_direction(text: &str) -> Option<GradientDirection> {
 /// Splits `text` on `separator` outside parentheses and quotes. A space
 /// separator splits on runs of white space; a comma keeps empty parts, which
 /// no parser above accepts.
-fn split(text: &str, separator: char) -> Vec<&str> {
+pub(crate) fn split(text: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0_usize;
     let mut quote = None;
