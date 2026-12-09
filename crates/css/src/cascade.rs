@@ -82,6 +82,47 @@ pub(crate) struct CascadeStats {
     pub(crate) declarations_applied: usize,
 }
 
+/// Prepared author CSS for repeated styling in one media environment.
+///
+/// Owns compiled selectors, declarations, and keyframes. Construct a new value
+/// when stylesheets or the viewport/media context change. DOM, interaction
+/// state, and animation time may change freely between calls to `style`.
+#[derive(Debug)]
+pub struct PreparedStyles {
+    index: RuleIndex,
+    keyframes: KeyframesRegistry,
+    context: StyleContext,
+}
+
+impl PreparedStyles {
+    /// Compiles a snapshot of `stylesheets` for `context` (CSS-pixel viewport).
+    pub fn new(stylesheets: &[Stylesheet], context: StyleContext) -> Self {
+        let mut index = RuleIndex::default();
+        index.add_sheet(
+            user_agent_compiled(),
+            0,
+            USER_AGENT_NORMAL,
+            USER_AGENT_IMPORTANT,
+        );
+        for (position, sheet) in stylesheets.iter().enumerate() {
+            let compiled = CompiledSheet::compile(&expand_stylesheet(sheet, context));
+            index.add_sheet(&compiled, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
+        }
+        Self {
+            index,
+            keyframes: KeyframesRegistry::new(stylesheets),
+            context,
+        }
+    }
+
+    /// Computes fresh styles using cached CSS and current DOM/state/time.
+    ///
+    /// `time` is elapsed time since the document animation timeline began.
+    pub fn style(&self, dom: &Dom, state: SelectorState, time: Duration) -> ComputedStyles {
+        style_prepared(dom, self, state, time).0
+    }
+}
+
 /// Applies the bundled user-agent stylesheet, author stylesheets, inline
 /// styles, and inheritance to an HTML document.
 ///
@@ -221,30 +262,27 @@ fn style_document_with_stats_context(
         }
     }
 
-    let author_sheets: Vec<CompiledSheet> = stylesheets
-        .iter()
-        .map(|sheet| expand_stylesheet(sheet, context))
-        .map(|sheet| CompiledSheet::compile(&sheet))
-        .collect();
-    let mut index = RuleIndex::default();
-    index.add_sheet(
-        user_agent_compiled(),
-        0,
-        USER_AGENT_NORMAL,
-        USER_AGENT_IMPORTANT,
-    );
-    for (position, sheet) in author_sheets.iter().enumerate() {
-        index.add_sheet(sheet, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
-    }
-    let keyframes = KeyframesRegistry::new(stylesheets);
+    let prepared = PreparedStyles::new(stylesheets, context);
+    style_prepared(dom, &prepared, state, time)
+}
+
+fn style_prepared(
+    dom: &Dom,
+    prepared: &PreparedStyles,
+    state: SelectorState,
+    time: Duration,
+) -> (ComputedStyles, CascadeStats) {
+    let context = prepared.context;
+    let index = &prepared.index;
+    let keyframes = &prepared.keyframes;
     let time = time.as_secs_f64();
     let tree = ElementTree::new(dom, state);
     let initial_color = initial_color_value();
     let run = CascadeRun {
         dom,
-        index: &index,
+        index,
         tree: &tree,
-        keyframes: &keyframes,
+        keyframes,
         time,
         context,
         initial_color: &initial_color,
@@ -338,7 +376,7 @@ fn style_document_with_stats_context(
 /// What every element of one cascade run is styled against.
 struct CascadeRun<'a> {
     dom: &'a Dom,
-    index: &'a RuleIndex<'a>,
+    index: &'a RuleIndex,
     tree: &'a ElementTree<'a>,
     keyframes: &'a KeyframesRegistry,
     /// Seconds since the origin of the document timeline.
