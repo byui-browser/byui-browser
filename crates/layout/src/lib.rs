@@ -16,6 +16,7 @@ mod background;
 mod block;
 mod box_tree;
 mod control;
+mod filter;
 mod fonts;
 mod geometry;
 mod grid;
@@ -36,6 +37,7 @@ pub use background::{
     BackgroundRepeat, BackgroundSize, ColorStop, GradientDirection, LinearGradient, UrlImage,
 };
 pub use control::{CHECKBOX_RADIO_SIZE, ControlKind, ToggleControl};
+pub use filter::FilterFunction;
 pub use fonts::{FontId, FontMetrics, VerticalMetrics};
 pub use geometry::{Edges, Rect, Sides, Size};
 pub use layout::{layout_document, layout_document_with_images};

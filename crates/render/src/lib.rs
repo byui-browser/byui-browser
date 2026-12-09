@@ -12,6 +12,7 @@
 
 mod compositor;
 mod display_item;
+mod filter;
 mod fonts;
 mod frame;
 mod glyph_cache;

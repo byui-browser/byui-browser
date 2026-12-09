@@ -177,11 +177,14 @@ pub enum DisplayItem {
     /// are drawn onto a transparent surface, which is then mapped through
     /// `transform` and blended over what is below at `opacity`.
     ///
-    /// Painted for boxes with an `opacity` below 1 or a `transform`. Groups
+    /// Painted for boxes with an `opacity` below 1, a `transform` or a `filter`. Groups
     /// nest.
     BeginLayer {
         /// Group opacity, from 0 to 1.
         opacity: f32,
+        /// Filter functions applied to the group's pixels, in order, before
+        /// `opacity` and `transform`; empty for none.
+        filter: std::sync::Arc<[layout::FilterFunction]>,
         /// Maps the group's content (CSS pixels) to where it is drawn;
         /// `None` draws it in place.
         transform: Option<Affine>,

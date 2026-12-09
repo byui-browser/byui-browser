@@ -1968,6 +1968,7 @@ pub(crate) fn box_style(style: &ComputedStyle) -> BoxStyle {
         border_radius: style.border_radius,
         box_shadow: Arc::clone(&style.box_shadow),
         opacity: style.opacity,
+        filter: Arc::clone(&style.filter),
         backdrop_blur: style.backdrop_blur,
         transform: style.transform.clone(),
         z_index: style

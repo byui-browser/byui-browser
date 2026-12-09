@@ -794,6 +794,9 @@ pub(crate) struct ComputedStyle {
     ///
     /// [`StyleMap`]: crate::box_tree::StyleMap
     pub opacity: f32,
+    /// The computed `filter` functions in application order; empty for
+    /// `none`. `url()` references are unsupported and invalidate the value.
+    pub filter: Arc<[crate::FilterFunction]>,
     /// Blur radius for the supported `backdrop-filter: blur(<px>)` subset.
     /// Zero represents `none`; other filter functions and units are ignored.
     pub backdrop_blur: f32,
@@ -1148,6 +1151,7 @@ impl ComputedStyle {
             scroll_container: false,
             webkit_overflow_scrolling_touch: false,
             opacity: 1.0,
+            filter: Arc::from(Vec::new()),
             backdrop_blur: 0.0,
             z_index: None,
             flex_item: false,
@@ -2006,6 +2010,13 @@ impl ComputedStyle {
                 Some(shadows) => style.box_shadow = shadows.into(),
                 None if is_css_wide_keyword(value) => {}
                 None => log::debug!("ignoring invalid box-shadow value {value:?}; using none"),
+            }
+        }
+        if let Some(value) = get("filter") {
+            match crate::filter::parse_filter(value, &context, style.color) {
+                Some(functions) => style.filter = functions.into(),
+                None if is_css_wide_keyword(value) => {}
+                None => log::debug!("ignoring invalid filter value {value:?}; using none"),
             }
         }
         style
