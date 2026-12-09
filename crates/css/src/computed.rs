@@ -41,6 +41,9 @@ pub struct ComputedStyles {
     /// Computed declarations per pseudo-element, sorted by node then
     /// pseudo-element. Read through [`ComputedStyles::pseudo_declarations_for`].
     pseudo: Vec<((NodeID, PseudoElement), Vec<Declaration>)>,
+    /// The keyframe animations each animated element runs, in document
+    /// order, read by [`crate::AnimationRegistry::update`].
+    pub(crate) animations: Vec<(NodeID, Vec<crate::animation::Animation>)>,
 }
 
 impl ComputedStyles {
@@ -81,6 +84,7 @@ impl ComputedStyles {
             styles,
             running_animations,
             pseudo,
+            animations: Vec::new(),
         }
     }
 

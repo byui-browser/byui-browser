@@ -360,6 +360,12 @@ pub(crate) struct PageLayout {
     /// CSS animations that were delayed or playing when this layout was
     /// last styled; see [`css::ComputedStyles::running_animations`].
     running_animations: usize,
+    /// Per-element animation start times and paused holds, so animations
+    /// begin when they first apply and paused ones resume where they stopped.
+    animations: css::AnimationRegistry,
+    /// Animation events the last styles produced, until
+    /// [`Self::take_animation_events`] hands them to the page.
+    animation_events: Vec<css::AnimationEvent>,
     /// How long each stage of building this layout took, until the app moves
     /// them to the Performance panel with [`Self::take_timeline`].
     timeline: Vec<TimelineEvent>,
@@ -529,15 +535,17 @@ impl PageLayout {
         }
         let fonts = page_fonts(page);
         let mut prepared_styles = None;
+        let mut animations = css::AnimationRegistry::new();
         let (tree, running_animations, computed_styles, events) = style_and_layout(
             &document,
             (&stylesheets, &mut prepared_styles),
             (&fonts, &mut images),
             media.style_context((width, height)),
             state,
-            elapsed,
+            (&animations, elapsed),
             "Recalculate style",
         );
+        let animation_events = animations.update(&computed_styles, elapsed);
         timeline.extend(events);
         Self {
             css_size: (width, height),
@@ -553,6 +561,8 @@ impl PageLayout {
             state,
             selection: std::cell::Cell::new(None),
             running_animations,
+            animations,
+            animation_events,
             timeline,
             band: std::cell::RefCell::new(None),
         }
@@ -573,14 +583,22 @@ impl PageLayout {
             (&self.fonts, &mut self.images),
             self.media.style_context(self.css_size),
             self.state,
-            elapsed,
+            (&self.animations, elapsed),
             "Animation frame: recalculate style",
         );
+        self.animation_events
+            .extend(self.animations.update(&computed_styles, elapsed));
         self.tree = tree;
         self.computed_styles = computed_styles;
         *self.band.get_mut() = None;
         self.running_animations = running_animations;
         self.timeline.extend(events);
+    }
+
+    /// Removes and returns the CSS animation events styling produced since
+    /// the last call, in the order they occurred.
+    pub(crate) fn take_animation_events(&mut self) -> Vec<css::AnimationEvent> {
+        std::mem::take(&mut self.animation_events)
     }
 
     /// Removes and returns the timings recorded while building this layout.
@@ -1266,14 +1284,14 @@ fn style_and_layout(
     (fonts, images): (&FontCollection, &mut ImageStore),
     context: css::StyleContext,
     state: css::SelectorState,
-    elapsed: Duration,
+    (animations, elapsed): (&css::AnimationRegistry, Duration),
     style_label: &str,
 ) -> (LayoutTree, usize, css::ComputedStyles, [TimelineEvent; 2]) {
     let (width, height) = (context.viewport_width, context.viewport_height);
     let (styles, style_event) = TimelineEvent::measure(EventCategory::Style, style_label, || {
         let prepared =
             prepared.get_or_insert_with(|| css::PreparedStyles::new(stylesheets, context));
-        let styles = prepared.style(document, state, elapsed);
+        let styles = prepared.style_with_animations(document, state, elapsed, animations);
         // Inline SVG is drawn with the colors this styling gave it.
         images.insert_inline_svgs(document, &styles);
         styles
@@ -1437,6 +1455,8 @@ enum PageCommand {
         node: NodeID,
         reply: mpsc::Sender<bool>,
     },
+    /// CSS animation events from a frame to fire at their elements.
+    AnimationEvents(Vec<css::AnimationEvent>),
 }
 
 /// How long the UI thread waits for the page session to answer a Storage
@@ -1622,6 +1642,22 @@ impl PageEvents {
             .is_err()
         {
             log::warn!("page session is not running; dropped click");
+        }
+    }
+
+    /// Fires CSS animation `events` (`animationstart`, `animationiteration`,
+    /// `animationend`, `animationcancel`) at their elements on the page
+    /// session. Does not wait for listeners to run.
+    pub(crate) fn animation_events(&self, events: Vec<css::AnimationEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        if self
+            .commands
+            .send(PageCommand::AnimationEvents(events))
+            .is_err()
+        {
+            log::warn!("page session is not running; dropped animation events");
         }
     }
 
@@ -2372,6 +2408,21 @@ fn run_page_events(
             }
             PageCommand::Document(reply) => {
                 let _ = reply.send(session.as_ref().map(browser::PageSession::live_document));
+            }
+            PageCommand::AnimationEvents(events) => {
+                let Some(session) = &session else {
+                    continue;
+                };
+                let (result, event) = TimelineEvent::measure(
+                    EventCategory::Script,
+                    "Animation event listeners",
+                    || session.dispatch_animation_events(&events),
+                );
+                record(&performance, event);
+                if let Err(error) = result {
+                    log::warn!("animation events failed: {error}");
+                }
+                report_dom_change(session, &mut shown, watcher.as_ref());
             }
             PageCommand::ClickNode { node, reply } => {
                 let Some(session) = &session else {
@@ -3409,6 +3460,37 @@ mod tests {
 
         layout.animate(Duration::from_secs(2));
         assert_eq!(layout.max_scroll(), 800.0);
+        assert!(!layout.is_animating());
+    }
+
+    #[test]
+    fn css_animation_frames_collect_start_iteration_and_end_events() {
+        let page = Page {
+            url: "https://example.test/".into(),
+            html: "<div id='box'></div>".into(),
+            stylesheets: vec![
+                "@keyframes grow { from { height: 0 } to { height: 10px } } \
+                 #box { animation: grow 1s linear 2 }"
+                    .into(),
+            ],
+            scripts: Vec::new(),
+            resources: Default::default(),
+        };
+        let mut layout = PageLayout::new(&page, 100, 100);
+        let kinds = |layout: &mut PageLayout| {
+            layout
+                .take_animation_events()
+                .into_iter()
+                .map(|event| (event.kind.event_type(), event.elapsed_time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&mut layout), [("animationstart", 0.0)]);
+        layout.animate(Duration::from_millis(500));
+        assert!(kinds(&mut layout).is_empty());
+        layout.animate(Duration::from_millis(1500));
+        assert_eq!(kinds(&mut layout), [("animationiteration", 1.0)]);
+        layout.animate(Duration::from_millis(2500));
+        assert_eq!(kinds(&mut layout), [("animationend", 2.0)]);
         assert!(!layout.is_animating());
     }
 

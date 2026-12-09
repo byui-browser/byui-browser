@@ -3,7 +3,8 @@
 //! Selector matching lives in [`crate::matching`]; the rule hash that limits
 //! which rules an element is tested against lives in [`crate::rule_index`].
 
-use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
+use crate::animation::{Animation, ElementContext, KeyframesRegistry, apply_animations};
+use crate::animation_timeline::AnimationRegistry;
 use crate::computed::{ComputedStyles, PseudoElement};
 use crate::matching::{ElementTree, SelectorState, attribute};
 use crate::parser::parse_declarations;
@@ -119,7 +120,22 @@ impl PreparedStyles {
     ///
     /// `time` is elapsed time since the document animation timeline began.
     pub fn style(&self, dom: &Dom, state: SelectorState, time: Duration) -> ComputedStyles {
-        style_prepared(dom, self, state, time).0
+        style_prepared(dom, self, state, time, None).0
+    }
+
+    /// Computes fresh styles like [`Self::style`], sampling each animation
+    /// from its own start time in `animations` and holding paused ones.
+    ///
+    /// Afterwards call [`AnimationRegistry::update`] with the result and the
+    /// same `time` to record new animations and collect their events.
+    pub fn style_with_animations(
+        &self,
+        dom: &Dom,
+        state: SelectorState,
+        time: Duration,
+        animations: &AnimationRegistry,
+    ) -> ComputedStyles {
+        style_prepared(dom, self, state, time, Some(animations)).0
     }
 }
 
@@ -263,7 +279,7 @@ fn style_document_with_stats_context(
     }
 
     let prepared = PreparedStyles::new(stylesheets, context);
-    style_prepared(dom, &prepared, state, time)
+    style_prepared(dom, &prepared, state, time, None)
 }
 
 fn style_prepared(
@@ -271,6 +287,7 @@ fn style_prepared(
     prepared: &PreparedStyles,
     state: SelectorState,
     time: Duration,
+    timeline: Option<&AnimationRegistry>,
 ) -> (ComputedStyles, CascadeStats) {
     let context = prepared.context;
     let index = &prepared.index;
@@ -284,6 +301,7 @@ fn style_prepared(
         tree: &tree,
         keyframes,
         time,
+        timeline,
         context,
         initial_color: &initial_color,
     };
@@ -342,6 +360,7 @@ fn style_prepared(
         ..CascadeStats::default()
     };
     let mut running_animations = 0;
+    let mut animations: Vec<(NodeID, Vec<Animation>)> = Vec::new();
     let mut computed: Vec<(NodeID, Vec<Declaration>)> = Vec::new();
     let mut pseudo: Vec<((NodeID, PseudoElement), Vec<Declaration>)> = Vec::new();
     for (node_index, element) in styled.into_iter().enumerate() {
@@ -353,6 +372,9 @@ fn style_prepared(
         stats.selectors_matched += element.selectors_matched;
         stats.declarations_applied += element.declarations_applied;
         running_animations += element.running_animations;
+        if !element.animations.is_empty() {
+            animations.push((NodeID::new(node_index), element.animations));
+        }
         for (which, declarations) in element.pseudo {
             pseudo.push(((NodeID::new(node_index), which), declarations));
         }
@@ -367,10 +389,9 @@ fn style_prepared(
         stats.selectors_matched,
         stats.declarations_applied
     );
-    (
-        ComputedStyles::new(computed, pseudo, running_animations),
-        stats,
-    )
+    let mut styles = ComputedStyles::new(computed, pseudo, running_animations);
+    styles.animations = animations;
+    (styles, stats)
 }
 
 /// What every element of one cascade run is styled against.
@@ -381,6 +402,8 @@ struct CascadeRun<'a> {
     keyframes: &'a KeyframesRegistry,
     /// Seconds since the origin of the document timeline.
     time: f64,
+    /// Per-element animation state, when the caller keeps any.
+    timeline: Option<&'a AnimationRegistry>,
     context: StyleContext,
     initial_color: &'a str,
 }
@@ -396,6 +419,8 @@ struct StyledElement {
     pseudo: Vec<(PseudoElement, Vec<Declaration>)>,
     /// Animations on this element that were delayed or playing.
     running_animations: usize,
+    /// Keyframe animations running on this element.
+    animations: Vec<Animation>,
     selectors_checked: usize,
     selectors_matched: usize,
     declarations_applied: usize,
@@ -420,6 +445,7 @@ impl CascadeRun<'_> {
         };
         let mut stats = CascadeStats::default();
         let mut running_animations = 0;
+        let mut animations = Vec::new();
 
         // Inline declarations must outlive `cascaded`, which borrows them.
         let inline: Vec<CompiledDeclaration> = match attribute(element, "style") {
@@ -537,7 +563,7 @@ impl CascadeRun<'_> {
             root_size,
             self.context,
             |properties, parent_font_size| {
-                running_animations += apply_animations(
+                let applied = apply_animations(
                     self.keyframes,
                     properties,
                     self.time,
@@ -548,8 +574,11 @@ impl CascadeRun<'_> {
                         // root's animations uses the parent size, as for `em`.
                         root_font_size: root_font_size.unwrap_or(parent_font_size),
                         important: &important,
+                        timeline: self.timeline.map(|timeline| (timeline, node_index)),
                     },
                 );
+                running_animations += applied.running;
+                animations = applied.observed;
             },
         );
         if !author_styled.is_empty() {
@@ -585,6 +614,7 @@ impl CascadeRun<'_> {
             font_size,
             pseudo,
             running_animations,
+            animations,
             selectors_checked: stats.selectors_checked,
             selectors_matched: stats.selectors_matched,
             declarations_applied: stats.declarations_applied,
