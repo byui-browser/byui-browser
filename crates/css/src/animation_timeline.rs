@@ -115,7 +115,10 @@ struct Tracked {
 }
 
 /// Per-element start times, paused holds, and event state for CSS
-/// animations; see the [module documentation](self) for the update cycle.
+/// animations. Each frame, style with
+/// [`PreparedStyles::style_with_animations`](crate::PreparedStyles::style_with_animations)
+/// passing the registry, then call [`AnimationRegistry::update`] with the
+/// resulting styles and the same time.
 ///
 /// A registry is cheap to create and cloned by value. Use one registry per
 /// document, and drop it (or create a new one) when the document changes.
