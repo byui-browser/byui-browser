@@ -255,6 +255,9 @@ pub(crate) fn event_target_prototype(realm: &mut Realm) -> JsResult<Object> {
             name,
             Arc::new(move |arguments| {
                 let this = js::runtime::host_this();
+                if name == "dispatchEvent" {
+                    crate::event::prepare_script_dispatch(arguments)?;
+                }
                 if let Value::Object(object) = &this {
                     let target = EVENT_TARGETS
                         .lock()

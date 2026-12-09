@@ -536,6 +536,23 @@ pub(crate) fn dispatch_event_with_target(
     dispatch_event_at(document, None, target_object, arguments)
 }
 
+/// Validates script redispatch and clears the trust of a browser-created event.
+pub(crate) fn prepare_script_dispatch(arguments: &[Value]) -> JsResult<()> {
+    if let [Value::Object(event)] = arguments {
+        if matches!(event.get("__dispatchFlag"), Some(Value::Boolean(true))) {
+            let error = Object::new();
+            error.set("name", Value::String("InvalidStateError".into()));
+            error.set(
+                "message",
+                Value::String("The event is already being dispatched".into()),
+            );
+            return Err(JsError::thrown(Value::Object(error)));
+        }
+        event.update_read_only("isTrusted", Value::Boolean(false));
+    }
+    Ok(())
+}
+
 fn invoke_listeners(
     evaluator: Option<&ScriptEvaluator>,
     target: &EventTargetRef,
