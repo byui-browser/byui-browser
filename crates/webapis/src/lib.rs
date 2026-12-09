@@ -50,6 +50,7 @@ mod tree_walker;
 mod url;
 mod window;
 mod window_extras;
+mod window_misc;
 mod xhr;
 
 pub use alert::{AlertSink, alert, register_alert};

@@ -2969,6 +2969,7 @@ fn register_window_object(
     if let Some(Value::Object(navigator)) = window.get("navigator") {
         crate::window_extras::install(realm, &window, &navigator)?;
     }
+    crate::window_misc::install(realm)?;
     Ok(window)
 }
 
