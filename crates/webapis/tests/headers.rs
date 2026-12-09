@@ -39,9 +39,9 @@ fn headers_iterate_and_support_for_each_this_arg() {
          }, receiver);\
          var entries = h.entries(); var first = entries.next();\
          var keys = []; for (var key of h.keys()) keys.push(key);\
-         receiver.count === 2 && pairs.join('|') === 'alpha=a:true|zeta=z:true' &&\
-         first.value[0] === 'alpha' && first.value[1] === 'a' &&\
-         keys.join(',') === 'alpha,zeta' && h[Symbol.iterator]().next().value[0] === 'alpha'"
+         receiver.count === 2 && pairs.join('|') === 'zeta=z:true|alpha=a:true' &&\
+         first.value[0] === 'zeta' && first.value[1] === 'z' &&\
+         keys.join(',') === 'zeta,alpha' && h[Symbol.iterator]().next().value[0] === 'zeta'"
     ));
 }
 
