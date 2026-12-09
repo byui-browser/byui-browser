@@ -649,7 +649,11 @@ impl Builder<'_> {
             style: Rc::clone(style),
             // Floats and absolutely positioned boxes establish a new block
             // formatting context (CSS 2.2 §9.4.1).
-            establishes_bfc: is_root || flow_root || style.is_out_of_flow(),
+            establishes_bfc: is_root
+                || flow_root
+                || style.is_out_of_flow()
+                || style.contain_layout
+                || style.contain_paint,
             control,
             clips_contents: false,
             centers_lines: false,

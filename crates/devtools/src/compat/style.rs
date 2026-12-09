@@ -1216,6 +1216,19 @@ fn audit_properties<E: PageScriptEngine>(
     }
 }
 
+/// Whether `appearance: none` changes how native form controls paint
+/// compared with `auto`.
+fn appearance_paints(property: &str) -> Outcome {
+    const HTML: &str = "<!DOCTYPE html><html><body><input id=\"k\" type=\"checkbox\" checked>\
+        <select id=\"s\"><option>One</option></select><input id=\"i\" type=\"text\"></body></html>";
+    let auto = super::render::render(HTML, "");
+    let none = super::render::render(HTML, &format!("input,select{{{property}:none}}"));
+    match (auto, none) {
+        (Some(auto), Some(none)) => (auto.list != none.list).into(),
+        _ => Outcome::Broken,
+    }
+}
+
 /// Whether setting `property` to any of the page's `values` or a generic
 /// candidate changes the fixture's rendering in any context.
 fn property_has_effect(property: &str, values: &[String]) -> bool {
@@ -1325,6 +1338,16 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             &format!("#t{{transform:scale(.5);{property}:left 0}}"),
             "#t{transform:scale(.5)}",
         )),
+        // Individual transform properties need a visible transformed box.
+        "translate" => Some(differs("#t{translate:30px 10px}", "")),
+        "scale" => Some(differs("#t{scale:2}", "")),
+        // Paint containment clips overflowing content to the padding box.
+        "contain" => Some(differs("#t{height:5px;contain:paint}", "#t{height:5px}")),
+        // `appearance` only shows on native form controls, which the shared
+        // fixture lacks, so probe a document with a checkbox and a select.
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => {
+            Some(appearance_paints(property))
+        }
         // `fill` paints SVG shapes, which the fixture has none of.
         "fill" => Some(super::pictures::fill_paints_svg_shapes()),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
@@ -1810,6 +1833,10 @@ mod tests {
             "background-clip",
             "object-fit",
             "object-position",
+            "translate",
+            "scale",
+            "contain",
+            "appearance",
         ] {
             assert!(property_has_effect(property, &[]), "{property}");
         }
