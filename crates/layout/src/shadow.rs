@@ -109,7 +109,7 @@ fn parse_one(text: &str, context: &LengthContext, current_color: CssColor) -> Op
 
 /// Splits `text` on `separator` outside parentheses, dropping empty parts.
 /// A space separator splits on any run of ASCII white space.
-fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let is_separator = |character: char| {
         if separator == ' ' {
             character.is_ascii_whitespace()

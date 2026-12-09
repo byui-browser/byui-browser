@@ -209,6 +209,8 @@ fn apply_inline_alpha(style: &mut ComputedStyle, inherited: f32) -> f32 {
     }
     let alpha = style.opacity * inherited;
     style.opacity = 1.0;
+    // Filters do not apply to non-replaced inline boxes here.
+    style.filter = std::sync::Arc::from(Vec::new());
     if alpha < 1.0 {
         style.color = fade(style.color, alpha);
         style.background_color = style.background_color.map(|color| fade(color, alpha));

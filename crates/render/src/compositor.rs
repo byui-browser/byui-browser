@@ -266,11 +266,21 @@ fn list_bounds(items: &[paint::DisplayItem]) -> Option<paint::Rect> {
     let mut index = 0;
     while index < items.len() {
         let item = match &items[index] {
-            paint::DisplayItem::BeginLayer { transform, .. } => {
+            paint::DisplayItem::BeginLayer {
+                transform, filter, ..
+            } => {
                 let end = matching_end(items, index + 1);
                 let inner = list_bounds(&items[index + 1..end]);
                 index = end;
-                inner.map(|rect| transform.map_or(rect, |matrix| matrix.bounds(rect)))
+                let reach: f32 = filter.iter().map(paint::FilterFunction::reach).sum();
+                inner
+                    .map(|rect| paint::Rect {
+                        x: rect.x - reach,
+                        y: rect.y - reach,
+                        width: rect.width + 2.0 * reach,
+                        height: rect.height + 2.0 * reach,
+                    })
+                    .map(|rect| transform.map_or(rect, |matrix| matrix.bounds(rect)))
             }
             paint::DisplayItem::EndLayer | paint::DisplayItem::Clip { .. } => None,
             paint::DisplayItem::BackdropBlur { rect, .. } => Some(*rect),
@@ -997,12 +1007,16 @@ impl Compositor {
                 }
             }
             match item {
-                paint::DisplayItem::BeginLayer { opacity, transform } => {
+                paint::DisplayItem::BeginLayer {
+                    opacity,
+                    filter,
+                    transform,
+                } => {
                     let end = matching_end(items, index);
                     self.draw_layer(
                         canvas,
                         &items[index..end],
-                        *opacity,
+                        (*opacity, filter),
                         *transform,
                         fonts,
                         images,
@@ -1104,7 +1118,7 @@ impl Compositor {
         &self,
         canvas: &mut Canvas,
         items: &[paint::DisplayItem],
-        opacity: f32,
+        (opacity, filter): (f32, &[paint::FilterFunction]),
         transform: Option<paint::Affine>,
         fonts: FontChoice<'_>,
         images: Option<&ImageStore>,
@@ -1135,8 +1149,13 @@ impl Compositor {
         };
         let Some(matrix) = transform.filter(|matrix| !matrix.is_identity()) else {
             log::trace!("layer at opacity {opacity}");
-            // The layer keeps only the rows the canvas keeps.
-            let kept = canvas.kept(dest.top..dest.bottom);
+            // The layer keeps only the rows the canvas keeps, except that
+            // filters (blur) need every row.
+            let kept = if filter.is_empty() {
+                canvas.kept(dest.top..dest.bottom)
+            } else {
+                dest.top..dest.bottom
+            };
             let mut layer = Canvas::window(
                 dest.right - dest.left,
                 dest.bottom - dest.top,
@@ -1146,7 +1165,12 @@ impl Compositor {
             );
             layer.cull = canvas.cull;
             self.draw_items(&mut layer, items, fonts, images, scale);
-            for y in layer.rows.clone() {
+            if !filter.is_empty() {
+                let (w, h) = (layer.width as usize, layer.height as usize);
+                crate::filter::apply(&mut layer.pixels, w, h, filter, scale);
+            }
+            for y in canvas.kept(layer.rows.start + dest.top..layer.rows.end + dest.top) {
+                let y = y - dest.top;
                 for x in 0..layer.width {
                     let pixel = fade(layer.pixel(x, y));
                     if pixel[3] > 0 {
@@ -1196,11 +1220,14 @@ impl Compositor {
         if !(source.width > 0.0 && source.height > 0.0) {
             return;
         }
-        // One pixel of margin keeps bilinear samples at the edges exact.
-        let left = source.x.floor() as i64 - 1;
-        let top = source.y.floor() as i64 - 1;
-        let width = (source.right().ceil() as i64 + 1 - left).max(0) as u64;
-        let height = (source.bottom().ceil() as i64 + 1 - top).max(0) as u64;
+        // One pixel of margin keeps bilinear samples at the edges exact;
+        // filters that spread pixels need room to do so.
+        let spread = filter.iter().map(paint::FilterFunction::reach).sum::<f32>() * scale;
+        let margin = 1 + spread.ceil() as i64;
+        let left = source.x.floor() as i64 - margin;
+        let top = source.y.floor() as i64 - margin;
+        let width = (source.right().ceil() as i64 + margin - left).max(0) as u64;
+        let height = (source.bottom().ceil() as i64 + margin - top).max(0) as u64;
         if width * height > MAX_LAYER_PIXELS {
             log::debug!("transformed layer of {width}x{height} pixels is too large; skipped");
             return;
@@ -1215,6 +1242,15 @@ impl Compositor {
             (left as i32, top as i32),
         );
         self.draw_items(&mut layer, items, fonts, images, scale);
+        if !filter.is_empty() {
+            crate::filter::apply(
+                &mut layer.pixels,
+                width as usize,
+                height as usize,
+                filter,
+                scale,
+            );
+        }
         let covered = device.bounds(paint::Rect {
             x: left as f32,
             y: top as f32,
@@ -2104,6 +2140,7 @@ mod tests {
             },
             paint::DisplayItem::BeginLayer {
                 opacity: 0.5,
+                filter: Default::default(),
                 transform: Some(paint::Affine::translate(2.0, 0.0)),
             },
             fill(0.0, 0.0, 4.0, 4.0, color(255, 0, 0, 255)),
@@ -2134,12 +2171,51 @@ mod tests {
     }
 
     #[test]
+    fn filtered_layers_invert_and_blur_their_content_only() {
+        let layer = |filter: Vec<paint::FilterFunction>, transform| {
+            vec![
+                fill(0.0, 0.0, 20.0, 20.0, color(255, 255, 255, 255)),
+                paint::DisplayItem::BeginLayer {
+                    opacity: 1.0,
+                    filter: filter.into(),
+                    transform,
+                },
+                fill(6.0, 6.0, 8.0, 8.0, color(255, 0, 0, 255)),
+                paint::DisplayItem::EndLayer,
+            ]
+        };
+        let compose = |items| {
+            Compositor::new(20, 20).compose_page(
+                &paint::DisplayList { items },
+                &FontCollection::new(None),
+                &ImageStore::default(),
+                1.0,
+            )
+        };
+        for transform in [None, Some(paint::Affine::translate(1.0, 0.0))] {
+            let dx = u32::from(transform.is_some());
+            let inverted = compose(layer(vec![paint::FilterFunction::Invert(1.0)], transform));
+            assert_eq!(pixel(&inverted, 10 + dx, 10), [0, 255, 255, 255]);
+            // Transparent surroundings are not inverted onto the page.
+            assert_eq!(pixel(&inverted, 2, 2), [255, 255, 255, 255]);
+            let blurred = compose(layer(vec![paint::FilterFunction::Blur(2.0)], transform));
+            let edge = pixel(&blurred, 6 + dx, 10);
+            assert!(edge[1] > 0 && edge[1] < 255, "edge softened: {edge:?}");
+            // Blur spreads color past the original square.
+            assert_ne!(pixel(&blurred, 4 + dx, 10), [255, 255, 255, 255]);
+            let center = pixel(&blurred, 10 + dx, 10);
+            assert!(center[1] < 64 && center[3] == 255, "{center:?}");
+        }
+    }
+
+    #[test]
     fn transformed_layers_draw_content_from_outside_the_frame() {
         // The square starts left of the frame and is moved into it.
         let list = paint::DisplayList {
             items: vec![
                 paint::DisplayItem::BeginLayer {
                     opacity: 1.0,
+                    filter: Default::default(),
                     transform: Some(paint::Affine::translate(20.0, 0.0)),
                 },
                 fill(-15.0, 0.0, 10.0, 10.0, color(255, 0, 0, 255)),
@@ -2154,6 +2230,7 @@ mod tests {
             items: vec![
                 paint::DisplayItem::BeginLayer {
                     opacity: 1.0,
+                    filter: Default::default(),
                     transform: Some(paint::Affine {
                         a: 0.0,
                         d: 0.0,
@@ -3025,6 +3102,7 @@ mod strip_tests {
         });
         items.push(paint::DisplayItem::BeginLayer {
             opacity: 0.6,
+            filter: Default::default(),
             transform: None,
         });
         items.push(paint::DisplayItem::FillRoundedRect {
@@ -3035,6 +3113,7 @@ mod strip_tests {
         items.push(text(8.0, 640.2, 22.0, false));
         items.push(paint::DisplayItem::BeginLayer {
             opacity: 0.8,
+            filter: Default::default(),
             transform: Some(paint::Affine {
                 a: 0.9,
                 b: 0.3,

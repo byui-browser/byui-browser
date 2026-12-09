@@ -1350,6 +1350,12 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
         }
         // `fill` paints SVG shapes, which the fixture has none of.
         "fill" => Some(super::pictures::fill_paints_svg_shapes()),
+        // Filters wrap the element in a layer that carries the functions.
+        "filter" => Some(fixture("#t{filter:invert(1) blur(2px)}", |page| {
+            page.list.items.iter().any(|item| {
+                matches!(item, paint::DisplayItem::BeginLayer { filter, .. } if filter.len() == 2)
+            })
+        })),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
             page.list.items.iter().any(|item| {
                 matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)

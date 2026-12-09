@@ -66,6 +66,11 @@ pub struct BoxStyle {
     /// opacity. Always 1 on inline box fragments, whose opacity layout folds
     /// into their colors and their text's colors.
     pub opacity: f32,
+    /// The computed `filter` functions, applied in order to the box's
+    /// painted group (its content and descendants) before opacity and
+    /// transform. A non-empty list makes the box a layer and a stacking
+    /// context. Empty on inline box fragments, which filters do not apply to.
+    pub filter: Arc<[crate::FilterFunction]>,
     /// Backdrop blur radius in CSS pixels from `backdrop-filter: blur(...)`;
     /// zero means no backdrop effect. Other filter functions are unsupported.
     pub backdrop_blur: f32,
@@ -129,6 +134,7 @@ impl Default for BoxStyle {
             outline_style: "none".to_owned(),
             box_shadow: Arc::from(Vec::new()),
             opacity: 1.0,
+            filter: Arc::from(Vec::new()),
             backdrop_blur: 0.0,
             transform: None,
             z_index: None,
@@ -257,11 +263,14 @@ impl LayoutBox {
     }
 
     /// Whether the box is painted as a group that is blended or transformed
-    /// as a whole: its opacity is below 1 or it has a transform. Such boxes
+    /// as a whole: its opacity is below 1, it has a transform, or it has a
+    /// `filter`. Such boxes
     /// appear between [`PaintItem::BeginLayer`] and [`PaintItem::EndLayer`].
     pub fn is_layer(&self) -> bool {
         self.kind != BoxKind::Viewport
-            && (self.style.opacity < 1.0 || self.style.transform.is_some())
+            && (self.style.opacity < 1.0
+                || self.style.transform.is_some()
+                || !self.style.filter.is_empty())
     }
 
     /// Whether the box creates a stacking context (CSS 2.2 §9.9.1, CSS

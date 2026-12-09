@@ -158,6 +158,7 @@ fn paint(
                 transformed_layers.push(transform.is_some());
                 items.push(DisplayItem::BeginLayer {
                     opacity: layer.style.opacity,
+                    filter: std::sync::Arc::clone(&layer.style.filter),
                     transform,
                 });
             }
@@ -1183,6 +1184,39 @@ mod tests {
             .fold(0.0, f32::max);
         // Border box: 8 + 44 + 8; the padding box ends at 52.
         assert_eq!(right, 52.0 - ARROW_INSET);
+    }
+
+    #[test]
+    fn filter_wraps_the_box_in_a_layer_carrying_its_functions() {
+        let list = paint(
+            "<body><div>Hi</div></body>",
+            "div { background-color: red; filter: sepia(0.5) blur(2px) }",
+        );
+        let layer = list.items.iter().find_map(|item| match item {
+            DisplayItem::BeginLayer {
+                filter, opacity, ..
+            } => Some((filter.clone(), *opacity)),
+            _ => None,
+        });
+        let (filter, opacity) = layer.expect("a filtered box paints as a layer");
+        assert_eq!(opacity, 1.0);
+        assert_eq!(
+            &*filter,
+            &[
+                crate::FilterFunction::Sepia(0.5),
+                crate::FilterFunction::Blur(2.0)
+            ]
+        );
+        let unfiltered = paint(
+            "<body><div>Hi</div></body>",
+            "div { background-color: red }",
+        );
+        assert!(
+            !unfiltered
+                .items
+                .iter()
+                .any(|item| matches!(item, DisplayItem::BeginLayer { .. }))
+        );
     }
 
     #[test]
