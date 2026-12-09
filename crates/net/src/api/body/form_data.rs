@@ -33,6 +33,19 @@ impl FormData {
         Self::default()
     }
 
+    /// Parses already-buffered URL-encoded or multipart bytes using their media type.
+    ///
+    /// Returned entries own their data and preserve wire order, including duplicate
+    /// names. Multipart support matches the field and file subset of
+    /// [`super::Body::form_data`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported media types or malformed multipart data.
+    pub fn from_bytes(content_type: &str, bytes: &[u8]) -> Result<Self, RequestError> {
+        parse(content_type, bytes)
+    }
+
     /// Appends a textual field, preserving insertion order and duplicates.
     pub fn append(&mut self, name: impl Into<String>, value: impl Into<String>) {
         self.entries
@@ -115,16 +128,19 @@ pub(super) fn serialize(form: FormData) -> (Vec<u8>, HeaderValue) {
 }
 
 /// Parses URL-encoded or supported multipart form bytes.
-pub(super) fn parse(content_type: &str, bytes: &[u8]) -> Result<FormData, RequestError> {
-    if content_type.split(';').next().is_some_and(|kind| {
-        kind.trim()
-            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-    }) {
+fn parse(content_type: &str, bytes: &[u8]) -> Result<FormData, RequestError> {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         let mut form = FormData::new();
         for (name, value) in url::form_urlencoded::parse(bytes) {
             form.append(name, value);
         }
         return Ok(form);
+    }
+    if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return Err(RequestError::BodyFormData(
+            "expected URL-encoded or multipart Content-Type".into(),
+        ));
     }
     let boundary = multipart_boundary(content_type).ok_or_else(|| {
         RequestError::BodyFormData("expected URL-encoded or multipart Content-Type".into())

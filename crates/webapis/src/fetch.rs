@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use js::{Function, HostFunction, JsError, JsResult, Object, Realm, Value};
+use js::{Function, HostFunction, JsError, JsResult, Realm, Value};
 use net::{
     CacheMode, CredentialsMode, FetchEnvironment, RedirectMode, Request, RequestController,
     RequestMode, ResponseType,
@@ -88,9 +88,8 @@ fn capture_headers(headers: &net::Headers) -> Vec<(String, String)> {
 /// JavaScript-facing `fetch` implementation.
 ///
 /// The networking crate performs Fetch policy and transport work. The JS
-/// engine currently has no native Promise, stream, or byte-sequence values, so
-/// this binding exposes an immediately-settled thenable and a Response-shaped
-/// object whose `text()` and `json()` methods consume a buffered body.
+/// binding returns a native Promise for a Response with a buffered body.
+/// Live JavaScript response streams are not available.
 pub fn fetch(
     controller: &RequestController,
     base_url: Option<&str>,
@@ -190,6 +189,7 @@ fn fetch_with_observer(
     let url = response.url.clone();
     let redirected = response.redirected;
     let response_headers = capture_headers(&headers);
+    let has_body = response.has_body();
     // Read the transport body once for the Web API object. The observer uses
     // the same bounded preview after the body has been read; cloning the
     // transport body here can stall clients whose body is not replayable.
@@ -230,7 +230,7 @@ fn fetch_with_observer(
         });
     }
     Ok(fulfilled(Value::Object(crate::response::make_response(
-        body,
+        has_body.then_some(body),
         status,
         status_text,
         headers,
@@ -326,43 +326,27 @@ pub(crate) fn apply_init(request: &mut Request, init: Option<&Value>) -> JsResul
             _ => return Err(JsError::new("TypeError: invalid redirect mode")),
         });
     }
+    if let Some(value) = init.get("signal") {
+        request.set_signal(
+            crate::abort::network_signal(&value)
+                .ok_or_else(|| JsError::new("TypeError: signal must be an AbortSignal"))?,
+        );
+    }
     Ok(())
 }
 
+/// A promise fulfilled with `value`.
 pub(crate) fn fulfilled(value: Value) -> Value {
-    settled_thenable(Some(value), None)
+    js::runtime::resolved_promise(value)
 }
 
+/// A promise rejected with a `TypeError` carrying `message`.
 pub(crate) fn rejected(message: impl Into<String>) -> JsResult<Value> {
-    Ok(settled_thenable(None, Some(message.into())))
-}
-
-fn settled_thenable(value: Option<Value>, error: Option<String>) -> Value {
-    let promise = Object::new();
-    let then_value = value.clone();
-    promise.set_method(
-        "then",
-        Arc::new(move |arguments| {
-            if let (Some(Value::Function(callback)), Some(value)) =
-                (arguments.first(), then_value.clone())
-            {
-                return callback.call(&[value]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    promise.set_method(
-        "catch",
-        Arc::new(move |arguments| {
-            if let (Some(Value::Function(callback)), Some(error)) =
-                (arguments.first(), error.clone())
-            {
-                return callback.call(&[Value::String(error)]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    Value::Object(promise)
+    let message = message.into();
+    let message = message.strip_prefix("TypeError: ").unwrap_or(&message);
+    Ok(js::runtime::rejected_promise(
+        crate::interfaces::type_error(message),
+    ))
 }
 
 /// Installs the Web API global `fetch` in a JavaScript realm.
@@ -401,6 +385,12 @@ pub fn register_fetch_with_document_policy(
     document_policy: Option<net::DocumentPolicy>,
 ) -> JsResult<()> {
     crate::request::register(realm, base_url)?;
+    crate::xhr::register(
+        realm,
+        Arc::clone(&controller),
+        base_url,
+        document_policy.clone(),
+    )?;
     let base_url = base_url.map(str::to_owned);
     let function: HostFunction = Arc::new(move |arguments| {
         fetch_with_observer(
@@ -422,6 +412,7 @@ pub fn register_fetch_with_document_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use js::Object;
     use net::{Config, RequestController};
     use std::sync::Mutex;
 

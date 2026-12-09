@@ -4,15 +4,15 @@
 use css::CssColor;
 use css::values::{LengthContext, parse_calc_length_percentage, parse_number};
 
-use crate::{BoxStyle, Rect};
+use crate::{BoxStyle, Edges, ImageKey, ImageMetrics, Rect, Size};
 
 /// One computed background layer: an entry of `background-image` with the
 /// matching entries of the other background lists.
 ///
-/// Limitations: only `linear-gradient()` paints. `background-origin`,
-/// `background-clip`, `background-attachment`, and `background-blend-mode`
-/// are not supported: layers are positioned in the padding box, painted
-/// across the border box, and scroll with their box.
+/// Limitations: `linear-gradient()` and `url()` images paint.
+/// `background-attachment` and `background-blend-mode` are not supported:
+/// layers scroll with their box and blend normally. A `padding-box` or
+/// `content-box` clip is rectangular even when the border box is rounded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackgroundLayer {
     /// The image this layer draws.
@@ -23,6 +23,54 @@ pub struct BackgroundLayer {
     pub size: BackgroundSize,
     /// Which directions tiles repeat in.
     pub repeat: BackgroundRepeat,
+    /// The box the layer is positioned and sized in (`background-origin`).
+    pub origin: BackgroundBox,
+    /// The box the layer is painted within (`background-clip`).
+    pub clip: BackgroundBox,
+}
+
+/// A `<visual-box>` of `background-origin` and `background-clip`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundBox {
+    /// The border box.
+    BorderBox,
+    /// The padding box: the border box minus the border widths.
+    #[default]
+    PaddingBox,
+    /// The content box: the padding box minus the padding.
+    ContentBox,
+}
+
+impl BackgroundBox {
+    /// This box of a box whose border box is `rect`, with `border` widths and
+    /// `padding`, in the same coordinates as `rect`.
+    pub fn of(self, rect: Rect, border: Edges, padding: Edges) -> Rect {
+        let inset = |rect: Rect, edges: Edges| Rect {
+            x: rect.x + edges.left,
+            y: rect.y + edges.top,
+            width: (rect.width - edges.horizontal()).max(0.0),
+            height: (rect.height - edges.vertical()).max(0.0),
+        };
+        match self {
+            Self::BorderBox => rect,
+            Self::PaddingBox => inset(rect, border),
+            Self::ContentBox => inset(inset(rect, border), padding),
+        }
+    }
+}
+
+/// A `url()` background image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UrlImage {
+    /// The picture to draw: [`ImageKey::Src`] holding the URL as
+    /// [`css::url_argument`] reads it from the computed value, unresolved.
+    /// The embedder fetches the resolved URL and stores the picture under
+    /// this key, like an `<img>`'s.
+    pub key: ImageKey,
+    /// The picture's natural size in CSS pixels, from the [`ImageMetrics`]
+    /// layout ran with; `None` when it did not load, and the layer then
+    /// draws nothing.
+    pub natural: Option<Size>,
 }
 
 /// A computed `background-position`: an offset per axis.
@@ -122,9 +170,8 @@ pub enum BackgroundImage {
     None,
     /// A `linear-gradient()`.
     LinearGradient(LinearGradient),
-    /// A `url()` image. It is recognized so that the other layers of its list
-    /// still paint, but loading and painting it is not supported yet.
-    Url,
+    /// A `url()` image, drawn when the embedder loaded it.
+    Url(UrlImage),
 }
 
 /// A computed `linear-gradient()`, independent of the box it fills. Resolve
@@ -249,13 +296,46 @@ impl BackgroundLayer {
     /// may be larger than `area` or lie outside it.
     ///
     /// Gradients have no natural size or aspect ratio, so `auto`, `cover`,
-    /// and `contain` all take the area's size (CSS Images 3 §4.3).
+    /// and `contain` all take the area's size (CSS Images 3 §4.3). A `url()`
+    /// image keeps its natural aspect ratio for `cover`, `contain`, and an
+    /// `auto` side, and uses its natural size for `auto auto`; one that has
+    /// not loaded has an empty tile.
     pub fn tile(&self, area: Rect) -> Rect {
-        let (width, height) = match self.size {
-            BackgroundSize::Cover | BackgroundSize::Contain => (area.width, area.height),
-            BackgroundSize::Explicit { width, height } => (
-                width.map_or(area.width, |width| width.resolve(area.width).max(0.0)),
-                height.map_or(area.height, |height| height.resolve(area.height).max(0.0)),
+        let natural = match &self.image {
+            BackgroundImage::Url(image) => Some(
+                image
+                    .natural
+                    .filter(|size| size.width > 0.0 && size.height > 0.0)
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let resolve_width = |width: BackgroundLength| width.resolve(area.width).max(0.0);
+        let resolve_height = |height: BackgroundLength| height.resolve(area.height).max(0.0);
+        let (width, height) = match (self.size, natural) {
+            (_, Some(natural)) if natural.width <= 0.0 => (0.0, 0.0),
+            (BackgroundSize::Cover | BackgroundSize::Contain, Some(natural)) => {
+                let (x, y) = (area.width / natural.width, area.height / natural.height);
+                let scale = if self.size == BackgroundSize::Cover {
+                    x.max(y)
+                } else {
+                    x.min(y)
+                };
+                (natural.width * scale, natural.height * scale)
+            }
+            (BackgroundSize::Explicit { width, height }, Some(natural)) => {
+                let ratio = natural.width / natural.height;
+                match (width.map(resolve_width), height.map(resolve_height)) {
+                    (Some(width), Some(height)) => (width, height),
+                    (Some(width), None) => (width, width / ratio),
+                    (None, Some(height)) => (height * ratio, height),
+                    (None, None) => (natural.width, natural.height),
+                }
+            }
+            (BackgroundSize::Cover | BackgroundSize::Contain, None) => (area.width, area.height),
+            (BackgroundSize::Explicit { width, height }, None) => (
+                width.map_or(area.width, resolve_width),
+                height.map_or(area.height, resolve_height),
             ),
         };
         Rect {
@@ -340,6 +420,10 @@ pub(crate) fn build_layers(
         parse_size(tokens, context)
     });
     let repeats = list("background-repeat", from("background-repeat"), parse_repeat);
+    let origins = list("background-origin", from("background-origin"), parse_box);
+    let clips = list("background-clip", from("background-clip"), |tokens| {
+        Some(Clip(parse_box(tokens)?))
+    });
     images
         .into_iter()
         .enumerate()
@@ -348,8 +432,66 @@ pub(crate) fn build_layers(
             position: positions[index % positions.len()],
             size: sizes[index % sizes.len()],
             repeat: repeats[index % repeats.len()],
+            origin: origins[index % origins.len()],
+            clip: clips[index % clips.len()].0,
         })
         .collect()
+}
+
+/// A `background-clip` value, whose initial value is `border-box` where
+/// `background-origin`'s is `padding-box`.
+struct Clip(BackgroundBox);
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self(BackgroundBox::BorderBox)
+    }
+}
+
+/// The box a `background-clip` list clips the background color to: its
+/// last (bottom layer's) entry. `None` when an entry is not a box keyword.
+pub(crate) fn parse_color_clip(value: &str) -> Option<BackgroundBox> {
+    let lower = value.to_ascii_lowercase();
+    let mut last = None;
+    for entry in split(&lower, ',') {
+        last = Some(parse_box(&split(entry, ' '))?);
+    }
+    last
+}
+
+/// Parses one lowercase `<visual-box>`.
+fn parse_box(tokens: &[&str]) -> Option<BackgroundBox> {
+    Some(match tokens {
+        ["border-box"] => BackgroundBox::BorderBox,
+        ["padding-box"] => BackgroundBox::PaddingBox,
+        ["content-box"] => BackgroundBox::ContentBox,
+        _ => return None,
+    })
+}
+
+/// Fills in the natural size of every `url()` layer from `images`.
+pub(crate) fn resolve_images(
+    layers: &[BackgroundLayer],
+    images: &dyn ImageMetrics,
+) -> Option<Vec<BackgroundLayer>> {
+    if !layers
+        .iter()
+        .any(|layer| matches!(layer.image, BackgroundImage::Url(_)))
+    {
+        return None;
+    }
+    Some(
+        layers
+            .iter()
+            .map(|layer| {
+                let mut layer = layer.clone();
+                if let BackgroundImage::Url(image) = &mut layer.image {
+                    image.natural = images.natural_size(&image.key);
+                }
+                layer
+            })
+            .collect(),
+    )
 }
 
 /// Parses a lowercase `<length-percentage>`: a length, a percentage, or a
@@ -499,7 +641,13 @@ pub(crate) fn parse_background_image(
             Some(if layer.eq_ignore_ascii_case("none") {
                 BackgroundImage::None
             } else if function(layer, "url").is_some() {
-                BackgroundImage::Url
+                match css::url_argument(layer) {
+                    Some(url) => BackgroundImage::Url(UrlImage {
+                        key: ImageKey::Src(url),
+                        natural: None,
+                    }),
+                    None => BackgroundImage::None,
+                }
             } else {
                 let arguments = function(layer, "linear-gradient")?;
                 BackgroundImage::LinearGradient(parse_gradient(arguments, context, current_color)?)
@@ -670,7 +818,7 @@ mod tests {
 
     /// The layers of `count` gradients with the given longhand values.
     fn layers(count: usize, longhands: &[(&str, &str)]) -> Vec<BackgroundLayer> {
-        let images = vec![BackgroundImage::Url; count];
+        let images = vec![BackgroundImage::None; count];
         let get = |property: &str| {
             longhands
                 .iter()
@@ -871,11 +1019,85 @@ mod tests {
     }
 
     #[test]
+    fn url_images_keep_their_natural_size_and_ratio() {
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let tile = |size: &str, natural: Option<Size>| {
+            let mut layer = layers(1, &[("background-size", size)]).remove(0);
+            layer.image = BackgroundImage::Url(UrlImage {
+                key: ImageKey::Src("a.png".into()),
+                natural,
+            });
+            let tile = layer.tile(area);
+            [tile.width, tile.height]
+        };
+        let natural = Some(Size {
+            width: 20.0,
+            height: 10.0,
+        });
+        assert_eq!(tile("auto", natural), [20.0, 10.0]);
+        assert_eq!(tile("40px", natural), [40.0, 20.0]);
+        assert_eq!(tile("auto 5px", natural), [10.0, 5.0]);
+        assert_eq!(tile("10px 10px", natural), [10.0, 10.0]);
+        assert_eq!(tile("contain", natural), [100.0, 50.0]);
+        let tall = Some(Size {
+            width: 10.0,
+            height: 20.0,
+        });
+        assert_eq!(tile("contain", tall), [25.0, 50.0]);
+        assert_eq!(tile("cover", tall), [100.0, 200.0]);
+        // Not loaded: nothing to tile.
+        assert_eq!(tile("auto", None), [0.0, 0.0]);
+        assert_eq!(tile("cover", None), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn origin_and_clip_lists_parse_with_their_own_initial_values() {
+        let defaults = layers(2, &[]);
+        assert_eq!(defaults[0].origin, BackgroundBox::PaddingBox);
+        assert_eq!(defaults[0].clip, BackgroundBox::BorderBox);
+        let set = layers(
+            2,
+            &[
+                ("background-origin", "content-box, border-box"),
+                ("background-clip", "padding-box"),
+            ],
+        );
+        assert_eq!(set[0].origin, BackgroundBox::ContentBox);
+        assert_eq!(set[1].origin, BackgroundBox::BorderBox);
+        assert_eq!(set[1].clip, BackgroundBox::PaddingBox);
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 50.0,
+            height: 40.0,
+        };
+        let edges = |size| crate::Edges {
+            top: size,
+            right: size,
+            bottom: size,
+            left: size,
+        };
+        let content = BackgroundBox::ContentBox.of(rect, edges(2.0), edges(3.0));
+        assert_eq!([content.x, content.width], [5.0, 40.0]);
+    }
+
+    #[test]
     fn layers_keep_their_order_and_places() {
         let images = parse("none, url(\"a,b).png\"), linear-gradient(red, blue)").unwrap();
         assert_eq!(images.len(), 3);
         assert_eq!(images[0], BackgroundImage::None);
-        assert_eq!(images[1], BackgroundImage::Url);
+        assert_eq!(
+            images[1],
+            BackgroundImage::Url(UrlImage {
+                key: ImageKey::Src("a,b).png".into()),
+                natural: None
+            })
+        );
         assert!(matches!(images[2], BackgroundImage::LinearGradient(_)));
         assert!(has_image(&build_layers(images, |_| None, &CONTEXT)));
         let none = parse("none, none").unwrap();

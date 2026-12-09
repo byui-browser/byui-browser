@@ -7,15 +7,16 @@
 
 use crate::ast::UnaryOperator;
 use crate::bytecode::{CallableKind, Chunk, FunctionTemplate, Instruction, IterationKind};
+use crate::runtime::intrinsics::{get_value_property, set_value_property};
 use crate::runtime::{
     BytecodeCapture, ExecutionLimits, array_len, binary, builtins, copy_data_properties,
-    delete_property, get_array_property, is_nullish, is_truthy, non_object,
-    primitives_get_number_property, primitives_get_string_property, set_array_property,
-    spread_values, to_property_key, unary,
+    delete_property, get_array_property, is_nullish, is_truthy, set_array_property, spread_values,
+    to_property_key, unary,
 };
 use crate::{Function, JsError, JsErrorCategory, JsResult, Object, Value};
 use std::sync::{Arc, Mutex};
 
+mod coroutine;
 mod osr;
 mod resume;
 mod tier;
@@ -44,6 +45,20 @@ pub struct Vm {
     /// while a profiling engine with loop OSR enabled is attached. Dropped
     /// with the execution so no chunk outlives it.
     osr: Option<crate::jit::OsrSession>,
+    /// Set by `Yield` or `Await` when the coroutine frame at the bottom of
+    /// this VM suspends: why, and the instruction to resume at.
+    suspended: Option<(coroutine::Suspend, usize)>,
+    /// The offset of the instruction running in the current frame, so an
+    /// error can be mapped to a source location after it unwinds.
+    pc: usize,
+}
+
+thread_local! {
+    /// The top-level scope of the outermost program running without
+    /// persistent globals on this thread, for nested VMs that run its
+    /// callbacks.
+    static PROGRAM_SCOPE: std::cell::RefCell<Option<Vec<Slot>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// An active exception handler registered by [`Instruction::EnterTry`].
@@ -59,6 +74,8 @@ struct Handler {
     stack_height: usize,
     /// Lexical scope depth of the registering frame to restore.
     scope_depth: usize,
+    /// Number of active iterators of the registering frame to restore.
+    iterator_depth: usize,
 }
 
 /// Execution state of one chunk: the program or a single call.
@@ -130,10 +147,10 @@ impl Vm {
 
     /// Constructs an instance by running a bytecode function with `new`.
     ///
-    /// The function's captured realm globals are not available to this
-    /// standalone construction path; constructors that read globals may
-    /// therefore fail. This is intended for host APIs that need to invoke a
-    /// constructor without an active script VM.
+    /// When called from native code running inside a realm evaluation, that
+    /// realm's globals stay visible to the constructor; otherwise a
+    /// constructor that reads globals may fail. This is intended for host
+    /// APIs that need to invoke a constructor without an active script VM.
     pub fn construct_function(function: Function, arguments: &[Value]) -> JsResult<Value> {
         let argument_count = u16::try_from(arguments.len())
             .map_err(|_| JsError::runtime("too many constructor arguments"))?;
@@ -150,20 +167,30 @@ impl Vm {
         code.push(Instruction::New(argument_count));
         code.push(Instruction::Return);
         let chunk = Chunk {
-            locations: vec![None; code.len()],
+            locations: Vec::new(),
             code,
             constants,
             names: Vec::new(),
             functions: Vec::new(),
+            source: None,
         };
-        Self::new().execute(&chunk)
+        match crate::runtime::intrinsics::current_globals() {
+            Some(globals) => Self::new().execute_with_globals_and_this(
+                &chunk,
+                ExecutionLimits::default(),
+                globals,
+                Value::Undefined,
+            ),
+            None => Self::new().execute(&chunk),
+        }
     }
 
     /// Calls `function` with an explicit receiver and arguments.
     ///
-    /// Bytecode functions execute in a fresh VM without their original global
-    /// environment. This host entry point supports callbacks that only depend
-    /// on their receiver and arguments.
+    /// Bytecode functions execute in a fresh VM. When called from native code
+    /// running inside a realm evaluation (such as a built-in's callback),
+    /// that realm's globals stay visible; otherwise the callback can only
+    /// depend on its receiver and arguments.
     pub fn call_function(
         function: Function,
         receiver: Value,
@@ -205,14 +232,15 @@ impl Vm {
         code.push(Instruction::CallMethod(argument_count));
         code.push(Instruction::Return);
         let chunk = Chunk {
-            locations: vec![None; code.len()],
+            locations: Vec::new(),
             code,
             constants,
             names: Vec::new(),
             functions: Vec::new(),
+            source: None,
         };
         let mut vm = Self::new();
-        match globals {
+        match globals.or_else(crate::runtime::intrinsics::current_globals) {
             Some(globals) => vm.execute_with_globals_and_this(
                 &chunk,
                 ExecutionLimits::default(),
@@ -285,7 +313,17 @@ impl Vm {
             self.finish_osr_session();
             return Err(error);
         }
-        self.run_and_reset(0)
+        let globals = self.globals.clone();
+        if globals.is_some() {
+            return crate::runtime::intrinsics::with_globals(globals, || self.run_and_reset(0));
+        }
+        // Without persistent globals the program's top-level scope holds the
+        // global bindings. Nested VMs that run its callbacks (for built-ins)
+        // reach them through the thread's program scope.
+        let previous = PROGRAM_SCOPE.with(|scope| scope.borrow().clone());
+        let result = self.run_and_reset(0);
+        PROGRAM_SCOPE.with(|scope| *scope.borrow_mut() = previous);
+        result
     }
 
     /// Atomically declares every `DeclareGlobal` in `chunk` against the
@@ -336,8 +374,25 @@ impl Vm {
         loop {
             match self.run_from(start) {
                 Ok(value) => return Ok(value),
-                Err(error) => start = self.unwind(error)?,
+                Err(mut error) => {
+                    self.locate(&mut error);
+                    start = self.unwind(error)?;
+                }
             }
+        }
+    }
+
+    /// Attaches the running instruction's source location (and its script
+    /// name) to an error that does not have one yet. The lookup only runs
+    /// on this error path.
+    fn locate(&self, error: &mut JsError) {
+        if error.location.is_some() {
+            return;
+        }
+        let chunk = &self.frame.chunk;
+        if let Some(location) = chunk.error_location(self.pc) {
+            error.location = Some(location);
+            error.script = chunk.source.as_ref().and_then(|source| source.name.clone());
         }
     }
 
@@ -368,6 +423,7 @@ impl Vm {
         }
         self.stack.truncate(handler.stack_height);
         self.frame.scopes.truncate(handler.scope_depth);
+        self.frame.iterators.truncate(handler.iterator_depth);
         self.push(error.into_caught_value());
         Ok(handler.target)
     }
@@ -385,6 +441,7 @@ impl Vm {
                 ));
             }
             self.steps_remaining -= 1;
+            self.pc = instruction_pointer;
             instruction_pointer += 1;
             // Set when the instruction pushed or popped a frame.
             let mut switched = false;
@@ -412,6 +469,109 @@ impl Vm {
                 ),
                 Instruction::Pop => {
                     self.pop()?;
+                }
+                Instruction::Lift(depth) => {
+                    let index = self
+                        .stack
+                        .len()
+                        .checked_sub(1 + usize::from(depth))
+                        .ok_or_else(stack_underflow)?;
+                    let value = self.stack.remove(index);
+                    self.push(value);
+                }
+                Instruction::IteratorStep => {
+                    let value = self.iterator_step()?.unwrap_or(Value::Undefined);
+                    self.push(value);
+                }
+                Instruction::IteratorRest => {
+                    let mut values = Vec::new();
+                    while let Some(value) = self.iterator_step()? {
+                        values.push(value);
+                    }
+                    self.push(Value::Array(new_array(values)));
+                }
+                Instruction::ObjectRest(count) => {
+                    let keys = self.pop_arguments(count)?;
+                    let source = self.pop()?;
+                    if is_nullish(&source) {
+                        return Err(JsError::new(format!(
+                            "Cannot destructure `{source}` as it is {source}"
+                        )));
+                    }
+                    let rest = Object::new();
+                    copy_data_properties(&rest, &source)?;
+                    for key in &keys {
+                        rest.remove(&to_property_key(key));
+                    }
+                    self.push(Value::Object(rest));
+                }
+                Instruction::RenewScope => {
+                    let scope = self
+                        .frame
+                        .scopes
+                        .last_mut()
+                        .ok_or_else(|| JsError::runtime("bytecode scope underflow"))?;
+                    for slot in scope.iter_mut() {
+                        let value = slot.value.lock().unwrap().clone();
+                        slot.value = Arc::new(Mutex::new(value));
+                    }
+                }
+                Instruction::LoadArgumentsFrom(start) => {
+                    let values = self
+                        .frame
+                        .arguments
+                        .get(usize::from(start)..)
+                        .map(<[Value]>::to_vec)
+                        .unwrap_or_default();
+                    self.push(Value::Array(new_array(values)));
+                }
+                Instruction::LoadNewTarget => {
+                    let target = self
+                        .frame
+                        .new_target
+                        .clone()
+                        .map_or(Value::Undefined, Value::Function);
+                    self.push(target);
+                }
+                Instruction::Await | Instruction::Yield => {
+                    let value = self.pop()?;
+                    if !self.callers.is_empty() {
+                        return Err(JsError::runtime(
+                            "bytecode suspended outside its coroutine frame",
+                        ));
+                    }
+                    let kind = if instruction == Instruction::Await {
+                        coroutine::Suspend::Await
+                    } else {
+                        coroutine::Suspend::Yield
+                    };
+                    self.suspended = Some((kind, instruction_pointer));
+                    return Ok(value);
+                }
+                Instruction::GetIterator => {
+                    let value = self.pop()?;
+                    let iterator = get_iterator(&value)?;
+                    self.push(iterator);
+                }
+                Instruction::DelegateNext(target) => {
+                    let received = self.pop()?;
+                    let iterator = self.peek()?.clone();
+                    let next = load_property(&iterator, "next")?;
+                    let Value::Function(next) = next else {
+                        return Err(JsError::new("iterator has no next method"));
+                    };
+                    let result =
+                        crate::runtime::intrinsics::call_function(&next, iterator, &[received])?;
+                    let done = is_truthy(&load_property(&result, "done")?);
+                    let value = load_property(&result, "value")?;
+                    if done {
+                        self.pop()?;
+                        self.push(value);
+                        validate_jump(target, &chunk, instruction_pointer - 1)?;
+                        instruction_pointer = target;
+                    } else {
+                        self.push(value);
+                    }
                 }
                 Instruction::Swap => {
                     let right = self.pop()?;
@@ -448,6 +608,7 @@ impl Vm {
                         frame_depth: self.callers.len(),
                         stack_height: self.stack.len(),
                         scope_depth: self.frame.scopes.len(),
+                        iterator_depth: self.frame.iterators.len(),
                     });
                 }
                 Instruction::ExitTry => match self.handlers.pop() {
@@ -543,7 +704,8 @@ impl Vm {
                                 index: 0,
                             },
                             Value::Object(object) => {
-                                let Some(Value::Function(iterator)) = object.get("@@iterator")
+                                let Some(Value::Function(iterator)) =
+                                    object.get_property("@@iterator")?
                                 else {
                                     return Err(JsError::runtime("object is not iterable"));
                                 };
@@ -569,9 +731,13 @@ impl Vm {
                                 };
                                 IteratorState::Keys {
                                     keys: object
-                                        .keys()
+                                        .enumerable_keys()
                                         .into_iter()
-                                        .filter(|key| !(is_array && key == "length"))
+                                        .filter(|key| {
+                                            !(key.starts_with("@@")
+                                                || key.starts_with("[[")
+                                                || (is_array && key == "length"))
+                                        })
                                         .collect(),
                                     index: 0,
                                 }
@@ -598,7 +764,7 @@ impl Vm {
                             Some(value)
                         }
                         Some(IteratorState::Object { iterator }) => {
-                            let Some(Value::Function(next)) = iterator.get("next") else {
+                            let Some(Value::Function(next)) = iterator.get_property("next")? else {
                                 return Err(JsError::runtime("iterator has no next method"));
                             };
                             let result =
@@ -703,7 +869,21 @@ impl Vm {
                 Instruction::LoadComputedProperty => {
                     let key = to_property_key(&self.pop()?);
                     let target = self.pop()?;
-                    self.push(load_property(&target, &key)?);
+                    let getter = match &target {
+                        Value::Object(object) => object.script_getter(&key),
+                        Value::Function(function) => function.script_getter(&key),
+                        _ => None,
+                    };
+                    if let Some(getter) = getter {
+                        switched = self.call(
+                            Value::Function(getter),
+                            target,
+                            Vec::new(),
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        self.push(load_property(&target, &key)?);
+                    }
                 }
                 Instruction::StoreProperty(index) => {
                     let key = property_name(&chunk, index)?;
@@ -730,8 +910,22 @@ impl Vm {
                     let value = self.pop()?;
                     let key = to_property_key(&self.pop()?);
                     let target = self.pop()?;
-                    store_property(&target, key, &value)?;
-                    self.push(value);
+                    let setter = match &target {
+                        Value::Object(object) => object.script_setter(&key),
+                        Value::Function(function) => function.script_setter(&key),
+                        _ => None,
+                    };
+                    if let Some(setter) = setter {
+                        switched = self.call(
+                            Value::Function(setter),
+                            target,
+                            vec![value],
+                            instruction_pointer,
+                        )?;
+                    } else {
+                        store_property(&target, key, &value)?;
+                        self.push(value);
+                    }
                 }
                 Instruction::LoadThis => {
                     if let Some(this) = self.frame.this.clone() {
@@ -771,15 +965,18 @@ impl Vm {
                     self.push(Value::Array(array));
                 }
                 Instruction::LoadCapture { index, name } => {
-                    let name = self.binding_name(name, &chunk)?.to_owned();
                     let capture = self
                         .frame
                         .captures
                         .get(usize::from(index))
                         .ok_or_else(|| JsError::runtime("bytecode capture is invalid"))?;
-                    let value = capture.value.lock().unwrap().clone().ok_or_else(|| {
-                        JsError::new(format!("Cannot access `{name}` before initialization"))
-                    })?;
+                    let value = capture.value.lock().unwrap().clone();
+                    let Some(value) = value else {
+                        let name = self.binding_name(name, &chunk)?;
+                        return Err(JsError::new(format!(
+                            "Cannot access `{name}` before initialization"
+                        )));
+                    };
                     self.push(value);
                 }
                 Instruction::StoreCapture { index, name } => {
@@ -802,34 +999,19 @@ impl Vm {
                 }
                 Instruction::MakeFunction(index) => {
                     let template = function_template(&chunk, index)?;
-                    let mut captures = Vec::with_capacity(template.captures.len());
-                    for source in &template.captures {
-                        let capture = match source {
-                            crate::bytecode::CaptureSource::Local { depth, slot } => {
-                                let scope =
-                                    scope_index(self.frame.scopes.len(), Target::Local(*depth))?;
-                                let slot = self.frame.scopes[scope]
-                                    .get(usize::from(*slot))
-                                    .ok_or_else(|| JsError::runtime(format!("bytecode capture slot is invalid (depth {depth}, slot {slot}, scopes {})", self.frame.scopes.len())))?;
-                                BytecodeCapture {
-                                    value: Arc::clone(&slot.value),
-                                    kind: slot.kind,
-                                }
-                            }
-                            crate::bytecode::CaptureSource::Capture { index } => self
-                                .frame
-                                .captures
-                                .get(usize::from(*index))
-                                .cloned()
-                                .ok_or_else(|| JsError::runtime("bytecode capture is invalid"))?,
-                        };
-                        captures.push(capture);
-                    }
-                    let lexical_this = (template.kind == CallableKind::Arrow)
-                        .then(|| self.frame.this.clone().unwrap_or(Value::Undefined));
+                    let captures = self.make_captures(&template)?;
+                    let is_arrow = template.kind == CallableKind::Arrow;
+                    let lexical_this =
+                        is_arrow.then(|| self.frame.this.clone().unwrap_or(Value::Undefined));
+                    // Arrows read `super` through their enclosing method.
+                    let home_object = if is_arrow {
+                        self.frame.callee.as_ref().and_then(Function::home_object)
+                    } else {
+                        None
+                    };
                     let function = Function::from_template_with_captures(
                         template,
-                        None,
+                        home_object,
                         None,
                         None,
                         captures,
@@ -854,15 +1036,8 @@ impl Vm {
                     let callee = self.pop()?;
                     let receiver = self.pop()?;
                     if !matches!(callee, Value::Function(_)) {
-                        let name = match chunk.constants.get(usize::from(name)) {
-                            Some(Value::String(name)) => name,
-                            _ => return Err(JsError::runtime("bytecode property name is invalid")),
-                        };
-                        return Err(JsError::with_context(
-                            JsErrorCategory::Runtime,
-                            format!("`object.{name}` is not a function"),
-                            "function call",
-                        ));
+                        let name = property_name(&chunk, name)?;
+                        return Err(not_a_method(&name));
                     }
                     switched = self.call(callee, receiver, arguments, instruction_pointer)?;
                 }
@@ -886,24 +1061,11 @@ impl Vm {
                 }
                 Instruction::SuperCall(count) => {
                     let arguments = self.pop_arguments(count)?;
-                    let parent = self
-                        .frame
-                        .callee
-                        .as_ref()
-                        .and_then(Function::parent)
-                        .cloned()
-                        .ok_or_else(|| JsError::runtime("`super(...)` has no parent class"))?;
-                    let new_target =
-                        self.frame.new_target.clone().ok_or_else(|| {
-                            JsError::runtime("`super(...)` outside a construction")
-                        })?;
-                    switched = self.construct(
-                        new_target,
-                        parent,
-                        arguments,
-                        ReturnMode::SuperCall,
-                        instruction_pointer,
-                    )?;
+                    switched = self.super_call(arguments, instruction_pointer)?;
+                }
+                Instruction::SuperCallSpread => {
+                    let arguments = self.pop_spread_arguments()?;
+                    switched = self.super_call(arguments, instruction_pointer)?;
                 }
                 Instruction::LoadSuperProperty(index) => {
                     let key = property_name(&chunk, index)?;
@@ -914,9 +1076,31 @@ impl Vm {
                         .and_then(Function::home_object)
                         .ok_or_else(|| JsError::runtime("`super` has no home object"))?
                         .prototype();
-                    let value = prototype
-                        .and_then(|prototype| prototype.get(&key))
-                        .unwrap_or(Value::Undefined);
+                    let receiver = self.frame.this.clone().unwrap_or(Value::Undefined);
+                    let value = match prototype {
+                        Some(prototype) => prototype
+                            .get_property_with_receiver(&key, &receiver)?
+                            .unwrap_or(Value::Undefined),
+                        None => Value::Undefined,
+                    };
+                    self.push(value);
+                }
+                Instruction::LoadSuperComputedProperty => {
+                    let key = to_property_key(&self.pop()?);
+                    let prototype = self
+                        .frame
+                        .callee
+                        .as_ref()
+                        .and_then(Function::home_object)
+                        .ok_or_else(|| JsError::runtime("`super` has no home object"))?
+                        .prototype();
+                    let receiver = self.frame.this.clone().unwrap_or(Value::Undefined);
+                    let value = match prototype {
+                        Some(prototype) => prototype
+                            .get_property_with_receiver(&key, &receiver)?
+                            .unwrap_or(Value::Undefined),
+                        None => Value::Undefined,
+                    };
                     self.push(value);
                 }
                 Instruction::DefineClass {
@@ -931,33 +1115,52 @@ impl Vm {
                     let template = function_template(&chunk, function)?;
                     let parent_prototype = parent.as_ref().and_then(prototype_of);
                     let prototype = Object::with_prototype(parent_prototype);
-                    let class = Function::from_template(
+                    let captures = self.make_captures(&template)?;
+                    let class = Function::from_template_with_captures(
                         template,
                         Some(prototype.clone()),
                         parent,
                         Some(prototype),
+                        captures,
+                        None,
                     );
                     self.push(Value::Function(class));
                 }
                 Instruction::DefineMethod { function, name } => {
                     let key = property_name(&chunk, name)?;
                     let template = function_template(&chunk, function)?;
+                    let captures = self.make_captures(&template)?;
                     let Some(Value::Function(class)) = self.stack.last() else {
                         return Err(JsError::runtime("method defined without a class"));
                     };
                     let target = prototype_of(class)
                         .ok_or_else(|| JsError::runtime("class has no prototype"))?;
-                    let method =
-                        Function::from_template(template, Some(target.clone()), None, None);
-                    target.set(key, Value::Function(method));
+                    let method = Function::from_template_with_captures(
+                        template.clone(),
+                        Some(target.clone()),
+                        None,
+                        None,
+                        captures.clone(),
+                        None,
+                    );
+                    target.set(key.clone(), Value::Function(method));
+                    target.set_enumerable(&key, false);
                 }
                 Instruction::DefineStaticMethod { function, name } => {
                     let key = property_name(&chunk, name)?;
                     let template = function_template(&chunk, function)?;
+                    let captures = self.make_captures(&template)?;
                     let Some(Value::Function(class)) = self.stack.last() else {
                         return Err(JsError::runtime("static method defined without a class"));
                     };
-                    let method = Function::from_template(template, None, None, None);
+                    let method = Function::from_template_with_captures(
+                        template.clone(),
+                        None,
+                        None,
+                        None,
+                        captures.clone(),
+                        None,
+                    );
                     class.set_own(&key, Value::Function(method));
                 }
                 Instruction::DefineStaticField(name) => {
@@ -982,18 +1185,33 @@ impl Vm {
                 } => {
                     let key = to_property_key(&self.pop()?);
                     let template = function_template(&chunk, function)?;
+                    let captures = self.make_captures(&template)?;
                     let Some(Value::Function(class)) = self.stack.last() else {
                         return Err(JsError::runtime("method defined without a class"));
                     };
                     if is_static {
-                        let method = Function::from_template(template, None, None, None);
+                        let method = Function::from_template_with_captures(
+                            template.clone(),
+                            None,
+                            None,
+                            None,
+                            captures.clone(),
+                            None,
+                        );
                         class.set_own(&key, Value::Function(method));
                     } else {
                         let prototype = prototype_of(class)
                             .ok_or_else(|| JsError::runtime("class has no prototype"))?;
-                        let method =
-                            Function::from_template(template, Some(prototype.clone()), None, None);
-                        prototype.set(key, Value::Function(method));
+                        let method = Function::from_template_with_captures(
+                            template.clone(),
+                            Some(prototype.clone()),
+                            None,
+                            None,
+                            captures.clone(),
+                            None,
+                        );
+                        prototype.set(key.clone(), Value::Function(method));
+                        prototype.set_enumerable(&key, false);
                     }
                 }
                 Instruction::DefineAccessor {
@@ -1008,11 +1226,19 @@ impl Vm {
                         property_name(&chunk, name)?
                     };
                     let template = function_template(&chunk, function)?;
+                    let captures = self.make_captures(&template)?;
                     let Some(Value::Function(class)) = self.stack.last() else {
                         return Err(JsError::runtime("accessor defined without a class"));
                     };
                     let target = if is_static { None } else { prototype_of(class) };
-                    let accessor = Function::from_template(template, target.clone(), None, None);
+                    let accessor = Function::from_template_with_captures(
+                        template.clone(),
+                        target.clone(),
+                        None,
+                        None,
+                        captures.clone(),
+                        None,
+                    );
                     if is_setter {
                         if is_static {
                             class.define_script_accessor(key, None, Some(accessor));
@@ -1029,6 +1255,29 @@ impl Vm {
                                 .unwrap()
                                 .define_script_accessor(key, Some(accessor), None);
                         }
+                    }
+                }
+                Instruction::DefineObjectAccessor { name, is_setter } => {
+                    let Value::Function(accessor) = self.pop()? else {
+                        return Err(JsError::runtime("object accessor is not a function"));
+                    };
+                    let key = if name == u16::MAX {
+                        to_property_key(&self.pop()?)
+                    } else {
+                        property_name(&chunk, name)?
+                    };
+                    let Some(Value::Object(object)) = self.stack.last() else {
+                        return Err(JsError::runtime(
+                            "object accessor defined without an object literal",
+                        ));
+                    };
+                    // A data property of the same key written earlier in the
+                    // literal is replaced by the accessor.
+                    object.remove(&key);
+                    if is_setter {
+                        object.define_script_accessor(key, None, Some(accessor));
+                    } else {
+                        object.define_script_accessor(key, Some(accessor), None);
                     }
                 }
                 Instruction::NewObject => self.push(Value::Object(Object::new())),
@@ -1060,6 +1309,15 @@ impl Vm {
                             })
                             .collect(),
                     );
+                    if self.globals.is_none()
+                        && self.callers.is_empty()
+                        && self.frame.callee.is_none()
+                        && self.frame.scopes.len() == 1
+                        && slot_count > 0
+                    {
+                        let scope = self.frame.scopes[0].clone();
+                        PROGRAM_SCOPE.with(|program| *program.borrow_mut() = Some(scope));
+                    }
                 }
                 Instruction::ExitScope => {
                     self.frame
@@ -1172,6 +1430,103 @@ impl Vm {
         self.stack.push(value);
     }
 
+    /// The captured bindings a closure made from `template` gets when it is
+    /// created in the running frame.
+    fn make_captures(&self, template: &FunctionTemplate) -> JsResult<Vec<BytecodeCapture>> {
+        let mut captures = Vec::with_capacity(template.captures.len());
+        for source in &template.captures {
+            let capture = match source {
+                crate::bytecode::CaptureSource::Local { depth, slot } => {
+                    let scope = scope_index(self.frame.scopes.len(), Target::Local(*depth))?;
+                    let slot = self.frame.scopes[scope]
+                        .get(usize::from(*slot))
+                        .ok_or_else(|| JsError::runtime("bytecode capture slot is invalid"))?;
+                    BytecodeCapture {
+                        value: Arc::clone(&slot.value),
+                        kind: slot.kind,
+                    }
+                }
+                crate::bytecode::CaptureSource::Capture { index } => self
+                    .frame
+                    .captures
+                    .get(usize::from(*index))
+                    .cloned()
+                    .ok_or_else(|| JsError::runtime("bytecode capture is invalid"))?,
+            };
+            captures.push(capture);
+        }
+        Ok(captures)
+    }
+
+    /// The next value of the innermost active iterator, or `None` once it is
+    /// exhausted. An exhausted iterator stays active until `IteratorEnd`.
+    fn iterator_step(&mut self) -> JsResult<Option<Value>> {
+        let iterator = match self.frame.iterators.last_mut() {
+            Some(IteratorState::Values { values, index }) => {
+                let value = values.get(*index).cloned();
+                *index += usize::from(value.is_some());
+                return Ok(value);
+            }
+            Some(IteratorState::Keys { keys, index }) => {
+                let value = keys.get(*index).cloned().map(Value::String);
+                *index += usize::from(value.is_some());
+                return Ok(value);
+            }
+            Some(IteratorState::Object { iterator }) => iterator.clone(),
+            None => return Err(JsError::runtime("bytecode iterator stack underflow")),
+        };
+        let Some(Value::Function(next)) = iterator.get_property("next")? else {
+            return Err(JsError::runtime("iterator has no next method"));
+        };
+        let result = next.call_with_this(Value::Object(iterator), &[])?;
+        let Value::Object(result) = result else {
+            return Err(JsError::runtime("iterator next() did not return an object"));
+        };
+        if is_truthy(&result.get_property("done")?.unwrap_or(Value::Undefined)) {
+            if let Some(state) = self.frame.iterators.last_mut() {
+                *state = IteratorState::Values {
+                    values: Vec::new(),
+                    index: 0,
+                };
+            }
+            return Ok(None);
+        }
+        Ok(Some(
+            result.get_property("value")?.unwrap_or(Value::Undefined),
+        ))
+    }
+
+    /// Runs `super(arguments)` in the running derived constructor.
+    fn super_call(&mut self, arguments: Vec<Value>, resume: usize) -> JsResult<bool> {
+        let parent = self
+            .frame
+            .callee
+            .as_ref()
+            .and_then(Function::parent)
+            .cloned()
+            .ok_or_else(|| JsError::runtime("`super(...)` has no parent class"))?;
+        let new_target = self
+            .frame
+            .new_target
+            .clone()
+            .ok_or_else(|| JsError::runtime("`super(...)` outside a construction"))?;
+        if parent.template().is_none() {
+            // A host constructor such as `Error` builds the instance, which
+            // then takes the derived class's prototype.
+            let instance = parent.construct(&arguments)?;
+            if let Value::Object(object) | Value::Array(object) = &instance {
+                object.set_prototype(prototype_of(&new_target));
+            }
+            if self.frame.this.is_some() {
+                return Err(JsError::new("Super constructor may only be called once"));
+            }
+            self.frame.this = Some(instance.clone());
+            self.push(instance);
+            return Ok(false);
+        }
+        self.construct(new_target, parent, arguments, ReturnMode::SuperCall, resume)
+    }
+
     /// Pops `count` call arguments, returning them in call order.
     fn pop_arguments(&mut self, count: u16) -> JsResult<Vec<Value>> {
         let count = usize::from(count);
@@ -1200,7 +1555,7 @@ impl Vm {
             Value::Function(function)
                 if function
                     .template()
-                    .is_some_and(|template| template.kind.is_constructor()) =>
+                    .is_none_or(|template| template.kind.is_constructor()) =>
             {
                 Ok(function)
             }
@@ -1222,6 +1577,10 @@ impl Vm {
         arguments: Vec<Value>,
         resume: usize,
     ) -> JsResult<bool> {
+        // Bound functions and `Function.prototype.call` / `apply` run their
+        // target in this VM, so the step budget, call depth, and exception
+        // handlers keep applying.
+        let (callee, receiver, arguments) = unwrap_indirect_call(callee, receiver, arguments)?;
         let Value::Function(function) = callee else {
             log::debug!("call target is not a function");
             if let Some(name) = self
@@ -1271,6 +1630,31 @@ impl Vm {
                 ),
                 "function call",
             ));
+        }
+        if template.is_async || template.is_generator {
+            let (call_receiver, method_without_receiver) =
+                self.call_receiver(&function, &template, receiver);
+            let captures = function
+                .captures()
+                .map(|captures| captures.as_ref().clone())
+                .unwrap_or_default();
+            let frame = Frame {
+                chunk: Arc::clone(&template.chunk),
+                this: call_receiver,
+                method_without_receiver,
+                arguments,
+                callee: Some(function),
+                captures,
+                mode: ReturnMode::Call,
+                ..Frame::default()
+            };
+            let value = if template.is_generator {
+                coroutine::start_generator(frame)
+            } else {
+                coroutine::start_async(frame)
+            };
+            self.push(value);
+            return Ok(false);
         }
         // Hot, capture-free functions may run in the optimized tier; any
         // decline or absence of an engine leaves the call to the VM.
@@ -1333,7 +1717,14 @@ impl Vm {
         let call_receiver = if template.kind == CallableKind::Arrow {
             Some(function.lexical_this().unwrap_or(Value::Undefined))
         } else if template.kind == CallableKind::Function {
-            (!method_without_receiver).then_some(receiver)
+            (!method_without_receiver).then(|| match (&receiver, &self.globals) {
+                // Sloppy-mode functions called without a receiver see the
+                // global object.
+                (Value::Undefined | Value::Null, Some(globals)) if !template.strict => {
+                    globals.global_this()
+                }
+                _ => receiver,
+            })
         } else {
             Some(receiver)
         };
@@ -1364,10 +1755,23 @@ impl Vm {
                 .parent()
                 .cloned()
                 .ok_or_else(|| JsError::runtime("derived class has no parent"))?;
-            template = function
-                .template()
-                .cloned()
-                .ok_or_else(|| JsError::runtime("parent class is not a bytecode function"))?;
+            let Some(parent) = function.template().cloned() else {
+                // A host constructor at the root of the chain builds the
+                // instance, which takes `new_target`'s prototype.
+                let instance = function.construct(&arguments)?;
+                if let Value::Object(object) | Value::Array(object) = &instance {
+                    object.set_prototype(prototype_of(&new_target));
+                }
+                if mode == ReturnMode::SuperCall {
+                    if self.frame.this.is_some() {
+                        return Err(JsError::new("Super constructor may only be called once"));
+                    }
+                    self.frame.this = Some(instance.clone());
+                }
+                self.push(instance);
+                return Ok(false);
+            };
+            template = parent;
         }
         if !template.kind.is_constructor() {
             return Err(not_a_constructor(&Value::Function(function)));
@@ -1488,6 +1892,34 @@ impl Vm {
         self.stack.last().ok_or_else(stack_underflow)
     }
 
+    /// The binding slot `target` addresses. The slot shares its value cell,
+    /// so writes through the returned handle update the binding.
+    fn slot(&self, target: Target, slot: u16) -> JsResult<Slot> {
+        let bottom = self.callers.first().unwrap_or(&self.frame);
+        let scopes = match target {
+            Target::Global => &bottom.scopes,
+            Target::Local(_) => &self.frame.scopes,
+        };
+        // A nested VM (running a callback or a resumed coroutine) has no
+        // program frame of its own at the bottom.
+        if matches!(target, Target::Global) && (scopes.is_empty() || bottom.callee.is_some()) {
+            // A nested VM running a callback of the program.
+            return PROGRAM_SCOPE.with(|program| {
+                program
+                    .borrow()
+                    .as_ref()
+                    .and_then(|scope| scope.get(usize::from(slot)).cloned())
+                    .ok_or_else(|| JsError::runtime("bytecode global scope is unavailable"))
+            });
+        }
+        let index = scope_index(scopes.len(), target)?;
+        scopes
+            .get(index)
+            .and_then(|scope| scope.get(usize::from(slot)))
+            .cloned()
+            .ok_or_else(|| JsError::runtime("bytecode binding slot is invalid"))
+    }
+
     fn slot_mut(&mut self, target: Target, slot: u16) -> JsResult<&mut Slot> {
         let scopes = match target {
             Target::Global => match self.callers.first_mut() {
@@ -1501,21 +1933,6 @@ impl Vm {
             .get_mut(index)
             .and_then(|scope| scope.get_mut(usize::from(slot)))
             .ok_or_else(|| JsError::runtime("bytecode binding slot is invalid"))
-    }
-
-    fn slot(&self, target: Target, slot: u16) -> JsResult<&Slot> {
-        let scopes = match target {
-            Target::Global => match self.callers.first() {
-                Some(program) => &program.scopes,
-                None => &self.frame.scopes,
-            },
-            Target::Local(_) => &self.frame.scopes,
-        };
-        let index = scope_index(scopes.len(), target)?;
-        scopes
-            .get(index)
-            .and_then(|scope| scope.get(usize::from(slot)))
-            .ok_or_else(|| JsError::runtime("bytecode binding slot is invalid (read)"))
     }
 
     fn binding_name<'a>(&self, name: u16, chunk: &'a Chunk) -> JsResult<&'a str> {
@@ -1534,24 +1951,40 @@ impl Vm {
         name: u16,
         chunk: &Chunk,
     ) -> JsResult<()> {
-        let name = self.binding_name(name, chunk)?.to_owned();
+        let _ = self.binding_name(name, chunk)?;
+        let is_program_scope = matches!(target, Target::Global)
+            && self.callers.is_empty()
+            && self.frame.callee.is_none();
         let entry = self.slot_mut(target, slot)?;
         entry.kind = Some(kind);
         if kind == crate::ast::VarKind::Var {
             *entry.value.lock().unwrap() = Some(Value::Undefined);
         }
-        let _ = name;
+        if is_program_scope {
+            PROGRAM_SCOPE.with(|program| {
+                if let Some(entry) = program
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|scope| scope.get_mut(usize::from(slot)))
+                {
+                    entry.kind = Some(kind);
+                }
+            });
+        }
         Ok(())
     }
 
     fn load(&self, target: Target, slot: u16, name: u16, chunk: &Chunk) -> JsResult<Value> {
-        let name = self.binding_name(name, chunk)?;
-        self.slot(target, slot)?
-            .value
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| JsError::new(format!("Cannot access `{name}` before initialization")))
+        let value = self.slot(target, slot)?.value.lock().unwrap().clone();
+        match value {
+            Some(value) => Ok(value),
+            None => {
+                let name = self.binding_name(name, chunk)?;
+                Err(JsError::new(format!(
+                    "Cannot access `{name}` before initialization"
+                )))
+            }
+        }
     }
 
     fn initialize(
@@ -1562,12 +1995,13 @@ impl Vm {
         name: u16,
         chunk: &Chunk,
     ) -> JsResult<()> {
-        let name = self.binding_name(name, chunk)?.to_owned();
-        let entry = self.slot_mut(target, slot)?;
-        if entry.value.lock().unwrap().is_some() && entry.kind == Some(crate::ast::VarKind::Const) {
+        let entry = self.slot(target, slot)?;
+        let mut cell = entry.value.lock().unwrap();
+        if cell.is_some() && entry.kind == Some(crate::ast::VarKind::Const) {
+            let name = self.binding_name(name, chunk)?;
             return Err(JsError::new(format!("Assignment to constant `{name}`")));
         }
-        *entry.value.lock().unwrap() = Some(value);
+        *cell = Some(value);
         Ok(())
     }
 
@@ -1579,17 +2013,19 @@ impl Vm {
         name: u16,
         chunk: &Chunk,
     ) -> JsResult<()> {
-        let name = self.binding_name(name, chunk)?.to_owned();
-        let entry = self.slot_mut(target, slot)?;
-        if entry.value.lock().unwrap().is_none() {
+        let entry = self.slot(target, slot)?;
+        let mut cell = entry.value.lock().unwrap();
+        if cell.is_none() {
+            let name = self.binding_name(name, chunk)?;
             return Err(JsError::new(format!(
                 "Cannot access `{name}` before initialization"
             )));
         }
         if entry.kind == Some(crate::ast::VarKind::Const) {
+            let name = self.binding_name(name, chunk)?;
             return Err(JsError::new(format!("Assignment to constant `{name}`")));
         }
-        *entry.value.lock().unwrap() = Some(value);
+        *cell = Some(value);
         Ok(())
     }
 }
@@ -1691,21 +2127,63 @@ fn property_name(chunk: &Chunk, index: u16) -> JsResult<String> {
     }
 }
 
-/// Reads a property of an object, array, string, or number, following
-/// prototype chains where they apply, or an own property of a host/bytecode
-/// function such as a constructor's `prototype`.
+/// Reads a property of any value, following prototype chains and then the
+/// intrinsic prototype for the value's kind (`Array.prototype`,
+/// `Function.prototype`, `String.prototype`, ...).
 ///
-/// A missing property reads as `undefined`. Reading a property of any other
-/// value is an error.
+/// A missing property reads as `undefined`. Reading a property of `null`
+/// or `undefined` is an error.
 fn load_property(target: &Value, key: &str) -> JsResult<Value> {
-    match target {
-        Value::Object(object) => Ok(object.get_property(key)?.unwrap_or(Value::Undefined)),
-        Value::Array(array) => Ok(get_array_property(array, key)),
-        Value::String(text) => primitives_get_string_property(text, key),
-        Value::Number(_) => primitives_get_number_property(key),
-        Value::Function(function) => Ok(function.get_own(key).unwrap_or(Value::Undefined)),
-        _ => Err(non_object(target, "read", key, "property access")),
+    get_value_property(target, key)
+}
+
+/// Resolves bound functions and calls through `Function.prototype.call` /
+/// `apply` to the function they ultimately invoke, with its receiver and
+/// arguments.
+fn unwrap_indirect_call(
+    mut callee: Value,
+    mut receiver: Value,
+    mut arguments: Vec<Value>,
+) -> JsResult<(Value, Value, Vec<Value>)> {
+    // Bounded so a pathological chain cannot loop for long.
+    for _ in 0..64 {
+        let Value::Function(function) = &callee else {
+            break;
+        };
+        if let Some(bound) = function.bound_parts() {
+            let mut all = bound.arguments.clone();
+            all.extend(arguments);
+            arguments = all;
+            receiver = bound.this.clone();
+            callee = Value::Function(bound.target.clone());
+            continue;
+        }
+        let is_call = *function == crate::runtime::function_call_intrinsic();
+        let is_apply = !is_call && *function == crate::runtime::function_apply_intrinsic();
+        if !(is_call || is_apply) || !matches!(receiver, Value::Function(_)) {
+            break;
+        }
+        let target = std::mem::replace(&mut receiver, Value::Undefined);
+        let mut rest = arguments.into_iter();
+        receiver = rest.next().unwrap_or(Value::Undefined);
+        arguments = if is_call {
+            rest.collect()
+        } else {
+            crate::runtime::apply_argument_list(rest.next().as_ref())?
+        };
+        callee = target;
     }
+    Ok((callee, receiver, arguments))
+}
+
+/// The error for calling `object.name(...)` when that property is not a
+/// function.
+fn not_a_method(name: &str) -> JsError {
+    JsError::with_context(
+        JsErrorCategory::Runtime,
+        format!("`object.{name}` is not a function"),
+        "function call",
+    )
 }
 
 /// Appends `value` to the array literal being built, which must be an array.
@@ -1720,11 +2198,25 @@ fn append_to_array(array: &Value, value: Value) -> JsResult<()> {
 }
 
 fn store_property(target: &Value, key: String, value: &Value) -> JsResult<()> {
-    match target {
-        Value::Object(object) => object.set_property(key, value.clone())?,
-        Value::Array(array) => set_array_property(array, &key, value.clone())?,
-        Value::Function(function) if function.set_own(&key, value.clone()) => {}
-        _ => return Err(non_object(target, "set", &key, "property assignment")),
+    set_value_property(target, key, value.clone())
+}
+
+/// Creates an array holding `values` in order.
+fn new_array(values: Vec<Value>) -> Object {
+    let array = Object::new();
+    let length = values.len();
+    for (index, value) in values.into_iter().enumerate() {
+        array.set(index.to_string(), value);
     }
-    Ok(())
+    array.set("length", Value::Number(length as f64));
+    array
+}
+
+/// `value[Symbol.iterator]()`: the iterator object of an iterable value.
+pub(crate) fn get_iterator(value: &Value) -> JsResult<Value> {
+    let method = get_value_property(value, "@@iterator")?;
+    let Value::Function(method) = method else {
+        return Err(JsError::new(format!("`{value}` is not iterable")));
+    };
+    crate::runtime::intrinsics::call_function(&method, value.clone(), &[])
 }

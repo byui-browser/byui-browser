@@ -259,6 +259,7 @@ impl Vm {
                 frame_depth: handler.frame_depth + depth_offset,
                 stack_height: handler.stack_height + stack_offset,
                 scope_depth: handler.scope_depth,
+                iterator_depth: 0,
             }));
         Ok(())
     }

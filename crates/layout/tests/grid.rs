@@ -474,22 +474,22 @@ fn lines_outside_the_explicit_grid_create_implicit_tracks() {
 }
 
 #[test]
-fn unsupported_track_lists_fall_back_to_one_column() {
+fn auto_fill_repeats_columns_to_fill_the_container() {
     page(
         TWO,
         "#g { display: grid; grid-template-columns: repeat(auto-fill, 100px) }
          #g div { height: 10px }",
     )
-    .check(&[("b", [0.0, 10.0, 400.0, 10.0])]);
+    .check(&[("b", [100.0, 0.0, 100.0, 10.0])]);
 }
 
 #[test]
-fn align_items_does_not_affect_grid_items_yet() {
+fn align_items_centers_items_in_their_rows() {
     page(
         "<div id=g><div id=a>x</div></div>",
         "#g { display: grid; height: 100px; align-items: center }",
     )
-    .check(&[("a", [0.0, 0.0, 400.0, 100.0])]);
+    .check(&[("a", [0.0, 40.0, 400.0, 20.0])]);
 }
 
 /// `justify-items` other than `normal`/`stretch` shrinks an `auto`-width
@@ -526,15 +526,15 @@ fn calc_tracks_that_reduce_to_a_length_or_percentage_are_used() {
         ("a", [0.0, 0.0, 50.0, 10.0]),
         ("b", [50.0, 0.0, 200.0, 10.0]),
     ]);
-    // A mixed length and percentage is not supported, so the list is ignored.
+    // A mixed length and percentage resolves against the container width.
     page(
         TWO,
         "#g { display: grid; grid-template-columns: calc(10% + 5px) 10px }
          #g div { height: 10px }",
     )
     .check(&[
-        ("a", [0.0, 0.0, 400.0, 10.0]),
-        ("b", [0.0, 10.0, 400.0, 10.0]),
+        ("a", [0.0, 0.0, 45.0, 10.0]),
+        ("b", [45.0, 0.0, 10.0, 10.0]),
     ]);
 }
 

@@ -33,7 +33,7 @@ thread_local! {
 ///
 /// The regular-expression last-match record (read by `RegExp.$1` and
 /// friends) is thread-local, so it is carried onto the engine thread and
-/// back.
+/// back. So is the current realm that native built-ins call back into.
 pub(crate) fn with_engine_stack<T: Send>(task: impl FnOnce() -> T + Send) -> T {
     use crate::runtime::regexp::{legacy_restore, legacy_snapshot};
     let task = Mutex::new(Some(task));
@@ -49,10 +49,12 @@ pub(crate) fn with_engine_stack<T: Send>(task: impl FnOnce() -> T + Send) -> T {
             .stack_size(ENGINE_STACK_BYTES)
             .spawn_scoped(scope, {
                 let legacy = legacy_snapshot();
+                let globals = crate::runtime::intrinsics::current_globals();
                 move || {
                     STACK_BUDGET.set(ENGINE_STACK_BYTES - ENGINE_STACK_HEADROOM);
                     legacy_restore(legacy);
-                    let result = take_task()();
+                    let result =
+                        crate::runtime::intrinsics::with_globals(globals, || take_task()());
                     (result, legacy_snapshot())
                 }
             });

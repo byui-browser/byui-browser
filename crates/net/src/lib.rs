@@ -79,6 +79,7 @@ pub use api::{
         ServiceWorkerService,
     },
 };
+pub use api::{fetch_metadata, html_encoding};
 pub use engine::{RequestController, RequestControllerBuilder};
 pub use http::{HeaderName, HeaderValue, Method};
 pub use url::Url;

@@ -16,8 +16,9 @@ fn run(
     let pages: HashMap<_, _> = pages.iter().copied().collect();
     let seen: Seen = Mutex::new(Vec::new());
     let timeline = Mutex::new(Vec::new());
-    let serve = |url: Url, destination: RequestDestination| {
+    let serve = |url: Url, destination: RequestDestination, integrity: Option<String>| {
         seen.lock().unwrap().push((url.to_string(), destination));
+        assert!(integrity.is_none());
         let body = pages.get(url.as_str()).map(|body| (*body).to_owned());
         async move {
             match body {
@@ -25,6 +26,7 @@ fn run(
                     url,
                     body,
                     policy: None,
+                    encoding: None,
                 }),
                 None => Err(LoadError::Status {
                     status: 404,
@@ -47,6 +49,7 @@ fn run(
                             url,
                             body,
                             policy: None,
+                            encoding: None,
                         }),
                         None => Err(LoadError::Status {
                             status: 404,

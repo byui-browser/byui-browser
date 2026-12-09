@@ -14,5 +14,17 @@ unicode-ident = "1"
 getrandom = "0.3"
 fancy-regex = "0.16.2"
 
+[features]
+default = ["native-backend"]
+# Allows the optimized-execution backend (`jit::NativeBackend`) to be created.
+# Without it, backend selection reports `FeatureDisabled` and every function
+# runs in the baseline VM. It adds no dependencies and no `unsafe`.
+native-backend = []
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "native_backend"
+harness = false
+required-features = ["native-backend"]

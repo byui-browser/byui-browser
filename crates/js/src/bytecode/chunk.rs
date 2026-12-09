@@ -8,11 +8,50 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceLocation {
     /// Zero-based UTF-8 byte offset in the source text.
-    pub offset: usize,
+    pub offset: u32,
     /// One-based source line.
-    pub line: usize,
+    pub line: u32,
     /// One-based character column.
-    pub column: usize,
+    pub column: u32,
+}
+
+/// The text and name of the script a chunk was compiled from, shared by
+/// every chunk of that script so runtime errors can report positions.
+#[derive(Debug, PartialEq)]
+pub struct ScriptSource {
+    /// The script's URL or another host-chosen name, if any.
+    pub name: Option<Arc<str>>,
+    /// The complete source text.
+    pub text: Arc<str>,
+}
+
+impl ScriptSource {
+    /// Creates the source record for `text` named `name`.
+    pub fn new(name: Option<String>, text: &str) -> Self {
+        Self {
+            name: name.map(Arc::from),
+            text: Arc::from(text),
+        }
+    }
+
+    /// The one-based line and character column of byte `offset`.
+    ///
+    /// This scans the text up to `offset`, so it is meant for the rare error
+    /// path rather than per-instruction use.
+    pub fn location(&self, offset: usize) -> SourceLocation {
+        let mut end = offset.min(self.text.len());
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = &self.text[..end];
+        let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+        let saturate = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        SourceLocation {
+            offset: saturate(offset),
+            line: saturate(prefix.bytes().filter(|byte| *byte == b'\n').count() + 1),
+            column: saturate(prefix[line_start..].chars().count() + 1),
+        }
+    }
 }
 
 /// An owned sequence of instructions and the values referenced by them.
@@ -27,8 +66,14 @@ pub struct Chunk {
     /// Compiled functions addressed by [`Instruction::MakeFunction`],
     /// [`Instruction::DefineClass`], and [`Instruction::DefineMethod`].
     pub functions: Vec<Arc<FunctionTemplate>>,
-    /// Optional source location for each instruction, indexed like [`Self::code`].
-    pub locations: Vec<Option<SourceLocation>>,
+    /// Sparse source locations: `(instruction offset, location)` pairs in
+    /// increasing instruction order, recorded only for instructions that
+    /// commonly fail (calls, `new`, and property reads). A location whose
+    /// `line` is 0 has only its byte `offset` and is resolved against
+    /// [`Self::source`] when an error needs it.
+    pub locations: Vec<(usize, SourceLocation)>,
+    /// The script this chunk was compiled from, when the compiler had it.
+    pub source: Option<Arc<ScriptSource>>,
 }
 
 /// How a compiled function behaves when called or constructed.
@@ -77,6 +122,16 @@ pub struct FunctionTemplate {
     pub param_count: u16,
     /// Captured environments required by this function, in creation order.
     pub captures: Vec<CaptureSource>,
+    /// Whether the body is strict-mode code: it or an enclosing function or
+    /// script begins with a `"use strict"` directive. A strict ordinary
+    /// function called without a receiver sees `this` as `undefined`; a
+    /// sloppy one sees the global object. Other strict-mode restrictions are
+    /// not enforced.
+    pub strict: bool,
+    /// Whether calls run the body as an async function, returning a promise.
+    pub is_async: bool,
+    /// Whether calls return a generator object that runs the body lazily.
+    pub is_generator: bool,
     /// The function body, shared by every function value made from this
     /// template. Its [`Chunk::functions`] hold nested templates.
     pub chunk: Arc<Chunk>,
@@ -109,6 +164,7 @@ impl Chunk {
             names: Vec::new(),
             functions: Vec::new(),
             locations: Vec::new(),
+            source: None,
         }
     }
 
@@ -128,13 +184,80 @@ impl Chunk {
     pub fn emit_at(&mut self, instruction: Instruction, location: Option<SourceLocation>) -> usize {
         let offset = self.code.len();
         self.code.push(instruction);
-        self.locations.push(location);
+        if let Some(location) = location {
+            self.locations.push((offset, location));
+        }
         offset
     }
 
-    /// Returns the source location for an instruction, if one was recorded.
+    /// Records that the most recently emitted instruction comes from source
+    /// byte `offset`. Consecutive instructions from one offset share an
+    /// entry, so the table stays sparse.
+    pub fn mark_last_instruction(&mut self, offset: usize) {
+        let Some(instruction) = self.code.len().checked_sub(1) else {
+            return;
+        };
+        let Ok(offset) = u32::try_from(offset) else {
+            return;
+        };
+        if self
+            .locations
+            .last()
+            .is_some_and(|(at, location)| *at >= instruction || location.offset == offset)
+        {
+            return;
+        }
+        self.locations.push((
+            instruction,
+            SourceLocation {
+                offset,
+                line: 0,
+                column: 0,
+            },
+        ));
+    }
+
+    /// Returns the source location recorded for exactly this instruction.
     pub fn location(&self, offset: usize) -> Option<SourceLocation> {
-        self.locations.get(offset).copied().flatten()
+        let index = self
+            .locations
+            .binary_search_by_key(&offset, |(at, _)| *at)
+            .ok()?;
+        Some(self.resolve(self.locations[index].1))
+    }
+
+    /// The source location to report for an error raised by the
+    /// instruction at `offset`: the nearest recorded location at or before
+    /// it, or else the first one after it (for example the call whose
+    /// callee name failed to resolve), with its line and column resolved.
+    pub fn error_location(&self, offset: usize) -> Option<SourceLocation> {
+        let index = match self.locations.binary_search_by_key(&offset, |(at, _)| *at) {
+            Ok(index) => index,
+            Err(0) if self.locations.is_empty() => return None,
+            Err(0) => 0,
+            Err(index) => index - 1,
+        };
+        Some(self.resolve(self.locations[index].1))
+    }
+
+    /// Fills in the line and column of an offset-only location.
+    fn resolve(&self, location: SourceLocation) -> SourceLocation {
+        match &self.source {
+            Some(source) if location.line == 0 => source.location(location.offset as usize),
+            _ => location,
+        }
+    }
+
+    /// Removes the location entries of instructions `at..at + count` and
+    /// shifts later entries back, after those instructions were deleted.
+    pub(crate) fn remove_locations(&mut self, at: usize, count: usize) {
+        self.locations
+            .retain(|(offset, _)| *offset < at || *offset >= at + count);
+        for (offset, _) in &mut self.locations {
+            if *offset >= at + count {
+                *offset -= count;
+            }
+        }
     }
 
     /// Renders this chunk in a deterministic, human-readable format.
@@ -149,6 +272,7 @@ impl Chunk {
         for (offset, instruction) in self.code.iter().enumerate() {
             let location = self
                 .location(offset)
+                .filter(|position| position.line > 0)
                 .map(|position| format!("{}:{} ", position.line, position.column))
                 .unwrap_or_default();
             let _ = writeln!(
@@ -214,6 +338,7 @@ impl Chunk {
                 | Instruction::JumpIfTrue(_)
                 | Instruction::JumpIfNullish(_)
                 | Instruction::IteratorNext(_)
+                | Instruction::DelegateNext(_)
                 | Instruction::EnterTry(_)
         ) {
             return Err("instruction is not patchable");
@@ -233,6 +358,7 @@ impl Chunk {
             | Instruction::JumpIfTrue(target_slot)
             | Instruction::JumpIfNullish(target_slot)
             | Instruction::IteratorNext(target_slot)
+            | Instruction::DelegateNext(target_slot)
             | Instruction::EnterTry(target_slot) => *target_slot = target,
             _ => return Err("instruction is not patchable"),
         }

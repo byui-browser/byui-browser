@@ -108,6 +108,9 @@ struct Fetched<B = String> {
     url: Url,
     body: B,
     policy: Option<net::DocumentPolicy>,
+    /// The `charset` the response's `Content-Type` declared, which decoded
+    /// a text body; `None` for UTF-8 by default.
+    encoding: Option<String>,
 }
 
 // Browser-owned loader metadata. Cross-origin passive/classic subresources
@@ -126,6 +129,13 @@ fn resource_request(url: &Url, document_url: Option<&Url>, is_main: bool) -> Req
             request.set_credentials_mode(net::CredentialsMode::Include);
             request.set_destination(net::RequestDestination::Document);
             request.set_initiator(net::InitiatorType::Document);
+            if document_url.is_none() {
+                // A direct browser-UI navigation (typed address, bookmark):
+                // user-initiated, reported as `Sec-Fetch-Site: none` and
+                // `Sec-Fetch-User: ?1` like Chrome.
+                request.set_browser_initiated(true);
+                request.set_user_activation(true);
+            }
         } else if document_url.is_some() && client.origin() == url.origin() {
             request.set_environment(environment);
         } else {
@@ -168,31 +178,41 @@ fn attach_policy(
 /// Fetches `url` as text with the request `destination`, failing on a
 /// non-2xx status.
 ///
-/// `on_request`, when given, receives the request's ID before it is sent so a
-/// caller can match the request's network events (such as redirects).
+/// `prepare`, when given, sees the request before it is sent, so a caller
+/// can record its ID to match its network events (such as redirects) or add
+/// element metadata such as a script nonce.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_document(
     controller: &RequestController,
     url: Url,
     destination: RequestDestination,
-    on_request: Option<&(dyn Fn(u64) + Sync)>,
+    prepare: Option<&(dyn Fn(&mut Request) + Sync)>,
     document_url: Option<&Url>,
     is_main: bool,
     policy: Option<net::DocumentPolicy>,
+    integrity: Option<String>,
 ) -> Result<Fetched, LoadError> {
     log::trace!("fetching {url}");
     let mut request = resource_request(&url, document_url, is_main);
     request.set_destination(destination);
+    request.set_integrity(integrity);
     attach_policy(&mut request, document_url, policy, destination);
-    if let Some(on_request) = on_request {
-        on_request(request.id());
+    if let Some(prepare) = prepare {
+        prepare(&mut request);
     }
     let response = controller.fetch(request).await?;
     log::debug!("GET {url} -> {}", response.status);
-    if !(200..300).contains(&response.status) {
-        return Err(LoadError::Status {
-            status: response.status,
-            status_text: response.status_text,
-        });
+    // Like other browsers, a navigation shows the page a server sends with
+    // a client or server error status (such as a 404 page or a 429 "unusual
+    // traffic" page); only an empty error body becomes a load error.
+    let error_document =
+        is_main && destination == RequestDestination::Document && response.status >= 400;
+    let status_error = LoadError::Status {
+        status: response.status,
+        status_text: response.status_text.clone(),
+    };
+    if !(200..300).contains(&response.status) && !error_document {
+        return Err(status_error);
     }
     // The response URL is empty for filtered responses; keep the request URL.
     let final_url = Url::parse(&response.url).unwrap_or(url);
@@ -200,13 +220,130 @@ async fn fetch_document(
         &final_url,
         &response.headers,
     ));
-    let body = response.body.text().await?;
+    // Documents honor a BOM and `<meta charset>` as well as the
+    // Content-Type charset (Google's basic page is windows-1252).
+    let (body, encoding) = if destination == RequestDestination::Document {
+        let content_type = response.headers.get("content-type");
+        let bytes = response.body.bytes().await?;
+        let encoding = net::html_encoding::document_encoding(&bytes, content_type.as_deref());
+        (
+            net::html_encoding::decode_document(&bytes, content_type.as_deref()),
+            Some(encoding.name().to_owned()),
+        )
+    } else {
+        let encoding = declared_charset(&response.headers);
+        (response.body.text().await?, encoding)
+    };
     log::debug!("fetched {final_url}: {} bytes", body.len());
+    if error_document && body.trim().is_empty() {
+        return Err(status_error);
+    }
     Ok(Fetched {
         url: final_url,
         body,
         policy,
+        encoding,
     })
+}
+
+/// Returns the `charset` parameter of a response's `Content-Type`, which
+/// [`net::Body::text`]-style decoding honors.
+fn declared_charset(headers: &net::Headers) -> Option<String> {
+    let content_type = headers.get("content-type")?;
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.trim().split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
+
+/// Fetches the classic script at `url` for a script element that a page
+/// script inserted into the document whose URL is `document_url`, applying
+/// that document's `policy`. `nonce` is the element's `nonce`, which a
+/// `'nonce-…'` source of the policy may authorize. Fails on a non-2xx status
+/// or network error.
+pub(crate) async fn fetch_script(
+    controller: &RequestController,
+    url: Url,
+    document_url: &Url,
+    policy: net::DocumentPolicy,
+    nonce: Option<String>,
+) -> Result<String, LoadError> {
+    let attach_nonce = move |request: &mut Request| request.set_cryptographic_nonce(nonce.clone());
+    fetch_document(
+        controller,
+        url,
+        RequestDestination::Script,
+        Some(&attach_nonce),
+        Some(document_url),
+        false,
+        Some(policy),
+        None,
+    )
+    .await
+    .map(|fetched| fetched.body)
+}
+
+/// Fetches the style sheet at `url` for a `<link>` element of the document
+/// at `document_url`, applying that document's `policy`, then its
+/// `@import`s, relative to each sheet's URL.
+///
+/// Returns the sheet's final URL and its parts in cascade order (imports
+/// first) with `url()`s made absolute, as the page loader does for
+/// parser-inserted links. Fails on a non-2xx status or network error of the
+/// sheet itself; a failed import is skipped.
+pub(crate) async fn fetch_stylesheet(
+    controller: &RequestController,
+    url: Url,
+    document_url: &Url,
+    policy: net::DocumentPolicy,
+) -> Result<(Url, Vec<String>), LoadError> {
+    let fetch = |url: Url, destination: RequestDestination, integrity: Option<String>| {
+        let policy = policy.clone();
+        async move {
+            fetch_document(
+                controller,
+                url,
+                destination,
+                None,
+                Some(document_url),
+                false,
+                Some(policy),
+                integrity,
+            )
+            .await
+        }
+    };
+    let sheet = fetch(url, RequestDestination::Style, None).await?;
+    let final_url = sheet.url.clone();
+    let timeline = Mutex::new(Vec::new());
+    let parts = expand_imports(&fetch, vec![(sheet.url, sheet.body, None)], &timeline)
+        .await
+        .into_iter()
+        .map(|(base, source, _)| absolute_css_urls(&source, &base))
+        .collect();
+    Ok((final_url, parts))
+}
+
+/// Fetches the image at `url` for an `<img>` element of the document at
+/// `document_url`, applying that document's `policy`. Fails on a non-2xx
+/// status or network error.
+pub(crate) async fn fetch_image(
+    controller: &RequestController,
+    url: Url,
+    document_url: &Url,
+    policy: net::DocumentPolicy,
+) -> Result<Vec<u8>, LoadError> {
+    fetch_bytes(
+        controller,
+        url,
+        Some(document_url),
+        RequestDestination::Image,
+        Some(policy),
+    )
+    .await
+    .map(|fetched| fetched.body)
 }
 
 /// Fetches `url` as raw bytes, failing on a non-2xx status.
@@ -241,6 +378,7 @@ async fn fetch_bytes(
         url: final_url,
         body,
         policy: None,
+        encoding: None,
     })
 }
 
@@ -316,9 +454,15 @@ async fn load_page_observed_from(
     let main_pending = std::sync::atomic::AtomicBool::new(true);
     let document_url: Mutex<Option<Url>> = Mutex::new(None);
     let document_policy: Mutex<Option<net::DocumentPolicy>> = Mutex::new(None);
+    let report_main = |request: &mut Request| {
+        if let Some(on_main_request) = on_main_request {
+            on_main_request(request.id());
+        }
+    };
+    let report_main: &(dyn Fn(&mut Request) + Sync) = &report_main;
     let result = load_page_with(
         address,
-        |url, destination| {
+        |url, destination, integrity| {
             let is_main = main_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
             let document_url = &document_url;
             let document_policy = &document_policy;
@@ -332,7 +476,7 @@ async fn load_page_observed_from(
                     controller,
                     url,
                     destination,
-                    on_main_request.filter(|_| is_main),
+                    is_main.then_some(report_main),
                     if is_main {
                         initiating_document
                     } else {
@@ -340,6 +484,7 @@ async fn load_page_observed_from(
                     },
                     is_main,
                     policy,
+                    integrity,
                 )
                 .await?;
                 if is_main {
@@ -397,7 +542,7 @@ async fn load_page_with<F, Fut, G, GFut>(
     timeline: &Mutex<Vec<TimelineEvent>>,
 ) -> Result<Page, LoadError>
 where
-    F: Fn(Url, RequestDestination) -> Fut + Sync,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut + Sync,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send,
     G: Fn(Url, RequestDestination) -> GFut,
     GFut: Future<Output = Result<Fetched<Vec<u8>>, LoadError>>,
@@ -410,7 +555,7 @@ where
     let download_started = Instant::now();
     // The page itself is a navigation, whose destination is `document`
     // (Fetch §2.2.5); servers' `Accept-CH` opt-ins apply to it.
-    let main = fetch(url.clone(), RequestDestination::Document).await;
+    let main = fetch(url.clone(), RequestDestination::Document, None).await;
     push_event(
         timeline,
         TimelineEvent::since(
@@ -431,6 +576,8 @@ where
     push_event(timeline, parse);
 
     let mut sheet_slots = Vec::new();
+    // The element and `href` behind each sheet slot.
+    let mut sheet_owners: Vec<(html::NodeID, Option<String>)> = Vec::new();
     let mut script_slots = Vec::new();
     let mut image_sources: Vec<String> = Vec::new();
     let nodes = (0..)
@@ -460,24 +607,40 @@ where
                     attribute(attributes, "href"),
                     attribute(attributes, "disabled").is_some(),
                 ) {
+                    let integrity = attribute(attributes, "integrity").map(str::to_owned);
+                    let requires_integrity = main.policy.as_ref().is_some_and(|policy| {
+                        crate::document_policy::requires_subresource_integrity(
+                            policy,
+                            RequestDestination::Style,
+                        )
+                    });
                     sheet_slots.push((
-                        Slot::Remote(subresource_url(&main.url, href)),
+                        remote_slot(
+                            subresource_url(&main.url, href),
+                            integrity,
+                            requires_integrity,
+                            "style",
+                        ),
                         media_condition(attribute(attributes, "media")),
                     ));
+                    sheet_owners.push((id, Some(href.to_owned())));
                 }
             }
-            "style" if attribute(attributes, "disabled").is_none() => sheet_slots.push((
-                Slot::Inline(
-                    if main.policy.as_ref().is_none_or(|policy| {
-                        crate::document_policy::allows_inline(policy, RequestDestination::Style)
-                    }) {
-                        inline()
-                    } else {
-                        String::new()
-                    },
-                ),
-                media_condition(attribute(attributes, "media")),
-            )),
+            "style" if attribute(attributes, "disabled").is_none() => {
+                sheet_slots.push((
+                    Slot::Inline(
+                        if main.policy.as_ref().is_none_or(|policy| {
+                            crate::document_policy::allows_inline(policy, RequestDestination::Style)
+                        }) {
+                            inline()
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    media_condition(attribute(attributes, "media")),
+                ));
+                sheet_owners.push((id, None));
+            }
             "video" if *element.get_namespace() == html::Namespace::Html => {
                 // A video's `poster` is the only picture it shows; layout
                 // looks it up by the trimmed attribute text, like `<img src>`.
@@ -493,24 +656,52 @@ where
                     image_sources.push(src.to_owned());
                 }
             }
-            "script" => script_slots.push((
-                match attribute(attributes, "src") {
-                    Some(src) => Slot::Remote(subresource_url(&main.url, src)),
-                    None => Slot::Inline(
-                        if main.policy.as_ref().is_none_or(|policy| {
-                            crate::document_policy::allows_inline(
-                                policy,
-                                RequestDestination::Script,
-                            )
-                        }) {
-                            inline()
-                        } else {
-                            String::new()
-                        },
-                    ),
-                },
-                None,
-            )),
+            "script" => {
+                let integrity = attribute(attributes, "integrity").map(str::to_owned);
+                let requires_integrity = main.policy.as_ref().is_some_and(|policy| {
+                    crate::document_policy::requires_subresource_integrity(
+                        policy,
+                        RequestDestination::Script,
+                    )
+                });
+                script_slots.push((
+                    match attribute(attributes, "src") {
+                        Some(src) => remote_slot(
+                            subresource_url(&main.url, src).and_then(|url| {
+                                if main.policy.as_ref().is_none_or(|policy| {
+                                    crate::document_policy::allows_parser_inserted_script(
+                                        policy,
+                                        attribute(attributes, "nonce"),
+                                    )
+                                }) {
+                                    Ok(url)
+                                } else {
+                                    Err(format!(
+                                        "{url} is a parser-inserted script without a matching \
+                                         nonce under 'strict-dynamic'"
+                                    ))
+                                }
+                            }),
+                            integrity,
+                            requires_integrity,
+                            "script",
+                        ),
+                        None => Slot::Inline(
+                            if main.policy.as_ref().is_none_or(|policy| {
+                                crate::document_policy::allows_inline_script(
+                                    policy,
+                                    attribute(attributes, "nonce"),
+                                )
+                            }) {
+                                inline()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    },
+                    None,
+                ))
+            }
             _ => {}
         }
     }
@@ -532,11 +723,60 @@ where
             timeline,
         ),
         resolve_slots(&fetch, script_slots, "script", true, &main.url, timeline),
-        fetch_images(&fetch_bytes, &main.url, image_sources, timeline),
+        fetch_images(&fetch_bytes, &main.url, image_sources.clone(), timeline),
     )
     .await;
-    let stylesheets = expand_imports(&fetch, stylesheets, timeline).await;
-    let fonts = fetch_fonts(&fetch_bytes, &stylesheets, timeline).await;
+    // Each element's sheet, its imports expanded before it and its url()s
+    // made absolute against the URL each part came from.
+    let mut elements = Vec::with_capacity(sheet_owners.len());
+    let mut flattened: Vec<LoadedSheet> = Vec::new();
+    for ((node, href), sheet) in sheet_owners.into_iter().zip(stylesheets) {
+        let Some(sheet) = sheet else {
+            elements.push(crate::ElementStylesheet {
+                node: node.get(),
+                href,
+                url: String::new(),
+                sources: None,
+            });
+            continue;
+        };
+        let url = sheet.0.to_string();
+        let parts: Vec<LoadedSheet> = expand_imports(&fetch, vec![sheet], timeline)
+            .await
+            .into_iter()
+            .map(|(base, source, media)| {
+                let source = absolute_css_urls(&source, &base);
+                (base, source, media)
+            })
+            .collect();
+        elements.push(crate::ElementStylesheet {
+            node: node.get(),
+            href,
+            url,
+            sources: Some(parts.iter().map(|(_, source, _)| source.clone()).collect()),
+        });
+        flattened.extend(parts);
+    }
+    let stylesheets = flattened;
+    let wrapped: Vec<String> = stylesheets
+        .iter()
+        .map(|(_, source, media)| match media {
+            Some(media) => format!("@media {media} {{\n{source}\n}}"),
+            None => source.clone(),
+        })
+        .collect();
+    let backgrounds = if main.url.scheme() == "file" {
+        Vec::new()
+    } else {
+        background_image_sources(&document, &main.body, &wrapped, &image_sources)
+    };
+    let (fonts, background_images) = futures_util::future::join(
+        fetch_fonts(&fetch_bytes, &stylesheets, timeline),
+        fetch_images(&fetch_bytes, &main.url, backgrounds, timeline),
+    )
+    .await;
+    let mut images = images;
+    images.extend(background_images);
     log::debug!(
         "subresources loaded: {} stylesheets, {} scripts, {} images, {} fonts",
         stylesheets.len(),
@@ -544,14 +784,12 @@ where
         images.len(),
         fonts.len()
     );
-    let stylesheets = stylesheets
+    let stylesheets = wrapped;
+    let scripts = scripts
         .into_iter()
-        .map(|(_, source, media)| match media {
-            Some(media) => format!("@media {media} {{\n{source}\n}}"),
-            None => source,
-        })
+        .flatten()
+        .map(|(_, source, _)| source)
         .collect();
-    let scripts = scripts.into_iter().map(|(_, source, _)| source).collect();
     log::info!(
         "page loaded: {} ({} ms)",
         main.url,
@@ -566,6 +804,8 @@ where
             document_policy: main.policy.map(Arc::new),
             images: images.into(),
             fonts: fonts.into(),
+            character_encoding: main.encoding,
+            stylesheet_elements: (main.url.scheme() != "file").then(|| elements.into()),
         },
     })
 }
@@ -581,7 +821,7 @@ fn expand_imports<'a, F, Fut>(
     timeline: &'a Mutex<Vec<TimelineEvent>>,
 ) -> LoaderFuture<'a, Vec<LoadedSheet>>
 where
-    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -603,7 +843,7 @@ fn expand_one<'a, F, Fut>(
     output: &'a mut Vec<LoadedSheet>,
 ) -> LoaderFuture<'a, ()>
 where
-    F: Fn(Url, RequestDestination) -> Fut + Sync + 'a,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut + Sync + 'a,
     Fut: Future<Output = Result<Fetched, LoadError>> + Send + 'a,
 {
     Box::pin(async move {
@@ -629,7 +869,7 @@ where
                     }
                 };
                 let started = Instant::now();
-                let result = fetch(url.clone(), RequestDestination::Style).await;
+                let result = fetch(url.clone(), RequestDestination::Style, None).await;
                 push_event(
                     timeline,
                     TimelineEvent::since(EventCategory::Network, download_label(&url), started),
@@ -721,6 +961,78 @@ where
     fetched.into_iter().flatten().collect()
 }
 
+/// The most `url()` background images one page load fetches.
+const MAX_BACKGROUND_IMAGES: usize = 64;
+
+/// Rewrites the relative `url()`s of the style sheet `source` to absolute
+/// URLs against `base`, the sheet's own URL (the document's for inline
+/// sheets). Computed values do not remember which sheet they came from, so
+/// this is what lets an imported or linked sheet's `url(images/a.png)` load
+/// from the sheet's directory (CSS Values 4 §4.5.1). `data:` URLs and
+/// fragment-only references are left alone.
+fn absolute_css_urls(source: &str, base: &Url) -> String {
+    webapis::absolutize_css_urls(source, base)
+}
+
+/// The `url()` background images the document's elements and their
+/// `::before`/`::after` use with `stylesheets` applied: each computed
+/// `background-image` URL as layout keys it (`layout::ImageKey::Src`, the
+/// text [`css::url_argument`] reads), in document order, without
+/// duplicates or the `<img>` sources in `known`, at most
+/// [`MAX_BACKGROUND_IMAGES`]. Relative URLs from style sheets were already
+/// made absolute by [`absolute_css_urls`]; those from `style` attributes
+/// resolve against the document like `<img src>`.
+///
+/// Limitation: styles are computed once for the loaded document, without
+/// `:hover` or other dynamic state, so images that only later states or
+/// script-built elements use are not fetched.
+fn background_image_sources(
+    document: &html::HTMLDocument,
+    html: &str,
+    stylesheets: &[String],
+    known: &[String],
+) -> Vec<String> {
+    let mentions_url = |text: &str| text.to_ascii_lowercase().contains("url(");
+    if !mentions_url(html) && !stylesheets.iter().any(|source| mentions_url(source)) {
+        return Vec::new();
+    }
+    let sheets: Vec<css::Stylesheet> = stylesheets
+        .iter()
+        .map(|source| css::parse_stylesheet(source))
+        .collect();
+    let styles = css::style_document(document, &sheets);
+    let mut sources: Vec<String> = Vec::new();
+    let nodes = (0..document.get_nodes_count()).map(html::NodeID::new);
+    for node in nodes {
+        let pseudo = [css::PseudoElement::Before, css::PseudoElement::After]
+            .into_iter()
+            .filter_map(|which| styles.pseudo_declarations_for(node, which))
+            .flat_map(|declarations| {
+                declarations
+                    .iter()
+                    .filter(|declaration| declaration.property == "background-image")
+                    .map(|declaration| declaration.value.as_str())
+            });
+        let values = styles
+            .value_for(node, "background-image")
+            .into_iter()
+            .chain(pseudo);
+        for url in values.flat_map(css::background_image_urls) {
+            if sources.len() >= MAX_BACKGROUND_IMAGES {
+                log::warn!(
+                    "page uses more than {MAX_BACKGROUND_IMAGES} background images; \
+                     the rest are not loaded"
+                );
+                return sources;
+            }
+            if !known.contains(&url) && !sources.contains(&url) {
+                sources.push(url);
+            }
+        }
+    }
+    sources
+}
+
 /// Downloads the web fonts of every `@font-face` rule in `stylesheets`
 /// (each paired with the URL its relative URLs resolve against), trying
 /// each rule's loadable `src` URLs in order until one downloads. Rules are
@@ -796,32 +1108,42 @@ where
 type LoadedSheet = (Url, String, Option<String>);
 
 /// The media query list of a `media` attribute that restricts a stylesheet,
-/// or `None` when the sheet always applies.
-///
-/// An absent, blank, or `all` value applies everywhere. A value that could not
-/// be wrapped in an `@media` block (it holds `{`, `}` or `;`) is invalid and
-/// becomes `not all`, which matches nothing (Media Queries 4 3.1).
+/// or `None` when the sheet always applies; the same rule the live document
+/// applies (see [`webapis::stylesheet_media_condition`]).
 fn media_condition(media: Option<&str>) -> Option<String> {
-    let media = media?.trim();
-    if media.is_empty() || media.eq_ignore_ascii_case("all") {
-        None
-    } else if media.contains(['{', '}', ';']) {
-        Some("not all".to_owned())
-    } else {
-        Some(media.to_owned())
-    }
+    webapis::stylesheet_media_condition(media)
 }
 
 /// A stylesheet or script as found in the document, before fetching.
 enum Slot {
     Inline(String),
     /// `Err` holds a diagnostic for a link that could not be resolved.
-    Remote(Result<Url, String>),
+    Remote {
+        url: Result<Url, String>,
+        integrity: Option<String>,
+    },
+}
+
+fn remote_slot(
+    url: Result<Url, String>,
+    integrity: Option<String>,
+    integrity_required: bool,
+    kind: &str,
+) -> Slot {
+    if integrity_required && integrity.is_none() {
+        return Slot::Remote {
+            url: Err(format!(
+                "CSP require-sri-for requires integrity metadata for {kind}"
+            )),
+            integrity: None,
+        };
+    }
+    Slot::Remote { url, integrity }
 }
 
 /// Resolves `reference` against `base`, rejecting local schemes a remote page
 /// must not reach.
-fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
+pub(crate) fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
     let url = base.join(reference).map_err(|error| error.to_string())?;
     if base.scheme() != "byui" && matches!(url.scheme(), "byui" | "file") {
         return Err(format!(
@@ -835,9 +1157,9 @@ fn subresource_url(base: &Url, reference: &str) -> Result<Url, String> {
 
 /// Fetches the remote slots concurrently and returns every source in slot
 /// order, paired with its URL: the final response URL for a fetched slot,
-/// `document` for inline ones. A failed slot is dropped, or kept as an empty
-/// string when `keep_gap` is set so scripts stay aligned with their
-/// `<script>` elements. Each download, successful or not, is appended to
+/// `document` for inline ones. A failed slot is `None`, or an empty string
+/// when `keep_gap` is set so scripts stay aligned with their `<script>`
+/// elements. Each download, successful or not, is appended to
 /// `timeline`.
 async fn resolve_slots<F, Fut>(
     fetch: &F,
@@ -846,19 +1168,24 @@ async fn resolve_slots<F, Fut>(
     keep_gap: bool,
     document: &Url,
     timeline: &Mutex<Vec<TimelineEvent>>,
-) -> Vec<LoadedSheet>
+) -> Vec<Option<LoadedSheet>>
 where
-    F: Fn(Url, RequestDestination) -> Fut,
+    F: Fn(Url, RequestDestination, Option<String>) -> Fut,
     Fut: Future<Output = Result<Fetched, LoadError>>,
 {
     let fetched = join_all(slots.into_iter().map(|(slot, media)| async move {
         match slot {
             Slot::Inline(text) => Some((document.clone(), text, media)),
-            Slot::Remote(Err(reason)) => {
+            Slot::Remote {
+                url: Err(reason), ..
+            } => {
                 log::warn!("skipping {kind}: {reason}");
                 None
             }
-            Slot::Remote(Ok(url)) => {
+            Slot::Remote {
+                url: Ok(url),
+                integrity,
+            } => {
                 let started = Instant::now();
                 let fetched = fetch(
                     url.clone(),
@@ -867,6 +1194,7 @@ where
                     } else {
                         RequestDestination::Style
                     },
+                    integrity,
                 )
                 .await;
                 push_event(
@@ -889,9 +1217,7 @@ where
     .await;
     fetched
         .into_iter()
-        .filter_map(|source| {
-            source.or_else(|| keep_gap.then(|| (document.clone(), String::new(), None)))
-        })
+        .map(|source| source.or_else(|| keep_gap.then(|| (document.clone(), String::new(), None))))
         .collect()
 }
 
@@ -1003,7 +1329,12 @@ pub fn security_context_for_url_with_policy(
         ]
         .into_iter()
         .map(|permission| {
-            let default = if permission == PermissionKind::Storage {
+            // Like mainstream browsers, storage (and HTTP(S) cookies) are
+            // allowed until the user blocks them for the origin.
+            let default = if permission == PermissionKind::Storage
+                || (permission == PermissionKind::Cookies
+                    && matches!(url.scheme(), "http" | "https"))
+            {
                 PermissionState::Granted
             } else {
                 PermissionState::Denied
@@ -1326,6 +1657,7 @@ mod tests {
                 url,
                 body: (*body).to_owned(),
                 policy: None,
+                encoding: None,
             }),
             None => Err(LoadError::Status {
                 status: 404,
@@ -1352,13 +1684,14 @@ mod tests {
             .unwrap()
             .block_on(load_page_with(
                 address,
-                |url, _| serve(&pages, &requested, url),
+                |url, _, _| serve(&pages, &requested, url),
                 |url, _| async {
                     let fetched = serve(&pages, &requested, url).await?;
                     Ok(Fetched {
                         url: fetched.url,
                         body: fetched.body.into_bytes(),
                         policy: None,
+                        encoding: None,
                     })
                 },
                 &timeline,
@@ -1430,7 +1763,8 @@ mod tests {
             page.stylesheets,
             [
                 ".nested { color: red }",
-                "@import url('../nested.css'); .base { color: green }",
+                // Relative URLs are made absolute against each sheet.
+                "@import url(\"https://example.test/pages/nested.css\"); .base { color: green }",
                 "@import \"base.css\"; .site { color: blue }",
             ]
         );
@@ -1543,6 +1877,60 @@ mod tests {
                 .iter()
                 .any(|url| url.ends_with(".eot") || url.ends_with("a.ttf"))
         );
+    }
+
+    #[test]
+    fn background_images_resolve_against_their_stylesheet_and_only_used_ones_load() {
+        let (result, requested) = load(
+            &[
+                (
+                    "https://example.test/dir/page.html",
+                    r#"<link rel="stylesheet" href="/css/site.css">
+                       <style>.logo { background: url(/images/nav_logo.png) 0 -261px repeat-x }
+                              .unused { background-image: url(unused.png) }</style>
+                       <div class="logo"></div><div class="icon"></div>
+                       <p style="background-image: url('inline.png')"></p>
+                       <img src="inline.png">"#,
+                ),
+                (
+                    "https://example.test/css/site.css",
+                    ".icon { background-image: url(icons/a.png), linear-gradient(red, blue) }",
+                ),
+                ("https://example.test/images/nav_logo.png", "LOGO"),
+                ("https://example.test/css/icons/a.png", "ICON"),
+                ("https://example.test/dir/inline.png", "INLINE"),
+            ],
+            "https://example.test/dir/page.html",
+        );
+        let page = result.expect("page loads");
+        let images: Vec<_> = page
+            .resources
+            .images
+            .iter()
+            .map(|image| (image.src.as_str(), &image.bytes[..]))
+            .collect();
+        // Sheet URLs are made absolute in the sheet text, so layout keys
+        // them by the absolute URL; `style` attributes and `<img src>` keep
+        // their text and share one download.
+        assert_eq!(
+            images,
+            [
+                ("inline.png", &b"INLINE"[..]),
+                ("https://example.test/images/nav_logo.png", &b"LOGO"[..]),
+                ("https://example.test/css/icons/a.png", &b"ICON"[..]),
+            ]
+        );
+        assert!(
+            page.stylesheets
+                .iter()
+                .any(|sheet| sheet.contains("url(\"https://example.test/css/icons/a.png\")"))
+        );
+        assert!(!requested.iter().any(|url| url.contains("unused")));
+        let inline_requests = requested
+            .iter()
+            .filter(|url| url.ends_with("inline.png"))
+            .count();
+        assert_eq!(inline_requests, 1, "{requested:?}");
     }
 
     #[test]
@@ -1731,6 +2119,25 @@ mod tests {
         // The failed script leaves an empty slot so indices match elements.
         assert_eq!(page.scripts, ["", "kept()"]);
         assert!(requested.contains(&"https://example.com/missing.css".to_owned()));
+        // Each sheet stays tied to its element, failures included.
+        let elements = page.resources.stylesheet_elements.unwrap();
+        let summary: Vec<_> = elements
+            .iter()
+            .map(|sheet| (sheet.href.as_deref(), sheet.sources.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Some("missing.css"), None),
+                (Some("ok.css"), Some(&["ok{}".to_owned()][..])),
+            ]
+        );
+        let tree = html::parse_raw_html(&page.html);
+        assert!(matches!(
+            tree.get_node(html::NodeID::new(elements[1].node))
+                .map(html::Node::get_kind),
+            Some(html::NodeKind::Element(element)) if element.get_name() == "link"
+        ));
     }
 
     #[test]

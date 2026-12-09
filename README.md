@@ -99,6 +99,21 @@ claude mcp add byui-browser -- "$PWD/target/release/browser-linux" --mcp
 See [`crates/mcp/README.md`](crates/mcp/README.md) for the headless server,
 other clients, and the full tool list.
 
+## Threads
+
+The window, toolbar, and layout run on the UI thread. Each page's JavaScript
+runs on its own thread, and networking runs on an async runtime. Style
+recalculation, rasterizing, image decoding, and style sheet parsing split
+their work across a shared pool of worker threads (`common::parallel`), one
+per CPU by default. To change the count, for example when profiling or
+chasing a bug that might be a race:
+
+```bash
+BYUI_BROWSER_THREADS=1 cargo run -p browser-linux   # no worker threads
+```
+
+Pages render the same pixels whatever the count.
+
 ## Logging
 
 Every crate logs through the [`log`](https://docs.rs/log) macros, and

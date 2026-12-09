@@ -26,13 +26,18 @@ impl RequestController {
     ) -> Result<(), RequestError> {
         let mut unsafe_names = request.cors_unsafe_header_names()?;
         for name in cors_unsafe_request_header_names(generated_headers) {
-            // Identity and Fetch Metadata are browser-owned forbidden request
-            // headers. They are emitted on every browser fetch, but never
+            // Identity, language, low-entropy client hints, and Fetch
+            // Metadata are browser-owned request headers. They are emitted on every browser fetch, but never
             // turn an otherwise simple CORS request into a preflighted one.
             // Other generated policy headers remain in the preflight input.
             if matches!(
                 name.as_str(),
                 "user-agent"
+                    | "accept-language"
+                    | "upgrade-insecure-requests"
+                    | "sec-ch-ua"
+                    | "sec-ch-ua-mobile"
+                    | "sec-ch-ua-platform"
                     | "sec-fetch-dest"
                     | "sec-fetch-mode"
                     | "sec-fetch-site"

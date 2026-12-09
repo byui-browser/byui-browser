@@ -5,9 +5,8 @@
 //! colors, `text-align`, `line-height`, `border-*-radius`, `box-shadow`,
 //! `position`, `float`, the inset properties (`top`, `right`, `bottom`,
 //! `left`), and the flex subset (`flex-direction`, `flex-grow`, `flex-shrink`,
-//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`). [`GridStyle`]
-//! parses the `grid-*` properties and the `row-gap` and `column-gap` grids use.
-//! Other properties use their initial values. A
+//! `flex-basis`, `flex-wrap`, `align-content`, `order`, and `gap`), and the
+//! grid properties ([`crate::grid::GridStyle`]). Other properties use their initial values. A
 //! missing or unparsable value falls back to the initial value. Lengths are
 //! resolved to CSS pixels here; percentages are kept because they resolve
 //! against the containing block during layout.
@@ -19,7 +18,6 @@ use css::values::{LengthContext, parse_length, parse_percentage};
 use css::{CssColor, Declaration};
 
 use crate::background::{build_layers, parse_background_image};
-use crate::grid::GridStyle;
 use crate::shadow::parse_box_shadow;
 use crate::{
     BackgroundLayer, BorderRadius, BoxShadow, CornerRadius, Corners, LengthPercentage, Sides,
@@ -141,8 +139,8 @@ impl Display {
             | "ruby-base-container"
             | "ruby-text-container" => Some(inline(DisplayInside::Flow)),
             "inline-block" => Some(inline(DisplayInside::FlowRoot)),
-            "inline-table" => Some(inline(DisplayInside::Table)),
             "inline-grid" => Some(inline(DisplayInside::Grid)),
+            "inline-table" => Some(inline(DisplayInside::Table)),
             "inline-flex" => Some(inline(DisplayInside::Flex)),
             "flex" => Some(block(DisplayInside::Flex)),
             "grid" => Some(block(DisplayInside::Grid)),
@@ -404,7 +402,7 @@ pub(crate) enum Dimension {
 /// one. Interning keeps [`Dimension`] `Copy` while bounding the memory used to
 /// the number of distinct `min()`/`max()`/`clamp()` expressions seen, not the
 /// number of restyles.
-fn intern_calc(expr: css::values::CalcExpr) -> &'static css::values::CalcExpr {
+pub(crate) fn intern_calc(expr: css::values::CalcExpr) -> &'static css::values::CalcExpr {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static INTERNED: OnceLock<Mutex<HashMap<String, &'static css::values::CalcExpr>>> =
@@ -766,6 +764,14 @@ pub(crate) struct ComputedStyle {
     pub hidden: bool,
     /// End ellipsis for overflowing LTR text runs; atomic content and bidi placement are unsupported.
     pub ellipsis: bool,
+    /// `-webkit-line-clamp` (or `line-clamp`): the most lines of the box's
+    /// own inline content to show, the last ending in an ellipsis. `None`
+    /// when unset or `none`. Anonymous boxes inherit it from their parent,
+    /// so a clamped `display: -webkit-box` container clamps the anonymous
+    /// flex item holding its text; a clamped vertical `-webkit-box` is laid
+    /// out as a block container, as in Chrome. Lines in nested block
+    /// children are not counted.
+    pub line_clamp: Option<usize>,
     /// Whether text runs are clipped (and ellipsized) at the content edge:
     /// the used `overflow-x` is not `visible`.
     pub clip_overflow: bool,
@@ -775,6 +781,10 @@ pub(crate) struct ComputedStyle {
     pub clip_x: bool,
     /// Whether the used `overflow-y` clips descendants at the padding box.
     pub clip_y: bool,
+    /// Whether the box is a scroll container: `overflow` is `hidden`,
+    /// `scroll`, or `auto` on either axis (`clip` alone is not). A flex
+    /// item that is one has no content-based automatic minimum size.
+    pub scroll_container: bool,
     /// Whether `-webkit-overflow-scrolling: touch` requests its legacy
     /// stacking context behavior. Momentum scrolling itself requires touch
     /// input and a scroll container, neither of which layout models yet.
@@ -792,6 +802,9 @@ pub(crate) struct ComputedStyle {
     /// Whether the element is a flex item, for which `z-index` applies
     /// without positioning. Set by the style map, which knows the parent.
     pub flex_item: bool,
+    /// Whether the element is a grid item, which paints atomically like an
+    /// inline-block (CSS Grid 1 §9.1). Set by the style map.
+    pub grid_item: bool,
     /// The computed `transform` and `transform-origin`; `None` for `none`.
     pub transform: Option<crate::Transform>,
     pub nowrap: bool,
@@ -889,6 +902,9 @@ pub(crate) struct ComputedStyle {
     pub background_color: Option<CssColor>,
     /// The computed `background-image` list, first (topmost) layer first.
     pub background_layers: Arc<[BackgroundLayer]>,
+    /// The bottom layer's `background-clip`, which bounds the background
+    /// color.
+    pub background_color_clip: crate::BackgroundBox,
     pub borders: crate::BoxStyle,
     /// Outline color; `currentcolor` resolves to the computed text color.
     pub outline_color: CssColor,
@@ -902,8 +918,17 @@ pub(crate) struct ComputedStyle {
     /// The computed `box-shadow` list, first (topmost) shadow first.
     pub box_shadow: Arc<[BoxShadow]>,
     pub flex_column: bool,
-    /// Cross-axis placement for flex items; partial support includes start,
-    /// center, and end alignment when the container has a definite cross size.
+    /// Whether flex items use the reversed main-axis direction.
+    pub flex_main_reverse: bool,
+    /// Whether the computed inline direction is right-to-left.
+    pub direction_rtl: bool,
+    /// Whether the writing mode is vertical.
+    pub writing_mode_vertical: bool,
+    /// Whether a vertical writing mode progresses from right to left.
+    pub writing_mode_vertical_rl: bool,
+    /// Cross-axis placement for flex items; support includes start, center,
+    /// end, and first-line baseline alignment when the container has a
+    /// definite cross size.
     pub flex_align_items: String,
     /// This flex item's `align-self`; `auto` defers to the container's
     /// `align-items`.
@@ -922,6 +947,9 @@ pub(crate) struct ComputedStyle {
     /// The gap between flex items in a row container or between lines in a
     /// column container, in CSS pixels (`column-gap`, or the last `gap` value).
     pub column_gap: f32,
+    /// The grid container and grid item properties (templates, placement,
+    /// gaps as percentages, and box alignment); see [`crate::grid`].
+    pub grid: Rc<crate::grid::GridStyle>,
     /// Whether a flex container breaks items onto multiple lines
     /// (`flex-wrap: wrap` or `wrap-reverse`).
     pub flex_wrap: bool,
@@ -933,9 +961,6 @@ pub(crate) struct ComputedStyle {
     pub flex_align_content: String,
     /// The `order` of a flex item, which sorts items before layout.
     pub order: i32,
-    /// The grid container and grid item properties. Grids read their gaps
-    /// from here, not from [`Self::row_gap`] and [`Self::column_gap`].
-    pub grid: Rc<GridStyle>,
     /// The text a `::before` / `::after` box holds, from the `content`
     /// property. `None` means no box is generated. Ignored on elements.
     pub content: Option<String>,
@@ -1116,14 +1141,17 @@ impl ComputedStyle {
             box_sizing: BoxSizing::ContentBox,
             hidden: false,
             ellipsis: false,
+            line_clamp: parent.and_then(|p| p.line_clamp),
             clip_overflow: false,
             clip_x: false,
             clip_y: false,
+            scroll_container: false,
             webkit_overflow_scrolling_touch: false,
             opacity: 1.0,
             backdrop_blur: 0.0,
             z_index: None,
             flex_item: false,
+            grid_item: false,
             transform: None,
             nowrap: parent.is_some_and(|p| p.nowrap),
             word_break: parent.map_or_else(|| "normal".into(), |p| p.word_break.clone()),
@@ -1174,6 +1202,7 @@ impl ComputedStyle {
             native_appearance: true,
             background_color: None,
             background_layers: Arc::from(Vec::new()),
+            background_color_clip: crate::BackgroundBox::BorderBox,
             content: None,
             borders: crate::BoxStyle::default(),
             outline_color: css::user_agent_default_color("color")
@@ -1184,6 +1213,10 @@ impl ComputedStyle {
             border_radius: BorderRadius::default(),
             box_shadow: Arc::from(Vec::new()),
             flex_column: false,
+            flex_main_reverse: false,
+            direction_rtl: false,
+            writing_mode_vertical: false,
+            writing_mode_vertical_rl: false,
             flex_align_items: "stretch".to_owned(),
             flex_align_self: "auto".to_owned(),
             flex_justify_content: "flex-start".to_owned(),
@@ -1192,11 +1225,11 @@ impl ComputedStyle {
             flex_shrink: 1.0,
             row_gap: 0.0,
             column_gap: 0.0,
+            grid: crate::grid::GridStyle::shared_default(),
             flex_wrap: false,
             flex_wrap_reverse: false,
             flex_align_content: "normal".to_owned(),
             order: 0,
-            grid: Rc::default(),
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -1294,8 +1327,34 @@ impl ComputedStyle {
             v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
         });
         style.ellipsis = get("text-overflow").is_some_and(|v| v.eq_ignore_ascii_case("ellipsis"));
+        style.line_clamp = get("-webkit-line-clamp")
+            .or_else(|| get("line-clamp"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|lines| *lines > 0);
+        // Chrome lays out a clamped `display: -webkit-box` with
+        // `-webkit-box-orient: vertical` (computed here as a flex column) as
+        // a block container, so its inline children share lines.
+        if style.line_clamp.is_some()
+            && get("flex-direction").is_some_and(|v| v.trim().eq_ignore_ascii_case("column"))
+            && let Display::Box {
+                outside,
+                inside: DisplayInside::Flex,
+            } = style.display
+        {
+            style.display = Display::Box {
+                outside,
+                inside: DisplayInside::FlowRoot,
+            };
+        }
         (style.clip_x, style.clip_y) = used_overflow(get("overflow-x"), get("overflow-y"));
         style.clip_overflow = style.clip_x;
+        style.scroll_container = [get("overflow-x"), get("overflow-y")].iter().any(|value| {
+            value.is_some_and(|value| {
+                ["hidden", "scroll", "auto", "overlay"]
+                    .iter()
+                    .any(|keyword| value.eq_ignore_ascii_case(keyword))
+            })
+        });
         style.webkit_overflow_scrolling_touch = get("-webkit-overflow-scrolling")
             .is_some_and(|value| value.eq_ignore_ascii_case("touch"));
         if let Some(value) = get("opacity") {
@@ -1479,8 +1538,21 @@ impl ComputedStyle {
                 log::debug!("ignoring invalid background-color value {value:?}; using transparent");
             }
         }
-        style.flex_column =
-            get("flex-direction").is_some_and(|value| value.eq_ignore_ascii_case("column"));
+        let flex_direction = get("flex-direction").map(str::to_ascii_lowercase);
+        style.flex_column = matches!(flex_direction.as_deref(), Some("column" | "column-reverse"));
+        style.flex_main_reverse = matches!(
+            flex_direction.as_deref(),
+            Some("row-reverse" | "column-reverse")
+        );
+        style.direction_rtl =
+            get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
+        let writing_mode = get("writing-mode").map(str::to_ascii_lowercase);
+        style.writing_mode_vertical = matches!(
+            writing_mode.as_deref(),
+            Some("vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
+        );
+        style.writing_mode_vertical_rl =
+            matches!(writing_mode.as_deref(), Some("vertical-rl" | "sideways-rl"));
         style.flex_align_self = get("align-self")
             .filter(|value| {
                 matches!(
@@ -1496,6 +1568,22 @@ impl ComputedStyle {
                         | "end"
                         | "self-end"
                         | "baseline"
+                        | "first baseline"
+                        | "last baseline"
+                        | "safe center"
+                        | "unsafe center"
+                        | "safe flex-end"
+                        | "unsafe flex-end"
+                        | "safe end"
+                        | "unsafe end"
+                        | "safe start"
+                        | "unsafe start"
+                        | "safe self-start"
+                        | "unsafe self-start"
+                        | "safe self-end"
+                        | "unsafe self-end"
+                        | "left"
+                        | "right"
                 )
             })
             .unwrap_or("auto")
@@ -1514,6 +1602,22 @@ impl ComputedStyle {
                         | "end"
                         | "self-end"
                         | "baseline"
+                        | "first baseline"
+                        | "last baseline"
+                        | "safe center"
+                        | "unsafe center"
+                        | "safe flex-end"
+                        | "unsafe flex-end"
+                        | "safe end"
+                        | "unsafe end"
+                        | "safe start"
+                        | "unsafe start"
+                        | "safe self-start"
+                        | "unsafe self-start"
+                        | "safe self-end"
+                        | "unsafe self-end"
+                        | "left"
+                        | "right"
                 )
             })
             .unwrap_or("stretch")
@@ -1868,7 +1972,7 @@ impl ComputedStyle {
             .and_then(gap_length)
             .or(gap_column)
             .unwrap_or(0.0);
-        style.grid = Rc::new(GridStyle::from_declarations(get, &context));
+        style.grid = crate::grid::GridStyle::from_declarations(get, &context);
         if let Some(value) = get("box-sizing") {
             match BoxSizing::parse(value) {
                 Some(sizing) => style.box_sizing = sizing,
@@ -1876,6 +1980,13 @@ impl ComputedStyle {
                 None => {
                     log::debug!("ignoring invalid box-sizing value {value:?}; using content-box")
                 }
+            }
+        }
+        if let Some(value) = get("background-clip") {
+            match crate::background::parse_color_clip(value) {
+                Some(clip) => style.background_color_clip = clip,
+                None if is_css_wide_keyword(value) => {}
+                None => log::debug!("ignoring invalid background-clip value {value:?}"),
             }
         }
         if let Some(value) = get("background-image") {
@@ -2067,6 +2178,26 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(
+            style(&[("display", "inline-grid")]).display,
+            Display::Box {
+                outside: DisplayOutside::Inline,
+                inside: DisplayInside::Grid,
+            }
+        ));
+    }
+
+    #[test]
+    fn justify_items_parses_supported_alignment_keywords() {
+        for value in [
+            "normal", "stretch", "start", "end", "center", "left", "right",
+        ] {
+            assert_eq!(style(&[("justify-items", value)]).grid.justify_items, value);
+        }
+        assert_eq!(
+            style(&[("justify-items", "bogus")]).grid.justify_items,
+            "normal"
+        );
     }
 
     #[test]

@@ -161,6 +161,52 @@ pub(crate) fn attribute<'e>(element: &'e ElementData, name: &str) -> Option<&'e 
         .map(|attribute| attribute.get_value().as_str())
 }
 
+/// Matches parsed selector lists against elements of one DOM snapshot, for
+/// script APIs such as `querySelectorAll()`, `matches()`, and `closest()`.
+///
+/// Construction walks the document once to build element links; reuse one
+/// matcher for several queries against the same, unchanged document. The
+/// supported selector syntax and pseudo-class behavior are those of style
+/// matching (see the module documentation): pseudo-elements never match and
+/// `:scope` behaves like `:root`.
+pub struct SelectorMatcher<'d> {
+    tree: ElementTree<'d>,
+}
+
+impl<'d> SelectorMatcher<'d> {
+    /// Builds a matcher for `dom`, using `state` for dynamic pseudo-classes
+    /// such as `:focus`.
+    pub fn new(dom: &'d HTMLDocument, state: SelectorState) -> Self {
+        Self {
+            tree: ElementTree::new(dom, state),
+        }
+    }
+
+    /// Whether the element `node` matches any selector in `list`. Non-element
+    /// and unknown nodes never match.
+    pub fn matches(&self, list: &SelectorList, node: NodeID) -> bool {
+        node.get() < self.tree.parent.len()
+            && self.tree.element(node.get()).is_some()
+            && self.tree.matches_any(list, node.get())
+    }
+
+    /// The element descendants of `root` (excluding `root` itself) that match
+    /// any selector in `list`, in tree order, each listed once.
+    pub fn query_all(&self, list: &SelectorList, root: NodeID) -> Vec<NodeID> {
+        let mut found = Vec::new();
+        if root.get() >= self.tree.parent.len() {
+            return found;
+        }
+        self.tree.any_descendant(root.get(), &mut |index| {
+            if self.tree.matches_any(list, index) {
+                found.push(NodeID::new(index));
+            }
+            false
+        });
+        found
+    }
+}
+
 /// Element-only tree links for one document, indexed by node arena index.
 pub(crate) struct ElementTree<'d> {
     dom: &'d HTMLDocument,

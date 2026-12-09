@@ -58,6 +58,28 @@ pub enum DisplayItem {
         /// At least two stops whose offsets never decrease.
         stops: Vec<GradientStop>,
     },
+    /// Fills a rectangle, optionally rounded, with tiles of a picture.
+    ///
+    /// Painted for each `url()` background layer whose image loaded. Each
+    /// tile is the picture stretched to the tile's size. The renderer looks
+    /// `image` up in its image store and draws nothing when it has no
+    /// picture for it.
+    BackgroundImage {
+        /// Rectangle to fill: the layer's `background-clip` box.
+        rect: Rect,
+        /// Corner radii in CSS pixels, already fit to `rect`; all zero for
+        /// square corners.
+        radii: CornerRadii,
+        /// The first tile, placed by `background-position` and sized by
+        /// `background-size`. Nothing paints where no tile reaches.
+        tile: Rect,
+        /// Whether tiles repeat horizontally to cover `rect`.
+        repeat_x: bool,
+        /// Whether tiles repeat vertically to cover `rect`.
+        repeat_y: bool,
+        /// Which picture to draw.
+        image: ImageKey,
+    },
     /// Fills a blurred, optionally rounded rectangle: one outer `box-shadow`.
     ///
     /// Painted below the box's background. `rect` and `radii` are the shadow

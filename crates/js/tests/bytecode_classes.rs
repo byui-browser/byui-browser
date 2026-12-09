@@ -511,25 +511,29 @@ fn super_calls_are_limited_to_derived_constructors() {
 }
 
 #[test]
-fn functions_cannot_capture_enclosing_locals() {
-    let message = compile_error(
-        "function outer() { let x = 1; class A { m() { return x; } } return 1; } outer()",
+fn class_methods_capture_enclosing_locals() {
+    assert_eq!(
+        value(
+            "function outer() { let x = 1; class A { m() { return x; } } return new A().m(); } outer()"
+        ),
+        Value::Number(1.0)
     );
-    assert!(
-        message.contains("capture the enclosing local `x`"),
-        "{message}"
-    );
-    let message = compile_error("{ let y = 1; class A { m() { y = 2; } } }");
-    assert!(
-        message.contains("capture the enclosing local `y`"),
-        "{message}"
+    assert_eq!(
+        value("{ let y = 1; class A { m() { y = 2; } } new A().m(); y }"),
+        Value::Number(2.0)
     );
 }
 
 #[test]
-fn nested_function_declarations_are_not_compiled_yet() {
-    let message = compile_error("{ function inner() { } }");
-    assert!(message.contains("function declarations outside the top level"));
+fn block_function_declarations_compile_and_stay_in_their_block() {
+    assert_eq!(
+        value("var r; { r = inner(); function inner() { return 3; } } r"),
+        Value::Number(3.0)
+    );
+    assert_eq!(
+        value("'use strict'; { function inner() { } } typeof inner"),
+        string("undefined")
+    );
 }
 
 // Parser --------------------------------------------------------------------------------------
@@ -749,4 +753,25 @@ fn host_function_errors_propagate_and_hosts_are_not_constructors() {
     })
     .unwrap_err();
     assert!(error.message.contains("is not a constructor"), "{error:?}");
+}
+
+#[test]
+fn derived_classes_inherit_static_members_from_their_parent() {
+    // The component-framework pattern: walk `Object.getPrototypeOf(ctor)` to
+    // merge static configuration from each class in the hierarchy.
+    assert_eq!(
+        value(
+            "class Base { static create() { return 'made by ' + this.label; } }
+             Base.label = 'base';
+             class Mid extends Base {}
+             class Leaf extends Mid { static own() { return 1; } }
+             Leaf.label = 'leaf';
+             [Object.getPrototypeOf(Leaf) === Mid, Object.getPrototypeOf(Mid) === Base,
+              Object.getPrototypeOf(Base) === Function.prototype,
+              Leaf.hasOwnProperty('own'), Mid.hasOwnProperty('create'),
+              'create' in Mid, 'missing' in Mid, Leaf.create(), Mid.create(),
+              typeof Leaf.call].join()"
+        ),
+        string("true,true,true,true,false,true,false,made by leaf,made by base,function")
+    );
 }

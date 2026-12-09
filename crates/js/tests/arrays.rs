@@ -88,10 +88,12 @@ fn hand_built_chunk_reads_and_writes_elements() {
 
 #[test]
 fn arrays_convert_to_numbers_the_same_on_both_engines() {
-    // The VM shares the evaluator's operator semantics, so `[] - 1` is NaN on
-    // both instead of the VM raising a conversion error.
+    // The VM shares the evaluator's operator semantics: an array converts
+    // through its string form, so `[] - 1` is -1 and `[1, 2] - 1` is NaN.
     for run in [run_vm, run_tree] {
-        match run("[] - 1") {
+        assert_eq!(run("[] - 1"), Ok(Value::Number(-1.0)));
+        assert_eq!(run("[5] * 2"), Ok(Value::Number(10.0)));
+        match run("[1, 2] - 1") {
             Ok(Value::Number(number)) => assert!(number.is_nan()),
             other => panic!("expected NaN, got {other:?}"),
         }

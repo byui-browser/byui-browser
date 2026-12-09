@@ -46,14 +46,13 @@ pub(crate) const CSS_WIDE_KEYWORDS: [&str; 5] =
 /// Properties 1 §4.4); the cascade maps those to physical sides. The `-webkit-`, `-ms-`,
 /// `-moz-`, and `-o-` prefixed `transform` and `transform-origin` map to the
 /// standard properties.
+/// The grid shorthands (`grid`, `grid-template`, `grid-row`, `grid-column`,
+/// `grid-area`), `gap` and its legacy `grid-gap` / `grid-row-gap` /
+/// `grid-column-gap` spellings, and the `place-items`, `place-content`, and
+/// `place-self` alignment shorthands expand as [`crate::grid`] describes.
 /// `outline` expands width, style, and color. `text-decoration` currently
 /// expands its line component; style, thickness, and explicit color are not
 /// interpreted.
-///
-/// `gap` sets `row-gap` and `column-gap` from one or two values and is also
-/// kept itself, since flex layout reads it directly. `grid-row` and
-/// `grid-column` expand to their `-start` and `-end` longhands; the `grid`,
-/// `grid-template`, and `grid-area` shorthands are not supported.
 ///
 /// Other declarations are returned unchanged. An invalid shorthand value
 /// expands to nothing, matching CSS's rule that invalid declarations are
@@ -136,6 +135,10 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             }];
         }
     }
+    // WebKit's 2009 flexbox syntax used both `-webkit-align-items` and the
+    // older `-webkit-box-align` spelling. Normalize both to the flexbox
+    // longhand consumed by layout so the aliases affect rendered geometry,
+    // rather than merely being retained as unknown declarations.
     if let Some(property) = declaration.property.strip_prefix("-webkit-") {
         let (property, value) = match property {
             "box-align" => ("align-items", legacy_box_align(&declaration.value)),
@@ -156,6 +159,11 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             property: property.to_owned(),
             value,
         });
+    }
+    if let Some(longhands) =
+        crate::grid::expand_shorthand(&declaration.property, &declaration.value)
+    {
+        return longhands;
     }
     if declaration.property == "display" {
         return vec![Declaration {
@@ -189,12 +197,6 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             );
             Vec::new()
         });
-    }
-    if declaration.property == "gap" {
-        return expand_gap(declaration);
-    }
-    if matches!(declaration.property.as_str(), "grid-row" | "grid-column") {
-        return expand_grid_lines(declaration);
     }
     if declaration.property == "overflow" {
         return expand_overflow(&declaration.value);
@@ -511,53 +513,6 @@ fn expand_font(value: &str) -> Option<Vec<Declaration>> {
     values[6] = after;
     log::trace!("expanding font shorthand `{value}`");
     Some(longhands(values))
-}
-
-/// Expands `gap: <row> [<column>]` into `row-gap` and `column-gap`; one value
-/// sets both. The `gap` declaration itself is kept too, since layout falls
-/// back to it when a longhand is missing.
-fn expand_gap(declaration: &Declaration) -> Vec<Declaration> {
-    let parts = split_components(&declaration.value);
-    let (row, column) = match *parts {
-        [both] => (both, both),
-        [row, column] => (row, column),
-        _ => return vec![declaration.clone()],
-    };
-    let longhand = |property: &str, value: &str| Declaration {
-        property: property.to_owned(),
-        value: value.to_owned(),
-    };
-    vec![
-        declaration.clone(),
-        longhand("row-gap", row),
-        longhand("column-gap", column),
-    ]
-}
-
-/// Expands `grid-row` and `grid-column`, `<line> [ / <line> ]`, into their
-/// `-start` and `-end` longhands. An omitted end is `auto`, except that a
-/// CSS-wide keyword sets both. Named lines are passed through but not
-/// supported by layout, so the rule that an omitted end copies a named start
-/// is not implemented.
-fn expand_grid_lines(declaration: &Declaration) -> Vec<Declaration> {
-    let value = declaration.value.trim();
-    let lines: Vec<&str> = value.split('/').map(str::trim).collect();
-    let (start, end) = match *lines {
-        [both] if CSS_WIDE_KEYWORDS.contains(&both.to_ascii_lowercase().as_str()) => (both, both),
-        [start] if !start.is_empty() => (start, "auto"),
-        [start, end] if !start.is_empty() && !end.is_empty() => (start, end),
-        _ => {
-            log::debug!("dropping invalid {} value `{value}`", declaration.property);
-            return Vec::new();
-        }
-    };
-    [("start", start), ("end", end)]
-        .into_iter()
-        .map(|(edge, value)| Declaration {
-            property: format!("{}-{edge}", declaration.property),
-            value: value.to_owned(),
-        })
-        .collect()
 }
 
 /// Expands `overflow: <x> [<y>]` into `overflow-x` and `overflow-y`; one
@@ -993,33 +948,6 @@ mod tests {
     }
 
     #[test]
-    fn gap_sets_its_longhands_and_keeps_itself() {
-        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-        assert_eq!(
-            expanded("gap", "1px 2%"),
-            [
-                pair("gap", "1px 2%"),
-                pair("row-gap", "1px"),
-                pair("column-gap", "2%")
-            ]
-        );
-        assert_eq!(expanded("gap", "inherit")[2], pair("column-gap", "inherit"));
-        // An invalid value sets no longhand.
-        assert_eq!(expanded("gap", "1px 2px 3px").len(), 1);
-    }
-
-    #[test]
-    fn grid_line_shorthands_expand_to_start_and_end() {
-        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-        let columns = |a, b| [pair("grid-column-start", a), pair("grid-column-end", b)];
-        assert_eq!(expanded("grid-column", "1/span 2"), columns("1", "span 2"));
-        assert_eq!(expanded("grid-column", "3"), columns("3", "auto"));
-        assert_eq!(expanded("grid-column", "unset"), columns("unset", "unset"));
-        assert!(expanded("grid-row", "1 / 2 / 3").is_empty());
-        assert!(expanded("grid-row", "1 /").is_empty());
-    }
-
-    #[test]
     fn logical_box_shorthands_expand_to_start_and_end() {
         assert_eq!(
             expanded("margin-block", "1px 2px"),
@@ -1075,6 +1003,8 @@ mod tests {
                 ("background-position".into(), "center".into()),
                 ("background-size".into(), "auto".into()),
                 ("background-repeat".into(), "repeat".into()),
+                ("background-origin".into(), "padding-box".into()),
+                ("background-clip".into(), "border-box".into()),
             ]
         );
         assert_eq!(
