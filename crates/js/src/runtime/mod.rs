@@ -43,6 +43,7 @@ pub(crate) mod builtins;
 mod collections;
 mod conversions;
 mod core;
+mod data_view;
 mod date;
 pub(crate) mod errors;
 mod expressions;

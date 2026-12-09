@@ -144,6 +144,10 @@ impl Object {
         self.0.array_buffer.as_ref()
     }
 
+    pub(super) fn is_uint8_view(&self) -> bool {
+        self.0.uint8_view.is_some()
+    }
+
     pub(super) fn from_uint8_view(
         prototype: Object,
         buffer: Object,
