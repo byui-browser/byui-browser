@@ -623,6 +623,9 @@ pub(crate) fn register_shared_document(
     if let Some(get_selection) = window_object.get("getSelection") {
         realm.register_global_value("getSelection", get_selection)?;
     }
+    if let Some(fonts) = crate::window_misc::new_font_face_set(realm) {
+        document_object.set_read_only("fonts", fonts);
+    }
     window_object.set_read_only("document", document_value.clone());
     realm.register_global_value("document", document_value)?;
     if realm.registered_global_value("window").is_none() {

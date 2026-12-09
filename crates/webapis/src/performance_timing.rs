@@ -10,6 +10,9 @@
 //! `secureConnectionStart` are `0`, the value the specification uses for
 //! events that have not happened, and are not updated later. `navigation`
 //! always reports a normal navigation (`type` 0) without redirects.
+//!
+//! `performance.interactionCount` is a constant `0`: discrete user
+//! interactions are not tallied.
 
 use js::{Object, Value};
 
@@ -67,6 +70,8 @@ pub(crate) fn install(performance: &Object, time_origin_ms: f64) {
     navigation.set_read_only("type", Value::Number(0.0));
     navigation.set_read_only("redirectCount", Value::Number(0.0));
     performance.set_read_only("navigation", Value::Object(navigation));
+    // Discrete user interactions are not counted, so this stays 0.
+    performance.set_read_only("interactionCount", Value::Number(0.0));
 }
 
 #[cfg(test)]
