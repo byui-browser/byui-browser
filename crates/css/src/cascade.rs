@@ -7,6 +7,7 @@ use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
 use crate::computed::{ComputedStyles, PseudoElement};
 use crate::matching::{ElementTree, SelectorState, attribute};
 use crate::parser::parse_declarations;
+use crate::registered::PropertyRegistry;
 use crate::rule_index::{CompiledDeclaration, CompiledSheet, RuleIndex, compile_declarations};
 use crate::stylesheet::{
     AtRule, Declaration, Dom, Rule, Selector, Specificity, StyleContext, Stylesheet,
@@ -91,6 +92,7 @@ pub(crate) struct CascadeStats {
 pub struct PreparedStyles {
     index: RuleIndex,
     keyframes: KeyframesRegistry,
+    registry: PropertyRegistry,
     context: StyleContext,
 }
 
@@ -111,6 +113,7 @@ impl PreparedStyles {
         Self {
             index,
             keyframes: KeyframesRegistry::new(stylesheets),
+            registry: PropertyRegistry::new(stylesheets),
             context,
         }
     }
@@ -275,6 +278,7 @@ fn style_prepared(
     let context = prepared.context;
     let index = &prepared.index;
     let keyframes = &prepared.keyframes;
+    let registry = &prepared.registry;
     let time = time.as_secs_f64();
     let tree = ElementTree::new(dom, state);
     let initial_color = initial_color_value();
@@ -283,6 +287,7 @@ fn style_prepared(
         index,
         tree: &tree,
         keyframes,
+        registry,
         time,
         context,
         initial_color: &initial_color,
@@ -379,6 +384,7 @@ struct CascadeRun<'a> {
     index: &'a RuleIndex,
     tree: &'a ElementTree<'a>,
     keyframes: &'a KeyframesRegistry,
+    registry: &'a PropertyRegistry,
     /// Seconds since the origin of the document timeline.
     time: f64,
     context: StyleContext,
@@ -528,6 +534,29 @@ impl CascadeRun<'_> {
             .filter(|(_, (priority, _))| priority.level >= AUTHOR_IMPORTANT)
             .map(|(property, _)| *property)
             .collect();
+        // Registered custom properties (@property): non-inheriting ones are
+        // hidden from the parent and unset ones take their initial value.
+        let registered_parent = self.registry.inheritable_parent(parent);
+        let parent = registered_parent.as_deref();
+        let defaults: Vec<(&str, &str)> = self
+            .registry
+            .defaults(parent.is_some(), |name| cascaded.contains_key(name))
+            .collect();
+        for (name, initial) in defaults {
+            cascaded.insert(
+                name,
+                (
+                    CascadePriority {
+                        level: 0,
+                        specificity: Specificity(0, 0, 0),
+                        sheet: 0,
+                        rule: 0,
+                        declaration: 0,
+                    },
+                    initial,
+                ),
+            );
+        }
         let parent_declarations = parent;
         let root_size = root_font_size.unwrap_or(values::MEDIUM_FONT_SIZE);
         let (mut declarations, font_size) = compute(
@@ -552,6 +581,7 @@ impl CascadeRun<'_> {
                 );
             },
         );
+        self.registry.validate(&mut declarations);
         if !author_styled.is_empty() {
             declarations.push(Declaration {
                 property: AUTHOR_STYLED_PROPERTY.to_owned(),

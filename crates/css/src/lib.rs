@@ -29,6 +29,7 @@ pub mod grid;
 mod matching;
 mod parser;
 mod presentational;
+mod registered;
 mod rule_index;
 pub mod selector;
 pub mod shorthands;
