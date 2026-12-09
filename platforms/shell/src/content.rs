@@ -1296,11 +1296,29 @@ fn style_and_layout(
         images.insert_inline_svgs(document, &styles);
         styles
     });
-    let (tree, layout_event) = TimelineEvent::measure(
+    let (mut tree, layout_event) = TimelineEvent::measure(
         EventCategory::Layout,
         format!("Layout {width}×{height}"),
         || layout_document_with_images(document, &styles, Size { width, height }, fonts, &*images),
     );
+    // `@container` rules need laid-out container sizes: restyle with them and
+    // lay out once more (one pass; see `css::container`).
+    let mut styles = styles;
+    if let Some(prepared) = prepared.as_ref().filter(|p| p.has_container_queries()) {
+        let sizes = layout::container_sizes(&styles, &tree);
+        if !sizes.is_empty() {
+            styles = prepared
+                .style_with_animations_and_containers(document, state, elapsed, animations, &sizes);
+            images.insert_inline_svgs(document, &styles);
+            tree = layout_document_with_images(
+                document,
+                &styles,
+                Size { width, height },
+                fonts,
+                &*images,
+            );
+        }
+    }
     (
         tree,
         styles.running_animations,

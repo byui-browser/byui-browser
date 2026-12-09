@@ -21,7 +21,19 @@ pub struct CssColor {
 /// (`rgb(1 2 3 / 50%)`) are accepted; alpha is a number from 0 to 1 or a
 /// percentage. Other CSS color forms, including `transparent` and
 /// `currentcolor`, return `None`.
+///
+/// Also supports `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`,
+/// `oklch()` (out-of-gamut results are clamped to sRGB) and
+/// `color-mix(in <space>, c1 [p1], c2 [p2])`; see [`crate::resolve_color_mix`] for
+/// the supported interpolation spaces. `color-mix()` operands may be any
+/// color this function accepts plus `transparent`; `currentcolor` operands
+/// require [`crate::resolve_color_functions`].
 pub fn parse_color(value: &str) -> Option<CssColor> {
+    parse_color_with(value, None)
+}
+
+/// [`parse_color`] where `currentcolor` (inside `color-mix()`) is `current`.
+pub(crate) fn parse_color_with(value: &str, current: Option<&str>) -> Option<CssColor> {
     let value = value.trim();
     if let Some(hex) = value.strip_prefix('#') {
         if !hex.is_ascii() {
@@ -53,6 +65,17 @@ pub fn parse_color(value: &str) -> Option<CssColor> {
         .and_then(|rest| rest.strip_suffix(')'))
     {
         return parse_rgb_channels(channels);
+    }
+    if let Some((name, rest)) = lower.split_once('(')
+        && let Some(args) = rest.strip_suffix(')')
+    {
+        match name.trim() {
+            "color-mix" => return crate::color_mix::mix_colors(args, current),
+            "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" => {
+                return crate::color_mix::parse_color_function(name.trim(), args);
+            }
+            _ => {}
+        }
     }
     let (r, g, b, a) = match lower.as_str() {
         "black" => (0, 0, 0, 255),

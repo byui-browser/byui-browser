@@ -445,7 +445,22 @@ const VALUE_FEATURES: &[ValueFeature] = &[
     ValueFeature {
         name: "Gradients (linear-gradient(), …)",
         detect: |_, v| v.contains("gradient("),
-        check: || differs("#t{background-image:linear-gradient(#ff0000, #0000ff)}", ""),
+        check: || {
+            for image in [
+                "linear-gradient(#ff0000, #0000ff)",
+                "repeating-linear-gradient(#ff0000, #0000ff 10px)",
+                "radial-gradient(circle, #ff0000, #0000ff)",
+                "repeating-radial-gradient(#ff0000, #0000ff 10px)",
+                "conic-gradient(#ff0000, #0000ff)",
+                "image-set(linear-gradient(#ff0000, #0000ff) 1x)",
+            ] {
+                let outcome = differs(&format!("#t{{background-image:{image}}}"), "");
+                if outcome != Outcome::Works {
+                    return outcome;
+                }
+            }
+            Outcome::Works
+        },
     },
     ValueFeature {
         name: "Background url() images",
@@ -1542,22 +1557,10 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
     for declaration in declarations {
         let value = declaration.value.trim().to_ascii_lowercase();
         let gap = match declaration.property.as_str() {
-            "background" | "background-image"
-                if [
-                    "radial-gradient",
-                    "conic-gradient",
-                    "repeating-linear-gradient",
-                    "image-set",
-                    "cross-fade",
-                ]
-                .iter()
-                .any(|name| calls(&value, name)) =>
-            {
-                Some((
-                    "Non-linear gradients and image functions",
-                    "Only linear-gradient() paints. Radial, conic, and repeating gradients, image-set(), and cross-fade() are dropped, leaving the earlier background-image in effect.",
-                ))
-            }
+            "background" | "background-image" if calls(&value, "cross-fade") => Some((
+                "cross-fade()",
+                "cross-fade() is not supported and is dropped, leaving the earlier background-image in effect. Linear, radial, conic, and repeating gradients and image-set() (the 1x candidate, else the highest resolution) paint; gradient color hints, interpolation color spaces, and bare-string image-set() candidates are not supported.",
+            )),
             "cursor" if calls(&value, "url") => Some((
                 "Image cursors",
                 "Custom cursor images and hotspots are not implemented; the native cursor uses the keyword fallback.",
@@ -1935,6 +1938,24 @@ mod tests {
             "animation-timing-function",
         ] {
             assert!(property_has_effect(property, &[]), "{property}");
+        }
+    }
+
+    #[test]
+    fn color_mix_property_and_container_probes_work() {
+        for name in ["color-mix()", "Gradients (linear-gradient(), …)"] {
+            let value = VALUE_FEATURES
+                .iter()
+                .find(|probe| probe.name == name)
+                .unwrap_or_else(|| panic!("missing {name} probe"));
+            assert_eq!((value.check)(), Outcome::Works, "{name}");
+        }
+        for (name, feature) in [("property", "@property"), ("container", "@container")] {
+            let probe = AT_RULES
+                .iter()
+                .find(|probe| probe.names.contains(&name))
+                .unwrap_or_else(|| panic!("missing {feature} probe"));
+            assert_eq!((probe.check)(), Outcome::Works, "{feature}");
         }
     }
 

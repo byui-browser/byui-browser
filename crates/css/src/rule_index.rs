@@ -122,6 +122,9 @@ pub(crate) struct CompiledRule {
     /// The pseudo-element the rule styles, if any. `selector` then has the
     /// pseudo-element removed and matches the originating element.
     pub(crate) pseudo: Option<PseudoElement>,
+    /// Index of the `@container` query set the rule is nested in; the rule
+    /// only applies when those queries hold for the element.
+    pub(crate) container: Option<usize>,
 }
 
 /// Splits a trailing `::before` / `::after` (or legacy `:before` /
@@ -157,6 +160,12 @@ impl CompiledSheet {
     /// Compiles the style rules of `sheet`. Rules whose selector is invalid,
     /// or can never match in this engine, are left out.
     pub(crate) fn compile(sheet: &Stylesheet) -> Self {
+        Self::compile_tagged(sheet, &[])
+    }
+
+    /// Like [`Self::compile`]; `containers[i]` is the `@container` query set
+    /// of `sheet.rules[i]` (rules beyond the slice have none).
+    pub(crate) fn compile_tagged(sheet: &Stylesheet, containers: &[Option<usize>]) -> Self {
         let mut rules = Vec::with_capacity(sheet.rules.len());
         let mut previous: Option<(&[Declaration], Arc<[CompiledDeclaration]>)> = None;
         let mut skipped = 0_usize;
@@ -220,6 +229,7 @@ impl CompiledSheet {
                     rule_index,
                     declarations: Arc::clone(&declarations),
                     pseudo,
+                    container: containers.get(rule_index).copied().flatten(),
                 });
             }
         }

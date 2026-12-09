@@ -17,7 +17,8 @@ mod types;
 
 pub use control::{ACCENT, CONTROL_BORDER, DISABLED};
 pub use display_list::{
-    ClipShape, DisplayItem, DisplayList, LayerEffect, MaskLayerItems, build_display_list,
+    ClipShape, DisplayItem, DisplayList, GradientShape, LayerEffect, MaskLayerItems,
+    build_display_list,
 };
 pub use layout::FilterFunction;
 pub use painter::{

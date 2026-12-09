@@ -15,7 +15,7 @@ use crate::{BackgroundLayer, BorderRadius, BoxShadow, Edges, ImageKey, Rect, Tog
 ///
 /// Colors, borders, corner radii, outlines, text decorations, outer box
 /// shadows, opacity, transforms, and overflow clipping are painted today.
-/// Background layers paint linear gradients only; see [`BackgroundLayer`].
+/// Background layers paint gradients and loaded images; see [`BackgroundLayer`].
 /// Inset shadows are not supported yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxStyle {

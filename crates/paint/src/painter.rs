@@ -31,10 +31,11 @@ pub const CANVAS_COLOR: Color = Color {
 /// lines rounds every fragment's corners, as if each fragment were a whole
 /// box.
 ///
-/// Each `linear-gradient()` layer produces a [`DisplayItem::LinearGradient`]
-/// above the background color, bottom layer first, placed by its size,
-/// position, and repeat. Other images do not paint;
-/// see [`layout::BackgroundLayer`].
+/// Each linear, radial, or conic gradient layer (repeating or not) produces
+/// a [`DisplayItem::LinearGradient`] above the background color, bottom layer
+/// first, placed by its size, position, and repeat. Loaded `url()` and
+/// `image-set()` layers produce [`DisplayItem::BackgroundImage`]; see
+/// [`layout::BackgroundLayer`] for what does not paint.
 ///
 /// Borders are painted after the background as one strip per visible side.
 /// `inset` and `groove` darken the top and left sides, `outset` and `ridge`

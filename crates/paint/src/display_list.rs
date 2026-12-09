@@ -5,6 +5,35 @@ use crate::{
     Rect,
 };
 
+/// The geometry of a [`DisplayItem::LinearGradient`], which despite its name
+/// paints every gradient function.
+///
+/// Stop offsets (see [`GradientStop`]) are fractions of the gradient line
+/// for [`Self::Linear`], of the horizontal radius for [`Self::Radial`], and
+/// of a full turn for [`Self::Conic`]. Offsets outside 0 to 1 are allowed;
+/// repeating gradients are expanded into enough stops to cover the range.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum GradientShape {
+    /// A straight gradient line from the item's `start` to its `end`.
+    #[default]
+    Linear,
+    /// An ellipse around `center`. Both are in CSS pixels relative to the
+    /// tile's top-left corner; a circle has equal radii.
+    Radial {
+        /// The center of the gradient `(x, y)`.
+        center: (f32, f32),
+        /// The horizontal and vertical radius.
+        radius: (f32, f32),
+    },
+    /// A sweep around `center`, clockwise from straight up.
+    Conic {
+        /// The center of the gradient `(x, y)` relative to the tile.
+        center: (f32, f32),
+        /// The angle in degrees, clockwise from the top, where offset 0 is.
+        from_degrees: f32,
+    },
+}
+
 /// One ordered drawing command. Coordinates are CSS pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayItem {
@@ -34,11 +63,12 @@ pub enum DisplayItem {
         /// Opaque or translucent fill color.
         color: Color,
     },
-    /// Fills a rectangle, optionally rounded, with linear gradient tiles.
+    /// Fills a rectangle, optionally rounded, with gradient tiles.
     ///
-    /// Painted for each `linear-gradient()` background layer. Colors are
-    /// interpolated with premultiplied alpha, and the first and last stops'
-    /// colors extend past the ends of the line.
+    /// Painted for each gradient background layer; `shape` selects linear,
+    /// radial, or conic geometry. Colors are interpolated with
+    /// premultiplied alpha, and the first and last stops' colors extend
+    /// past the ends of the line.
     LinearGradient {
         /// Rectangle to fill.
         rect: Rect,
@@ -51,13 +81,17 @@ pub enum DisplayItem {
         repeat_x: bool,
         /// Whether tiles repeat vertically to cover `rect`.
         repeat_y: bool,
-        /// The gradient line's start `(x, y)`, relative to the tile's
-        /// top-left corner.
+        /// For [`GradientShape::Linear`], the gradient line's start
+        /// `(x, y)`, relative to the tile's top-left corner; ignored for
+        /// other shapes.
         start: (f32, f32),
-        /// The gradient line's end, relative to the tile's top-left corner.
+        /// For [`GradientShape::Linear`], the gradient line's end, relative
+        /// to the tile's top-left corner; ignored for other shapes.
         end: (f32, f32),
         /// At least two stops whose offsets never decrease.
         stops: Vec<GradientStop>,
+        /// The gradient's geometry.
+        shape: GradientShape,
     },
     /// Fills a rectangle, optionally rounded, with tiles of a picture.
     ///

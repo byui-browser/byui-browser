@@ -23,13 +23,16 @@ mod animation_timeline;
 mod background;
 mod cascade;
 mod color;
+mod color_mix;
 mod computed;
+pub mod container;
 pub mod fonts;
 pub mod grid;
 mod mask;
 mod matching;
 mod parser;
 mod presentational;
+mod registered;
 mod rule_index;
 pub mod selector;
 pub mod shorthands;
@@ -43,14 +46,16 @@ pub mod values;
 pub use animation_timeline::{
     AnimationEvent, AnimationEventKind, AnimationInfo, AnimationRegistry,
 };
-pub use background::{background_image_urls, rewrite_urls, url_argument};
+pub use background::{background_image_urls, image_set_choice, rewrite_urls, url_argument};
 pub use cascade::{
     AUTHOR_STYLED_PROPERTY, PreparedStyles, media_query_matches, style_document, style_document_at,
     style_document_with_context, style_document_with_state, style_document_with_state_at,
     style_document_with_state_context_at,
 };
 pub use color::{CssColor, parse_color};
+pub use color_mix::{resolve_color_functions, resolve_color_mix};
 pub use computed::{ComputedStyles, PseudoElement};
+pub use container::{ContainerBox, ContainerKind, ContainerSizes};
 pub use fonts::{FontFaceRule, FontSource, font_face_rules, parse_font_family_list};
 pub use matching::{SelectorMatcher, SelectorState};
 pub use parser::{parse_stylesheet, parse_stylesheet_with_errors};

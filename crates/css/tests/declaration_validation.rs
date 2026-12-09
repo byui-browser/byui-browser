@@ -191,7 +191,7 @@ fn invalid_backgrounds_keep_the_earlier_declaration() {
         (
             "background-image",
             "linear-gradient(red, blue)",
-            "radial-gradient(red, blue)",
+            "cross-fade(url(a.png), url(b.png), 50%)",
         ),
         ("background-position", "right 5px top", "top 5px"),
         ("background-size", "calc(50% - 2px)", "-1px"),
@@ -201,7 +201,7 @@ fn invalid_backgrounds_keep_the_earlier_declaration() {
         assert_eq!(sheet(&css, property).as_deref(), Some(good), "{bad}");
     }
     // An image layout cannot draw drops only that longhand of the shorthand.
-    let css = "div { background: blue; background: radial-gradient(red, blue) lime }";
+    let css = "div { background: blue; background: cross-fade(url(a.png), url(b.png), 50%) lime }";
     assert_eq!(sheet(css, "background-color").as_deref(), Some("lime"));
 }
 
