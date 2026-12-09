@@ -2164,7 +2164,7 @@ fn lookup_prefix(source: &HTMLDocument, id: NodeID, namespace: Option<&str>) -> 
 /// Creates a new document object for `source` that shares the interface
 /// prototypes of `original`. Its listeners run with `evaluator`, the
 /// creating realm's, so they see that realm's globals.
-fn new_document(
+pub(crate) fn new_document(
     source: &HTMLDocument,
     original: crate::document::ScriptBindings,
     href: Value,
