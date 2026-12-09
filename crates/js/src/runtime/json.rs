@@ -31,6 +31,20 @@ fn syntax_error(message: String) -> JsError {
 
 fn parse_function(args: &[Value]) -> JsResult<Value> {
     let text = to_js_string(args.first().unwrap_or(&Value::Undefined));
+    let value = parse_json(&text)?;
+    match args.get(1) {
+        Some(Value::Function(reviver)) => {
+            let holder = Object::new();
+            holder.set("", value);
+            revive(reviver, &Value::Object(holder), "")
+        }
+        _ => Ok(value),
+    }
+}
+
+/// Parses JSON text into an owned JavaScript value. Invalid JSON throws
+/// a JavaScript `SyntaxError`. Host callers do not supply a reviver.
+pub fn parse_json(text: &str) -> JsResult<Value> {
     let mut parser = Parser {
         chars: text.chars().collect(),
         position: 0,
@@ -41,14 +55,7 @@ fn parse_function(args: &[Value]) -> JsResult<Value> {
     if parser.position < parser.chars.len() {
         return Err(parser.unexpected());
     }
-    match args.get(1) {
-        Some(Value::Function(reviver)) => {
-            let holder = Object::new();
-            holder.set("", value);
-            revive(reviver, &Value::Object(holder), "")
-        }
-        _ => Ok(value),
-    }
+    Ok(value)
 }
 
 fn revive(reviver: &Function, holder: &Value, key: &str) -> JsResult<Value> {

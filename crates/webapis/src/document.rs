@@ -896,6 +896,8 @@ pub struct Document {
     pub(crate) source_document: Option<HTMLDocument>,
     pub(crate) event_target: Arc<Mutex<EventTarget>>,
     pub(crate) event_targets: Arc<Mutex<HashMap<usize, EventTargetRef>>>,
+    /// Forms currently validating or dispatching a submit event.
+    pub(crate) firing_submit_events: HashSet<NodeID>,
     custom_element_nodes: HashSet<NodeID>,
     script_elements: HashMap<NodeID, Object>,
     /// Current values and dirty flags for input elements whose value differs
@@ -994,6 +996,14 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Borrows the current script-assigned value of a dirty input, if present.
+    pub(crate) fn dirty_input_value(&self, node: NodeID) -> Option<&str> {
+        self.input_values
+            .get(&node)
+            .filter(|state| state.dirty)
+            .map(|state| state.value.as_str())
+    }
+
     /// An empty document.
     pub fn new() -> Self {
         Self {
@@ -1001,6 +1011,7 @@ impl Document {
             source_document: Some(HTMLDocument::new()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
+            firing_submit_events: HashSet::new(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
@@ -1078,6 +1089,7 @@ impl Document {
             source_document: Some(document.clone()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
+            firing_submit_events: HashSet::new(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             input_values: HashMap::new(),

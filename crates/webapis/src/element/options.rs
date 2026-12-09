@@ -251,7 +251,8 @@ fn supported_names(document: &Arc<Mutex<Document>>, nodes: &[NodeID]) -> Vec<Str
     names
 }
 
-fn option_nodes_from_source(source: &html::HTMLDocument, select: NodeID) -> Vec<NodeID> {
+/// Collects the select's option nodes in tree order, including optgroups.
+pub(super) fn option_nodes_from_source(source: &html::HTMLDocument, select: NodeID) -> Vec<NodeID> {
     let mut options = Vec::new();
     collect_options(source, select, &mut options);
     options
