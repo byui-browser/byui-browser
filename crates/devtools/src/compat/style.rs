@@ -1207,6 +1207,10 @@ fn audit_properties<E: PageScriptEngine>(
     }
 }
 
+/// Keyframes the animation timing probes run: the height grows from 20px to
+/// 120px.
+const ANIMATION_PROBE: &str = "@keyframes probe{from{height:20px}to{height:120px}}";
+
 /// Whether setting `property` to any of the page's `values` or a generic
 /// candidate changes the fixture's rendering in any context.
 fn property_has_effect(property: &str, values: &[String]) -> bool {
@@ -1389,6 +1393,23 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             "#t{text-decoration:underline;text-decoration-skip-ink:none}",
         )),
 
+        // The probe renders a single frame at the start of the timeline, so
+        // a negative delay is what puts the animation partway through where
+        // duration, delay, and easing change the sampled height.
+        "animation-duration" | "-webkit-animation-duration" => Some(differs(
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear -1s;{property}:2s}}"),
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear -1s}}"),
+        )),
+        "animation-delay" | "-webkit-animation-delay" => Some(differs(
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear;{property}:-5s}}"),
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s linear}}"),
+        )),
+        "animation-timing-function" | "-webkit-animation-timing-function" => Some(differs(
+            &format!(
+                "{ANIMATION_PROBE}#t{{animation:probe 10s -5s;{property}:cubic-bezier(0.9,0,1,0.1)}}"
+            ),
+            &format!("{ANIMATION_PROBE}#t{{animation:probe 10s -5s;{property}:linear}}"),
+        )),
         "animation" | "-webkit-animation" => Some(same(
             &format!(
                 "@keyframes probe{{from{{height:40px}}to{{height:40px}}}}\
@@ -1515,7 +1536,7 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
             )),
             "animation" | "animation-name" if value != "none" => Some((
                 "Animation timeline limitations",
-                "Animations use the document timeline origin. Starting an animation after first style and resuming paused animations do not maintain an element-specific playback position; animation events are not implemented.",
+                "Per-element start times, paused holds, and animationstart/iteration/end/cancel events need a css::AnimationRegistry, which the shell keeps for the page; other embedders that style once start every animation at the timeline origin. Animations on ::before/::after report no events, and the linear() easing function and transition events are not implemented.",
             )),
             "overflow" | "overflow-x" | "overflow-y"
                 if ["scroll", "auto"]
@@ -1809,6 +1830,17 @@ mod tests {
             .find(|probe| probe.name == "initial")
             .expect("initial probe");
         assert_eq!((probe.check)(), Outcome::Works);
+    }
+
+    #[test]
+    fn animation_timing_longhands_have_an_observable_effect() {
+        for property in [
+            "animation-duration",
+            "animation-delay",
+            "animation-timing-function",
+        ] {
+            assert!(property_has_effect(property, &[]), "{property}");
+        }
     }
 
     #[test]

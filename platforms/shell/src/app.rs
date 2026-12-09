@@ -2973,6 +2973,10 @@ impl App {
             self.tab.next_animation_frame = None;
             return None;
         };
+        // Events from a layout built this frame fire even if nothing is
+        // left to animate, such as `animationend` of a short animation.
+        let events = layout.take_animation_events();
+        self.tab.page_events.animation_events(events);
         if !layout.is_animating() {
             self.tab.next_animation_frame = None;
             return None;
@@ -2982,6 +2986,9 @@ impl App {
             return Some(due);
         }
         layout.animate(now.saturating_duration_since(clock));
+        self.tab
+            .page_events
+            .animation_events(layout.take_animation_events());
         record_events(&self.tab.performance, layout.take_timeline());
         if let Some(find) = &mut self.tab.find {
             // Highlights follow text that the animation moved.

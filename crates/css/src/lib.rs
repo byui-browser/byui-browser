@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+mod animation_timeline;
 mod background;
 mod cascade;
 mod color;
@@ -38,6 +39,9 @@ mod user_agent;
 mod validate;
 pub mod values;
 
+pub use animation_timeline::{
+    AnimationEvent, AnimationEventKind, AnimationInfo, AnimationRegistry,
+};
 pub use background::{background_image_urls, rewrite_urls, url_argument};
 pub use cascade::{
     AUTHOR_STYLED_PROPERTY, PreparedStyles, media_query_matches, style_document, style_document_at,
