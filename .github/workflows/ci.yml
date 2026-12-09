@@ -145,9 +145,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Dependency advisories, licenses, and sources
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
+        shell: bash
+        run: |
+          # Run with the repository toolchain on the runner, as lint and test do.
+          audit_dir=$(mktemp -d)
+          asset=cargo-deny-0.22.2-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$asset.tar.gz" \
+            --output "$audit_dir/cargo-deny.tar.gz"
+          echo "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  $audit_dir/cargo-deny.tar.gz" | sha256sum --check
+          tar -xzf "$audit_dir/cargo-deny.tar.gz" -C "$audit_dir"
+          if ! "$audit_dir/$asset/cargo-deny" --locked --all-features --color never check 2>&1 | tee "$audit_dir/audit.log"; then
+            diagnostic=$(sed -n '/^error/{p;q;}' "$audit_dir/audit.log")
+            echo "::error title=Dependency audit failed::${diagnostic:-See the audit job log for details.}"
+            exit 1
+          fi
 
   # Required status check for `main`. The branch ruleset requires the context
   # "lint, test", so this aggregate gate keeps that name stable while the jobs
