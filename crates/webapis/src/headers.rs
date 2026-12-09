@@ -47,7 +47,7 @@ fn pair(name: &str, value: &str) -> Value {
 }
 
 fn build(arguments: &[Value]) -> JsResult<Value> {
-    let mut headers = HeaderList::new();
+    let mut headers = HeaderList::generated_request_headers();
     if let Some(init) = arguments.first() {
         match init {
             Value::Null | Value::Undefined => {}
@@ -141,17 +141,40 @@ fn build(arguments: &[Value]) -> JsResult<Value> {
                             .map_err(|error| JsError::runtime(error.to_string()))?;
                         Ok(Value::Undefined)
                     }
-                    3 => Ok(Value::Boolean(headers.lock().unwrap().has(&name))),
-                    _ => Ok(headers
-                        .lock()
-                        .unwrap()
-                        .get(&name)
-                        .map_or(Value::Null, Value::String)),
+                    3 => {
+                        net::HeaderName::try_from(name.as_str())
+                            .map_err(|_| JsError::runtime("TypeError: invalid header name"))?;
+                        Ok(Value::Boolean(headers.lock().unwrap().has(&name)))
+                    }
+                    _ => {
+                        net::HeaderName::try_from(name.as_str())
+                            .map_err(|_| JsError::runtime("TypeError: invalid header name"))?;
+                        Ok(headers
+                            .lock()
+                            .unwrap()
+                            .get(&name)
+                            .map_or(Value::Null, Value::String))
+                    }
                 }
             }),
         );
     }
     let headers_for_entries = headers;
+    let get_set_cookie_headers = Arc::clone(&headers_for_entries);
+    object.set_method(
+        "getSetCookie",
+        Arc::new(move |_| {
+            Ok(crate::interfaces::array(
+                get_set_cookie_headers
+                    .lock()
+                    .unwrap()
+                    .get_set_cookie()
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            ))
+        }),
+    );
     let for_each_this = object.clone();
     object.set_method(
         "forEach",
@@ -216,7 +239,16 @@ pub(crate) fn register(realm: &mut Realm, window: &Object) -> JsResult<()> {
     crate::interfaces::declare_methods(
         &prototype,
         &[
-            "append", "delete", "get", "has", "set", "forEach", "entries", "keys", "values",
+            "append",
+            "delete",
+            "get",
+            "getSetCookie",
+            "has",
+            "set",
+            "forEach",
+            "entries",
+            "keys",
+            "values",
         ],
     );
     window.set_read_only("Headers", Value::Function(constructor.clone()));

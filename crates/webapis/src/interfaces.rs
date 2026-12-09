@@ -225,19 +225,6 @@ pub(crate) fn declare_methods(prototype: &Object, names: &[&str]) {
     }
 }
 
-/// Declares a Web IDL accessor on an interface prototype.
-///
-/// The accessor receives the object used as `this`, allowing instances to
-/// retain native state while sharing one prototype binding.
-pub(crate) fn declare_receiver_accessor(
-    prototype: &Object,
-    name: &str,
-    getter: Option<Function>,
-    setter: Option<Function>,
-) {
-    prototype.define_receiver_accessor(name, getter, setter);
-}
-
 /// The DOM methods with a well-known home interface (see
 /// [`home_interface`]), declared up front by the DOM registration.
 pub(crate) const DOM_METHODS: &[&str] = &[
