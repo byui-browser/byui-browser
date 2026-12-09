@@ -907,6 +907,8 @@ pub struct Document {
     input_selections: HashMap<NodeID, InputSelectionState>,
     /// Non-empty custom validity messages set on input elements.
     input_custom_validity: HashMap<NodeID, String>,
+    /// Per-element scroll offsets set via `scrollTop`/`scrollLeft`.
+    pub(crate) scroll_offsets: HashMap<(NodeID, crate::scroll::ScrollAxis), f64>,
     /// Live selectedness and dirtiness for option elements.
     option_selection: HashMap<NodeID, OptionSelectionState>,
     /// The element last passed to `Element.focus()`, retained until another
@@ -1017,6 +1019,7 @@ impl Document {
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
@@ -1095,6 +1098,7 @@ impl Document {
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,

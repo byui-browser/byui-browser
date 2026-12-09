@@ -41,6 +41,7 @@ mod performance_timing;
 mod range;
 mod request;
 mod response;
+mod scroll;
 mod selection;
 mod selector;
 pub mod session_storage;
@@ -80,6 +81,7 @@ pub use location::{
     LocationNavigate, NavigationBehavior, register_location, register_location_with_navigation,
 };
 pub use node_tree::{ClientSize, NodeInput};
+pub use scroll::ScrollAxis;
 pub use selector::SelectorError;
 pub use style_sheets::{OwnedStyleSheet, absolutize_css_urls, stylesheet_media_condition};
 pub use timer::{MIN_INTERVAL_REPEAT, TimerId, TimerQueue};
