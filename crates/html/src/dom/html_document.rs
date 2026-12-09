@@ -199,6 +199,22 @@ impl HTMLDocument {
         Ok(id)
     }
 
+    /// Creates a detached element in `namespace` for
+    /// `document.createElementNS()`. Unlike [`Self::create_element`], the
+    /// local name keeps its case (SVG uses names such as `foreignObject`).
+    pub fn create_element_ns(
+        &mut self,
+        local_name: &str,
+        namespace: Namespace,
+    ) -> Result<NodeID, DomError> {
+        if !is_valid_element_local_name(local_name) {
+            log::debug!("create_element_ns rejected invalid tag name {local_name:?}");
+            return Err(DomError::InvalidCharacter);
+        }
+        let element = ElementData::new(local_name.to_owned(), namespace, Vec::new());
+        Ok(self.push_node(NodeKind::Element(element)))
+    }
+
     /// Sets an element's attribute using the DOM `setAttribute` rules.
     ///
     /// HTML attribute names are normalized to ASCII lowercase. Existing
@@ -350,6 +366,28 @@ impl HTMLDocument {
         self.get_node(id)?;
         let mut output = String::new();
         self.serialize_node(id, &mut output, false);
+        Some(output)
+    }
+
+    /// Serializes the children of node `id` as an HTML fragment (the
+    /// `Element.innerHTML` getter), or returns `None` when `id` is not a node
+    /// of this document.
+    ///
+    /// This uses the same rules and limitations as [`Self::inner_html`]; the
+    /// text inside an HTML `<script>` or `<style>` is written unescaped.
+    pub fn node_inner_html(&self, id: NodeID) -> Option<String> {
+        let node = self.get_node(id)?;
+        let raw_text = match node.get_kind() {
+            NodeKind::Element(element) => {
+                *element.get_namespace() == Namespace::Html
+                    && matches!(element.get_name().as_str(), "script" | "style")
+            }
+            _ => false,
+        };
+        let mut output = String::new();
+        for child in node.get_children() {
+            self.serialize_node(*child, &mut output, raw_text);
+        }
         Some(output)
     }
 

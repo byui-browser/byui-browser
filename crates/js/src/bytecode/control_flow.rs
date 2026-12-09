@@ -6,7 +6,7 @@ use crate::ast::{CatchClause, Expr, Statement, VarKind};
 use crate::bytecode::IterationKind;
 use std::rc::Rc;
 
-impl Compiler {
+impl Compiler<'_> {
     pub(super) fn compile_do_while(
         &mut self,
         body: &Statement,
@@ -117,7 +117,11 @@ impl Compiler {
     ) -> Result<bool, CompileError> {
         let outer_scope = self.scopes.len();
         let loop_scope = self.enter_block()?;
-        self.add_binding(loop_scope, name, kind)?;
+        // A `var` binding lives in the function scope; `let`/`const` get a
+        // fresh binding for every iteration.
+        if kind != VarKind::Var {
+            self.add_binding(loop_scope, name, kind)?;
+        }
         let enter = self.chunk.emit(Instruction::EnterScope(0));
         self.emit_scope_declarations(loop_scope)?;
         self.compile_expression(source)?;
@@ -130,7 +134,8 @@ impl Compiler {
             live: self.live,
             scopes: outer_scope,
             continue_scopes: loop_scope + 1,
-            continue_target: loop_start,
+            // `continue` goes through the per-iteration scope reset.
+            continue_target: usize::MAX,
             breaks: Vec::new(),
             continues: Vec::new(),
             iterator: true,
@@ -215,20 +220,32 @@ impl Compiler {
                 cases,
             } => self.compile_switch(discriminant, cases, is_completion, Some(label)),
             _ => {
+                // The completion value waits in one slot that the body's
+                // value replaces, so `break` leaves the same stack shape.
+                self.constant(crate::Value::Undefined)?;
+                self.live += 1;
                 self.control.push(Control::Breakable {
                     label: Some(label.to_owned()),
                     live: self.live,
                     scopes: self.scopes.len(),
                     breaks: Vec::new(),
                 });
-                let produced = self.compile_statement(body, is_completion)?;
+                let produced = self.compile_statement(body, true)?;
+                if produced {
+                    self.chunk.emit(Instruction::Swap);
+                    self.chunk.emit(Instruction::Pop);
+                }
                 let Some(Control::Breakable { breaks, .. }) = self.control.pop() else {
                     return Err(internal("label entry is missing"));
                 };
                 for jump in breaks {
                     self.patch(jump)?;
                 }
-                Ok(produced)
+                self.live -= 1;
+                if !is_completion {
+                    self.chunk.emit(Instruction::Pop);
+                }
+                Ok(is_completion)
             }
         }
     }
@@ -240,9 +257,22 @@ impl Compiler {
         is_completion: bool,
         label: Option<&str>,
     ) -> Result<bool, CompileError> {
+        // The case clauses share one block scope for their declarations.
+        let scope = self.enter_block()?;
+        for case in cases {
+            self.collect_block_bindings(scope, &case.consequent)?;
+        }
+        let enter = self.chunk.emit(Instruction::EnterScope(0));
+        self.emit_scope_declarations(scope)?;
+        for case in cases {
+            self.hoist_functions(&case.consequent)?;
+        }
+        // The switch's completion value sits beneath the discriminant; each
+        // case body that runs replaces it.
+        self.constant(crate::Value::Undefined)?;
+        self.live += 1;
         self.compile_expression(discriminant)?;
         let mut entries = Vec::with_capacity(cases.len());
-        let mut default_jump = None;
         for case in cases {
             if let Some(test) = &case.test {
                 self.chunk.emit(Instruction::Dup);
@@ -252,64 +282,45 @@ impl Compiler {
                 let no_match = self.emit_placeholder(Instruction::JumpIfFalse(usize::MAX))?;
                 self.chunk.emit(Instruction::Pop);
                 self.chunk.emit(Instruction::Pop);
-                let matched = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
-                let next_test = self.chunk.current_offset();
+                entries.push(Some(self.emit_placeholder(Instruction::Jump(usize::MAX))?));
+                self.patch(no_match)?;
                 self.chunk.emit(Instruction::Pop);
-                self.patch_to(no_match, next_test)?;
-                entries.push(matched);
             } else {
-                default_jump = Some(self.emit_placeholder(Instruction::Jump(usize::MAX))?);
+                entries.push(None);
             }
         }
+        // No case matched: drop the discriminant and run `default`, if any.
         self.chunk.emit(Instruction::Pop);
-        let default_cleanup = self.chunk.current_offset();
-        let default_dispatch = if default_jump.is_some() {
-            Some(self.emit_placeholder(Instruction::Jump(usize::MAX))?)
-        } else {
-            self.constant(crate::Value::Undefined)?;
-            None
-        };
-        let no_case = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
-        let switch_live = self.live;
+        let fallback = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
         self.control.push(Control::Breakable {
             label: label.map(str::to_owned),
-            live: switch_live,
+            live: self.live,
             scopes: self.scopes.len(),
             breaks: Vec::new(),
         });
-        let mut targets = Vec::with_capacity(cases.len());
-        for (index, case) in cases.iter().enumerate() {
+        let mut default_target = None;
+        for (case, entry) in cases.iter().zip(&entries) {
             let target = self.chunk.current_offset();
-            targets.push(target);
-            if let Some(jump) = entries.get(index) {
-                self.patch_to(*jump, target)?;
+            match entry {
+                Some(jump) => self.patch_to(*jump, target)?,
+                None => default_target = Some(target),
             }
-            let produced = self.compile_sequence(&case.consequent, true)?;
-            if produced && index + 1 < cases.len() {
-                self.chunk.emit(Instruction::Swap);
-                self.chunk.emit(Instruction::Pop);
-            }
+            self.compile_sequence(&case.consequent, true)?;
+            self.chunk.emit(Instruction::Swap);
+            self.chunk.emit(Instruction::Pop);
         }
         let end = self.chunk.current_offset();
-        self.patch(no_case)?;
-        if let Some(jump) = default_jump {
-            let default_target = cases
-                .iter()
-                .position(|case| case.test.is_none())
-                .and_then(|index| targets.get(index).copied())
-                .ok_or_else(|| internal("switch default target is missing"))?;
-            self.patch_to(jump, default_cleanup)?;
-            self.patch_to(
-                default_dispatch.expect("default dispatch exists"),
-                default_target,
-            )?;
-        }
+        self.patch_to(fallback, default_target.unwrap_or(end))?;
         let Some(Control::Breakable { breaks, .. }) = self.control.pop() else {
             return Err(internal("switch entry is missing"));
         };
         for jump in breaks {
             self.patch_to(jump, end)?;
         }
+        self.live -= 1;
+        self.chunk.code[enter] = Instruction::EnterScope(self.scopes[scope].slots);
+        self.chunk.emit(Instruction::ExitScope);
+        self.scopes.pop();
         if !is_completion {
             self.chunk.emit(Instruction::Pop);
         }
@@ -450,6 +461,7 @@ impl Compiler {
             continues: Vec::new(),
             iterator: false,
         });
+        let closures_before = self.closures;
         let exit = if let Some(condition) = condition {
             self.compile_expression(condition)?;
             let exit = self.emit_placeholder(Instruction::JumpIfFalse(usize::MAX))?;
@@ -464,6 +476,11 @@ impl Compiler {
             self.chunk.emit(Instruction::Pop);
         }
         let update_target = self.chunk.current_offset();
+        // Closures created in this iteration keep its `let` bindings; the
+        // next iteration continues with copies.
+        if self.closures > closures_before && self.scopes[loop_scope].slots > 0 {
+            self.chunk.emit(Instruction::RenewScope);
+        }
         let continues = match self.control.last_mut() {
             Some(Control::Loop {
                 continue_target,
@@ -526,7 +543,7 @@ fn internal(message: &str) -> CompileError {
     }
 }
 
-impl Compiler {
+impl Compiler<'_> {
     /// Lowers `break` or `continue`: leaves every handler between here and
     /// the loop, running `finally` blocks, discards the values and scopes
     /// opened inside the loop body, then jumps.
@@ -555,20 +572,19 @@ impl Compiler {
                     "`continue` outside a loop"
                 })
             })?;
-        let (live, scopes, continue_scopes, continue_target, preserve_completion) =
-            match self.control[index] {
-                Control::Loop {
-                    live,
-                    scopes,
-                    continue_scopes,
-                    continue_target,
-                    ..
-                } => (live, scopes, continue_scopes, continue_target, false),
-                Control::Breakable { live, scopes, .. } if is_break => {
-                    (live, scopes, usize::MAX, usize::MAX, true)
-                }
-                _ => return Err(internal("continue target is not a loop")),
-            };
+        let (live, scopes, continue_scopes, continue_target) = match self.control[index] {
+            Control::Loop {
+                live,
+                scopes,
+                continue_scopes,
+                continue_target,
+                ..
+            } => (live, scopes, continue_scopes, continue_target),
+            Control::Breakable { live, scopes, .. } if is_break => {
+                (live, scopes, usize::MAX, usize::MAX)
+            }
+            _ => return Err(internal("continue target is not a loop")),
+        };
         let end_scopes = if is_break { scopes } else { continue_scopes };
         let cleanup_start = if is_break { index } else { index + 1 };
         for entry in self.control[cleanup_start..].iter().rev() {
@@ -576,15 +592,24 @@ impl Compiler {
                 self.chunk.emit(Instruction::IteratorEnd);
             }
         }
-        self.unwind(
-            index + 1,
-            if preserve_completion {
-                None
-            } else {
-                Some(live)
-            },
-            Some(end_scopes),
-        )?;
+        let saved_live = self.live;
+        let breakable = is_break && matches!(self.control[index], Control::Breakable { .. });
+        if breakable
+            && self.live > live
+            && !self.control[index + 1..]
+                .iter()
+                .any(|entry| matches!(entry, Control::Handler { .. }))
+        {
+            // The value produced so far becomes the statement's completion.
+            for _ in live..self.live {
+                self.chunk.emit(Instruction::Swap);
+                self.chunk.emit(Instruction::Pop);
+            }
+            self.live = live;
+        }
+        let unwound = self.unwind(index + 1, Some(live), Some(end_scopes));
+        self.live = saved_live;
+        unwound?;
         if is_break {
             let jump = self.emit_placeholder(Instruction::Jump(usize::MAX))?;
             match &mut self.control[index] {

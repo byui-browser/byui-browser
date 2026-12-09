@@ -587,7 +587,7 @@ fn window_self_returns_the_current_window_object() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("window.self() === window"),
+        realm.evaluate_script("window.self === window && window.window === window"),
         Ok(Value::Boolean(true))
     );
 }
@@ -598,7 +598,7 @@ fn global_self_aliases_window() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("self === window && self.self() === window"),
+        realm.evaluate_script("self === window && self.self === window"),
         Ok(Value::Boolean(true))
     );
 }
@@ -749,17 +749,6 @@ fn window_add_event_listener_supports_once_objects_and_abort_signals() {
 }
 
 #[test]
-fn window_self_accepts_extra_arguments_without_changing_the_result() {
-    let mut realm = Realm::new();
-    register_window(&mut realm).unwrap();
-
-    assert_eq!(
-        realm.evaluate_script("window.self(1, 'ignored') === window"),
-        Ok(Value::Boolean(true))
-    );
-}
-
-#[test]
 fn window_dispatch_event_runs_listeners_and_returns_cancellation_state() {
     let mut realm = Realm::new();
     register_window(&mut realm).unwrap();
@@ -794,7 +783,7 @@ fn window_dispatch_event_honors_once_and_abort_signal() {
 
     assert_eq!(
         realm.evaluate_script(
-            "var calls = 0; var controller = AbortController(); \
+            "var calls = 0; var controller = new AbortController(); \
              window.addEventListener('ready', () => calls++, {once: true}); \
              window.addEventListener('ready', () => calls += 10, {signal: controller.signal}); \
              controller.abort(); window.dispatchEvent(Event('ready')); window.dispatchEvent(Event('ready')); calls === 1"
@@ -809,7 +798,7 @@ fn window_navigator_returns_the_global_navigator_object() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("window.navigator() === navigator"),
+        realm.evaluate_script("window.navigator === navigator"),
         Ok(Value::Boolean(true))
     );
 }
@@ -820,18 +809,7 @@ fn window_navigator_returns_a_stable_object() {
     register_window(&mut realm).unwrap();
 
     assert_eq!(
-        realm.evaluate_script("window.navigator() === window.navigator()"),
-        Ok(Value::Boolean(true))
-    );
-}
-
-#[test]
-fn window_navigator_accepts_extra_arguments_without_changing_the_result() {
-    let mut realm = Realm::new();
-    register_window(&mut realm).unwrap();
-
-    assert_eq!(
-        realm.evaluate_script("window.navigator('ignored') === navigator"),
+        realm.evaluate_script("window.navigator === window.navigator"),
         Ok(Value::Boolean(true))
     );
 }

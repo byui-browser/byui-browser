@@ -17,6 +17,12 @@ pub struct DocumentPolicy {
     pub content_security_policies: Vec<String>,
     /// Denies external HTTP(S) access, including local static documents.
     pub block_external_network: bool,
+    /// Named Reporting API endpoints from the document response's
+    /// `Reporting-Endpoints` header.
+    ///
+    /// The browser uses these only to resolve CSP `report-to` groups. Delivery
+    /// of reports remains owned by the browser policy service.
+    pub reporting_endpoints: Vec<(String, Url)>,
 }
 
 impl DocumentPolicy {

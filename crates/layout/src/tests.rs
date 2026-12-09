@@ -162,6 +162,76 @@ fn webkit_flexbox_aliases_place_items_on_both_axes() {
 }
 
 #[test]
+fn flex_row_baseline_alignment_lines_up_first_baselines() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='small'>a</div><div id='big'>b</div>\
+         <div id='top'>c</div></div></body>",
+        "body { margin: 0 } #container { display: flex; align-items: baseline } \
+         #small { font-size: 10px } #big { font-size: 30px; padding-top: 10px } \
+         #top { align-self: flex-start; font-size: 10px }",
+        300.0,
+    );
+    let baseline = |name: &str| box_for(&tree, &document, name).lines[0].baseline;
+    assert_close(baseline("small"), baseline("big"));
+    assert!(box_for(&tree, &document, "small").rect.y > 10.0);
+    assert_close(box_for(&tree, &document, "top").rect.y, 0.0);
+    // The line holds the tallest part above and below the shared baseline.
+    let big = box_for(&tree, &document, "big");
+    assert_close(
+        box_for(&tree, &document, "container").rect.height,
+        big.rect.height,
+    );
+}
+
+#[test]
+fn flex_align_items_center_and_end_place_items_on_the_cross_axis() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='a'></div><div id='b'></div>\
+         <div id='c'></div></div></body>",
+        "body { margin: 0 } #container { display: flex; height: 100px; align-items: center } \
+         #a, #b, #c { width: 10px; height: 20px } #b { align-self: flex-end } \
+         #c { align-self: stretch; height: auto }",
+        300.0,
+    );
+    assert_close(box_for(&tree, &document, "a").rect.y, 40.0);
+    assert_close(box_for(&tree, &document, "b").rect.y, 80.0);
+    assert_close(box_for(&tree, &document, "c").rect.height, 100.0);
+}
+
+#[test]
+fn webkit_alignment_aliases_work_with_legacy_box_display() {
+    let (document, tree) = lay_out(
+        "<body><div id='center'><div id='center-item'></div></div>\
+         <div id='end'><div id='end-item'></div></div></body>",
+        "body { margin: 0 } \
+         #center, #end { display: -webkit-box; width: 200px; height: 100px } \
+         #center { -webkit-align-items: center; -webkit-box-pack: center } \
+         #end { -webkit-box-align: end; -webkit-box-pack: end } \
+         #center-item, #end-item { width: 50px; height: 20px }",
+        300.0,
+    );
+    let center = box_for(&tree, &document, "center-item");
+    let end = box_for(&tree, &document, "end-item");
+    assert_close(center.rect.x, 75.0);
+    assert_close(center.rect.y, 40.0);
+    assert_close(end.rect.x, 150.0);
+    assert_close(end.rect.y, 180.0);
+}
+
+#[test]
+fn webkit_box_align_stretch_reaches_flex_cross_sizing() {
+    let (document, tree) = lay_out(
+        "<body><div id='container'><div id='item'></div></div></body>",
+        "body { margin: 0 } #container { display: -webkit-box; width: 200px; height: 100px; \
+         -webkit-box-align: stretch } #item { width: 50px }",
+        300.0,
+    );
+    let item = box_for(&tree, &document, "item");
+    assert_close(item.rect.width, 50.0);
+    assert_close(item.rect.height, 100.0);
+}
+
+#[test]
 fn flex_basis_overrides_the_main_size_before_growth() {
     let (document, tree) = lay_out(
         "<body><div id='container'><div id='first'></div><div id='second'></div></div></body>",
@@ -199,6 +269,74 @@ fn flex_shrink_respects_the_automatic_min_content_width() {
     );
     let first = box_for(&tree, &document, "first");
     assert_eq!(first.rect.width, 88.0);
+}
+
+#[test]
+fn inline_images_resolve_percentage_max_height_against_the_block() {
+    // The image sits in an anonymous block beside a block child, which
+    // percentage heights look through to the definite 50px parent.
+    let (document, tree) = lay_out(
+        "<body><div id='logo'><div></div><span><img id='img' width=500 height=200></span></div></body>",
+        "body { margin: 0 } #logo { height: 50px } #img { max-height: 100%; max-width: 100%; width: auto }",
+        800.0,
+    );
+    let image = box_for(&tree, &document, "img").rect;
+    assert_close(image.height, 50.0);
+    assert_close(image.width, 125.0);
+}
+
+#[test]
+fn flex_container_margins_collapse_with_its_parent() {
+    let (document, tree) = lay_out(
+        "<body><div style='height:50px'></div><div id='wrap'>\
+         <div id='row'><div style='height:40px;width:10px'></div></div></div></body>",
+        "body { margin: 0 } #row { display: flex; margin: 30px 0 20px }",
+        800.0,
+    );
+    // The row's top margin collapses through its wrapper, moving both.
+    assert_eq!(box_for(&tree, &document, "wrap").rect.y, 80.0);
+    assert_eq!(box_for(&tree, &document, "row").rect.y, 80.0);
+}
+
+#[test]
+fn flex_automatic_minimum_is_capped_by_the_specified_width() {
+    // An icon wrapper with a fixed width keeps it even though its SVG child
+    // (100% wide, no natural size) has a 300px max-content width.
+    let (document, tree) = lay_out(
+        "<body><div id='row'><span id='icon'><svg viewBox='0 0 10 10'></svg></span>\
+         <span id='clip'>unbreakable</span></div></body>",
+        "body { margin: 0 } #row { display: flex; width: 100px }\
+         #icon { width: 20px; height: 20px } #icon svg { display: block; width: 100%; height: 100% }\
+         #clip { width: 200px; overflow: hidden }",
+        800.0,
+    );
+    let icon = box_for(&tree, &document, "icon");
+    assert_eq!(icon.rect.width, 20.0);
+    assert_eq!(icon.children[0].rect.width, 20.0);
+    // A clipping item may shrink below its content: 100 - 20 = 80.
+    assert_eq!(box_for(&tree, &document, "clip").rect.width, 80.0);
+}
+
+#[test]
+fn auto_height_columns_do_not_shrink_overflow_hidden_items() {
+    // Google's search suggestion rows: nested auto-height column flex
+    // containers whose items clip their overflow (automatic minimum 0).
+    let (document, tree) = lay_out(
+        "<body><div id=outer><div id=scroller><ul id=list><li id=row>\
+         <div id=content><div id=inner></div></div></li><li id=row2></li></ul></div></div></body>",
+        "body { margin: 0 } #outer { display: flex; flex-direction: column; overflow: hidden }\
+         #scroller { flex: auto; overflow-x: hidden; padding-bottom: 8px }\
+         #list { display: flex; flex-direction: column; margin: 0; padding: 0; row-gap: 2px }\
+         #row { display: flex; flex-direction: column; overflow: hidden }\
+         #row2 { overflow: hidden; height: 10px }\
+         #content { flex: auto; display: flex } #inner { height: 32px; width: 10px }",
+        400.0,
+    );
+    assert_eq!(box_for(&tree, &document, "row").rect.height, 32.0);
+    assert_eq!(box_for(&tree, &document, "row2").rect.height, 10.0);
+    assert_eq!(box_for(&tree, &document, "list").rect.height, 44.0);
+    assert_eq!(box_for(&tree, &document, "scroller").rect.height, 52.0);
+    assert_eq!(box_for(&tree, &document, "outer").rect.height, 52.0);
 }
 
 #[test]
@@ -1447,6 +1585,21 @@ mod form_controls {
         let (document, tree) = lay_out(&format!("<body>{html}</body>"), css, 800.0);
         let rect = box_for(&tree, &document, "x").rect;
         (rect.width, rect.height)
+    }
+
+    #[test]
+    fn button_contents_are_centered_vertically_in_a_taller_button() {
+        let (document, tree) = lay_out(
+            "<body><button id=b style='display:block'><div id=inner></div></button>\
+             <button id=f style='display:flex'><div id=item></div></button></body>",
+            &format!("{CSS} button {{ height: 40px }} #inner, #item {{ height: 10px }}"),
+            800.0,
+        );
+        // (40 - 10) / 2 below the top of the button.
+        assert_close(box_for(&tree, &document, "inner").rect.y, 15.0);
+        // A flex button aligns its items with `align-items` instead.
+        let flex = box_for(&tree, &document, "f").rect.y;
+        assert_close(box_for(&tree, &document, "item").rect.y - flex, 0.0);
     }
 
     #[test]
@@ -2743,4 +2896,57 @@ fn webkit_box_orient_vertical_lays_out_as_a_flex_column() {
     );
     let second = box_for(&tree, &document, "second");
     assert_eq!((second.rect.x, second.rect.y), (0.0, 20.0));
+}
+
+mod grid;
+
+/// Every line's text under `layout_box`, depth first.
+fn all_texts(layout_box: &LayoutBox) -> Vec<String> {
+    let mut lines = texts(layout_box);
+    for child in &layout_box.children {
+        lines.extend(all_texts(child));
+    }
+    lines
+}
+
+const CLAMPED_TEXT: &str = "one two three four five six seven eight nine ten eleven twelve \
+                            thirteen fourteen fifteen sixteen seventeen eighteen";
+
+#[test]
+fn line_clamp_keeps_the_first_lines_and_ends_with_an_ellipsis() {
+    let (document, tree) = lay_out(
+        &format!("<div id=s>{CLAMPED_TEXT}</div>"),
+        "#s { width: 120px; line-clamp: 2; overflow: hidden }",
+        400.0,
+    );
+    let snippet = box_for(&tree, &document, "s");
+    assert_close(snippet.rect.height, 2.0 * LINE);
+    let lines = texts(snippet);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].ends_with('…'), "{lines:?}");
+}
+
+#[test]
+fn webkit_box_line_clamp_clamps_the_anonymous_item_text() {
+    let (document, tree) = lay_out(
+        &format!("<div id=s><span>{CLAMPED_TEXT}</span></div>"),
+        "#s { width: 120px; display: -webkit-box; -webkit-box-orient: vertical; \
+              -webkit-line-clamp: 3; overflow: hidden }",
+        400.0,
+    );
+    let snippet = box_for(&tree, &document, "s");
+    assert_close(snippet.rect.height, 3.0 * LINE);
+    let lines = all_texts(snippet);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[2].ends_with('…'), "{lines:?}");
+}
+
+#[test]
+fn line_clamp_leaves_short_text_alone() {
+    let (document, tree) = lay_out(
+        "<div id=s>short</div>",
+        "#s { width: 120px; -webkit-line-clamp: 2 }",
+        400.0,
+    );
+    assert_eq!(texts(box_for(&tree, &document, "s")), ["short"]);
 }

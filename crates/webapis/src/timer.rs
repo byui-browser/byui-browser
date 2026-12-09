@@ -2,6 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+/// Shortest period between two runs of one `setInterval()` timer.
+pub const MIN_INTERVAL_REPEAT: Duration = Duration::from_millis(4);
+
 /// Handle returned by `setTimeout()` and `setInterval()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimerId(pub u32);
@@ -43,8 +46,23 @@ impl TimerQueue {
     }
 
     /// Schedules a repeating timer after `delay_ms` milliseconds.
+    ///
+    /// The first run is due after `delay_ms`; later runs repeat every
+    /// `delay_ms`, but never more often than [`MIN_INTERVAL_REPEAT`], the
+    /// clamp HTML applies to deeply nested timers. The clamp keeps a
+    /// zero-delay interval from monopolizing the page's event loop.
     pub fn schedule_interval(&mut self, delay_ms: u64) -> TimerId {
-        self.schedule_kind(delay_ms, Some(Duration::from_millis(delay_ms)))
+        self.schedule_kind(
+            delay_ms,
+            Some(Duration::from_millis(delay_ms).max(MIN_INTERVAL_REPEAT)),
+        )
+    }
+
+    /// Returns the earliest deadline among pending timers, or `None` when no
+    /// timer is pending. Event loops use it to sleep until the next timer
+    /// task is due.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.pending.iter().map(|timer| timer.due).min()
     }
 
     fn schedule_kind(&mut self, delay_ms: u64, interval: Option<Duration>) -> TimerId {
@@ -131,5 +149,21 @@ mod tests {
         assert!(queue.cancel(repeating));
         assert_eq!(queue.pop_next_due(), Some(late));
         assert_eq!(queue.pop_next_due(), None);
+    }
+
+    #[test]
+    fn next_due_reports_the_earliest_deadline_and_intervals_are_clamped() {
+        let mut queue = TimerQueue::new();
+        assert_eq!(queue.next_due(), None);
+        let before = Instant::now();
+        queue.schedule(50);
+        let repeating = queue.schedule_interval(0);
+        let next = queue.next_due().expect("timers are pending");
+        assert!(next >= before && next <= Instant::now());
+        let now = Instant::now();
+        assert_eq!(queue.pop_due(now), Some(repeating));
+        // The zero-delay interval repeats no sooner than the clamp.
+        assert_eq!(queue.pop_due(now), None);
+        assert!(queue.next_due().unwrap() >= now + MIN_INTERVAL_REPEAT);
     }
 }

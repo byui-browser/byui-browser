@@ -8,41 +8,67 @@
 
 #![forbid(unsafe_code)]
 
+mod abort;
 mod alert;
+mod base64;
+mod blob;
+mod browsing_context;
 mod console;
 mod crypto;
+mod cssom_interfaces;
 mod custom_elements;
 mod document;
+mod document_cookie;
+mod document_lifecycle;
+mod document_properties;
 mod dom_exception;
+mod dom_interfaces;
+pub mod editing;
 mod element;
 mod event;
+mod event_constructors;
+mod event_handler;
+mod event_interfaces;
 mod fetch;
 mod headers;
+mod interfaces;
 pub mod local_storage;
 mod location;
 mod node;
 mod node_tree;
+mod observers;
+mod performance_timing;
+mod range;
 mod request;
 mod response;
 mod selection;
 mod selector;
 pub mod session_storage;
+mod style_sheets;
 mod timer;
+mod tree_walker;
+mod url;
 mod window;
+mod window_extras;
+mod xhr;
 
 pub use alert::{AlertSink, alert, register_alert};
 pub use console::{ConsoleSink, print, register_console, register_print};
 pub use crypto::register_crypto;
 pub use custom_elements::CustomElementRegistry;
 pub use document::{
-    Document, get_element_by_id, register_document, register_document_on_window,
-    register_document_with_location, register_shared_document_with_location,
+    Document, ScriptInsertionCallback, ScriptInsertionHook, get_element_by_id, register_document,
+    register_document_on_window, register_document_with_location,
+    register_shared_document_with_location,
 };
+pub use document_cookie::CookieStore;
+pub use document_lifecycle::{DocumentLifecycle, DocumentReadyState, install_document_lifecycle};
 pub use dom_exception::DomException;
 pub use element::{Element, get_attribute};
 pub use event::{
-    abort_controller_constructor, add_event_listener, custom_event_constructor, dispatch_click,
-    dispatch_click_at, dispatch_click_at_live, dispatch_event, event_constructor,
+    ClickModifiers, abort_controller_constructor, add_event_listener, custom_event_constructor,
+    dispatch_click, dispatch_click_at, dispatch_click_at_live,
+    dispatch_click_at_live_with_modifiers, dispatch_event, event_constructor,
     hashchange_event_constructor, input_event_constructor, remove_event_listener,
     report_window_error,
 };
@@ -55,7 +81,8 @@ pub use location::{
 };
 pub use node_tree::{ClientSize, NodeInput};
 pub use selector::SelectorError;
-pub use timer::{TimerId, TimerQueue};
+pub use style_sheets::{OwnedStyleSheet, absolutize_css_urls, stylesheet_media_condition};
+pub use timer::{MIN_INTERVAL_REPEAT, TimerId, TimerQueue};
 pub use window::{
     ViewportSize, dispatch_window_beforeunload, dispatch_window_keydown, dispatch_window_keyup,
     dispatch_window_load, dispatch_window_resize, dispatch_window_scroll, dispatch_window_unload,
@@ -64,4 +91,5 @@ pub use window::{
     register_window_with_url_and_device_pixel_ratio,
     register_window_with_url_device_pixel_ratio_and_viewport, run_window_animation_frames,
     run_window_hashchange_events, run_window_messages, run_window_microtasks, run_window_timers,
+    window_has_animation_frames, window_next_timer_delay,
 };

@@ -267,6 +267,42 @@ impl Context<'_> {
         }
     }
 
+    /// Applies `-webkit-line-clamp`: keeps the first `max_lines` of `lines`
+    /// and ends the last kept line's last text run with `…`, removing
+    /// characters (and any later fragments on that line) until the run and
+    /// the ellipsis fit in `line_width`. Lines with no text run are kept
+    /// whole.
+    pub(crate) fn clamp_lines(&self, lines: &mut Vec<LineBox>, max_lines: usize, line_width: f32) {
+        lines.truncate(max_lines);
+        let Some(line) = lines.last_mut() else {
+            return;
+        };
+        let Some(last_text) = line
+            .fragments
+            .iter()
+            .rposition(|fragment| matches!(fragment, LineFragment::Text(_)))
+        else {
+            return;
+        };
+        line.fragments.truncate(last_text + 1);
+        let Some(LineFragment::Text(text)) = line.fragments.last_mut() else {
+            return;
+        };
+        let width_of = |text: &str, font, size, spacing: f32| {
+            self.fonts.font_text_width(font, text, size) + text.chars().count() as f32 * spacing
+        };
+        let marker = width_of("…", text.font, text.font_size, text.letter_spacing);
+        let available = (line_width - text.rect.x - marker).max(0.0);
+        while text.text.ends_with(char::is_whitespace)
+            || (!text.text.is_empty()
+                && width_of(&text.text, text.font, text.font_size, text.letter_spacing) > available)
+        {
+            text.text.pop();
+        }
+        text.text.push('…');
+        text.rect.width = width_of(&text.text, text.font, text.font_size, text.letter_spacing);
+    }
+
     /// The natural content size of `block`'s form control, clamped by
     /// `min-*` / `max-*`, for each dimension whose property is `auto`.
     ///

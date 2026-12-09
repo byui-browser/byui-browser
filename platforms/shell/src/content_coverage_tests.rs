@@ -19,6 +19,7 @@ fn layout_with(page: &Page, size: (u32, u32), media: PageMedia) -> PageLayout {
     PageLayout::new_with_media(
         page,
         None,
+        None,
         size,
         media,
         css::SelectorState::default(),
@@ -317,6 +318,7 @@ fn svg_in_a_live_document_is_styled_too() {
     let layout = PageLayout::new_with_media(
         &page,
         Some(&live),
+        None,
         (30, 30),
         PageMedia::default(),
         css::SelectorState::default(),

@@ -737,6 +737,17 @@ impl RequestController {
         url: &reqwest::Url,
     ) -> Result<(crate::Headers, crate::Headers), RequestError> {
         let mut headers = request.fetch_headers(url)?;
+        // Fetch adds a destination-specific `Accept` when the caller set
+        // none. It is added here, after the caller's header list was used
+        // for CORS preflight decisions, so it never forces a preflight.
+        if !headers.has(http::header::ACCEPT.as_str()) {
+            headers.insert_internal_header(
+                http::header::ACCEPT,
+                http::HeaderValue::from_static(crate::fetch_metadata::default_accept(
+                    request.destination(),
+                )),
+            )?;
+        }
         match request.cache_mode() {
             CacheMode::NoCache if !headers.has(http::header::CACHE_CONTROL.as_str()) => headers
                 .append_internal_header(

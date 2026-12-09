@@ -72,9 +72,7 @@ fn target_properties(action: &str) -> Value {
         "selector": {
             "type": "string",
             "description": format!(
-                "CSS selector of the element to {action}. Supported: tag names, *, #id, .class, \
-                 compound selectors like a.nav, and comma lists. No combinators or attribute \
-                 selectors."
+                "CSS selector of the element to {action}, for example form input[name=q] or a.nav."
             ),
         },
         "text": {
@@ -108,6 +106,20 @@ pub fn definitions() -> Vec<Value> {
         json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true });
     let empty = json!({ "type": "object", "properties": {}, "additionalProperties": false });
     let click_properties = target_properties("click");
+    let mut type_properties = target_properties("type into");
+    let type_map = type_properties
+        .as_object_mut()
+        .expect("target properties are an object");
+    type_map.insert(
+        "value".into(),
+        json!({ "type": "string",
+                "description": "The text to type. A newline presses Enter." }),
+    );
+    type_map.insert(
+        "submit".into(),
+        json!({ "type": "boolean", "default": false,
+                "description": "Press Enter after typing, which submits the field's form." }),
+    );
     let mut html_properties = target_properties("serialize");
     html_properties
         .as_object_mut()
@@ -204,8 +216,7 @@ pub fn definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string",
-                                  "description": "CSS selector (tag, *, #id, .class, compound, \
-                                                  comma lists; no combinators)." },
+                                  "description": "CSS selector, for example form > input[name=q]." },
                     "text": { "type": "string",
                               "description": "Visible text to look for (case-insensitive)." },
                     "limit": { "type": "integer", "minimum": 1, "default": DEFAULT_ELEMENT_LIMIT,
@@ -242,6 +253,45 @@ pub fn definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": click_properties,
+                "additionalProperties": false,
+            },
+            "annotations": navigation,
+        }),
+        json!({
+            "name": "type_text",
+            "title": "Type into a field",
+            "description": "Focus a text field chosen by selector, visible text, or node_id (or \
+                            use the focused element when none is given) and type text key by \
+                            key, as a user would; page key and input listeners run. Set submit \
+                            to press Enter afterwards, which submits a search form.",
+            "inputSchema": {
+                "type": "object",
+                "properties": type_properties,
+                "required": ["value"],
+                "additionalProperties": false,
+            },
+            "annotations": navigation,
+        }),
+        json!({
+            "name": "press_key",
+            "title": "Press a key",
+            "description": "Press one key in the page, such as Enter, Tab, Escape, Backspace, \
+                            ArrowDown, or a character, optionally with modifiers. The key goes \
+                            to the focused element and runs its default action (Enter submits \
+                            forms and follows focused links; Tab moves focus).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string",
+                             "description": "A KeyboardEvent.key value: Enter, Tab, Escape, \
+                                             Backspace, Delete, ArrowLeft, Home, a, ..." },
+                    "modifiers": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["ctrl", "shift", "alt", "meta"] },
+                        "description": "Modifier keys held during the press.",
+                    },
+                },
+                "required": ["key"],
                 "additionalProperties": false,
             },
             "annotations": navigation,
@@ -317,6 +367,8 @@ pub fn call(
         "find_elements" => find_elements(backend, arguments),
         "get_links" => get_links(backend, arguments),
         "click" => click(backend, arguments),
+        "type_text" => type_text(backend, arguments),
+        "press_key" => press_key(backend, arguments),
         "evaluate_js" => string_argument(arguments, "script")
             .and_then(|script| backend.evaluate(&script).map_err(|e| e.to_string())),
         "get_console" => Ok(console(backend, arguments)),
@@ -628,6 +680,97 @@ fn click(
             }
             output += if after == document {
                 "The page did not change."
+            } else {
+                "The page content changed; read it again to see the result."
+            };
+            Ok(output)
+        }
+    }
+}
+
+fn type_text(
+    backend: &mut impl BrowserBackend,
+    arguments: &Map<String, Value>,
+) -> Result<String, String> {
+    let mut value = string_argument(arguments, "value")?;
+    if optional_bool(arguments, "submit").unwrap_or(false) {
+        value.push('\n');
+    }
+    let has_target = ["selector", "text", "node_id"]
+        .iter()
+        .any(|name| arguments.get(*name).is_some_and(|value| !value.is_null()));
+    let document = backend.document().map_err(|e| e.to_string())?;
+    let node = if has_target {
+        Some(target(&document, arguments)?)
+    } else {
+        None
+    };
+    let described = node.map_or_else(
+        || "the focused element".to_owned(),
+        |node| {
+            dom::summarize(&document, node, ELEMENT_TEXT_CHARS).map_or_else(
+                || format!("node {}", node.get()),
+                |summary| summary.to_string(),
+            )
+        },
+    );
+    let outcome = backend.type_text(node, &value).map_err(|e| e.to_string())?;
+    describe_key_outcome(
+        backend,
+        &format!("Typed into {described}"),
+        &document,
+        outcome,
+    )
+}
+
+fn press_key(
+    backend: &mut impl BrowserBackend,
+    arguments: &Map<String, Value>,
+) -> Result<String, String> {
+    let key = string_argument(arguments, "key")?;
+    let mut modifiers = browser::KeyModifiers::default();
+    match arguments.get("modifiers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(names)) => {
+            for name in names {
+                match name.as_str() {
+                    Some("ctrl") => modifiers.ctrl = true,
+                    Some("shift") => modifiers.shift = true,
+                    Some("alt") => modifiers.alt = true,
+                    Some("meta") => modifiers.meta = true,
+                    _ => return Err("`modifiers` entries must be ctrl, shift, alt, or meta".into()),
+                }
+            }
+        }
+        Some(_) => return Err("`modifiers` must be an array".into()),
+    }
+    let document = backend.document().map_err(|e| e.to_string())?;
+    let outcome = backend
+        .press_key(&key, modifiers)
+        .map_err(|e| e.to_string())?;
+    describe_key_outcome(backend, &format!("Pressed {key}"), &document, outcome)
+}
+
+/// Describes what a typing or key tool call did.
+fn describe_key_outcome(
+    backend: &mut impl BrowserBackend,
+    action: &str,
+    before: &HTMLDocument,
+    outcome: ClickOutcome,
+) -> Result<String, String> {
+    match outcome {
+        ClickOutcome::Navigated(page) => Ok(format!(
+            "{action}\n\n{}",
+            describe_navigation(backend, &page)?
+        )),
+        ClickOutcome::Handled { default_allowed } => {
+            let after = backend.document().map_err(|e| e.to_string())?;
+            let mut output = format!("{action}\n");
+            if !default_allowed {
+                output += "A keydown listener called preventDefault().\n";
+            }
+            output += if after == *before {
+                "The page structure did not change; field values can be read with evaluate_js."
             } else {
                 "The page content changed; read it again to see the result."
             };

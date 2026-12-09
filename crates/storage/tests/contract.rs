@@ -67,6 +67,22 @@ fn public_api_covers_key_lifecycle_and_key_names() {
 }
 
 #[test]
+fn public_contract_preserves_quota_error_category() {
+    let path = test_directory("contract-quota");
+    let key = storage_key_for(primary_origin());
+    let context = context_for(&key);
+    let key = context.trusted_storage_key();
+    let mut storage = quota_storage(&path);
+
+    let error = storage.write_item(&key, "long", "value").unwrap_err();
+    assert!(matches!(error, StorageError::QuotaExceeded { .. }));
+    assert_eq!(
+        StorageResponse::from(error),
+        StorageResponse::Error(common::ipc::StorageError::QuotaExceeded)
+    );
+}
+
+#[test]
 fn permission_policy_contract_fails_closed_after_revocation() {
     let origin = primary_origin();
     let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
@@ -86,7 +102,7 @@ fn permission_policy_contract_fails_closed_after_revocation() {
     policy
         .write()
         .unwrap()
-        .revoke(&origin, PermissionKind::Storage);
+        .deny(origin.clone(), PermissionKind::Storage);
     assert!(!context.can_read_storage());
     assert_eq!(
         context.authorize_storage_request(
@@ -96,22 +112,6 @@ fn permission_policy_contract_fails_closed_after_revocation() {
             context.storage_key(),
         ),
         Err(StorageAuthorizationError::PermissionDenied)
-    );
-}
-
-#[test]
-fn public_contract_preserves_quota_error_category() {
-    let path = test_directory("contract-quota");
-    let key = storage_key_for(primary_origin());
-    let context = context_for(&key);
-    let key = context.trusted_storage_key();
-    let mut storage = quota_storage(&path);
-
-    let error = storage.write_item(&key, "long", "value").unwrap_err();
-    assert!(matches!(error, StorageError::QuotaExceeded { .. }));
-    assert_eq!(
-        StorageResponse::from(error),
-        StorageResponse::Error(common::ipc::StorageError::QuotaExceeded)
     );
 }
 

@@ -1251,16 +1251,15 @@ fn audit_execution(
         let (feature, detail) = if kind == "module" {
             (
                 "<script type=\"module\">".to_owned(),
-                "Module scripts run as classic scripts: imports, exports, and deferred module \
-                 timing are not supported."
+                "Module scripts are not supported yet, so the browser skips this script: its \
+                 imports, exports, and code never run."
                     .to_owned(),
             )
         } else {
             (
                 format!("<script type=\"{kind}\">"),
-                "The browser runs every <script> as JavaScript regardless of its type, so this \
-                 data block is executed and usually fails; subsequent script elements are still \
-                 attempted."
+                "This data block is not run as JavaScript, as in other browsers; scripts that \
+                 read its text see it unchanged."
                     .to_owned(),
             )
         };

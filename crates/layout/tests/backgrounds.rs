@@ -361,3 +361,93 @@ fn invalid_backgrounds_leave_the_earlier_one() {
     let frame = render_box("background: blue; background: linear-gradient(red, red) bogus");
     assert_pixel(&frame, 50, 20, BLUE);
 }
+
+/// PNG bytes of a `width` x `height` picture colored by `pixel(x, y)`.
+fn png_bytes(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let mut data = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                data.extend(pixel(x, y));
+            }
+        }
+        writer.write_image_data(&data).unwrap();
+    }
+    bytes
+}
+
+/// Lays out and composes `html` with `css`, drawing `url()` backgrounds
+/// from `images`.
+fn render_with_images(html: &str, css: &str, images: &render::ImageStore) -> Frame {
+    let document = html::parse_raw_html(format!("<html><body>{html}</body></html>"));
+    let css = format!("body {{ margin: 0 }} {css}");
+    let styles = css::style_document(&document, &[css::parse_stylesheet(&css)]);
+    let fonts = render::FontCollection::default();
+    let size = Size {
+        width: WIDTH as f32,
+        height: HEIGHT as f32,
+    };
+    let tree = layout::layout_document_with_images(&document, &styles, size, &fonts, images);
+    let list = paint::paint_document(&tree);
+    Compositor::new(WIDTH, HEIGHT).compose_page(&list, &fonts, images, 1.0)
+}
+
+#[test]
+fn url_backgrounds_paint_sprites_sizes_and_origins() {
+    // A 4x8 sprite: the top half red, the bottom half blue.
+    let mut images = render::ImageStore::new();
+    let sprite = png_bytes(4, 8, |_, y| {
+        if y < 4 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    });
+    images.insert_encoded(layout::ImageKey::Src("/img/sprite.png".into()), &sprite);
+
+    // Google's `background: url(...) 0 -261px repeat-x` pattern: a negative
+    // offset shows a lower part of the sprite, repeated across only.
+    let frame = render_with_images(
+        "<div id=t></div>",
+        "#t { height: 10px; background: url('/img/sprite.png') 0 -4px repeat-x }",
+        &images,
+    );
+    assert_pixel(&frame, 1, 1, BLUE);
+    assert_pixel(&frame, 97, 3, BLUE);
+    assert_pixel(&frame, 1, 6, WHITE);
+
+    // `background-size` scales the picture; `auto` keeps its ratio.
+    let frame = render_with_images(
+        "<div id=t></div>",
+        "#t { height: 40px; background: url(/img/sprite.png) no-repeat; \
+         background-size: 8px auto }",
+        &images,
+    );
+    assert_pixel(&frame, 4, 4, RED);
+    assert_pixel(&frame, 4, 12, BLUE);
+    assert_pixel(&frame, 4, 17, WHITE);
+    assert_pixel(&frame, 9, 4, WHITE);
+
+    // `content-box` origin and clip start the tile inside the padding.
+    let frame = render_with_images(
+        "<div id=t></div>",
+        "#t { height: 20px; padding: 10px; background: url(/img/sprite.png) content-box }",
+        &images,
+    );
+    assert_pixel(&frame, 5, 5, WHITE);
+    assert_pixel(&frame, 11, 11, RED);
+    assert_pixel(&frame, 11, 15, BLUE);
+
+    // An image that did not load paints nothing; the color still does.
+    let frame = render_with_images(
+        "<div id=t></div>",
+        "#t { height: 10px; background: lime url(missing.png) }",
+        &images,
+    );
+    assert_pixel(&frame, 5, 5, LIME);
+}

@@ -3,7 +3,8 @@
 //! Decisions last only as long as the browser-owned policy exists. The browser
 //! integration layer owns the policy's session/profile lifetime and any user
 //! prompt or persistence work; this crate only evaluates the current policy.
-//! Revocation is an explicit denial so existing renderer contexts fail closed.
+//! Explicit denial is the fail-closed operation used for revocation, while
+//! clearing a decision restores the browser's default behavior.
 
 use std::collections::HashMap;
 
@@ -100,18 +101,17 @@ impl PermissionPolicy {
             .insert((origin, permission), PermissionState::Denied);
     }
 
-    /// Revokes `permission` for `origin` with an explicit denial.
+    /// Clears the recorded decision for `origin` and `permission`.
     ///
-    /// Unlike removing an override, an explicit denial prevents a renderer
-    /// bound to this policy from falling back to an initially granted
-    /// permission. A later [`Self::grant`] is required to restore access.
+    /// This is the reset operation: later checks fall back to the renderer's
+    /// initial permission or the browser default. Use [`Self::deny`] when
+    /// revoking access must fail closed for existing renderer contexts.
     pub fn revoke(&mut self, origin: &Origin, permission: PermissionKind) {
         log::debug!(
-            "revoking {permission:?} for {}",
+            "clearing {permission:?} decision for {}",
             crate::origin_label(origin)
         );
-        self.decisions
-            .insert((origin.clone(), permission), PermissionState::Denied);
+        self.decisions.remove(&(origin.clone(), permission));
     }
 }
 
@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn revoke_returns_permission_to_default_denial() {
+    fn revoke_returns_permission_to_default() {
         let site = origin("https", "example.com", 443);
         let mut policy = PermissionPolicy::new();
 
@@ -182,10 +182,7 @@ mod tests {
             policy.check(&site, PermissionKind::Cookies),
             PermissionState::Denied
         );
-        assert_eq!(
-            policy.decision(&site, PermissionKind::Cookies),
-            Some(PermissionState::Denied)
-        );
+        assert_eq!(policy.decision(&site, PermissionKind::Cookies), None);
     }
 
     #[test]

@@ -118,6 +118,15 @@ impl Request {
     pub fn set_user_activation(&mut self, user_activation: bool) {
         self.user_activation = user_activation;
     }
+    /// Records whether the user started this request from browser UI, such
+    /// as an address typed in the toolbar or a bookmark, rather than a page.
+    ///
+    /// Only the browser's own navigation code may set this; page-initiated
+    /// navigations and script fetches must leave it `false`. It is
+    /// request-scoped and kept across redirects.
+    pub fn set_browser_initiated(&mut self, browser_initiated: bool) {
+        self.browser_initiated = browser_initiated;
+    }
     /// Sets whether service workers may intercept this request.
     pub fn set_service_workers_mode(&mut self, mode: ServiceWorkersMode) {
         self.service_workers = mode;
@@ -134,6 +143,15 @@ impl Request {
     /// exposure, subject to [`crate::Config::max_integrity_body_size`].
     pub fn set_integrity(&mut self, integrity: Option<String>) {
         self.integrity = integrity;
+    }
+    /// Sets the cryptographic nonce metadata (Fetch §2.2.5): the `nonce`
+    /// attribute value of the element that started this request, such as a
+    /// `<script nonce>`. `None` or an empty string means no nonce.
+    ///
+    /// The value is never sent over the network; Content Security Policy
+    /// checks compare it with the policy's `'nonce-…'` sources.
+    pub fn set_cryptographic_nonce(&mut self, nonce: Option<String>) {
+        self.cryptographic_nonce = nonce.filter(|nonce| !nonce.is_empty());
     }
     /// Sets the scheduler priority for this request.
     pub fn set_priority(&mut self, priority: RequestPriority) {

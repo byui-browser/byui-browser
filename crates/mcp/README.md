@@ -36,8 +36,9 @@ Things to know:
 - If you switch tabs, the next tool call works on the tab you switched to.
 - A minimized window may not run new pages' scripts until it is shown again,
   so tool calls can time out while it is minimized.
-- Clicking a link through MCP follows it. (Mouse clicks on links in the window
-  do not navigate yet; that is a separate shell feature.)
+- Clicking a link through MCP follows it, just as a mouse click in the window
+  does (Cmd/Ctrl-click and `target="_blank"` links open a new tab in the
+  window).
 
 ## Headless mode
 
@@ -82,6 +83,8 @@ During development you can point the client at Cargo instead:
 | `find_elements` | Elements matching a CSS selector or visible text, each with a `[node N]` id. |
 | `get_links` | Links with their text and absolute URLs, optionally filtered. |
 | `click` | Click an element chosen by `selector`, `text`, or `node_id`; runs listeners and follows links. |
+| `type_text` | Focus a field chosen by `selector`, `text`, or `node_id` (or use the focused one) and type `value` key by key; `submit: true` presses Enter afterwards. |
+| `press_key` | Press one key (`Enter`, `Tab`, `ArrowDown`, `a`, ...) with optional `modifiers`; Enter submits forms. |
 | `evaluate_js` | Run JavaScript in the page and return the result. |
 | `get_console` | Console output, `alert()` messages, and script errors. |
 
@@ -104,13 +107,15 @@ protocol.
 ## Limitations
 
 - No screenshots or coordinate clicks yet, in either mode.
-- Selectors are the engine's `querySelectorAll` subset: tag, `*`, `#id`,
-  `.class`, compound selectors, and comma lists. No combinators or attribute
-  selectors yet.
 - Visibility comes from markup (`hidden`, `<script>`, `<head>`, ...); CSS such
   as `display: none` is not applied to `get_page_text`.
-- Headless: `file:` URLs are not served, and timers run once after each load;
-  intervals do not keep running between tool calls.
+- Headless: `file:` URLs are not served. After each load the page's event
+  loop (timers, `requestAnimationFrame` on a 16 ms cadence, and scripts the
+  page inserts) runs until the page is idle or for at most one second. Later
+  tool calls first run whatever came due since the previous call; nothing
+  runs between tool calls, so an interval catches up in a burst instead of
+  ticking in real time.
+- Module scripts (`type="module"`) do not run.
 - The engine is still growing, so some pages and scripts behave differently
   from other browsers.
 

@@ -442,6 +442,11 @@ const VALUE_FEATURES: &[ValueFeature] = &[
         check: || differs("#t{background-image:linear-gradient(#ff0000, #0000ff)}", ""),
     },
     ValueFeature {
+        name: "Background url() images",
+        detect: |p, v| matches!(p, "background" | "background-image") && calls(v, "url"),
+        check: super::pictures::url_backgrounds_paint,
+    },
+    ValueFeature {
         name: "!important",
         detect: |_, v| v.ends_with("!important"),
         check: || {
@@ -715,7 +720,7 @@ const SELECTORS: &[SelectorProbe] = &[
     SelectorProbe {
         uses: &["[=]"],
         feature: "Attribute equals ([attr=value])",
-        check: || selects("[id=\"c\"]", "c"),
+        check: || selects("#t > [id=\"c\"]", "c"),
     },
     SelectorProbe {
         uses: &["[~=]"],
@@ -1208,6 +1213,21 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
     // These properties need constraints, overflowing text, or keyframes to
     // demonstrate support. Generic values alone produce false negatives.
     let targeted = match property {
+        // Alignment only becomes observable when the flex container has
+        // spare cross-axis space. The shared fixture's content-sized #t
+        // otherwise makes center/end look identical to the default.
+        "align-items" => Some(differs(
+            "#t{display:flex;width:200px;height:100px;align-items:center}",
+            "#t{display:flex;width:200px;height:100px;align-items:flex-start}",
+        )),
+        "-webkit-align-items" => Some(differs(
+            "#t{display:flex;width:200px;height:100px;-webkit-align-items:center}",
+            "#t{display:flex;width:200px;height:100px;-webkit-align-items:flex-start}",
+        )),
+        "-webkit-box-align" => Some(differs(
+            "#t{display:-webkit-box;width:200px;height:100px;-webkit-box-align:center}",
+            "#t{display:-webkit-box;width:200px;height:100px;-webkit-box-align:start}",
+        )),
         // The shorthand currently applies its color component; image, repeat,
         // position, and sizing components are reported as separate gaps.
         "background" => Some(differs("#t{background:#ff0000}", "")),
@@ -1216,7 +1236,7 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             &format!("#t{{background-image:linear-gradient(red,blue);{property}:10px 10px}}"),
             "#t{background-image:linear-gradient(red,blue)}",
         )),
-        // `url()` images are reported as a partial-support gap instead.
+        // `url()` images are probed as a value feature, with a loaded picture.
         "background-image" => Some(differs(
             "#t{background-image:linear-gradient(red,blue)}",
             "",
@@ -1233,6 +1253,71 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             ),
             "#t{background-image:linear-gradient(red,blue);background-size:10px 10px}",
         )),
+        "align-self" | "-webkit-align-self" => Some(differs(
+            &format!("#t{{display:flex;height:100px}}#c{{{property}:center}}"),
+            "#t{display:flex;height:100px}",
+        )),
+        // Content distribution only shows with free space in the container.
+        "align-content" | "-webkit-align-content" => Some(differs(
+            &format!("#t{{display:grid;height:200px;{property}:center}}"),
+            "#t{display:grid;height:200px}",
+        )),
+        // Named areas only move items that name them.
+        "grid-template-areas" => Some(differs(
+            "#t{display:grid;grid-template-areas:'x y'}#d{grid-area:y}",
+            "#t{display:grid}#d{grid-area:y}",
+        )),
+        // The template shorthands need a rows / columns pair.
+        "grid-template" | "grid" => Some(differs(
+            &format!("#t{{display:grid;{property}:auto / 100px 100px}}"),
+            "#t{display:grid}",
+        )),
+        // End lines need a span (or line) to stretch the item over.
+        "grid-row-end" => Some(differs(
+            "#t{display:grid;grid-auto-rows:20px}#c{grid-row-end:span 2}",
+            "#t{display:grid;grid-auto-rows:20px}",
+        )),
+        "grid-column-end" => Some(differs(
+            "#t{display:grid;grid-template-columns:50px 50px 50px}#c{grid-column-end:span 2}",
+            "#t{display:grid;grid-template-columns:50px 50px 50px}",
+        )),
+        // Shrinking only shows when items overflow the container and their
+        // automatic minimum does not already stop them.
+        "flex-shrink" | "-webkit-flex-shrink" => Some(differs(
+            &format!(
+                "#t{{display:flex;width:100px}}#c,#d{{width:100px;min-width:0}}#c{{{property}:0}}"
+            ),
+            "#t{display:flex;width:100px}#c,#d{width:100px;min-width:0}",
+        )),
+        // Wrapping needs items that do not fit on one line.
+        "flex-wrap" | "-webkit-flex-wrap" => Some(differs(
+            &format!("#t{{display:flex;width:100px;{property}:wrap}}#c,#d{{width:80px}}"),
+            "#t{display:flex;width:100px}#c,#d{width:80px}",
+        )),
+        // Outline longhands need a visible outline to change.
+        "outline-color" => Some(differs(
+            "#t{outline:2px solid;outline-color:#ff0000}",
+            "#t{outline:2px solid}",
+        )),
+        "outline-width" => Some(differs(
+            "#t{outline-style:solid;outline-width:6px}",
+            "#t{outline-style:solid;outline-width:1px}",
+        )),
+        // The painting area only differs from the border box with padding.
+        "background-clip" | "-webkit-background-clip" => Some(differs(
+            &format!("#t{{padding:10px;{property}:content-box}}"),
+            "#t{padding:10px}",
+        )),
+        // Fitting needs a replaced element with a picture.
+        "object-fit" => Some(super::pictures::object_fit_paints()),
+        "object-position" => Some(super::pictures::object_position_paints()),
+        // The origin only matters for a box that is transformed.
+        "transform-origin" | "-webkit-transform-origin" | "-ms-transform-origin" => Some(differs(
+            &format!("#t{{transform:scale(.5);{property}:left 0}}"),
+            "#t{transform:scale(.5)}",
+        )),
+        // `fill` paints SVG shapes, which the fixture has none of.
+        "fill" => Some(super::pictures::fill_paints_svg_shapes()),
         "opacity" => Some(fixture("#t{opacity:0.5}", |page| {
             page.list.items.iter().any(|item| {
                 matches!(item, paint::DisplayItem::BeginLayer { opacity, .. } if *opacity == 0.5)
@@ -1304,8 +1389,11 @@ fn property_has_effect(property: &str, values: &[String]) -> bool {
             "#t{text-decoration:underline;text-decoration-skip-ink:none}",
         )),
 
-        "animation" => Some(same(
-            "@keyframes probe{from{height:40px}to{height:40px}}#t{animation:probe 1s linear infinite}",
+        "animation" | "-webkit-animation" => Some(same(
+            &format!(
+                "@keyframes probe{{from{{height:40px}}to{{height:40px}}}}\
+                 #t{{{property}:probe 1s linear infinite}}"
+            ),
             "#t{height:40px}",
         )),
         "min-height" => Some(same("#t{height:10px;min-height:100px}", "#t{height:100px}")),
@@ -1363,10 +1451,6 @@ fn audit_partial_support(declarations: &[Decl], report: &mut AuditReport) {
     for declaration in declarations {
         let value = declaration.value.trim().to_ascii_lowercase();
         let gap = match declaration.property.as_str() {
-            "background" | "background-image" if calls(&value, "url") => Some((
-                "Background url() images",
-                "Background images from url() are not loaded or painted; the layer keeps its place, so the other layers and the background color still paint.",
-            )),
             "background" | "background-image"
                 if [
                     "radial-gradient",
@@ -1695,6 +1779,39 @@ mod tests {
     }
 
     #[test]
+    fn targeted_probes_observe_flex_outline_clip_and_fit_properties() {
+        for property in [
+            "flex-shrink",
+            "flex-wrap",
+            "outline-color",
+            "outline-width",
+            "background-clip",
+            "object-fit",
+            "object-position",
+        ] {
+            assert!(property_has_effect(property, &[]), "{property}");
+        }
+    }
+
+    #[test]
+    fn attribute_equals_probe_outranks_the_fixture_id_rule() {
+        let probe = SELECTORS
+            .iter()
+            .find(|probe| probe.uses.contains(&"[=]"))
+            .expect("[=] probe");
+        assert_eq!((probe.check)(), Outcome::Works);
+    }
+
+    #[test]
+    fn initial_value_probe_works() {
+        let probe = VALUE_FEATURES
+            .iter()
+            .find(|probe| probe.name == "initial")
+            .expect("initial probe");
+        assert_eq!((probe.check)(), Outcome::Works);
+    }
+
+    #[test]
     fn keyframes_probe_reports_animations_as_working() {
         let probe = AT_RULES
             .iter()
@@ -1729,5 +1846,47 @@ mod tests {
         assert!(!has_unit("inherit", "in"));
         assert!(has_hex("#fff", &[3, 4]));
         assert!(!has_hex("#ffffff", &[3, 4]));
+    }
+
+    /// Every grid property and shorthand shows an effect, generically or
+    /// through a targeted probe.
+    #[test]
+    fn grid_properties_are_observed() {
+        let failing: Vec<&str> = [
+            "grid-template-columns",
+            "grid-template-rows",
+            "grid-template-areas",
+            "grid-template",
+            "grid",
+            "grid-auto-rows",
+            "grid-auto-columns",
+            "grid-auto-flow",
+            "grid-row-start",
+            "grid-row-end",
+            "grid-column-start",
+            "grid-column-end",
+            "grid-row",
+            "grid-column",
+            "grid-area",
+            "gap",
+            "row-gap",
+            "column-gap",
+            "grid-gap",
+            "grid-row-gap",
+            "grid-column-gap",
+            "justify-items",
+            "justify-self",
+            "align-items",
+            "align-self",
+            "justify-content",
+            "align-content",
+            "place-items",
+            "place-self",
+            "place-content",
+        ]
+        .into_iter()
+        .filter(|property| !property_has_effect(property, &[]))
+        .collect();
+        assert!(failing.is_empty(), "{failing:?}");
     }
 }

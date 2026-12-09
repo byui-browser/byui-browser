@@ -46,6 +46,10 @@ pub(crate) const CSS_WIDE_KEYWORDS: [&str; 5] =
 /// Properties 1 §4.4); the cascade maps those to physical sides. The `-webkit-`, `-ms-`,
 /// `-moz-`, and `-o-` prefixed `transform` and `transform-origin` map to the
 /// standard properties.
+/// The grid shorthands (`grid`, `grid-template`, `grid-row`, `grid-column`,
+/// `grid-area`), `gap` and its legacy `grid-gap` / `grid-row-gap` /
+/// `grid-column-gap` spellings, and the `place-items`, `place-content`, and
+/// `place-self` alignment shorthands expand as [`crate::grid`] describes.
 /// `outline` expands width, style, and color. `text-decoration` currently
 /// expands its line component; style, thickness, and explicit color are not
 /// interpreted.
@@ -131,6 +135,10 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             }];
         }
     }
+    // WebKit's 2009 flexbox syntax used both `-webkit-align-items` and the
+    // older `-webkit-box-align` spelling. Normalize both to the flexbox
+    // longhand consumed by layout so the aliases affect rendered geometry,
+    // rather than merely being retained as unknown declarations.
     if let Some(property) = declaration.property.strip_prefix("-webkit-") {
         let (property, value) = match property {
             "box-align" => ("align-items", legacy_box_align(&declaration.value)),
@@ -151,6 +159,11 @@ fn expand_now(declaration: &Declaration) -> Vec<Declaration> {
             property: property.to_owned(),
             value,
         });
+    }
+    if let Some(longhands) =
+        crate::grid::expand_shorthand(&declaration.property, &declaration.value)
+    {
+        return longhands;
     }
     if declaration.property == "display" {
         return vec![Declaration {
@@ -990,6 +1003,8 @@ mod tests {
                 ("background-position".into(), "center".into()),
                 ("background-size".into(), "auto".into()),
                 ("background-repeat".into(), "repeat".into()),
+                ("background-origin".into(), "padding-box".into()),
+                ("background-clip".into(), "border-box".into()),
             ]
         );
         assert_eq!(

@@ -38,6 +38,9 @@ pub(crate) struct TabState {
     /// the script run that changed it. Layout uses it in place of
     /// `loaded_page.html` while that run is current.
     pub live_document: Option<(u64, html::HTMLDocument)>,
+    /// The author style sheets page scripts last left, for laying out
+    /// [`Self::live_document`]; `None` keeps `loaded_page.stylesheets`.
+    pub live_stylesheets: Option<std::sync::Arc<[String]>>,
     pub page: Option<((u32, u32), Pixmap)>,
     pub page_layout: Option<PageLayout>,
     /// Whether [`Self::page_layout`] was built with an outdated
@@ -50,6 +53,12 @@ pub(crate) struct TabState {
     /// CSS pointer and focus state (`:hover`, `:active`, `:focus`) for this
     /// tab's document; reset when another document is shown.
     pub selector_state: css::SelectorState,
+    /// The page's focused element and text-control caret, as its session
+    /// last reported them.
+    pub page_focus: crate::content::PageFocus,
+    /// A focused single-line field scrolled horizontally to keep its caret
+    /// visible, and the byte offset of the first character it shows.
+    pub control_scroll: Option<(html::NodeID, usize)>,
     /// Wall-clock origin of this document's CSS animation timeline, after its first layout.
     pub animation_clock: Option<Instant>,
     /// Next visible animation sample. Hidden tabs keep their clock without frame wakeups.
@@ -98,10 +107,13 @@ impl TabState {
             error_document: false,
             failed_address: None,
             live_document: None,
+            live_stylesheets: None,
             page: None,
             page_layout: None,
             page_layout_stale: false,
             selector_state: css::SelectorState::default(),
+            page_focus: crate::content::PageFocus::default(),
+            control_scroll: None,
             animation_clock: None,
             next_animation_frame: None,
             selection: None,
